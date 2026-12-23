@@ -43,10 +43,14 @@ exit.
 
 ### Rule 0 — the macro-clause ABI declares its ownership; it is never inferred
 
-> **`MacroClauseAbi::SexpListToSexpI64V1`**: `extern "C" fn(i64) -> i64`. The
-> argument word is an **owned** `(SList Sexp)` reference, **consumed** by the
-> callee. The result word is an **owned** `Sexp` reference, **transferred** to
+> **`MacroClauseAbi::SexpListAndIdentityToSexpI64V2`**:
+> `extern "C" fn(i64, i64) -> i64`. The first argument word is an **owned**
+> `(SList Sexp)` reference and the second an **owned** `String`, the call's
+> identity; both are **consumed** by the callee. The result word is an **owned** `Sexp` reference, **transferred** to
 > the caller.
+
+What the identity is for:
+[expansion scope §6.2](expansion-qualification-scope.md#62-the-clauses-second-argument).
 
 - Typecheck's ownership inference can classify a clause parameter `Borrowed`,
   and backend then elides its release. A clause that returns part of its

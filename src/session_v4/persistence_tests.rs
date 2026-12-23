@@ -66,7 +66,9 @@ fn regeneration_writes_fully_recorded_module() {
     s.regenerate_backing_file();
     let after = std::fs::read_to_string(root.join("user.cl")).expect("backing file present");
     let _ = std::fs::remove_dir_all(&root);
-    assert_eq!(after, "(defn kept [] 1)\n");
+    // A form the session does not hold stays (§22.3, *What may leave the
+    // file*).
+    assert_eq!(after, BACKING);
 }
 
 // ---------------------------------------------------------------------------
@@ -476,7 +478,12 @@ fn attempt(reload: lifecycle::ReloadAttempt) -> Result<(), CranelispError> {
 fn restart_required_type(s: &CompilerSession, module: &str) -> Option<String> {
     match &s.failed_modules.get(&ModuleFullPath::from(module))?.cause {
         FailureCause::RestartRequired(type_name) => Some(type_name.to_string()),
-        FailureCause::FailedSource | FailureCause::Undeclared(_) => None,
+        FailureCause::FailedSource
+        | FailureCause::Undeclared(_)
+        | FailureCause::Unsaved(_)
+        | FailureCause::SourceUnavailable(_)
+        | FailureCause::Cycle(_)
+        | FailureCause::Missing { .. } => None,
     }
 }
 
@@ -1005,7 +1012,10 @@ fn rebuild_prologue_establishes_exactly_what_the_saved_source_keeps() {
         .count();
     assert_eq!(imported_id, 1, "`id` is imported once");
     assert!(s.shared.module_aliases.get(&alias("l")).is_some());
-    assert!(s.shared.module_aliases.get(&alias("child")).is_some());
+    assert!(
+        s.shared.module_aliases.get(&alias("child")).is_none(),
+        "a `mod` declaration writes no alias (spec §8.11.2.1)"
+    );
     assert_eq!(
         s.shared
             .module_aliases
@@ -1297,7 +1307,15 @@ fn order_check_rebuilds_a_new_qualified_caller_after_its_callee() {
             .filter_map(|o| o.notice())
             .collect::<Vec<_>>()
     );
-    assert_eq!(outcomes.len(), 2, "one outcome per module");
+    // `user`, whose import turns wrote `user.cl`, is rebuilt as a dependent.
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|outcome| outcome.module.as_ref() != "user")
+            .count(),
+        2,
+        "one outcome per changed module"
+    );
     assert_eq!(run(&mut s), 5);
     s.shutdown();
 }
@@ -1829,14 +1847,15 @@ fn mod_loads_an_unloaded_file_backed_module_and_switches_to_it() {
     s.shutdown();
 }
 
-// spec: design/int/int.md §8.5.1; spec/08-modules.md §8.11.2.1 — from a
-// module declaring `(mod y)`, `/mod y` targets the submodule even though a
-// root `y.cl` exists; without the declaration it targets the root.
+// spec: design/int/int.md §8.5.1, §8.5.2; spec/08-modules.md §8.11.2.1 — from
+// a module declaring `(mod y)`, `/mod y` targets the root `y`, as it does
+// without the declaration; `/mod user.y` targets the child.
 #[test]
-fn mod_resolves_a_declared_submodule_over_a_root_module() {
-    for (user, target) in [
-        ("(mod y)\n(defn g [] 0)\n", "user.y"),
-        ("(defn g [] 0)\n", "y"),
+fn mod_resolves_a_declared_submodules_short_name_to_the_root_module() {
+    for (user, name, target) in [
+        ("(mod y)\n(defn g [] 0)\n", "y", "y"),
+        ("(defn g [] 0)\n", "y", "y"),
+        ("(mod y)\n(defn g [] 0)\n", "user.y", "user.y"),
     ] {
         let root = tempfile::tempdir().unwrap();
         write_files(
@@ -1850,7 +1869,7 @@ fn mod_resolves_a_declared_submodule_over_a_root_module() {
         let (mut s, report) = started_session(root.path());
         assert_eq!(report, None, "precondition: the entry loads");
 
-        assert_eq!(s.handle_mod("y"), None);
+        assert_eq!(s.handle_mod(name), None);
 
         assert_eq!(s.current_module_path(), ModuleFullPath::from(target));
         s.shutdown();
@@ -1918,7 +1937,7 @@ fn prelude_importing_a_module_with_the_fallback_bit_is_refused_as_a_cycle() {
         .expect_err("the cyclic prelude is refused")
         .to_string();
     assert!(
-        error.contains("circular dependency detected: prelude -> mymod -> prelude"),
+        error.contains("circular dependency detected: mymod -> prelude -> mymod"),
         "{error}"
     );
     s.shutdown();
@@ -2034,15 +2053,14 @@ impl HelperCycleLeg {
         restart.shutdown();
 
         let mut failures = Vec::new();
-        if restart_standing != [("x", true), ("prelude", false)] {
+        if restart_standing != [("x", false), ("prelude", false)] {
             failures.push(format!(
-                "precondition: a restart on {label} refuses only the prelude, got {restart_standing:?}"
+                "a restart on {label} refuses `x`, and the prelude by it, got {restart_standing:?}"
             ));
         }
-        let names_the_cycle = closed.iter().any(|notice| {
-            notice.contains("circular dependency detected: x -> prelude -> x")
-                || notice.contains("circular dependency detected: prelude -> x -> prelude")
-        });
+        let names_the_cycle = closed
+            .iter()
+            .any(|notice| notice.contains("circular dependency detected: x -> prelude -> x"));
         if !names_the_cycle || closed.iter().any(|n| n.contains("not found in module")) {
             failures.push(format!("{label}: closing save {closed:#?}"));
         }
@@ -2067,8 +2085,9 @@ impl HelperCycleLeg {
 // the static gate does not follow. A save that closes the cycle through `x`'s
 // implicit prelude edge, by dropping `x`'s opt-out or, in the twin direction,
 // by adding the prelude's reach, names the cycle, reports no unresolved name
-// and ends as a restart on the saved files does: `x` compiled and the prelude
-// refused. The save that opens the cycle again is accepted.
+// and ends as a restart on the saved files does: `x` refused, as the first
+// module the prelude reaches that receives it, and the prelude failed by it
+// (`design/int/s130-src-defects.md` §38, PR1e). The save that opens the cycle again is accepted.
 #[test]
 fn helper_save_dropping_its_prelude_opt_out_is_refused_as_a_cycle() {
     const X_OPTED_OUT: &str = "(import [prelude []])\n(defn one [] 1)\n";
@@ -2099,6 +2118,237 @@ fn helper_save_dropping_its_prelude_opt_out_is_refused_as_a_cycle() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// Each of `modules` as `(name, compiled, stands failed)`. A module standing
+/// failed, or waiting on one it records as a failure dependency, is not
+/// compiled, whatever its scheduler entry holds: a startup's recovery and a
+/// reload hold a waiting module differently.
+fn standing_of<const N: usize>(
+    s: &CompilerSession,
+    modules: [&'static str; N],
+) -> [(&'static str, bool, bool); N] {
+    modules.map(|module| {
+        let failed = stands_failed(s, module);
+        let compiled = has_table(s, module)
+            && !s.shared.scheduler.is_failed(&ModuleFullPath::from(module))
+            && !failed
+            && failure_dependencies_of(s, module).is_empty();
+        (module, compiled, failed)
+    })
+}
+
+// spec: repl/spec/14-file-watching.md §14.6; design/int/repl-lifecycle.md
+// §1.2 (Settling a cycle by a fresh load), §1.3.2 — the helper end with the
+// imports in a `user.cl` entry, both directions and both reaches: the closing
+// save ends as a restart on the saved files started in the same test: `x`
+// alone stands failed, and the prelude and `user` wait on it, `user` through
+// the prelude. The restoring save updates both members.
+#[test]
+fn helper_end_cycle_with_a_user_file_ends_as_a_restart_does() {
+    const X_OPTED_OUT: &str = "(import [prelude []])\n(defn one [] 1)\n";
+    const X_WITH_BIT: &str = "(defn one [] 1)\n";
+    const PRELUDE_ALONE: &str = "(defn two [] 2)\n";
+    const USER: &str = "(import [prelude [two]])\n(import [x [one]])\n";
+    let mut failures = Vec::new();
+    for reaching_prelude in [
+        "(export [x [one]])\n(defn two [] 2)\n",
+        "(defn two [] (x/one))\n",
+    ] {
+        for (prelude, x, saved, closing, restoring) in [
+            (reaching_prelude, X_OPTED_OUT, "x", X_WITH_BIT, X_OPTED_OUT),
+            (
+                PRELUDE_ALONE,
+                X_WITH_BIT,
+                "prelude",
+                reaching_prelude,
+                PRELUDE_ALONE,
+            ),
+        ] {
+            let label = format!("{saved} saving {closing:?}");
+            let root = tempfile::tempdir().unwrap();
+            write_files(
+                root.path(),
+                &[("prelude.cl", prelude), ("x.cl", x), ("user.cl", USER)],
+            );
+            let (mut s, _) = started_session(root.path());
+            let file = root.path().join(format!("{saved}.cl"));
+            std::fs::write(&file, closing).unwrap();
+            let closed = s.run_reload_passes(vec![(ModuleFullPath::from(saved), file.clone())]);
+            let session = standing_of(&s, ["x", "prelude", "user"]);
+            std::fs::write(&file, restoring).unwrap();
+            let restored = s.run_reload_plan(vec![(ModuleFullPath::from(saved), file.clone())]);
+            s.shutdown();
+            std::fs::write(&file, closing).unwrap();
+            let (mut restart, _) = started_session(root.path());
+            let restart_standing = standing_of(&restart, ["x", "prelude", "user"]);
+            restart.shutdown();
+            let expected = [
+                ("x", false, true),
+                ("prelude", false, false),
+                ("user", false, false),
+            ];
+            if session != expected
+                || restart_standing != expected
+                || closed.settled_cycles.len() != 1
+            {
+                failures.push(format!(
+                    "{label}: session {session:?}, restart {restart_standing:?}, {:?}",
+                    closed.notices()
+                ));
+            }
+            for module in ["x", "prelude"] {
+                if !notice_of(&restored, module).is_some_and(|n| n.starts_with("[updated:")) {
+                    let notices: Vec<_> = restored.iter().filter_map(|o| o.notice()).collect();
+                    failures.push(format!("{label}: restoring {module}: {notices:#?}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// spec: repl/spec/14-file-watching.md §14.6; design/int/repl-lifecycle.md
+// §1.2 (Settling a cycle by a fresh load), §1.3.2 — a save that closes
+// `a -> b -> a` by imports, the entry importing `a` first, ends as a restart
+// on the saved files does, where the static gate refuses the cycle at the
+// entry. Negative leg: a save that closes no cycle re-enters nothing.
+#[test]
+fn import_cycle_ends_as_a_restart_does() {
+    const A: &str = "(import [b [fb]])\n(defn fa [] (fb))\n";
+    const B_CLOSING: &str = "(import [a [fa]])\n(defn fb [] 2)\n";
+    const USER: &str = "(import [a [fa]])\n(import [b [fb]])\n";
+    let root = tempfile::tempdir().unwrap();
+    write_files(
+        root.path(),
+        &[("a.cl", A), ("b.cl", "(defn fb [] 2)\n"), ("user.cl", USER)],
+    );
+    let (mut s, _) = started_session(root.path());
+    assert_eq!(
+        standing_of(&s, ["a", "b"]),
+        [("a", true, false), ("b", true, false)],
+        "precondition: acyclic"
+    );
+    let b = root.path().join("b.cl");
+
+    std::fs::write(&b, "(defn fb [] 3)\n").unwrap();
+    let acyclic = s.run_reload_passes(vec![(ModuleFullPath::from("b"), b.clone())]);
+    assert!(acyclic.settled_cycles.is_empty(), "{:?}", acyclic.notices());
+
+    std::fs::write(&b, B_CLOSING).unwrap();
+    let closed = s.run_reload_passes(vec![(ModuleFullPath::from("b"), b.clone())]);
+    let session = standing_of(&s, ["a", "b", "user"]);
+    s.shutdown();
+    let (mut restart, report) = started_session(root.path());
+    let restart_standing = standing_of(&restart, ["a", "b", "user"]);
+    restart.shutdown();
+    assert!(
+        report.is_some_and(|report| report.contains("circular dependency detected")),
+        "precondition: the restart refuses the cycle"
+    );
+    assert_eq!(session, restart_standing, "{:?}", closed.notices());
+    assert_eq!(closed.settled_cycles.len(), 1, "{:?}", closed.notices());
+}
+
+// spec: repl/spec/14-file-watching.md §14.5, §14.6;
+// design/int/repl-lifecycle.md §1.2 (Settling a cycle by a fresh load, the
+// entry re-entered) — a save that closes a cycle through the file-backed
+// entry, `user -> b -> user` by qualified references, re-enters the entry: the
+// session ends as a restart on the saved files does and stays locked, with
+// the entry's table kept.
+#[test]
+fn cycle_through_the_entry_ends_as_a_restart_does() {
+    let root = tempfile::tempdir().unwrap();
+    write_files(
+        root.path(),
+        &[
+            ("user.cl", "(defn f [] 1)\n(defn g [] (b/h))\n"),
+            ("b.cl", "(defn h [] 2)\n"),
+        ],
+    );
+    let (mut s, _) = started_session(root.path());
+    assert_eq!(
+        standing_of(&s, ["user", "b"]),
+        [("user", true, false), ("b", true, false)],
+        "precondition: acyclic"
+    );
+    let b = root.path().join("b.cl");
+    std::fs::write(&b, "(defn h [] (user/f))\n").unwrap();
+    let closed = s.run_reload_passes(vec![(ModuleFullPath::from("b"), b)]);
+    let session = standing_of(&s, ["user", "b"]);
+    let locked = session_locked(&s);
+    let entry_table = has_table(&s, "user");
+    s.shutdown();
+    let (mut restart, report) = started_session(root.path());
+    let restart_standing = standing_of(&restart, ["user", "b"]);
+    let restart_locked = session_locked(&restart);
+    restart.shutdown();
+    assert!(
+        report.is_some_and(|report| report.contains("circular dependency detected")),
+        "precondition: the restart refuses the cycle"
+    );
+    assert_eq!(session, restart_standing, "{:?}", closed.notices());
+    assert_eq!(locked, restart_locked, "{:?}", closed.notices());
+    assert!(entry_table, "{:?}", closed.notices());
+}
+
+// spec: repl/spec/14-file-watching.md §14.5, §14.6;
+// design/int/repl-lifecycle.md §1.2 (Waiting on a later member is not
+// settled), §1.3.2 (Waiting on a later member) — with `x` standing failed and
+// the prelude held waiting on it, a save restoring `x`'s opt-out rebuilds `x`
+// and then the prelude in a follow-on; the failed set empties. Negative leg:
+// when `x`'s rebuild fails, the prelude waits as it stood.
+#[test]
+fn a_member_waiting_on_a_later_rebuilt_member_is_attempted_in_the_follow_on() {
+    // Opted out, so the saved files hold no cycle; the edge to the prelude
+    // stays on `x`'s established reference, which orders the prelude first.
+    const X_BROKEN: &str = "(import [prelude []])\n(defn one [] (nope))\n";
+    const PRELUDE_REACHING: &str = "(export [x [one]])\n(defn two [] 2)\n";
+    for (restoring, x_compiles) in [
+        ("(import [prelude []])\n(defn one [] 1)\n", true),
+        ("(import [prelude []])\n(defn one [] (nope))\n", false),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        write_files(
+            root.path(),
+            &[
+                ("prelude.cl", "(defn two [] 2)\n"),
+                ("x.cl", "(defn one [] 1)\n"),
+            ],
+        );
+        let mut s = repl_session(root.path());
+        let _ = s.eval("(import [prelude [two]])");
+        let _ = s.eval("(import [x [one]])");
+        save_all(&mut s, root.path(), &[("x.cl", X_BROKEN)]);
+        save_all(&mut s, root.path(), &[("prelude.cl", PRELUDE_REACHING)]);
+        assert!(stands_failed(&s, "x"), "precondition: x stands failed");
+        assert!(
+            !stands_failed(&s, "prelude")
+                && s.shared
+                    .scheduler
+                    .is_failed(&ModuleFullPath::from("prelude")),
+            "precondition: the prelude waits"
+        );
+
+        let outcomes = save_all(&mut s, root.path(), &[("x.cl", restoring)]);
+        let notices: Vec<String> = outcomes.iter().filter_map(|o| o.notice()).collect();
+        if x_compiles {
+            assert!(
+                ["x", "prelude"]
+                    .iter()
+                    .all(|module| notice_of(&outcomes, module)
+                        .is_some_and(|n| n.starts_with("[updated:"))),
+                "{notices:#?}"
+            );
+            assert!(!session_locked(&s), "{notices:#?}");
+        } else {
+            assert!(stands_failed(&s, "x"), "{notices:#?}");
+            assert_eq!(notice_of(&outcomes, "prelude"), None, "{notices:#?}");
+            assert_eq!(refusing_dependency_of(&s, "prelude").as_deref(), Some("x"));
+            assert!(!stands_failed(&s, "prelude"));
+        }
+        s.shutdown();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Session lock (repl/spec/14-file-watching.md §14.5 (session lock);
 // design/int/repl-lifecycle.md §1.2 Waiting, §1.3.1, §1.3.2)
@@ -2120,6 +2370,10 @@ fn cause_of(s: &CompilerSession, module: &str) -> Option<String> {
         FailureCause::RestartRequired(type_name) => Some(format!("restart: {type_name}")),
         FailureCause::FailedSource => Some("failed source".to_string()),
         FailureCause::Undeclared(undeclared) => Some(format!("undeclared: {undeclared:?}")),
+        FailureCause::Unsaved(saves) => Some(format!("unsaved, against {saves:?}")),
+        FailureCause::SourceUnavailable(reason) => Some(format!("unavailable: {reason}")),
+        FailureCause::Cycle(cycle) => Some(format!("cycle: {cycle:?}")),
+        FailureCause::Missing { file, .. } => Some(format!("missing: {}", file.display())),
     }
 }
 
@@ -2232,13 +2486,14 @@ fn reload_that_cannot_parse_or_read_keeps_nothing_of_the_module() {
         );
 
         break_file(&path);
-        let error = reload_user(&mut s, &path).expect_err(leg).to_string();
+        let error = reload_user(&mut s, &path).expect_err(leg);
+        let error = error.message();
 
         assert!(table_of(&s, "user").get("sq").is_none(), "{leg}: binding");
         assert!(record_of(&s, "user", "sq").is_none(), "{leg}: record");
         let held = scheduler_error(&s, "user");
         assert!(
-            held.as_deref().is_some_and(|held| held.contains(&error)),
+            held.as_deref().is_some_and(|held| held.contains(error)),
             "{leg}: the scheduler holds `user` Failed with {error:?}, got {held:?}"
         );
         assert_eq!(
@@ -2535,8 +2790,7 @@ const STARTUP_USER: &str = "(import [lib [f]])\n(defn good [] 10)\n(defn g [] (f
 // (a) — an entry that fails at startup in its own source stands failed with
 // no definition, its green `good` included: there is no form-by-form repair.
 // It is terminal and eval-owned, and the report holds `[errors: user.cl]` and
-// the error. A cache-preloaded table cannot accompany this start, because the
-// changed dependency invalidates the entry's cache entry; the displacement of
+// the error. The displacement of
 // a populated entry table is
 // `worker::tests::startup_recovery_of_an_uncompiled_entry_keeps_its_got_and_no_definition`.
 #[test]
@@ -2765,6 +3019,8 @@ struct RewrittenM {
 fn rewrite_m_at_the_repl(root: &Path, turns: &[&str], then_import: &[&str]) -> RewrittenM {
     let mut s = session_in(root, RunMode::Repl, false);
     s.eval("(import [m [bad]])").unwrap();
+    // `user` has a file this session never read, so the import is not saved.
+    assert!(s.take_save_error().is_some());
     assert_eq!(s.handle_mod("m"), None);
     for turn in turns {
         s.eval(turn).unwrap();
@@ -2861,7 +3117,7 @@ fn an_importer_of_a_regenerated_module_is_not_restored() {
 }
 
 /// Condition 33's fixture: `q` calls `m`'s `f`, and `p` runs `q`.
-const C33_M: &str = "(defn a [] 10)\n(defn f [] 20)\n";
+const C33_M: &str = "(defn a [] 10)\n\n(defn f [] 20)\n";
 
 /// A REPL session whose entry is `m`, started as `main.rs` starts it.
 fn repl_entered_at_m(root: &Path) -> CompilerSession {
@@ -2885,61 +3141,50 @@ fn repl_entered_at_m(root: &Path) -> CompilerSession {
     s
 }
 
-fn stored_slot_of_f(cache_dir: &Path) -> Option<usize> {
-    cranelisp_backend::cache::try_load_cached_module(cache_dir, &ModuleFullPath::from("m"))
-        .unwrap()
-        .expect("m's .meta loads")
-        .symbol_table
-        .get("f")
-        .and_then(Binding::callable_got_slot)
-}
-
-/// Sessions A and B of condition 33. Session B regenerates `m` after a
-/// byte-identical definition only when `regenerate` holds.
-fn importer_recorded_before_regeneration(root: &Path, regenerate: bool) {
+/// Condition 33's session: the prompt moves `f` to a slot a fresh numbering
+/// does not give and rewrites `m.cl` byte for byte, then loads `q`.
+///
+/// The subject is `q` recorded against that layout under the key of a text that
+/// was read. No session makes this state: it moves a slot only with a turn, and
+/// a turn's save gives the key of a regeneration. So `q`'s record of `m` is
+/// altered by hand, and `m`'s own key too when `restorable`.
+fn importer_recorded_before_regeneration(root: &Path, restorable: bool) {
+    let before = std::fs::read_to_string(root.join("m.cl")).unwrap();
     let mut a = repl_entered_at_m(root);
     a.eval("(defn f [] \"s\")").unwrap();
     a.eval("(defn f [] 20)").unwrap();
-    a.regenerate_backing_file();
+    assert_eq!(a.handle_mod("w"), None);
+    a.eval("(import [q [qf]])").unwrap();
     a.wait_object_complete().unwrap();
     let cache_dir = a.shared.cache.cache_dir().unwrap();
     a.shutdown();
-    let persisted = stored_slot_of_f(&cache_dir);
-
-    let mut b = repl_entered_at_m(root);
     assert_eq!(
-        table_of(&b, "m")
-            .get("f")
-            .and_then(Binding::callable_got_slot),
-        persisted,
-        "precondition: the entry preload kept f's persisted slot"
+        std::fs::read_to_string(root.join("m.cl")).unwrap(),
+        before,
+        "precondition: the regeneration is byte-identical"
     );
-    assert_eq!(b.handle_mod("w"), None);
-    b.eval("(import [q [qf]])").unwrap();
-    if regenerate {
-        let before = std::fs::read_to_string(root.join("m.cl")).unwrap();
-        assert_eq!(b.handle_mod("m"), None);
-        b.eval("(defn f [] 20)").unwrap();
-        b.regenerate_backing_file();
-        assert_eq!(
-            std::fs::read_to_string(root.join("m.cl")).unwrap(),
-            before,
-            "precondition: the regeneration is byte-identical"
-        );
-    }
-    b.wait_object_complete().unwrap();
-    b.shutdown();
-
     let q = ModuleFullPath::from("q");
     let (q_meta, _) = cranelisp_backend::cache::module_cache_path(&cache_dir, &q);
     assert!(q_meta.exists(), "precondition: q's .meta is written");
-    let manifest = cranelisp_backend::cache::manifest::read_manifest(&cache_dir).unwrap();
-    assert!(
-        manifest
-            .get_module(&q)
-            .is_some_and(|entry| entry.dependency_hashes.contains_key("m")),
-        "precondition: q's entry records m"
+
+    let mut manifest = cranelisp_backend::cache::manifest::read_manifest(&cache_dir).unwrap();
+    let as_read = |key: &mut String| {
+        *key = key
+            .strip_prefix("regenerated:")
+            .expect("precondition: m was regenerated")
+            .to_string();
+    };
+    let stored_q = manifest.modules.get_mut("q").unwrap();
+    as_read(
+        stored_q
+            .dependency_hashes
+            .get_mut("m")
+            .expect("precondition: q's entry records m"),
     );
+    if restorable {
+        as_read(&mut manifest.modules.get_mut("m").unwrap().source_hash);
+    }
+    cranelisp_backend::cache::manifest::write_manifest(&cache_dir, &manifest).unwrap();
 }
 
 /// Every member of a restored module's validated record that the session
@@ -3001,11 +3246,11 @@ fn condition_33_project() -> tempfile::TempDir {
 // 33) — an importer recorded before a byte-identical regeneration of its
 // member is not restored over that member's fresh build: every restored
 // module links only against members restored too or held with the recorded
-// layout. The control, without the regeneration, restores both.
+// layout. The control, whose member is restorable too, restores both.
 #[test]
 fn an_importer_recorded_before_a_regeneration_is_not_restored_over_a_fresh_member() {
     let root = condition_33_project();
-    importer_recorded_before_regeneration(root.path(), true);
+    importer_recorded_before_regeneration(root.path(), false);
     let mut s = batch_registering(root.path(), "p");
     assert_eq!(
         members_linked_against_another_layout(&s, root.path()),
@@ -3015,7 +3260,7 @@ fn an_importer_recorded_before_a_regeneration_is_not_restored_over_a_fresh_membe
     s.shutdown();
 
     let control = condition_33_project();
-    importer_recorded_before_regeneration(control.path(), false);
+    importer_recorded_before_regeneration(control.path(), true);
     let mut s = batch_registering(control.path(), "p");
     assert!(
         is_cached(&s, "q") && is_cached(&s, "m"),
@@ -3028,12 +3273,13 @@ fn an_importer_recorded_before_a_regeneration_is_not_restored_over_a_fresh_membe
     s.shutdown();
 }
 
-// spec: design/int/int.md §7.6.5 (The entry slot preload accepts it) — a
-// regenerated module registered as the entry keeps its persisted slots and is
-// recompiled from its file. `extra` was redefined at a new slot, so a fresh
-// numbering of the rewritten file would give it a different one.
+// spec: design/int/int.md §7.6.5 — a regenerated
+// module registered as the entry is compiled from its file, so its written
+// origins are positions in the rewritten text. It is numbered afresh: the slots
+// the session gave are not kept across this start. `extra` was redefined at a
+// new slot, so the two numberings differ.
 #[test]
-fn a_regenerated_entry_preloads_its_slots_and_relocates_from_its_file() {
+fn a_regenerated_entry_is_numbered_afresh_and_relocates_from_its_file() {
     let root = tempfile::tempdir().unwrap();
     write_files(root.path(), &[("m.cl", META_SPAN_M), ("user.cl", "")]);
     let m = rewrite_m_at_the_repl(
@@ -3046,35 +3292,25 @@ fn a_regenerated_entry_preloads_its_slots_and_relocates_from_its_file() {
             .unwrap()
             .expect("m's .meta loads")
             .symbol_table;
-    let persisted_slot = |name: &str| {
-        persisted
+    let live_slot = |s: &CompilerSession, name: &str| {
+        table_of(s, "m")
             .get(name)
             .and_then(Binding::callable_got_slot)
-            .unwrap()
     };
 
     let mut fresh = session_in(root.path(), RunMode::Run, true);
     fresh.register_module("m").unwrap();
     fresh.wait_inmem_complete().unwrap();
-    let fresh_extra = table_of(&fresh, "m")
-        .get("extra")
-        .and_then(Binding::callable_got_slot);
+    let numbered = ["bad", "extra"].map(|name| live_slot(&fresh, name));
     fresh.shutdown();
     assert_ne!(
-        fresh_extra,
-        Some(persisted_slot("extra")),
-        "control: a fresh numbering differs"
+        numbered[1],
+        persisted.get("extra").and_then(Binding::callable_got_slot),
+        "control: the session's numbering differs"
     );
 
     let mut s = batch_registering(root.path(), "m");
-    let table = table_of(&s, "m");
-    for name in ["bad", "extra"] {
-        assert_eq!(
-            table.get(name).and_then(Binding::callable_got_slot),
-            Some(persisted_slot(name)),
-            "{name} keeps its persisted slot"
-        );
-    }
+    assert_eq!(["bad", "extra"].map(|name| live_slot(&s, name)), numbered);
     assert_eq!(
         written_origin(&s, "m", "bad"),
         Some(span_in(&m.text, "(make)"))
@@ -3462,6 +3698,8 @@ fn failed_load_record_does_not_depend_on_reset_order() {
         module: ModuleFullPath::from(module),
         failure_dependencies: Default::default(),
         refusing_dependency: refusing.map(ModuleFullPath::from),
+        cycle: None,
+        missing: Vec::new(),
         error: Some(CranelispError::ModuleError {
             message: format!("{module} failed"),
             location: cranelisp_types::ErrorLocation::from_span(cranelisp_types::Span::SYNTHETIC),
@@ -3756,8 +3994,8 @@ fn a_pre_registration_failure_keeps_its_own_span_in_its_own_file() {
         .expect_err("batch start: the start fails");
     let lib_file = root.path().join("lib.cl");
     assert_eq!(
-        error.location().file.as_ref(),
-        Some(&lib_file),
+        error.location().file(),
+        Some(lib_file.as_path()),
         "batch start: {error}"
     );
     assert_eq!(error.span().start, LIB_UNCLOSED_AT, "batch start: {error}");
@@ -3782,8 +4020,8 @@ fn a_pre_registration_failure_keeps_its_own_span_in_its_own_file() {
         .err()
         .expect("code turn: the turn fails");
     assert_eq!(
-        error.location().file.as_ref(),
-        Some(&root.path().join("lib.cl")),
+        error.location().file(),
+        Some(root.path().join("lib.cl").as_path()),
         "code turn: {error}"
     );
     assert_eq!(error.span().start, LIB_UNCLOSED_AT, "code turn: {error}");
@@ -3816,8 +4054,8 @@ fn a_pre_registration_failure_keeps_its_own_span_in_its_own_file() {
         .and_then(|_| s.wait_inmem_complete().map_err(CranelispError::from))
         .expect_err("read leg: the start fails");
     assert_eq!(
-        error.location().file.as_ref(),
-        Some(&root.path().join("lib.cl")),
+        error.location().file(),
+        Some(root.path().join("lib.cl").as_path()),
         "read leg: {error}"
     );
     assert_eq!(
@@ -3851,8 +4089,8 @@ fn a_dependency_type_error_is_located_in_its_own_file() {
         .and_then(|_| s.wait_inmem_complete().map_err(CranelispError::from))
         .expect_err("the start fails");
     assert_eq!(
-        error.location().file.as_ref(),
-        Some(&root.path().join("lib.cl")),
+        error.location().file(),
+        Some(root.path().join("lib.cl").as_path()),
         "{error}"
     );
     assert_eq!(error.span(), cranelisp_types::Span::new(15, 41), "{error}");
@@ -3884,7 +4122,7 @@ fn an_unreadable_save_stands_failed_and_keeps_its_bytes() {
         .scheduler
         .failure_location(&ModuleFullPath::from("user"))
         .expect("held `Failed`");
-    assert_eq!(location.file.as_ref(), Some(&path));
+    assert_eq!(location.file(), Some(path.as_path()));
     assert_eq!(location.span, cranelisp_types::Span::new(0, 0));
     let refused = s.process_commands("(defn h [] 2)", &mut Vec::new());
     assert!(refusal_names(&refused, &["user.cl"]), "{}", shown(&refused));
@@ -4116,9 +4354,11 @@ fn a_save_before_the_watchers_first_sight_is_reloaded() {
         s.shutdown();
         return;
     };
+    // The import turn wrote `user.cl`, so `user` is file-backed and is
+    // rebuilt as `lib`'s dependent.
     assert_eq!(
         notices,
-        ["[updated: lib.cl]"],
+        ["[updated: lib.cl]", "[updated: user.cl]"],
         "register_dep: the save is reloaded"
     );
     assert_eq!(s.eval("(f)").unwrap().expect("a value").value(), 7);
@@ -4255,6 +4495,7 @@ fn a_file_created_after_an_absent_entry_is_kept_and_reloaded() {
 
     s.eval("(defn h [] 2)").unwrap();
     s.regenerate_backing_file();
+    assert!(s.take_save_error().is_some(), "`h` is not saved");
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         "(defn k [] 9)\n",
@@ -4613,9 +4854,9 @@ fn held_refusal_pairs_each_hold_with_its_own_ancestor() {
 // §15.1; design/int/repl-lifecycle.md §1.3.1 (Write chokepoint), condition 66
 // C-HELD-FILE-KEPT — unlocked, regeneration writes nothing for a current module
 // an ancestor failure holds, so the saved file keeps the definitions only it
-// has. A preamble on the table makes the held module's fresh table render
-// non-empty, as the agent's document edit does. Control: when `q` compiles the
-// same save rebuilds `x`, and the preamble is written above the saved source.
+// has. A declaration on the table that the file lacks gives the save something
+// to write. Control: when `q` compiles the same save rebuilds `x`, and the
+// declaration is written into the saved source.
 #[test]
 fn regeneration_keeps_the_saved_file_of_an_ancestor_held_module() {
     let x = ModuleFullPath::from("x");
@@ -4639,15 +4880,22 @@ fn regeneration_keeps_the_saved_file_of_an_ancestor_held_module() {
             .symbol_tables
             .get_mut(&x)
             .expect("x has a table")
-            .module_preamble = Some("Notes for x.".to_string());
+            .submodules
+            .push(cranelisp_types::ModDecl {
+                name: "extra".into(),
+                visibility: Visibility::Public,
+                inline_body: None,
+                span: cranelisp_types::Span::SYNTHETIC,
+            });
 
         s.regenerate_backing_file();
 
         let after = std::fs::read_to_string(&file).unwrap();
         if q_compiles {
-            assert!(
-                after.starts_with(";; Notes for x.") && after.contains("(defn precious"),
-                "control: the preamble is written above the saved source: {after:?}"
+            assert_eq!(
+                after,
+                format!("(mod extra)\n\n{saved}"),
+                "control: the declaration is written into the saved source"
             );
         } else {
             assert_eq!(after, saved, "the held module's saved file is kept");
@@ -4858,10 +5106,12 @@ fn a_begin_refused_at_a_definition_publishes_no_definition() {
     s.shutdown();
 }
 
-// spec §9.3.4 (defmacro before use); design/int/s127-module-load-drive.md
-// §2.3 (*What this closes*) — a `defmacro` a call writes is checkpointed when
-// the call expands, in source order, so an earlier member's `(m)` is an
-// ordinary reference to a name that does not exist.
+// spec §9.3.4 (defmacro before use), §5.13.2 (ruling 8);
+// design/int/s127-module-load-drive.md §2.3 (*What this closes*) — a
+// `defmacro` a call writes is checkpointed when the call expands, in source
+// order, so an earlier member's `(m)` is an ordinary reference to a name that
+// does not exist; that member's failure stops the `begin`, so the later
+// checkpoint is withdrawn (design/int/s130-src-defects.md §11.3).
 #[test]
 fn a_generated_macro_is_not_visible_before_its_call() {
     let root = tempfile::tempdir().unwrap();
@@ -4875,8 +5125,10 @@ fn a_generated_macro_is_not_visible_before_its_call() {
         error.to_string().contains("undefined") && error.to_string().contains('m'),
         "an unresolved reference to m: {error}"
     );
-    let m = s.eval("(m)").expect("make-m's checkpoint published m");
-    assert_eq!(m.map(|r| r.value()), Some(7));
+    assert!(
+        s.eval("(m)").is_err(),
+        "make-m's checkpoint follows the stop and is withdrawn"
+    );
     s.shutdown();
 }
 
@@ -5682,7 +5934,10 @@ fn a_load_inside_an_entry_resumes_it_without_invoking_the_call_again() {
         let root = tempfile::tempdir().unwrap();
         write_files(
             root.path(),
-            &[("q.cl", "(defmacro mac [] '(defn g [] (a)))\n")],
+            // `q`'s template names only what `q` provides: a template's names
+            // are read in its defining module (spec §9.8), and `a` is the
+            // caller's macro.
+            &[("q.cl", "(defmacro mac [] '(defn g [] 11))\n")],
         );
         let mut s = repl_session(root.path());
         s.eval(&factory_then(11, "(q/mac) (defn f [] (a))"))
@@ -5720,7 +5975,10 @@ fn a_load_inside_an_entry_keeps_the_entrys_position() {
         let root = tempfile::tempdir().unwrap();
         write_files(
             root.path(),
-            &[("q.cl", "(defmacro mac [] '(defn g [] (a)))\n")],
+            // `q`'s template names only what `q` provides: a template's names
+            // are read in its defining module (spec §9.8), and `a` is the
+            // caller's macro.
+            &[("q.cl", "(defmacro mac [] '(defn g [] 11))\n")],
         );
         let mut s = repl_session(root.path());
         s.eval(&factory_then(11, "(q/mac) (defn f [] (a))"))
@@ -5832,7 +6090,7 @@ fn a_files_top_level_expression_is_refused() {
         };
         let message = refused.to_string();
         assert!(
-            message.contains("§2.1") && !message.contains("__expr"),
+            message.contains("§2.1") && !message.contains(cranelisp_types::EXPRESSION_WRAPPER),
             "{text:?}: {message}"
         );
         assert!(
@@ -6038,4 +6296,32 @@ fn an_entrys_records_share_its_position() {
         assert_eq!(position("a"), position("f"), "{call}");
         s.shutdown();
     }
+}
+
+// spec: design/int/session-persistence.md §1.1; S130 band §3 (L-7) — a turn
+// whose structural form was installed before the turn failed still records
+// the installation, and the session regenerates its backing file from the
+// table, which holds the declaration.
+#[test]
+fn a_failed_turn_records_the_structural_form_it_installed() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("m.cl"), "(defn h [] 2)\n").unwrap();
+    let mut s = repl_session(root.path());
+    assert!(s.eval("(import [m [h]]) (nope)").is_err());
+    assert!(
+        s.turn_record.installed_anything(),
+        "the installed declaration is missing from the turn record"
+    );
+    let saved = std::fs::read_to_string(root.path().join("user.cl")).unwrap_or_default();
+    assert!(saved.contains("(import [m [h]])"), "user.cl:\n{saved}");
+
+    // Negative: a refused `mod` is not installed
+    // (`design/int/s130-src-defects.md` §33).
+    assert!(s.eval("(mod missing)").is_err());
+    assert!(!s.turn_record.installed_anything());
+
+    // Negative: a failed turn that installed nothing records nothing.
+    assert!(s.eval("(nope)").is_err());
+    assert!(!s.turn_record.installed_anything());
+    s.shutdown();
 }

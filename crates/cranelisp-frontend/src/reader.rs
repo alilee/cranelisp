@@ -6,9 +6,15 @@
 //!
 //! Commas are whitespace (Clojure convention). Comments run from `;` to EOL.
 
-use cranelisp_types::{CranelispError, ErrorLocation, Sexp, Span};
+use cranelisp_types::{CranelispError, ErrorLocation, ReferenceScope, Sexp, Span};
 
 use crate::COMPILATION_NESTING_LIMIT;
+
+/// A symbol read from source text. Every symbol the reader produces, including
+/// the heads it desugars, is read in its enclosing scope (row MH-1).
+fn source_symbol(name: String, span: Span) -> Sexp {
+    Sexp::Symbol(name, span, ReferenceScope::Enclosing)
+}
 
 // ---------------------------------------------------------------------------
 // Parser state
@@ -151,6 +157,33 @@ pub fn parse_preserving_comments(source: &str) -> Result<Vec<Sexp>, CranelispErr
         skip_ws_collect_comments(&mut reader, &mut sexps);
     }
     Ok(sexps)
+}
+
+/// What a text that is one symbol starts as (spec §1.4.1, §1.4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SymbolSpelling {
+    /// Starts with an operator character: `+`, `->`, `/`.
+    Operator,
+    /// Any other symbol: `foo`, `a->b`, and the marked `$x`, `x#`, `%1`, `&x`.
+    Word,
+}
+
+/// Reads `text` as one symbol and nothing else, by the reader's own form
+/// entry. `None` when the text is another form, or holds anything beside the
+/// symbol, or reads as a symbol spelled otherwise (`& x` reads as `&x`).
+pub(crate) fn read_whole_symbol(text: &str) -> Option<SymbolSpelling> {
+    let mut reader = Reader::new(text);
+    let Ok(Sexp::Symbol(name, ..)) = read_form(&mut reader) else {
+        return None;
+    };
+    if !reader.at_end() || name != text {
+        return None;
+    }
+    Some(if text.bytes().next().is_some_and(is_operator_char) {
+        SymbolSpelling::Operator
+    } else {
+        SymbolSpelling::Word
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -455,7 +488,7 @@ fn read_colon_prefix(r: &mut Reader) -> Result<Sexp, CranelispError> {
         consume_symbol_chars(r);
         let first_part = r.src[sym_start..r.pos].to_string();
         let name = read_qualified_tail(r, &first_part)?;
-        Sexp::Symbol(name, Span::new(sym_start as u32, r.pos as u32))
+        source_symbol(name, Span::new(sym_start as u32, r.pos as u32))
     } else {
         skip_annotation_gap(r);
         match r.peek() {
@@ -644,7 +677,7 @@ fn read_operator(r: &mut Reader, start: u32) -> Result<Sexp, CranelispError> {
         ));
     }
 
-    Ok(Sexp::Symbol(text.to_string(), Span::new(start, end)))
+    Ok(source_symbol(text.to_string(), Span::new(start, end)))
 }
 
 fn consume_operator_chars(r: &mut Reader) {
@@ -695,14 +728,14 @@ fn read_symbol_or_keyword(r: &mut Reader) -> Result<Sexp, CranelispError> {
     // `/` is a dotted symbol.
     if r.peek() == Some(b'.') {
         if let Some(full) = consume_dotted_module_path(r, first_part)? {
-            return Ok(Sexp::Symbol(full, Span::new(start, r.pos as u32)));
+            return Ok(source_symbol(full, Span::new(start, r.pos as u32)));
         }
         // No `/`-terminated module path — position rewound to the first `.`.
         return Ok(read_dotted_name(r, first_part, start));
     }
 
     let end = r.pos as u32;
-    Ok(Sexp::Symbol(first_part.to_string(), Span::new(start, end)))
+    Ok(source_symbol(first_part.to_string(), Span::new(start, end)))
 }
 
 /// Read qualified symbol after we have consumed `module_part` and see '/'.
@@ -719,7 +752,7 @@ fn read_qualified_symbol(
 
     let end = r.pos as u32;
     let full = format!("{module_part}/{local}");
-    Ok(Sexp::Symbol(full, Span::new(start, end)))
+    Ok(source_symbol(full, Span::new(start, end)))
 }
 
 /// Given an already-consumed first symbol segment, consume any qualified or
@@ -849,7 +882,7 @@ fn read_dotted_name(r: &mut Reader, first_part: &str, start: u32) -> Sexp {
             }
         }
     }
-    Sexp::Symbol(name, Span::new(start, r.pos as u32))
+    source_symbol(name, Span::new(start, r.pos as u32))
 }
 
 /// Read the local name portion of a qualified symbol (after '/').
@@ -949,7 +982,7 @@ fn read_quote(r: &mut Reader) -> Result<Sexp, CranelispError> {
     let end = r.pos as u32;
     let span = Span::new(start, end);
     Ok(Sexp::List(
-        vec![Sexp::Symbol("quote".to_string(), span), inner],
+        vec![source_symbol("quote".to_string(), span), inner],
         span,
     ))
 }
@@ -963,7 +996,7 @@ fn read_quasiquote(r: &mut Reader) -> Result<Sexp, CranelispError> {
     let end = r.pos as u32;
     let span = Span::new(start, end);
     Ok(Sexp::List(
-        vec![Sexp::Symbol("quasiquote".to_string(), span), inner],
+        vec![source_symbol("quasiquote".to_string(), span), inner],
         span,
     ))
 }
@@ -986,7 +1019,7 @@ fn read_unquote(r: &mut Reader) -> Result<Sexp, CranelispError> {
         "unquote"
     };
     Ok(Sexp::List(
-        vec![Sexp::Symbol(name.to_string(), span), inner],
+        vec![source_symbol(name.to_string(), span), inner],
         span,
     ))
 }
@@ -1001,7 +1034,7 @@ fn read_hash_dispatch(r: &mut Reader) -> Result<Sexp, CranelispError> {
             let end = r.pos as u32;
             let span = Span::new(start, end);
             Ok(Sexp::List(
-                vec![Sexp::Symbol("anon-fn".to_string(), span), inner],
+                vec![source_symbol("anon-fn".to_string(), span), inner],
                 span,
             ))
         }
@@ -1021,11 +1054,11 @@ fn read_percent_param(r: &mut Reader) -> Result<Sexp, CranelispError> {
         let digits = &r.src[digit_start..r.pos];
         let end = r.pos as u32;
         let name = format!("%{digits}");
-        Ok(Sexp::Symbol(name, Span::new(start, end)))
+        Ok(source_symbol(name, Span::new(start, end)))
     } else {
         // Bare `%` is shorthand for `%1`
         let end = r.pos as u32;
-        Ok(Sexp::Symbol("%1".to_string(), Span::new(start, end)))
+        Ok(source_symbol("%1".to_string(), Span::new(start, end)))
     }
 }
 
@@ -1041,7 +1074,7 @@ fn read_gensym(r: &mut Reader) -> Result<Sexp, CranelispError> {
         let name = &r.src[name_start..r.pos];
         let end = r.pos as u32;
         let full = format!("${name}");
-        Ok(Sexp::Symbol(full, Span::new(start, end)))
+        Ok(source_symbol(full, Span::new(start, end)))
     } else {
         Err(r.error_at("expected name after '$'", start, r.pos as u32))
     }
@@ -1063,7 +1096,7 @@ fn read_ampersand(r: &mut Reader) -> Result<Sexp, CranelispError> {
         let name = &r.src[name_start..r.pos];
         let end = r.pos as u32;
         let full = format!("&{name}");
-        Ok(Sexp::Symbol(full, Span::new(start, end)))
+        Ok(source_symbol(full, Span::new(start, end)))
     } else {
         Err(r.error_at("expected name after '&'", start, r.pos as u32))
     }

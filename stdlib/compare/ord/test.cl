@@ -5,7 +5,7 @@
 ;; is omitted by design (see compare/ord.cl), so there is no String self-test.
 
 (import [super [Ord < > <= >=]])
-(import [primitives [Option Some None Result Ok Err Pair String Int Bool Float div-f64]])
+(import [primitives [Option Some None Pair String Int Bool Float div-f64]])
 
 (defn test-int-lt [] :(Option String)
   (if (< 1 2) None (Some "expected (< 1 2) true")))
@@ -28,7 +28,7 @@
 (defn test-bool-not-lt [] :(Option String)
   (if (< true true) (Some "expected (< true true) false") None))
 
-;; ── Option, Result, Pair ─────────────────────────────────────────────
+;; ── Option, Pair ─────────────────────────────────────────────
 
 (defn- expect [ok why] :(Option String) (if ok None (Some why)))
 
@@ -49,15 +49,6 @@
 
 (defn test-option-gt [] :(Option String)
   (expect (> (Some 2) None) "expected (Some 2) > None"))
-
-(defn test-result-ok-lt-err [] :(Option String)
-  (expect (< :(Result Int Int) (Ok 9) (Err 0)) "expected (Ok 9) < (Err 0)"))
-
-(defn test-result-err-not-lt-ok [] :(Option String)
-  (expect (if (< :(Result Int Int) (Err 0) (Ok 9)) false true) "expected not (Err 0) < (Ok 9)"))
-
-(defn test-result-payload-decides [] :(Option String)
-  (expect (< :(Result Int Int) (Err 1) (Err 2)) "expected (Err 1) < (Err 2)"))
 
 (defn test-pair-first-decides [] :(Option String)
   (expect (< (Pair 1 9) (Pair 2 0)) "expected (Pair 1 9) < (Pair 2 0)"))

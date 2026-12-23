@@ -33,6 +33,7 @@ fn list_io_int() -> Type {
 
 fn var(name: &str, span: Span, ty: Type) -> Expr {
     Expr::Var {
+        scope: cranelisp_types::ReferenceScope::Enclosing,
         name: Symbol::from(name),
         span,
         resolved_call: None,
@@ -170,7 +171,11 @@ pub(super) fn sequence_defn() -> Defn {
                 arms: vec![
                     MatchArm {
                         pattern: Pattern::Constructor {
-                            name: SymbolRef::new(None, Symbol::from("Cons")),
+                            name: SymbolRef::new(
+                                None,
+                                Symbol::from("Cons"),
+                                cranelisp_types::ReferenceScope::Enclosing,
+                            ),
                             bindings: vec![Symbol::from("hd"), Symbol::from("tl")],
                             span: Span::new(10, 14),
                         },
@@ -179,7 +184,11 @@ pub(super) fn sequence_defn() -> Defn {
                     },
                     MatchArm {
                         pattern: Pattern::Constructor {
-                            name: SymbolRef::new(None, Symbol::from("Nil")),
+                            name: SymbolRef::new(
+                                None,
+                                Symbol::from("Nil"),
+                                cranelisp_types::ReferenceScope::Enclosing,
+                            ),
                             bindings: vec![],
                             span: Span::new(40, 43),
                         },

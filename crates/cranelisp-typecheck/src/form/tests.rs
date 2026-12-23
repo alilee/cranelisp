@@ -1,5 +1,6 @@
 use super::*;
 use crate::checker::test_support::{publish_held_impl_shells, publish_live_impl_shells};
+use cranelisp_types::ReferenceScope;
 use cranelisp_types::{
     Binding, CallableArmId, CallableOrigin, ConstructorDef, Decl, Defn, DefnVariant, Expr,
     FieldDef, Life, ModuleFullPath, Span, Symbol, TraitImpl, TypeExpr, TypeName, TypeRecord,
@@ -102,10 +103,12 @@ fn minimal_traitimpl(trait_name: &str, type_name: &str) -> ParsedEntry {
             trait_name: cranelisp_types::TraitRef::new(
                 None,
                 cranelisp_types::TraitName::from(trait_name),
+                ReferenceScope::Enclosing,
             ),
             target: cranelisp_types::TypeExpr::Named(cranelisp_types::TypeRef::new(
                 None,
                 TypeName::from(type_name),
+                ReferenceScope::Enclosing,
             )),
             type_constraints: vec![],
             methods: vec![Defn {
@@ -142,7 +145,11 @@ fn constructor_entry() -> ParsedEntry {
         of_type: TypeName::from("Option"),
         fields: vec![FieldDef {
             name: Symbol::from("val"),
-            type_expr: TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from("a"))),
+            type_expr: TypeExpr::Named(cranelisp_types::TypeRef::new(
+                None,
+                TypeName::from("a"),
+                ReferenceScope::Enclosing,
+            )),
             span: Span::SYNTHETIC,
         }],
         span: Span::SYNTHETIC,
@@ -202,7 +209,11 @@ fn check_type_expr_resolves_known_adt_and_rejects_unknown() {
     let mut ctx: SymbolTableAccess<'_, (), ()> = SymbolTableAccess::live(&modules, module_path());
 
     // Positive: a reachable ADT name resolves to its ADT type.
-    let color = TypeExpr::Named(TypeRef::new(None, TypeName::from("Color")));
+    let color = TypeExpr::Named(TypeRef::new(
+        None,
+        TypeName::from("Color"),
+        ReferenceScope::Enclosing,
+    ));
     let ty = check_type_expr::<(), ()>(
         &color,
         &mut ctx,
@@ -248,7 +259,11 @@ fn check_type_expr_resolves_known_adt_and_rejects_unknown() {
     }
 
     // +Neg: an unreachable name is a CheckError, not a silent success.
-    let nope = TypeExpr::Named(TypeRef::new(None, TypeName::from("Nope")));
+    let nope = TypeExpr::Named(TypeRef::new(
+        None,
+        TypeName::from("Nope"),
+        ReferenceScope::Enclosing,
+    ));
     let err = check_type_expr::<(), ()>(
         &nope,
         &mut ctx,
@@ -786,6 +801,7 @@ fn qualified_type(module: &str, name: &str) -> TypeExpr {
     TypeExpr::Named(cranelisp_types::TypeRef::new(
         Some(ModuleFullPath::from(module)),
         TypeName::from(name),
+        ReferenceScope::Enclosing,
     ))
 }
 
@@ -877,10 +893,12 @@ fn type_gap_on_missing_module_via_alias() {
     assert_type_gap(r, "real.target", "T");
 }
 
-// spec: spec/08-modules.md §8.5.4 edges 1 and 4 — only an ABSENT module is a
-// gap; a present module without the member stays a located type error.
+// spec: spec/08-modules.md §8.5.4 edges 1 and 4 — T1 (typecheck §7.3.1, "A
+// member absent from another module is a gap too"): a present module without
+// the type is a `Type` gap, which the binary turns into "module X has no
+// member Y" or a park.
 #[test]
-fn no_type_gap_when_module_present_but_type_absent_neg() {
+fn type_gap_on_present_module_lacking_the_type() {
     let modules = modules();
     seed_module(&modules, "some.mod", "thing");
     let mut ctx: SymbolTableAccess<'_, (), ()> = SymbolTableAccess::live(&modules, module_path());
@@ -889,13 +907,96 @@ fn no_type_gap_when_module_present_but_type_absent_neg() {
         qualified_type("some.mod", "T"),
     )];
     let r = check_forms::<(), ()>(parsed, &mut ctx, &modules, &no_aliases(), &no_fallback());
-    match r {
-        Err(CheckError::TypeError { message, .. }) => assert!(
-            message.contains('T'),
-            "the type error names the missing type: {message}"
+    assert_type_gap(r, "some.mod", "T");
+}
+
+// spec: spec/08-modules.md §8.5.4 edges 1 and 4, §8.6.6 — T2: the same through
+// an alias `q` of the present module: the gap names the walked module.
+#[test]
+fn type_gap_on_present_module_lacking_the_type_via_alias() {
+    let modules = modules();
+    seed_module(&modules, "some.mod", "thing");
+    let aliases = ModuleAliases::new();
+    aliases.insert(
+        cranelisp_types::module_alias_key(&module_path(), "q"),
+        cranelisp_types::ModuleAliasEntry::new(
+            ModuleFullPath::from("some.mod"),
+            Visibility::Public,
+            Span::SYNTHETIC,
         ),
-        other => panic!("expected a located TypeError, got {other:?}"),
+    );
+    let mut ctx: SymbolTableAccess<'_, (), ()> = SymbolTableAccess::live(&modules, module_path());
+    let parsed = vec![defn_with_param_annotation(
+        "takes_aliased",
+        qualified_type("q", "T"),
+    )];
+    let r = check_forms::<(), ()>(parsed, &mut ctx, &modules, &aliases, &no_fallback());
+    assert_type_gap(r, "some.mod", "T");
+}
+
+// spec: spec/08-modules.md §8.5.4 edges 1 and 4 — T3: the same at an impl
+// target.
+#[test]
+fn type_gap_on_present_module_lacking_the_impl_target() {
+    let modules = modules();
+    seed_module(&modules, "some.mod", "thing");
+    let mut ctx: SymbolTableAccess<'_, (), ()> = SymbolTableAccess::live(&modules, module_path());
+    let ParsedEntry::TraitImpl { mut impl_ } = minimal_traitimpl("MyTr", "T") else {
+        unreachable!("minimal_traitimpl builds a TraitImpl");
+    };
+    impl_.target = qualified_type("some.mod", "T");
+    let parsed = vec![minimal_traitdecl("MyTr"), ParsedEntry::TraitImpl { impl_ }];
+    let r = check_forms::<(), ()>(parsed, &mut ctx, &modules, &no_aliases(), &no_fallback());
+    assert_type_gap(r, "some.mod", "T");
+}
+
+// spec: spec/08-modules.md §8.5.4, §3.7 — T5: a type the current module lacks,
+// written bare, self-qualified or through an alias of the current module, is
+// a located "unknown type" and records no gap.
+#[test]
+fn an_own_module_type_miss_is_unknown_and_no_gap_neg() {
+    let aliases = ModuleAliases::new();
+    aliases.insert(
+        cranelisp_types::module_alias_key(&module_path(), "t"),
+        cranelisp_types::ModuleAliasEntry::new(module_path(), Visibility::Public, Span::SYNTHETIC),
+    );
+    for annotation in [
+        TypeExpr::Named(cranelisp_types::TypeRef::new(
+            None,
+            TypeName::from("Absent"),
+            ReferenceScope::Enclosing,
+        )),
+        qualified_type(module_path().as_ref(), "Absent"),
+        qualified_type("t", "Absent"),
+    ] {
+        let modules = modules();
+        let mut ctx: SymbolTableAccess<'_, (), ()> =
+            SymbolTableAccess::live(&modules, module_path());
+        let parsed = vec![defn_with_param_annotation("takes", annotation.clone())];
+        match check_forms::<(), ()>(parsed, &mut ctx, &modules, &aliases, &no_fallback()) {
+            Err(CheckError::TypeError { message, .. }) => assert!(
+                message.contains("unknown type") && message.contains("Absent"),
+                "{annotation:?}: {message}"
+            ),
+            other => panic!("{annotation:?}: expected a located TypeError, got {other:?}"),
+        }
     }
+}
+
+// spec: spec/08-modules.md §8.5.4; spec/03-types.md §3.3.3 — T6: a type-or-trait
+// annotation `:b/Tr x`, where `b` has the trait `Tr` and no type `Tr`,
+// resolves as the trait and records no gap.
+#[test]
+fn a_qualified_trait_annotation_records_no_type_gap() {
+    let modules = modules();
+    seed_trait_module_b(&modules, false);
+    check_source_in(
+        &modules,
+        module_path(),
+        &no_aliases(),
+        "(defn f [:b/Tr x] 1)",
+    )
+    .unwrap_or_else(|error| panic!("{error:?}"));
 }
 
 // spec: spec/08-modules.md §8.5.4 edge 1 — an impl target naming an absent
@@ -1012,7 +1113,7 @@ fn param_constraints_of(
         .constraints
         .values()
         .flatten()
-        .map(ToString::to_string)
+        .map(|bound| bound.trait_name.to_string())
         .collect()
 }
 
@@ -1098,10 +1199,12 @@ fn type_or_trait_param_annotation_through_alias_constrains_target_home() {
     );
 }
 
-// spec: spec/08-modules.md §8.5.4 edge 4 — U6: a present module with neither
-// a type nor a trait of that name is a located type error, not a gap.
+// spec: spec/08-modules.md §8.5.4 edges 1 and 4 — U6, under typecheck §7.3.1
+// "A member absent from another module is a gap too": a present module with
+// neither a type nor a trait of that name is a `Type` gap, which the binary
+// reports as "module b has no member X".
 #[test]
-fn type_or_trait_value_annotation_present_module_without_member_is_type_error_neg() {
+fn type_or_trait_value_annotation_present_module_without_member_is_type_gap() {
     let modules = modules();
     seed_module(&modules, "b", "thing");
     let r = check_source_in(
@@ -1110,7 +1213,7 @@ fn type_or_trait_value_annotation_present_module_without_member_is_type_error_ne
         &no_aliases(),
         "(defn h [t] :b/X t)",
     );
-    assert_located_type_error_naming(r, "X");
+    assert_type_gap(r, "b", "X");
 }
 
 /// A `TypeError` located at a source span (not synthetic) whose message names
@@ -2019,6 +2122,7 @@ fn check_forms_preserves_binding_and_accessor_candidate() {
                 type_expr: TypeExpr::Named(cranelisp_types::TypeRef::new(
                     None,
                     TypeName::from("Int"),
+                    ReferenceScope::Enclosing,
                 )),
                 span: Span::SYNTHETIC,
             }],
@@ -2290,75 +2394,60 @@ fn def_over_import_candidate_acceptance_is_mode_uniform() {
     }
 }
 
-// spec: 12-runtime §12.2 — GOT exhaustion is a diagnosed compile error at the
-// `check_forms` boundary. GE-3 (CS-2) stopped at the `result::got_exhausted_error`
-// helper; the testing MISS was the `map_cranelisp_error` boundary where the hole
-// hid (I-1): the pre-fix catch-all Debug-dumped the `CodegenError` variant, so the
-// exhaustion surfaced as `typecheck error: CodegenError {…}` rather than its clean
-// located message. This pins the boundary surface: a genuine GOT-exhaustion
-// `CodegenError` lifts to a `CheckError::TypeError` preserving message + location.
+// spec: 12-runtime §12.2 — a full module slot table is a diagnosed compile
+// error. design: typecheck §8.4, row MC-1 — a real exhaustion reaches
+// `check_forms`' caller as `CheckError::ModuleCapacity` with the key whose mint
+// failed, never as a type error or a gap, and its `Display` names no position.
 #[test]
-fn got_exhaustion_renders_clean_diagnosed_message_at_check_forms_boundary() {
-    use cranelisp_types::{GOT_TABLE_SIZE, LifecycleError, Scheme, SlotMintError, Type};
+fn module_capacity_reaches_check_forms_caller_with_the_refused_definition() {
+    use cranelisp_types::{GOT_TABLE_SIZE, Scheme, Type};
     use std::collections::HashMap;
 
-    // Exhaust a real module GOT to obtain a genuine `GotExhausted`, then route it
-    // through the SAME helper every fallible `allocate_got_slot` caller uses.
-    let mut st: SymbolTable<(), ()> = SymbolTable::new(ModuleFullPath::from("proj.widget"));
+    let module = ModuleFullPath::from("proj.widget");
+    let mut table: SymbolTable<(), ()> = SymbolTable::new(module.clone());
     let scheme = Scheme {
         type_vars: vec![],
         constraints: HashMap::new(),
         ty: Type::Int,
     };
     for index in 0..GOT_TABLE_SIZE {
-        st.install_extern(
-            Symbol::from(format!("f{index}")),
-            scheme.clone(),
-            vec![],
-            None,
-            0,
-            None,
-            Visibility::Private,
-        )
-        .expect("within-bounds allocation");
+        table
+            .install_extern(
+                Symbol::from(format!("f{index}")),
+                scheme.clone(),
+                vec![],
+                None,
+                0,
+                None,
+                Visibility::Private,
+            )
+            .expect("within-bounds allocation");
     }
-    let LifecycleError::SlotMint(SlotMintError::Exhausted(exhausted)) = st
-        .install_extern(
-            Symbol::from("overflow"),
-            scheme,
-            vec![],
-            None,
-            0,
-            None,
-            Visibility::Private,
-        )
-        .expect_err("GOT must be exhausted")
-    else {
-        panic!("expected exhausted slot mint")
-    };
-    let codegen_err = crate::result::got_exhausted_error(exhausted);
+    let modules: DashMap<ModuleFullPath, SymbolTable<(), ()>> = DashMap::new();
+    modules.insert(module.clone(), table);
 
-    // The `check_forms` boundary mapper must preserve the diagnosed text, not
-    // Debug-dump the variant.
-    match map_cranelisp_error(codegen_err) {
-        CheckError::TypeError { message, .. } => {
-            assert!(
-                message.contains("proj.widget") && message.contains("GOT slot table exhausted"),
-                "boundary surface renders the clean diagnosed message: {message}"
-            );
-            assert!(
-                !message.contains("CodegenError"),
-                "must NOT Debug-dump the variant: {message}"
-            );
-        }
-        other => panic!("expected a located TypeError at the boundary, got {other:?}"),
-    }
+    let result = check_source_in(
+        &modules,
+        module.clone(),
+        &no_aliases(),
+        "(defn overflow [] 1)",
+    );
+    let Err(error @ CheckError::ModuleCapacity(_)) = result else {
+        panic!("expected the module-capacity refusal, got {result:?}")
+    };
+    let CheckError::ModuleCapacity(exhausted) = &error else {
+        unreachable!()
+    };
+    assert_eq!(exhausted.module, module);
+    assert_eq!(exhausted.definition, Symbol::from("overflow"));
+    let rendered = error.to_string();
+    assert!(rendered.contains("proj.widget"), "{rendered}");
+    assert!(
+        !rendered.contains("type error") && !rendered.contains("SYNTHETIC"),
+        "names no position and no type error: {rendered}"
+    );
 }
 
-// A GOT-exhaustion `CodegenError` that COINCIDES with a still-pending cross-module
-// resolution gap must surface as its diagnosed self, NOT be masked into
-// `CheckError::Gap` (CS-2 widened the class flowing through `lift_error`; the gap
-// carrier is the retry signal — a GOT exhaustion is terminal).
 #[test]
 fn lift_error_does_not_mask_codegen_error_as_gap_when_a_gap_is_pending() {
     use cranelisp_types::{CranelispError, FQSymbol, ResolutionGap};
@@ -2380,7 +2469,7 @@ fn lift_error_does_not_mask_codegen_error_as_gap_when_a_gap_is_pending() {
                 "terminal error preserved: {message}"
             );
         }
-        CheckError::Gap(_) => panic!("a terminal CodegenError must NOT be masked into Gap"),
+        other => panic!("a terminal CodegenError must NOT be masked: {other:?}"),
     }
 
     // A genuine not-found `TypeError` DOES still lift to Gap (the retry path is
@@ -2898,7 +2987,7 @@ fn check_forms_err_rolls_back_impl_shell_and_holds_none() {
             match &result {
                 Err(CheckError::Gap(_)) => gap,
                 Err(CheckError::TypeError { .. }) => !gap,
-                Ok(_) => false,
+                Err(CheckError::ModuleCapacity(_)) | Ok(_) => false,
             },
             "{tail}: {result:?}"
         );
@@ -3021,8 +3110,1344 @@ fn the_check_exit_relocates_warnings_at_copy_spans_only() {
         warnings: vec![warning(copy), warning(ordinary)],
         display: None,
         unresolved_dispatch: vec![],
+        undecided_value: None,
     };
     let relocated = crate::traits::relocate_check_outcome(&state, Ok(result)).expect("ok");
     let spans: Vec<Span> = relocated.warnings.iter().map(|w| w.span).collect();
     assert_eq!(spans, vec![template, ordinary]);
+}
+
+// ---- A reference read at a named module (typecheck §3.10, row MH-1) ----
+//
+// The template's module `m` defines `f`, a private `g`, a type `T` with
+// constructor `C`, a trait `Tr` with method `tm` implemented for `T`,
+// `seven`, an overload family `ov` and a two-field constructor `K`. The
+// current module `c` defines its own `f`, `nope`, `ov`, a function `K`, a
+// type `T`, and its own trait method `tm`, implemented for its own `U` only.
+// A reference spelled `SCOPED__x` in a source (a value, a pattern, a
+// parameter's type or bound, an impl's trait) is rebuilt as `x` read at `m`,
+// as a macro expansion writes it; every other reference is `Enclosing`.
+
+const SCOPED_MARK: &str = "SCOPED__";
+
+fn scoped_m() -> ModuleFullPath {
+    ModuleFullPath::from("m")
+}
+
+fn scoped_c() -> ModuleFullPath {
+    ModuleFullPath::from("c")
+}
+
+fn mark_scoped(expr: &mut cranelisp_types::Expr) {
+    if let cranelisp_types::Expr::Var { name, scope, .. } = expr
+        && let Some(written) = name.as_ref().strip_prefix(SCOPED_MARK)
+    {
+        *name = Symbol::from(written);
+        *scope = ReferenceScope::Module(scoped_m());
+    }
+    if let cranelisp_types::Expr::Match { arms, .. } = expr {
+        for arm in arms.iter_mut() {
+            if let cranelisp_types::Pattern::Constructor { name, .. } = &mut arm.pattern
+                && let Some(written) = name.name.as_ref().strip_prefix(SCOPED_MARK)
+            {
+                name.name = Symbol::from(written);
+                name.scope = ReferenceScope::Module(scoped_m());
+            }
+        }
+    }
+    crate::program::for_each_child_expr_mut(expr, mark_scoped);
+}
+
+fn mark_scoped_trait_ref(trait_ref: &mut cranelisp_types::TraitRef) {
+    if let Some(written) = trait_ref.name.as_ref().strip_prefix(SCOPED_MARK) {
+        trait_ref.name = cranelisp_types::TraitName::from(written);
+        trait_ref.scope = ReferenceScope::Module(scoped_m());
+    }
+}
+
+fn mark_scoped_type(ty: &mut cranelisp_types::TypeExpr) {
+    use cranelisp_types::TypeExpr;
+    match ty {
+        TypeExpr::Named(type_ref) | TypeExpr::Applied(type_ref, _) => {
+            if let Some(written) = type_ref.name.as_ref().strip_prefix(SCOPED_MARK) {
+                type_ref.name = cranelisp_types::TypeName::from(written);
+                type_ref.scope = ReferenceScope::Module(scoped_m());
+            }
+        }
+        TypeExpr::Bounds(bounds) | TypeExpr::BoundedVar(bounds, _) => {
+            for bound in bounds.iter_mut() {
+                mark_scoped_trait_ref(&mut bound.trait_ref);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scoped_entries(source: &str) -> Vec<ParsedEntry> {
+    let mut entries = source_entries(source);
+    for entry in &mut entries {
+        match entry {
+            ParsedEntry::Def { variants, .. } => {
+                for variant in variants.iter_mut() {
+                    for (_, annotation) in variant.params.iter_mut() {
+                        if let Some(ty) = annotation {
+                            mark_scoped_type(ty);
+                        }
+                    }
+                    mark_scoped(&mut variant.body);
+                }
+            }
+            ParsedEntry::TraitImpl { impl_ } => {
+                mark_scoped_trait_ref(&mut impl_.trait_name);
+                mark_scoped_type(&mut impl_.target);
+            }
+            ParsedEntry::TraitDecl { decl } => {
+                for method in decl.methods.iter_mut() {
+                    for (_, param) in method.params.iter_mut() {
+                        mark_scoped_type(param);
+                    }
+                    mark_scoped_sexp(&mut method.tail);
+                }
+            }
+            _ => {}
+        }
+    }
+    entries
+}
+
+/// A trait method's tail stays written until registration classifies it, so
+/// its scoped spellings are marked on the form.
+fn mark_scoped_sexp(sexp: &mut cranelisp_types::Sexp) {
+    use cranelisp_types::Sexp;
+    match sexp {
+        Sexp::Symbol(name, _, scope) => {
+            if let Some(written) = name.strip_prefix(SCOPED_MARK) {
+                *name = written.to_string();
+                *scope = ReferenceScope::Module(scoped_m());
+            }
+        }
+        Sexp::List(children, _) | Sexp::Bracket(children, _) => {
+            children.iter_mut().for_each(mark_scoped_sexp)
+        }
+        Sexp::Annotated {
+            annotation,
+            subject,
+            ..
+        } => {
+            mark_scoped_sexp(annotation);
+            mark_scoped_sexp(subject);
+        }
+        _ => {}
+    }
+}
+
+fn scoped_world() -> DashMap<ModuleFullPath, SymbolTable<(), ()>> {
+    let modules: DashMap<ModuleFullPath, SymbolTable<(), ()>> = DashMap::new();
+    for module in [scoped_m(), scoped_c()] {
+        modules.insert(module.clone(), SymbolTable::new(module));
+    }
+    check_source_in(
+        &modules,
+        scoped_m(),
+        &no_aliases(),
+        "(deftype T C) \
+         (deftrait Tr (tm [self] self)) \
+         (impl Tr T (defn tm [self] self)) \
+         (defn f [x] 7) \
+         (defn- g [x] 8) \
+         (defn seven [] 7) \
+         (defn ov ([x] 1) ([x y] 2)) \
+         (deftype P (K [:T a :T b]))",
+    )
+    .expect("the template's module checks");
+    check_source_in(
+        &modules,
+        scoped_c(),
+        &no_aliases(),
+        "(defn f [x] true) (defn nope [] 1) (defn ov [x] true) (defn K [a b] a) \
+         (deftype U D) (deftype T (Ct [:U b])) \
+         (deftrait Tc (tm [self] self)) (impl Tc U (defn tm [self] self))",
+    )
+    .expect("the current module checks");
+    modules
+}
+
+fn check_scoped(
+    modules: &DashMap<ModuleFullPath, SymbolTable<(), ()>>,
+    source: &str,
+) -> Result<CheckResult, CheckError> {
+    check_scoped_in(modules, scoped_c(), source)
+}
+
+fn check_scoped_in(
+    modules: &DashMap<ModuleFullPath, SymbolTable<(), ()>>,
+    module: ModuleFullPath,
+    source: &str,
+) -> Result<CheckResult, CheckError> {
+    let mut ctx: SymbolTableAccess<'_, (), ()> = SymbolTableAccess::live(modules, module);
+    let result = check_forms::<(), ()>(
+        scoped_entries(source),
+        &mut ctx,
+        modules,
+        &no_aliases(),
+        &no_fallback(),
+    );
+    publish_live_impl_shells(modules);
+    result
+}
+
+fn scoped_callable(
+    modules: &DashMap<ModuleFullPath, SymbolTable<(), ()>>,
+    name: &str,
+) -> (cranelisp_types::Type, Vec<FQSymbol>) {
+    let table = modules.get(&scoped_c()).expect("current module");
+    let callable = table
+        .get(name)
+        .and_then(Binding::callable)
+        .unwrap_or_else(|| panic!("{name} is checked"))
+        .clone();
+    let callees = match &callable.arm.life {
+        cranelisp_types::Life::Concrete { callees, .. } => callees.clone(),
+        _ => Vec::new(),
+    };
+    (callable.arm.scheme.ty, callees)
+}
+
+fn m_sym(name: &str) -> FQSymbol {
+    FQSymbol {
+        module: scoped_m(),
+        symbol: Symbol::from(name),
+    }
+}
+
+fn result_type(ty: &cranelisp_types::Type) -> cranelisp_types::Type {
+    match ty {
+        cranelisp_types::Type::Fn(_, result) => (**result).clone(),
+        other => panic!("not a function type: {other:?}"),
+    }
+}
+
+// spec: spec/09-macros.md §9.8; design typecheck §3.10 row S1 — a scoped `f`
+// under a caller binder `f` is `m/f`: no binder binds it, it records `m/f`
+// and it is a callee of the body. The `Enclosing` control is the binder.
+#[test]
+fn s1_scoped_reference_under_a_caller_binder_resolves_at_its_module() {
+    let modules = scoped_world();
+    check_scoped(&modules, "(defn h [f] (SCOPED__f (if f 1 2)))").expect("the scoped `f` is m/f");
+    let (ty, callees) = scoped_callable(&modules, "h");
+    assert_eq!(
+        result_type(&ty),
+        cranelisp_types::Type::Int,
+        "m/f returns 7"
+    );
+    assert!(
+        callees.contains(&m_sym("f")),
+        "m/f is a callee: {callees:?}"
+    );
+
+    let modules = scoped_world();
+    let control = check_scoped(&modules, "(defn h [f] (f (if f 1 2)))");
+    assert!(
+        control.is_err(),
+        "the binder answers the Enclosing `f`, which is not a function"
+    );
+}
+
+// spec: §9.8, §9.3.4; design typecheck §3.10 row S4 — access is judged from
+// the module being checked: a scoped private `g` is refused at the `Var`; a
+// public `f` is accepted (S1).
+#[test]
+fn s4_scoped_private_reference_is_refused_from_the_checked_module() {
+    let modules = scoped_world();
+    let source = "(defn h [] (SCOPED__g 1))";
+    let Err(CheckError::TypeError { message, location }) = check_scoped(&modules, source) else {
+        panic!("a private name of m is not accessible from c")
+    };
+    assert!(message.contains("private"), "{message}");
+    let at = source.find("SCOPED__g").expect("site") as u32;
+    assert_eq!(location.span.start, at, "located at the Var: {message}");
+}
+
+// spec: §9.8, §9.3.4; design typecheck §3.10 row S4 — under a recheck switch
+// to `m` the module being checked is `m`, so a scoped private `g` in m's
+// constrained `uses-g` is accepted when c's call monomorphises it.
+#[test]
+fn s4_scoped_private_reference_is_accepted_under_a_recheck_switch_to_its_module() {
+    let modules = scoped_world();
+    check_scoped_in(&modules, scoped_m(), "(defn uses-g [:Tr x] (SCOPED__g 1))")
+        .expect("m's own template reads its private g");
+    check_scoped(&modules, "(defn h [] (SCOPED__uses-g SCOPED__C))")
+        .expect("the recheck of uses-g in m's scope admits g");
+    assert_eq!(
+        result_type(&scoped_callable(&modules, "h").0),
+        cranelisp_types::Type::Int,
+        "g returns 8"
+    );
+}
+
+// spec: §9.8; design typecheck §3.10 row S5 — a scoped miss is the
+// resolver's error at the reference, not a gap, although `c` defines `nope`.
+#[test]
+fn s5_scoped_miss_is_undefined_and_never_tries_the_current_module() {
+    let modules = scoped_world();
+    let result = check_scoped(&modules, "(defn h [] SCOPED__nope)");
+    match result {
+        Err(CheckError::TypeError { message, .. }) => {
+            assert!(message.contains("nope"), "{message}")
+        }
+        other => panic!("expected an undefined-name error, got {other:?}"),
+    }
+}
+
+// spec: §9.8, §7.3; design typecheck §3.10 row S3 — a scoped `tm` dispatches
+// to m's `Tr` in call position, although `c` has a value named `tm`.
+#[test]
+fn s3_scoped_trait_method_dispatches_at_its_module() {
+    let modules = scoped_world();
+    check_scoped(&modules, "(defn h [] (SCOPED__tm SCOPED__C))")
+        .expect("the scoped `tm` is m's trait method");
+    let (ty, callees) = scoped_callable(&modules, "h");
+    assert!(
+        matches!(result_type(&ty), cranelisp_types::Type::ADT(ref t, _) if t.module == scoped_m()),
+        "dispatch selects T's implementation: {ty:?}"
+    );
+    assert!(!callees.contains(&FQSymbol {
+        module: scoped_c(),
+        symbol: Symbol::from("tm"),
+    }));
+    let table = modules.get(&scoped_c()).expect("current module");
+    let view = table
+        .get("h")
+        .and_then(Binding::codegen_view)
+        .expect("h is concrete");
+    assert!(
+        matches!(
+            &view.body,
+            cranelisp_types::MonoExpr::Apply { resolved_call: Some(call), .. }
+                if matches!(call.as_ref(), cranelisp_types::ResolvedCall::TraitMethod { trait_name, .. }
+                    if trait_name.module == scoped_m())
+        ),
+        "the call dispatches to m's Tr: {:?}",
+        view.body
+    );
+}
+
+// spec: §9.8, §6.2.1; design typecheck §3.10 row S7 — a scoped pattern `C`
+// resolves m's constructor.
+#[test]
+fn s7_scoped_constructor_pattern_resolves_at_its_module() {
+    let modules = scoped_world();
+    check_scoped(
+        &modules,
+        "(defn h [x] (match (SCOPED__tm x) [SCOPED__C 1]))",
+    )
+    .expect("the scoped pattern names m's C");
+}
+
+fn h_body(modules: &DashMap<ModuleFullPath, SymbolTable<(), ()>>) -> cranelisp_types::MonoExpr {
+    let table = modules.get(&scoped_c()).expect("current module");
+    table
+        .get("h")
+        .and_then(Binding::codegen_view)
+        .expect("h is concrete")
+        .body
+        .clone()
+}
+
+// spec: §9.8, §5.13; design typecheck §3.10 row S2 — in call position a
+// scoped `f` and a scoped `ov` select m's definition and family. Controls:
+// the Enclosing spellings answer c's `f` (Bool) and c's single `ov` (Bool).
+#[test]
+fn s2_scoped_callee_selects_its_modules_definition_and_family() {
+    let modules = scoped_world();
+    check_scoped(&modules, "(defn h [] (SCOPED__f 1))").expect("m/f is the callee");
+    let (ty, callees) = scoped_callable(&modules, "h");
+    assert_eq!(
+        result_type(&ty),
+        cranelisp_types::Type::Int,
+        "m/f returns 7"
+    );
+    assert!(callees.contains(&m_sym("f")), "{callees:?}");
+
+    let modules = scoped_world();
+    check_scoped(&modules, "(defn h [] (SCOPED__ov 1))").expect("m's family is selected");
+    let (ty, _) = scoped_callable(&modules, "h");
+    assert_eq!(
+        result_type(&ty),
+        cranelisp_types::Type::Int,
+        "m's ov arm returns 1"
+    );
+    let body = h_body(&modules);
+    assert!(
+        matches!(
+            &body,
+            cranelisp_types::MonoExpr::Apply { resolved_call: Some(call), .. }
+                if matches!(call.as_ref(), cranelisp_types::ResolvedCall::SigDispatch {
+                    target: cranelisp_types::CallableTarget::Binding(owner) }
+                    if owner.symbol.as_ref().starts_with("(m/ov "))
+        ),
+        "the call dispatches into m's family: {body:?}"
+    );
+
+    for control in ["(defn h [] (f 1))", "(defn h [] (ov 1))"] {
+        let modules = scoped_world();
+        check_scoped(&modules, control).expect("the Enclosing callee is c's");
+        let (ty, _) = scoped_callable(&modules, "h");
+        assert_eq!(result_type(&ty), cranelisp_types::Type::Bool, "{control}");
+    }
+}
+
+// spec: §9.8, §5.2.7; design typecheck §3.10 row S2 — an under-applied scoped
+// `K` is m's two-field constructor and is refused, although c's function `K`
+// auto-curries (the control).
+#[test]
+fn s2_under_applied_scoped_constructor_is_refused_as_ms_constructor() {
+    let modules = scoped_world();
+    let Err(CheckError::TypeError { message, .. }) =
+        check_scoped(&modules, "(defn h [] (SCOPED__K 1))")
+    else {
+        panic!("an under-applied constructor of m is an arity error")
+    };
+    assert!(
+        message.contains("constructor K expects 2 arguments but got 1"),
+        "{message}"
+    );
+
+    let modules = scoped_world();
+    check_scoped(&modules, "(defn h [] (K 1))").expect("c's function K auto-curries");
+}
+
+// spec: §9.8, §3.9.2; design typecheck §3.10 row S8 — a scoped type
+// reference names m's `T`; the Enclosing control names c's `T`.
+#[test]
+fn s8_scoped_type_reference_resolves_at_its_module() {
+    let home_of_param = |source: &str| {
+        let modules = scoped_world();
+        check_scoped(&modules, source).expect("the annotation resolves");
+        let (ty, _) = scoped_callable(&modules, "h");
+        match ty {
+            cranelisp_types::Type::Fn(params, _) => match &params[0] {
+                cranelisp_types::Type::ADT(name, _) => name.module.clone(),
+                other => panic!("not an ADT: {other:?}"),
+            },
+            other => panic!("not a function: {other:?}"),
+        }
+    };
+    assert_eq!(home_of_param("(defn h [:SCOPED__T x] x)"), scoped_m());
+    assert_eq!(home_of_param("(defn h [:T x] x)"), scoped_c());
+}
+
+// spec: §9.8, §3.9.2, §7.3; design typecheck §3.10 row S8 — a scoped trait
+// reference names m's `Tr` in a stacked bound and in an impl's trait slot.
+// The Enclosing controls are unknown traits, since c has no `Tr`.
+#[test]
+fn s8_scoped_trait_reference_resolves_at_its_module() {
+    let modules = scoped_world();
+    check_scoped(&modules, "(defn h [:SCOPED__Tr :Tc x] x)").expect("the bound names m's Tr");
+    let table = modules.get(&scoped_c()).expect("current module");
+    let scheme = table
+        .get("h")
+        .and_then(Binding::callable)
+        .expect("h is checked")
+        .arm
+        .scheme
+        .clone();
+    drop(table);
+    let traits: Vec<_> = scheme
+        .constraints
+        .values()
+        .flatten()
+        .map(|bound| bound.trait_name.clone())
+        .collect();
+    assert!(
+        traits
+            .iter()
+            .any(|t| t.module == scoped_m() && t.name.as_ref() == "Tr"),
+        "{traits:?}"
+    );
+
+    let modules = scoped_world();
+    check_scoped(&modules, "(impl SCOPED__Tr U (defn tm [self] self))")
+        .expect("the impl's trait slot names m's Tr");
+
+    for control in [
+        "(defn h [:Tr :Tc x] x)",
+        "(impl Tr U (defn tm [self] self))",
+    ] {
+        let modules = scoped_world();
+        let Err(error) = check_scoped(&modules, control) else {
+            panic!("c has no trait Tr: {control}")
+        };
+        assert!(format!("{error}").contains("Tr"), "{control}: {error}");
+    }
+}
+
+// spec: §9.8, §7.3; design typecheck §3.10 (MH-1), traits §3 step 8 — an
+// impl target keeps its reference scope: a template's `T` is m's `T`
+// although c, where the impl is compiled, has its own `T`, so the impl is
+// registered for `m/T` and dispatches on m's constructor `C`. The Enclosing
+// control registers for c's `T`.
+#[test]
+fn s8_scoped_impl_target_registers_for_its_modules_type() {
+    let modules = scoped_world();
+    check_scoped(
+        &modules,
+        "(deftrait Sh (sh [self] self)) (impl Sh SCOPED__T (defn sh [x] x))",
+    )
+    .expect("the impl targets m's T");
+    check_scoped(&modules, "(defn h [] (sh SCOPED__C))").expect("m's T implements Sh");
+    let Err(error) = check_scoped(&modules, "(defn k [] (sh (Ct D)))") else {
+        panic!("c's T has no Sh impl")
+    };
+    assert!(format!("{error}").contains("Sh"), "{error}");
+
+    let modules = scoped_world();
+    check_scoped(
+        &modules,
+        "(deftrait Sh (sh [self] self)) (impl Sh T (defn sh [x] x))",
+    )
+    .expect("the control targets c's T");
+    check_scoped(&modules, "(defn k [] (sh (Ct D)))").expect("c's T implements Sh");
+}
+
+// spec: §9.8, §7.1.1, §3.9.3; design typecheck §3.10 (MH-1), traits §2
+// "Occurrence-rule enforcement" — the occurrence check reads an applied
+// annotation's head where it was written: declaring trait `Q` in c, a
+// template's `(Q self)` names m's parameterised type `Q`, so `self` occurs.
+// The Enclosing control reads `(Q self)` as a bound by the trait being
+// declared, which is no occurrence.
+#[test]
+fn s8_scoped_type_head_sharing_the_declared_traits_name_is_an_occurrence() {
+    let modules = scoped_world();
+    check_scoped_in(&modules, scoped_m(), "(deftype (Q a) (Qc [:a v]))").expect("m declares Q");
+    check_scoped(&modules, "(deftrait Q (q [:(SCOPED__Q self) x] SCOPED__T))")
+        .expect("m's type Q carries the implementing type");
+
+    let modules = scoped_world();
+    check_scoped_in(&modules, scoped_m(), "(deftype (Q a) (Qc [:a v]))").expect("m declares Q");
+    let Err(error) = check_scoped(&modules, "(deftrait Q (q [:(Q self) x] SCOPED__T))") else {
+        panic!("c's `(Q self)` is a bound by the trait being declared")
+    };
+    assert!(format!("{error}").contains("no occurrence"), "{error}");
+}
+
+fn generated_method_result_home(source: &str) -> Result<ModuleFullPath, CheckError> {
+    let modules = scoped_world();
+    check_scoped(&modules, source)?;
+    let table = modules.get(&scoped_c()).expect("current module");
+    let record = table
+        .get("Gen.mk")
+        .and_then(Binding::trait_method)
+        .expect("Gen.mk is registered");
+    match result_type(&record.scheme.ty) {
+        cranelisp_types::Type::ADT(name, _) => Ok(name.module.clone()),
+        other => panic!("not an ADT result: {other:?}"),
+    }
+}
+
+// spec: §9.8, §7.1; design typecheck §3.10 — a generated trait's required
+// method keeps its result type's scope: a scoped `T` is m's `T` although c
+// has its own `T` (the Enclosing control), and a scoped `P`, which c lacks,
+// is a type and not a default body.
+#[test]
+fn s8_scoped_required_method_result_type_resolves_at_its_module() {
+    assert_eq!(
+        generated_method_result_home("(deftrait Gen (mk [self] SCOPED__T))").expect("declares"),
+        scoped_m()
+    );
+    assert_eq!(
+        generated_method_result_home("(deftrait Gen (mk [self] T))").expect("declares"),
+        scoped_c()
+    );
+    assert_eq!(
+        generated_method_result_home("(deftrait Gen (mk [self] SCOPED__P))").expect("declares"),
+        scoped_m()
+    );
+    assert!(
+        generated_method_result_home("(deftrait Gen (mk [self] P))").is_err(),
+        "c has no type P: the Enclosing tail is a default body naming nothing"
+    );
+}
+
+// spec: §9.8, §7.1; design typecheck §3.10 — an annotated default body's
+// result constraint keeps its scope: a scoped `T` is m's `T`.
+#[test]
+fn s8_scoped_default_method_result_constraint_resolves_at_its_module() {
+    assert_eq!(
+        generated_method_result_home("(deftrait Gen (mk [self] :SCOPED__T SCOPED__C))")
+            .expect("declares"),
+        scoped_m()
+    );
+    assert_eq!(
+        generated_method_result_home("(deftrait Gen (mk [self] :T SCOPED__C))")
+            .expect("a default body is checked where it is inherited"),
+        scoped_c(),
+        "the Enclosing constraint names c's T"
+    );
+}
+
+/// [`scoped_world`] with a module `h` declaring `T` with constructor `Hc`,
+/// which `m` binds as `Alias`, as `(import [h [(T Alias)]])` would, and a
+/// private type `Q` of `m` with constructor `Qc`.
+fn scoped_world_with_alias() -> DashMap<ModuleFullPath, SymbolTable<(), ()>> {
+    let modules = scoped_world();
+    let h = ModuleFullPath::from("h");
+    modules.insert(h.clone(), SymbolTable::new(h.clone()));
+    check_source_in(&modules, h.clone(), &no_aliases(), "(deftype T Hc)").expect("module h checks");
+    check_source_in(&modules, scoped_m(), &no_aliases(), "(deftype- Q Qc)")
+        .expect("m's private type checks");
+    modules
+        .get_mut(&scoped_m())
+        .unwrap()
+        .expose_candidate(
+            Symbol::from("Alias"),
+            FQSymbol {
+                module: h,
+                symbol: Symbol::from("T"),
+            },
+            Visibility::Private,
+        )
+        .unwrap();
+    modules
+}
+
+fn result_home(modules: &DashMap<ModuleFullPath, SymbolTable<(), ()>>) -> ModuleFullPath {
+    let (ty, _) = scoped_callable(modules, "h");
+    match result_type(&ty) {
+        cranelisp_types::Type::ADT(name, _) => name.module.clone(),
+        other => panic!("not an ADT result: {other:?}"),
+    }
+}
+
+// spec: §9.8, §8.5.2; design typecheck §3.10 — a scoped dotted member is read
+// through its parent at the template's module: `Alias.Hc` is `h/T.Hc`, in
+// value and pattern position. The Enclosing controls miss, since c binds no
+// `Alias`.
+#[test]
+fn s9_scoped_dotted_member_resolves_its_parent_at_its_module() {
+    let modules = scoped_world_with_alias();
+    check_scoped(&modules, "(defn h [] SCOPED__Alias.Hc)").expect("Alias.Hc is h/T.Hc");
+    assert_eq!(result_home(&modules), ModuleFullPath::from("h"));
+
+    let modules = scoped_world_with_alias();
+    check_scoped(&modules, "(defn h [x] (match x [SCOPED__Alias.Hc 1]))")
+        .expect("the scoped pattern names h/T.Hc");
+
+    for control in [
+        "(defn h [] Alias.Hc)",
+        "(defn h [x] (match x [Alias.Hc 1]))",
+    ] {
+        let modules = scoped_world_with_alias();
+        assert!(check_scoped(&modules, control).is_err(), "{control}");
+    }
+}
+
+// spec: §9.8, §9.3.4; design typecheck §3.10 "Access" — a scoped dotted
+// member's parent is admitted from the module being checked: m's private `Q`
+// is refused from c, at the reference.
+#[test]
+fn s9_scoped_dotted_member_parent_access_is_judged_from_the_checked_module() {
+    for source in [
+        "(defn h [] SCOPED__Q.Qc)",
+        "(defn h [x] (match x [SCOPED__Q.Qc 1]))",
+    ] {
+        let modules = scoped_world_with_alias();
+        let Err(CheckError::TypeError { message, location }) = check_scoped(&modules, source)
+        else {
+            panic!("m's private Q is not accessible from c: {source}")
+        };
+        assert!(message.contains("private"), "{source}: {message}");
+        let at = source.find("SCOPED__Q").expect("site") as u32;
+        assert_eq!(location.span.start, at, "{source}: {message}");
+    }
+}
+
+// spec: §9.8, §7.1.5; design typecheck §3.10 — the declaration-time name
+// check of a default body reads a pattern's constructor at its scope: a
+// scoped `C` is m's constructor, which c lacks (the Enclosing control is
+// undefined).
+#[test]
+fn s9_default_body_pattern_constructor_is_read_at_its_scope() {
+    let modules = scoped_world();
+    check_scoped(
+        &modules,
+        "(deftrait Gen (pick [self] (match self [SCOPED__C 1 _ 2])))",
+    )
+    .expect("the scoped pattern names m's C");
+
+    let modules = scoped_world();
+    let Err(CheckError::TypeError { message, .. }) = check_scoped(
+        &modules,
+        "(deftrait Gen (pick [self] (match self [C 1 _ 2])))",
+    ) else {
+        panic!("c has no constructor C")
+    };
+    assert!(message.contains("undefined name `C`"), "{message}");
+}
+
+// ---- A parent reference with no parent (typecheck §3.9, row MP-1d) ----
+//
+// `t` is a top-level module. The child `a.b`'s parent `a` holds a value `f`,
+// a constructor `C` of a type `T`, a private constructor `Qc` of a private
+// type `Q`, and a trait `Tr`. Each row checks the same text in `t`, where
+// `super` has no parent, and in `a.b`, where it names `a`.
+
+const NO_PARENT: &str = "(no parent)";
+
+fn parent_world() -> DashMap<ModuleFullPath, SymbolTable<(), ()>> {
+    let modules: DashMap<ModuleFullPath, SymbolTable<(), ()>> = DashMap::new();
+    seed_module_with_int(
+        &modules,
+        "a",
+        "(deftype T (C [:Int v])) (deftype- Q (Qc [:Int v])) \
+         (deftrait Tr (tm [self] self)) (defn f [:Int x] 7)",
+    );
+    for module in ["t", "a.b"] {
+        modules.insert(
+            ModuleFullPath::from(module),
+            SymbolTable::new(ModuleFullPath::from(module)),
+        );
+    }
+    modules
+}
+
+fn check_in(
+    module: &str,
+    source: &str,
+) -> (
+    DashMap<ModuleFullPath, SymbolTable<(), ()>>,
+    Result<CheckResult, CheckError>,
+) {
+    let modules = parent_world();
+    let result = check_source_in(
+        &modules,
+        ModuleFullPath::from(module),
+        &no_aliases(),
+        source,
+    );
+    (modules, result)
+}
+
+/// The refusal's message and location, or a panic naming what came instead.
+fn refusal(result: Result<CheckResult, CheckError>, source: &str) -> (String, Span) {
+    match result {
+        Err(CheckError::TypeError { message, location }) => (message, location.span),
+        other => panic!("{source}: expected a located refusal, got {other:?}"),
+    }
+}
+
+fn g_body(modules: &DashMap<ModuleFullPath, SymbolTable<(), ()>>) -> cranelisp_types::MonoExpr {
+    modules
+        .get(&ModuleFullPath::from("a.b"))
+        .expect("a.b")
+        .get("g")
+        .and_then(Binding::codegen_view)
+        .expect("g is concrete")
+        .body
+        .clone()
+}
+
+fn a_sym(name: &str) -> FQSymbol {
+    FQSymbol {
+        module: ModuleFullPath::from("a"),
+        symbol: Symbol::from(name),
+    }
+}
+
+// spec: spec/08-modules.md §8.3.8, §8.6.6 step 3; design typecheck §3.9 row
+// P3 — `super/f` as a value and as a callee in a top-level module is the
+// refusal, located at the `Var`, not a gap. In `a.b` both are `a/f`.
+#[test]
+fn p3_super_value_and_callee_in_a_top_level_module_are_located_refusals() {
+    for source in ["(defn g [] super/f)", "(defn g [] (super/f 1))"] {
+        let (_, result) = check_in("t", source);
+        let (message, span) = refusal(result, source);
+        assert!(message.contains(NO_PARENT), "{source}: {message}");
+        let at = source.find("super/f").expect("site") as u32;
+        assert_eq!(span.start, at, "{source}: located at the Var");
+    }
+
+    let (modules, result) = check_in("a.b", "(defn g [] super/f)");
+    result.expect("super/f is a/f inside a.b");
+    assert!(
+        matches!(g_body(&modules), cranelisp_types::MonoExpr::Var { resolution: cranelisp_types::VarRef::Global(fq), .. } if fq == a_sym("f"))
+    );
+    let (modules, result) = check_in("a.b", "(defn g [] (super/f 1))");
+    result.expect("the callee super/f is a/f inside a.b");
+    let body = g_body(&modules);
+    let cranelisp_types::MonoExpr::Apply { callee, .. } = &body else {
+        panic!("a call: {body:?}")
+    };
+    assert!(
+        matches!(callee.as_ref(), cranelisp_types::MonoExpr::Var { resolution: cranelisp_types::VarRef::Global(fq), .. } if *fq == a_sym("f")),
+        "{callee:?}"
+    );
+}
+
+// spec: spec/08-modules.md §8.3.8, §8.7.3; spec/06 §6.2.1; design typecheck
+// §3.9 row P4 — a pattern `(super/C v)` in a top-level module is the
+// refusal located at the pattern, not "unknown constructor"; a private
+// constructor's refusal in a qualified pattern is located there too. In
+// `a.b` the pattern names `a`'s `C`.
+#[test]
+fn p4_super_pattern_is_a_refusal_located_at_the_pattern() {
+    let source = "(defn g [x] (match x [(super/C v) v]))";
+    let (_, result) = check_in("t", source);
+    let (message, span) = refusal(result, source);
+    assert!(message.contains(NO_PARENT), "{message}");
+    assert!(!message.contains("unknown constructor"), "{message}");
+    assert_eq!(span.start, source.find("(super/C").expect("site") as u32);
+
+    let private = "(defn g [x] (match x [(a/Qc v) v]))";
+    let (_, result) = check_in("t", private);
+    let (message, span) = refusal(result, private);
+    assert!(message.contains("private"), "{message}");
+    assert_eq!(span.start, private.find("(a/Qc").expect("site") as u32);
+
+    let (modules, result) = check_in("a.b", source);
+    result.expect("super/C is a's C inside a.b");
+    let table = modules.get(&ModuleFullPath::from("a.b")).expect("a.b");
+    let ty = table
+        .get("g")
+        .and_then(Binding::callable)
+        .expect("g")
+        .arm
+        .scheme
+        .ty
+        .clone();
+    assert!(
+        matches!(&ty, cranelisp_types::Type::Fn(params, _)
+            if matches!(&params[0], cranelisp_types::Type::ADT(t, _) if t.module.as_ref() == "a")),
+        "{ty:?}"
+    );
+}
+
+// spec: spec/08-modules.md §8.3.8; spec/03-types.md §3.9.2; spec/07 §7.3;
+// design typecheck §3.9 row P5 — `:super/T`, the stacked bound `:super/Tr`
+// and `(impl super/Tr …)` in a top-level module each give the refusal's
+// text, not "unknown type" or "unknown trait". Each resolves in `a.b`.
+#[test]
+fn p5_super_type_and_trait_references_carry_the_refusal() {
+    let sources = [
+        "(defn g [:super/T x] x)",
+        "(deftrait Tl (tl [self] self)) (defn g [:super/Tr :Tl x] x)",
+        "(deftype V W) (impl super/Tr V (defn tm [self] self))",
+    ];
+    for source in sources {
+        let (_, result) = check_in("t", source);
+        let message = match result {
+            Err(CheckError::TypeError { message, .. }) => message,
+            other => panic!("{source}: expected the refusal, got {other:?}"),
+        };
+        assert!(message.contains(NO_PARENT), "{source}: {message}");
+        assert!(!message.contains("unknown"), "{source}: {message}");
+    }
+    for source in sources {
+        let (_, result) = check_in("a.b", source);
+        result.unwrap_or_else(|error| panic!("{source} resolves inside a.b: {error:?}"));
+    }
+}
+
+// spec: spec/08-modules.md §8.3.8, §8.6.1; design typecheck §3.9 row P6 — the
+// type-expression collapse asks the walk: in a top-level module named
+// `super`, `:super/T` is refused, although the written qualifier is the
+// current module. In `t`, `:t/T` still resolves the in-cluster staged `T`.
+#[test]
+fn p6_collapse_is_taken_only_when_the_walk_answers_the_current_module() {
+    let modules = parent_world();
+    modules.insert(
+        ModuleFullPath::from("super"),
+        SymbolTable::new(ModuleFullPath::from("super")),
+    );
+    let source = "(deftype T K) (defn g [:super/T x] x)";
+    let result = check_source_in(
+        &modules,
+        ModuleFullPath::from("super"),
+        &no_aliases(),
+        source,
+    );
+    let (message, _) = refusal(result, source);
+    assert!(message.contains(NO_PARENT), "{message}");
+
+    let (modules, result) = check_in("t", "(deftype T K) (defn g [:t/T x] x)");
+    result.expect(":t/T is the staged T");
+    let table = modules.get(&ModuleFullPath::from("t")).expect("t");
+    let ty = table
+        .get("g")
+        .and_then(Binding::callable)
+        .expect("g")
+        .arm
+        .scheme
+        .ty
+        .clone();
+    assert!(
+        matches!(&ty, cranelisp_types::Type::Fn(params, _)
+            if matches!(&params[0], cranelisp_types::Type::ADT(t, _) if t.module.as_ref() == "t")),
+        "{ty:?}"
+    );
+}
+
+// spec: 03-types §3.5.2, 08-modules §8.6.6 step 1; design typecheck §5.5 row
+// O6 — evidence delta §3.22's program, in module `test` with `t` an alias of
+// `test`: under `t/`, `test/` and no qualifier, `k` and `id` are generalised
+// before `w`, so `w` checks at `Int`. The negative
+// `(primitives/add-i64 (t/id "s") 1)` is refused at the use, inside `w`,
+// not at `id`'s definition.
+#[test]
+fn o6_a_definition_reached_through_a_self_alias_is_generalised_before_its_caller() {
+    let module = ModuleFullPath::from("test");
+    let aliases = no_aliases();
+    aliases.insert(
+        cranelisp_types::module_alias_key(&module, "t"),
+        cranelisp_types::ModuleAliasEntry::new(module.clone(), Visibility::Public, Span::SYNTHETIC),
+    );
+    for qualifier in ["t/", "test/", ""] {
+        let tc = crate::program::test_support::tc_with_prims();
+        let source = format!(
+            "(defn w [] (primitives/add-i64 ({q}k ({q}id 4) \"s\") ({q}k ({q}id 1) 2))) \
+             (defn k [a b] a) (defn id [x] x)",
+            q = qualifier
+        );
+        check_source_in(&tc.modules, module.clone(), &aliases, &source)
+            .unwrap_or_else(|error| panic!("{qualifier}: {error:?}"));
+        let table = tc.modules.get(&module).expect("test");
+        let ty = &table
+            .get("w")
+            .and_then(Binding::callable)
+            .expect("w")
+            .arm
+            .scheme
+            .ty;
+        assert_eq!(
+            *ty,
+            cranelisp_types::Type::Fn(vec![], Box::new(cranelisp_types::Type::Int)),
+            "{qualifier}"
+        );
+
+        let tc = crate::program::test_support::tc_with_prims();
+        let negative = format!(
+            "(defn w [] (primitives/add-i64 ({q}id \"s\") 1)) (defn id [x] x)",
+            q = qualifier
+        );
+        let Err(CheckError::TypeError { location, .. }) =
+            check_source_in(&tc.modules, module.clone(), &aliases, &negative)
+        else {
+            panic!("{qualifier}: the String argument is refused")
+        };
+        let id_at = negative.find("(defn id").expect("id") as u32;
+        assert!(
+            location.span.end <= id_at && location.span != Span::SYNTHETIC,
+            "{qualifier}: refused at the use, inside w: {location:?}"
+        );
+    }
+}
+
+// spec: spec/03-types.md §3.9.4 — traits §3.3.4 position table, cell 5 of the
+// bound-type-variable cells: `check_type_expr` returns a `Type`, which holds no
+// bound, so a platform signature that writes a bound type variable is
+// refused, naming the trait and the subject. Its control writes it bare.
+#[test]
+fn check_type_expr_refuses_a_bound_type_variable() {
+    use cranelisp_types::{BoundRef, TraitName, TraitRef};
+    let modules = modules();
+    let mut ctx: SymbolTableAccess<'_, (), ()> = SymbolTableAccess::live(&modules, module_path());
+    let result = TypeExpr::TypeVar(Symbol::from("a"));
+    let bounded = TypeExpr::BoundedVar(
+        vec![BoundRef {
+            trait_ref: TraitRef::new(None, TraitName::from("Disp"), ReferenceScope::Enclosing),
+            args: vec![],
+        }],
+        Symbol::from("a"),
+    );
+    let check = |param: TypeExpr, ctx: &mut SymbolTableAccess<'_, (), ()>| {
+        check_type_expr::<(), ()>(
+            &TypeExpr::FnType(vec![param], Box::new(result.clone())),
+            ctx,
+            &modules,
+            &no_aliases(),
+            &no_fallback(),
+            &module_path(),
+            Span::SYNTHETIC,
+        )
+    };
+    let error = check(bounded, &mut ctx).expect_err("a Type holds no bound");
+    let message = format!("{error:?}");
+    assert!(
+        message.contains(":Disp") && message.contains("`a`"),
+        "{message}"
+    );
+    check(TypeExpr::TypeVar(Symbol::from("a")), &mut ctx).expect("the bare variable");
+}
+
+// spec: spec/08-modules.md §8.6, spec/03-types.md §3.5 — every `check_forms`
+// call numbers its fresh type variables past the ids of every table it can
+// read, every arm of a family included: a recursive generic overload checked
+// in module `th` and instantiated at two types by a later cluster of module
+// `user` mints each instance from its own variables. The `k` preceding
+// definitions shift where `user`'s counter stands at the drain, so the sweep
+// meets an id `th`'s stored arm types hold whatever the allocation order.
+#[test]
+fn a_later_cluster_numbers_its_variables_past_an_imported_modules_ids() {
+    for k in 0..6 {
+        let tc = crate::program::test_support::tc_with_prims();
+        check_source_in(
+            &tc.modules,
+            ModuleFullPath::from("th"),
+            &no_aliases(),
+            "(defn loop ([x] x) ([n x] (if (primitives/eq-i64 n 0) (loop x) \
+             (loop (primitives/sub-i64 n 1) x))))",
+        )
+        .expect("th checks");
+        let preceding: String = (0..k).map(|i| format!("(defn id{i} [x] x)\n")).collect();
+        check_source_in(
+            &tc.modules,
+            ModuleFullPath::from("user"),
+            &no_aliases(),
+            &format!(
+                "{preceding}(defn m [] (let [a (th/loop 1 73) b (th/loop 1 \"s\")] \
+                 (if (primitives/str-eq b \"s\") a 2)))"
+            ),
+        )
+        .unwrap_or_else(|error| panic!("k = {k}: {error:?}"));
+    }
+}
+
+/// Rows DM-a to DM-h of `design/typecheck/monomorphisation.md` §3.8.7: a
+/// demanded instance's recheck starts from the demanding module's overload
+/// families, as that module's cluster reads them, staging over live.
+mod demanded_instance_families {
+    use super::*;
+    use crate::checker::TestFixture;
+    use crate::program::dispatch_test_support::{
+        Carrier, carriers, resolution_targets, staged_turn_in, turn_in,
+    };
+    use crate::program::test_support::{seed_specific_import, tc_with_prims};
+    use cranelisp_types::{ConcreteType, FQSymbol};
+
+    const PICK: &str = "(defn pick ([x] x) ([x y] y))\n";
+    const WRAP: &str = "(defn wrap [x] (pick x x))\n";
+    /// A family `pick` whose two-parameter clause answers otherwise, and is
+    /// its first: read as `m`'s, its clause numbers would name `m`'s
+    /// one-parameter clause.
+    const OTHER_PICK: &str = "(defn pick ([x y] \"d\") ([x y z] x))\n";
+
+    /// The instance of `home`'s `pick` at two `Int`s answering `ret`,
+    /// installed in `writer`: by its arity, the two-parameter clause of a
+    /// family, or the plain function.
+    fn pick_at(writer: &str, home: &str, ret: &str) -> String {
+        format!("{writer}/({home}/pick [primitives/Int primitives/Int] primitives/{ret})")
+    }
+
+    /// What a turn's module imports: each module with the names it gives.
+    type Imports<'a> = &'a [(&'a str, &'a [&'a str])];
+
+    /// The fixture after each `(module, imports, source)` turn, in order.
+    fn world(turns: &[(&str, Imports<'_>, &str)]) -> TestFixture {
+        let mut tc = tc_with_prims();
+        for (module, imports, source) in turns {
+            tc.set_current_module(ModuleFullPath::from(*module));
+            for (from, names) in *imports {
+                seed_specific_import(&mut tc, &ModuleFullPath::from(*from), names);
+            }
+            turn_in(&mut tc, module, source)
+                .unwrap_or_else(|message| panic!("{module}: refused: {message}"));
+        }
+        tc
+    }
+
+    fn demand(module: &str, name: &str, at: ConcreteType) -> MonoDemand {
+        MonoDemand::from_type_args(
+            cranelisp_types::CallableTarget::Binding(FQSymbol {
+                module: ModuleFullPath::from(module),
+                symbol: Symbol::from(name),
+            }),
+            vec![at],
+            Span::new(800, 810),
+        )
+    }
+
+    /// Demand `template` at `at` from `from`, over the live tables or, with
+    /// `staging`, from `from`'s cluster; the calls of the instance, as the
+    /// clauses and functions they dispatch to.
+    fn demanded(
+        tc: &TestFixture,
+        from: &str,
+        staging: Option<&mut cranelisp_types::SymbolTable>,
+        template: (&str, &str),
+        at: ConcreteType,
+    ) -> Result<Vec<String>, String> {
+        let from = ModuleFullPath::from(from);
+        let wanted = demand(template.0, template.1, at.clone());
+        let prefix = format!("({}/{} [", template.0, template.1);
+        let find = |table: &cranelisp_types::SymbolTable| {
+            table
+                .all_symbols()
+                .filter(|(name, _)| name.as_ref().starts_with(&prefix))
+                .filter_map(|(name, binding)| {
+                    binding
+                        .codegen_view()
+                        .map(|view| (name.to_string(), view.clone()))
+                })
+                .collect::<Vec<_>>()
+        };
+        let views = match staging {
+            Some(staging) => {
+                let mut ctx = SymbolTableAccess::cluster(&tc.modules, &mut *staging, from);
+                instantiate_demands(
+                    vec![wanted],
+                    &mut ctx,
+                    &tc.modules,
+                    &tc.module_aliases,
+                    &tc.prelude_fallback,
+                )
+                .map_err(|error| format!("{error:?}"))?;
+                drop(ctx);
+                find(staging)
+            }
+            None => {
+                let mut ctx = SymbolTableAccess::live(&tc.modules, from.clone());
+                instantiate_demands(
+                    vec![wanted],
+                    &mut ctx,
+                    &tc.modules,
+                    &tc.module_aliases,
+                    &tc.prelude_fallback,
+                )
+                .map_err(|error| format!("{error:?}"))?;
+                find(&tc.modules.get(&from).expect("the write module"))
+            }
+        };
+        let at = format!("{at:?}");
+        let mut targets = Vec::new();
+        for (owner, view) in views {
+            if !owner.contains(&format!("primitives/{at}")) {
+                continue;
+            }
+            let mut found = Vec::new();
+            carriers(&view.body, &mut found);
+            for carrier in found {
+                if let Carrier::Call(_, Some(call), _) | Carrier::Value(_, Some(call)) = carrier {
+                    // A clause of a family with no type variables is
+                    // called as its arm, by its ordinal.
+                    if let cranelisp_types::ResolvedCall::SigDispatch {
+                        target: cranelisp_types::CallableTarget::OverloadArm { owner, arm },
+                    } = &call
+                    {
+                        targets.push(format!("{owner}#{}", arm.ordinal()));
+                        continue;
+                    }
+                    let mut named = Vec::new();
+                    resolution_targets(&call, &mut named);
+                    targets.extend(named.iter().map(ToString::to_string));
+                }
+            }
+            return Ok(targets);
+        }
+        Err(format!("no instance of {prefix} at {at}"))
+    }
+
+    fn calls(result: Result<Vec<String>, String>) -> Vec<String> {
+        result.unwrap_or_else(|message| panic!("refused: {message}"))
+    }
+
+    // spec: design/typecheck/monomorphisation.md §3.8.7 — DM-a: a live family
+    // of the demanding module reaches the demanded instance's recheck.
+    #[test]
+    fn dm_a_a_live_family_of_the_demanding_module() {
+        let tc = world(&[("test", &[], &format!("{PICK}{WRAP}"))]);
+        let targets = calls(demanded(
+            &tc,
+            "test",
+            None,
+            ("test", "wrap"),
+            ConcreteType::Int,
+        ));
+        assert_eq!(targets, [pick_at("test", "test", "Int")]);
+    }
+
+    // spec: design/typecheck/monomorphisation.md §3.8.7 — DM-b, the control:
+    // a plain function in the family's place.
+    #[test]
+    fn dm_b_a_plain_function_control() {
+        let tc = world(&[("test", &[], &format!("(defn pick [x y] y)\n{WRAP}"))]);
+        let targets = calls(demanded(
+            &tc,
+            "test",
+            None,
+            ("test", "wrap"),
+            ConcreteType::Int,
+        ));
+        assert_eq!(targets, [pick_at("test", "test", "Int")]);
+    }
+
+    // spec: design/typecheck/monomorphisation.md §3.8.7 — DM-c: a family and
+    // its template only in the demanding cluster's staging table.
+    #[test]
+    fn dm_c_a_family_of_the_same_cluster() {
+        let tc = world(&[]);
+        let mut staging = staged_turn_in(&tc, "test", &format!("{PICK}{WRAP}"))
+            .unwrap_or_else(|(message, _)| panic!("refused: {message}"));
+        let targets = calls(demanded(
+            &tc,
+            "test",
+            Some(&mut staging),
+            ("test", "wrap"),
+            ConcreteType::Int,
+        ));
+        assert_eq!(targets, [pick_at("test", "test", "Int")]);
+    }
+
+    // spec: design/typecheck/monomorphisation.md §3.8.7 — DM-d, a negative: a live family
+    // the staging table replaces by a plain function is not loaded. The
+    // staging table is checked in a world without the family, so that its
+    // `wrap` is typed by its own `pick` alone; the demand then runs over the
+    // live family. Green without the rehydration; red when it reads live only.
+    #[test]
+    fn dm_d_a_family_replaced_in_the_cluster() {
+        let tc = world(&[("test", &[], PICK)]);
+        let mut staging = staged_turn_in(
+            &world(&[]),
+            "test",
+            &format!("(defn pick [x y] \"s\")\n{WRAP}"),
+        )
+        .unwrap_or_else(|(message, _)| panic!("refused: {message}"));
+        let targets = calls(demanded(
+            &tc,
+            "test",
+            Some(&mut staging),
+            ("test", "wrap"),
+            ConcreteType::Int,
+        ));
+        assert_eq!(targets, [pick_at("test", "test", "String")]);
+    }
+
+    // spec: design/typecheck/monomorphisation.md §3.8.7 — DM-d at the seam:
+    // a cluster that replaces a live family by a plain function types its own
+    // callers by that function, not the live family, and the demand then
+    // calls it.
+    #[test]
+    fn dm_d_the_clusters_own_definition_replaces_a_live_family() {
+        let tc = world(&[("test", &[], PICK)]);
+        let mut staging = staged_turn_in(&tc, "test", &format!("(defn pick [x y] \"s\")\n{WRAP}"))
+            .unwrap_or_else(|(message, _)| panic!("refused: {message}"));
+        let wrap = staging
+            .get("wrap")
+            .and_then(Binding::callable)
+            .map(|callable| callable.arm.scheme.ty.to_string())
+            .expect("wrap is staged");
+        assert!(wrap.ends_with("String)"), "wrap: {wrap}");
+        let targets = calls(demanded(
+            &tc,
+            "test",
+            Some(&mut staging),
+            ("test", "wrap"),
+            ConcreteType::Int,
+        ));
+        assert_eq!(targets, [pick_at("test", "test", "String")]);
+    }
+
+    // spec: design/typecheck/monomorphisation.md §3.8.7; tests/plan/s130-evidence-delta.md
+    // §13.198 — FP1's twins. Over a live family `pick`, a cluster whose plain
+    // `pick` answers a String: a sibling that uses the result as a String is
+    // accepted, and one that uses it as an Int, as the live family's
+    // two-parameter clause would let it, is refused.
+    #[test]
+    fn fp1_the_clusters_plain_definition_types_its_siblings() {
+        let tc = world(&[("test", &[], PICK)]);
+        let cluster = |wrap: &str| format!("(defn pick [x y] \"s\")\n{wrap}\n");
+        staged_turn_in(
+            &tc,
+            "test",
+            &cluster("(defn wrap [x] (primitives/str-len (pick x x)))"),
+        )
+        .unwrap_or_else(|(message, _)| panic!("the String use refused: {message}"));
+        let (message, _) = staged_turn_in(
+            &tc,
+            "test",
+            &cluster("(defn wrap [] (primitives/add-i64 1 (pick 2 3)))"),
+        )
+        .expect_err("the Int use is refused");
+        assert!(
+            message.contains("primitives/Int") && message.contains("primitives/String"),
+            "{message}"
+        );
+    }
+
+    // spec: design/typecheck/monomorphisation.md §3.8.7; tests/plan/s130-evidence-delta.md
+    // §13.198 — FP1's reverse: over a live plain `pick`, a cluster that
+    // defines a family `pick` types its sibling caller by the family.
+    #[test]
+    fn fp1_the_clusters_family_replaces_a_live_plain_function() {
+        let tc = world(&[("test", &[], "(defn pick [x y] y)\n")]);
+        let staging = staged_turn_in(
+            &tc,
+            "test",
+            "(defn pick ([x] x) ([x y] \"f\"))\n(defn wrap [x] (pick x))\n",
+        )
+        .unwrap_or_else(|(message, _)| panic!("refused: {message}"));
+        let wrap = staging
+            .get("wrap")
+            .and_then(Binding::callable)
+            .map(|callable| callable.arm.scheme.ty.to_string())
+            .expect("wrap is staged");
+        assert!(
+            wrap.starts_with("(Fn [t") && !wrap.contains("String"),
+            "wrap: {wrap}"
+        );
+    }
+
+    // spec: design/typecheck/monomorphisation.md §3.8.7 — DM-e: a clause
+    // chosen by type, its argument's: the instance calls `pk`'s String clause.
+    #[test]
+    fn dm_e_a_clause_chosen_by_type() {
+        let tc = world(&[(
+            "test",
+            &[],
+            "(defn pk ([:primitives/Int x] 1) ([:primitives/String x] 2))\n\
+             (defn w2 [x] (pk \"s\"))\n",
+        )]);
+        let targets = calls(demanded(
+            &tc,
+            "test",
+            None,
+            ("test", "w2"),
+            ConcreteType::Int,
+        ));
+        assert_eq!(targets, ["test/pk#1"]);
+    }
+
+    // spec: design/typecheck/monomorphisation.md §3.8.7 — DM-f: another
+    // module's family, through the template's home scope.
+    #[test]
+    fn dm_f_another_modules_family() {
+        let tc = world(&[
+            ("m", &[], &format!("{PICK}{WRAP}")),
+            ("d", &[("m", &["wrap"])], "(defn use-d [] 0)\n"),
+        ]);
+        let targets = calls(demanded(&tc, "d", None, ("m", "wrap"), ConcreteType::Int));
+        assert_eq!(targets, [pick_at("d", "m", "Int")]);
+    }
+
+    // spec: design/typecheck/monomorphisation.md §3.8.7 — DM-g, capture
+    // negative: the demanding module's family of the same name does not
+    // capture the call of another module's template.
+    #[test]
+    fn dm_g_the_demanding_modules_family_does_not_capture() {
+        let tc = world(&[
+            ("m", &[], &format!("{PICK}{WRAP}")),
+            ("d", &[("m", &["wrap"])], OTHER_PICK),
+        ]);
+        let targets = calls(demanded(&tc, "d", None, ("m", "wrap"), ConcreteType::Int));
+        assert_eq!(targets, [pick_at("d", "m", "Int")]);
+    }
+
+    // spec: design/typecheck/monomorphisation.md §3.8.7 — DM-h, capture
+    // negative on the demanding module's path: another loaded module's family
+    // of the same name is not read.
+    #[test]
+    fn dm_h_another_loaded_modules_family_is_not_read() {
+        let tc = world(&[("m", &[], &format!("{PICK}{WRAP}")), ("d", &[], OTHER_PICK)]);
+        let targets = calls(demanded(&tc, "m", None, ("m", "wrap"), ConcreteType::Int));
+        assert_eq!(targets, [pick_at("m", "m", "Int")]);
+    }
 }

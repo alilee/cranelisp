@@ -142,6 +142,7 @@ fn a_release_site_requests_canonical_glue_for_the_owned_field_type() {
     );
     let binding = Expr::Apply {
         callee: Box::new(Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("MkWrap"),
             span: ctor_span,
             resolved_call: None,

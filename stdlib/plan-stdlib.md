@@ -159,8 +159,8 @@ The user may revisit this boundary. Promotion is a one-line `(export …)`.
   action. `core.io` therefore has no self-tests: every combinator returns an
   IO action. Its evidence is the `stdlib_core_io_*` and `stdlib_timeout_*`
   cells, which run `>>`, `map-io`, `when-io`, `unless-io`, `sequence-io` and
-  `timeout` in every mode. `io/monad/test.cl` covers only the forms that
-  expand without `bind`.
+  `timeout` in every mode; `race` is exercised through `timeout`.
+  `io/monad/test.cl` covers only the forms that expand without `bind`.
 - One test header lists withheld cases: `io/monad/test.cl`.
 
 ## 3. Modules
@@ -187,16 +187,16 @@ stdlib/
 ├── derive.cl (t)           derive dispatch + derive-Eq/-Ord/-Display macros
 │   └── helpers.cl          Sexp construction helpers for derive
 ├── test-runner.cl (t)      discovery runner, Outcome/Tally reporting (REPL only)
-├── compare/  eq.cl (t)     Eq trait + scalar, Option/Result/Pair impls
-│             ord.cl (t)    Ord trait + Int/Float/Bool, Option/Result/Pair impls
+├── compare/  eq.cl (t)     Eq trait + scalar, Option/Pair impls
+│             ord.cl (t)    Ord trait + Int/Float/Bool, Option/Pair impls
 ├── num/      num.cl (t)    Num (+ - *) for Int/Float; Fractional (/) for Float
 │             int.cl (t)    Int helpers, including quot and rem
 │             float.cl (t)  Float helpers
 │             bits.cl (t)   64-bit bitwise layer over native primitives
-├── text/     display.cl (t) Display trait + scalar, Option/Result/Pair impls
+├── text/     display.cl (t) Display trait + scalar, Option/Pair impls
 │             string.cl (t) str macro + string helpers
 ├── fn/       option.cl (t) re-exports primitives Option/Some/None
-│             result.cl (t) re-exports primitives Result/Ok/Err + combinators
+│             result.cl (t) Result type + Eq/Ord/Display, combinators
 │             compose.cl (t) identity, compose, pipe, flip
 │             threading.cl (t) ->, ->>
 ├── collections/ list.cl (t)     List type + Eq/Ord/Display, list macro, list operations
@@ -207,8 +207,8 @@ stdlib/
 ├── seq/      lazy.cl (t)   lazy Seq with producers and consumers
 ├── io/       monad.cl (t)  do, bind!
 ├── core/     syntax.cl (t) SList and reader-annotation helpers for macro authors
-│             io.cl         IO combinators: >>, map-io, timeout, when-io, unless-io, sequence-io
-│             trace.cl (t)  Trace re-exports + display (spec §11.5)
+│             io.cl         IO combinators: >>, map-io, race, timeout, when-io, unless-io, sequence-io
+│             tracing.cl (t) Trace re-exports + display (spec §11.5)
 └── testing/  assertions.cl (t) assert-eq, assert-true, assert-false, check
 ```
 
@@ -234,9 +234,9 @@ carry the rest.
     lexicographically; only `<` is structural, so `Ord` needs no `Eq`.
     `show` gives `Some(1)`, `Err(bad)`, `Pair(1 a)`, as `derive-Display`
     would; a `List` shows in Clojure list form, `(1 2 3)`.
-- **One canonical seeded type.** `fn.option`, `fn.result` and
-  `collections.pair` re-export the `primitives`-seeded `Option`, `Result` and
-  `Pair` rather than defining second types. Because the source is the same,
+- **One canonical seeded type.** `fn.option` and `collections.pair`
+  re-export the `primitives`-seeded `Option` and `Pair` rather than defining
+  second types. Because the source is the same,
   duplicate imports deduplicate (spec §8.6.4).
 - **One `pure`.** The prelude re-exports the `primitives/pure` lift; `io.monad`
   defines only `do` and `bind!`. A second library `pure` would make the bare
@@ -301,8 +301,13 @@ carry the rest.
   derived one, defines one method. `Int` and `Float` override the `Ord`
   defaults with native comparisons; `Float` must, because a NaN operand makes
   every comparison false where the default `<=` would be true.
-- **`core.io`.** `timeout` composes the `race` primitive with the `sleep` leaf.
-  A timeout cancels the losing arm (spec §10.12.8–§10.12.9).
+- **`Result` is the library's.** `fn.result` defines it; the compiler seeds
+  no `Result` (ACT-1117), so a value renders as `fn.result/Result`.
+- **`core.io`.** `race` is `(select [a b])` (ACT-1112): tie order, a faulting
+  branch and the loser's cancellation are the `select` node's
+  ([S130 evidence delta §5.1](../tests/plan/s130-evidence-delta.md#51-act-1112-race-against-a-two-branch-select)).
+  `timeout` composes `race` with the `sleep` leaf, so a timeout cancels the
+  losing arm (spec §10.12.8–§10.12.9).
 - **Accessors.** A deftype-level field list mints accessors. A constructor-arm
   payload does not, so `List`, `Seq`, `Either` and `Outcome` are destructured
   with `match`, with field verbs written by hand (memory §Current authoring

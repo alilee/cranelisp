@@ -1,0 +1,6 @@
+(deftrait (P [a]) (w1 [self :a y] primitives/Int))
+(defn via [:(P b) s :b y] 5)
+(import [m [h]])
+(defn h [] (via 3 "s"))
+(impl P primitives/Int (defn w1 [x y] (m/h x 1)))
+(defn main [] (primitives/pure 0))

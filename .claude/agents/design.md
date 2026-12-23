@@ -2,7 +2,7 @@
 name: design
 description: Design one crate-shaped surface's interior; does not edit code
 provider: claude
-model: claude-opus-5-5
+model: claude-opus-5-6
 effort: medium
 ---
 

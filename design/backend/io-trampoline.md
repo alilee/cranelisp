@@ -126,11 +126,7 @@ platform DLLs, the backend and the runtime: `Pure` 0, `Effect` 1, `Bind` 2,
 `Par` 3, `EffectPoll` 4, `Launch` 5, `Select` 6. They are the only source of a
 node's tag; `IO` has no constructor table to order them. Every emitter takes
 its tag from these constants
-([Principle 07](../arch/principles/07-single-source-of-truth.md)). Today the
-`Pure` and `Effect` emitters import them, and the `Par`, `EffectPoll`, `Launch`
-and `Select` emitters still write local literals of the same values, a copy
-whose recorded reason (a feature gate on the constants) no longer holds; the
-copies go.
+([Principle 07](../arch/principles/07-single-source-of-truth.md)).
 
 Only `Pure` and `Effect` cross the platform ABI. The host-built nodes (`Bind`,
 `Par`, `EffectPoll`, `Launch`, `Select`) and the disposer words of §5.1 are a
@@ -169,7 +165,7 @@ inside the `bind` IR, and its teardown discharges both.
 
 ### 2.1 `pure` Codegen
 
-`pure :: (Fn [a] (IO a))` is the fifth inline IO combinator
+`pure :: (Fn [a] (IO a))` is an inline IO combinator
 (`apply::IoCombinator::Pure`), so it emits no call. Direct application
 (`compile_builtin_fn_call`) and the first-class wrapper (`lower_host_promised`,
 [compile-to-module.md](compile-to-module.md) §12.1) both reach the one emitter,
@@ -552,9 +548,10 @@ reuse and balance are intrinsics' cells
 
 ## 16. The select node (tag 6)
 
-`race` and `select` run their branches, yield the first to finish and cancel
-the rest ([spec §10.12.8–§10.12.9](../../spec/10-io.md)). The runtime is
-intrinsics' ([reactor §2.15](../intrinsics/reactor.md)).
+`select` runs its branches, yields the first to finish and cancels the rest
+([spec §10.12.8–§10.12.9](../../spec/10-io.md)). The runtime is intrinsics'
+([reactor §2.15](../intrinsics/reactor.md)). `race` is a library definition,
+`(select [a b])`, and the backend does not know it.
 
 ### 16.1 The node and where it sits
 
@@ -564,8 +561,7 @@ intrinsics' ([reactor §2.15](../intrinsics/reactor.md)).
 ```
 
 `branches` owns one reference to a `Vec (IO a)`; `result_disposer` is the
-common canonical `drop<a>`, or `0`. There is one tag for both combinators and
-no mode word, because the runtime treats them identically.
+common canonical `drop<a>`, or `0`.
 
 The branches ride a `Vec` because `select`'s arity is a runtime value, which
 inline slots such as `Par`'s cannot hold. The `Vec` also carries the
@@ -577,18 +573,20 @@ the winner's value to its continuation as any inner node does (§5).
 
 ### 16.2 Recognised by name, with no marker
 
-`race` and `select` are written by the user, unlike `Par` and `Launch`, which
-are inferred. They are inline IO combinators recognised on the `BuiltinFn`
-carrier (`IoCombinator`, `compiler/apply.rs`), as `bind`, `pure` and `sleep`
-are. No AST variant exists for them, and the match over `IoCombinator` is
-exhaustive, so a new combinator cannot reach codegen without a lowering.
+`select` is written by the user, unlike `Par` and `Launch`, which are
+inferred. It is an inline IO combinator recognised on the `BuiltinFn` carrier
+(`IoCombinator`, `compiler/apply.rs`), as `bind`, `pure` and `sleep` are. No
+AST variant exists for it, and the match over `IoCombinator` is exhaustive, so
+a new combinator cannot reach codegen without a lowering.
 
 ### 16.3 One builder
 
-`select` consumes its owned branch `Vec`. `race a b` first builds a
-two-element `Vec` of its owned operands. Both then reach the one node builder.
-`timeout` is library code over `race` and `sleep`
-([reactor §2.18](../intrinsics/reactor.md)) and has no backend lowering.
+`select` consumes its owned branch `Vec`. Direct application and both value
+wrappers reach the one node builder ([compile to
+module](compile-to-module.md#121-host-promised-primitives-as-values-act-1063-s124) §12.1).
+The library's `race` builds its branch `Vec` in ordinary code, and `timeout` is
+library code over `race` and `sleep` ([reactor §2.18](../intrinsics/reactor.md)).
+Neither has a backend lowering.
 
 ### 16.4 Construction
 
@@ -625,7 +623,7 @@ non-owning metadata.
 ### 16.9 Evidence
 
 `compiler/control_flow/select_codegen_tests.rs` holds the backend cells: the
-node's size and its three stores for both `race` and `select`, the common
+node's size and its three stores for `select`, the common
 disposer, the `Bind(Select, cont)` nesting, no second increment at the `Vec`
 store, and no `Select` node in a program without a combinator.
 

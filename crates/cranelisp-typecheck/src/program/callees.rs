@@ -177,29 +177,207 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         }
     }
 
+    /// Settle the implementation `dispatch` selected for a use: the one step
+    /// that yields a resolution (`design/typecheck/traits.md` §7.0.2). The
+    /// selected method's whole type meets the trait method's type at the use,
+    /// so a use never holds a resolution and an unrelated result type; then
+    /// the use's dispatch carrier is recorded. A type that disagrees is an
+    /// ordinary error at the use.
     pub(crate) fn settle_dispatch(
         &self,
         state: &mut CheckState,
-        span: Span,
-        dispatch: crate::checker::PendingDispatch,
-    ) -> ResolvedCall {
-        match dispatch {
-            crate::checker::PendingDispatch::Builtin(builtin) => {
+        at: DispatchUse<'_>,
+        dispatch: PendingDispatch,
+    ) -> Result<ResolvedCall, CranelispError> {
+        match dispatch.0 {
+            Selected::Builtin(builtin) => {
                 state.method_resolutions.apply_refs.insert(
-                    span,
+                    at.site,
                     cranelisp_types::ApplyRef::Dispatch(builtin.storage_fq),
                 );
-                ResolvedCall::BuiltinFn {
+                Ok(ResolvedCall::BuiltinFn {
                     name: builtin.jit_name,
-                }
+                })
             }
-            crate::checker::PendingDispatch::Resolved(resolution) => {
-                self.record_dispatch_target(state, span, &resolution);
-                resolution
+            Selected::Method(method) => {
+                self.refine_use(state, &at, &method)?;
+                let resolution = ResolvedCall::TraitMethod {
+                    trait_name: method.trait_name,
+                    method_name: method.method_name,
+                    impl_type: method.impl_type,
+                    mangled_name: method.mangled_name,
+                    impl_module: method.impl_module,
+                };
+                self.record_dispatch_target(state, at.site, &resolution);
+                Ok(resolution)
             }
+        }
+    }
+
+    /// Unify the trait method's type at a use with the selected method's. The
+    /// implementation was found by the receiver's constructor alone, so a
+    /// receiver its target does not cover is refused as having none (traits
+    /// §3.7).
+    fn refine_use(
+        &self,
+        state: &mut CheckState,
+        at: &DispatchUse<'_>,
+        method: &SelectedMethod,
+    ) -> Result<(), CranelispError> {
+        let selected = self.selected_method_type(state, at, method)?;
+        let used = self.apply_subst(state, at.callee_type);
+        self.unify_use(state, at, method, &selected, &used)
+            .map_err(|disagreement| {
+                self.uncovered_receiver(
+                    &method.trait_name,
+                    &method.method_name,
+                    &selected,
+                    &used,
+                    at.site,
+                )
+                .unwrap_or(disagreement)
+            })
+    }
+
+    /// Unify every parameter, then the result.
+    fn unify_use(
+        &self,
+        state: &mut CheckState,
+        at: &DispatchUse<'_>,
+        method: &SelectedMethod,
+        selected: &Type,
+        used: &Type,
+    ) -> Result<(), CranelispError> {
+        let (Type::Fn(selected_params, selected_result), Type::Fn(used_params, used_result)) =
+            (selected, used)
+        else {
+            return Err(internal_dispatch_error(at.site, {
+                let [selected, used] = crate::message_types::message_types([selected, used]);
+                format!(
+                    "`{}` is dispatched with no function type ({selected} at {used})",
+                    method.mangled_name
+                )
+            }));
+        };
+        // An implementation method with another parameter count is refused
+        // before its body is checked, so no program reaches this.
+        if selected_params.len() != used_params.len() {
+            return Err(internal_dispatch_error(
+                at.site,
+                format!(
+                    "`{}` takes {} parameters, and this use of its trait's method {}",
+                    method.mangled_name,
+                    selected_params.len(),
+                    used_params.len()
+                ),
+            ));
+        }
+        for (param, used) in selected_params.iter().zip(used_params) {
+            self.unify(
+                state,
+                crate::checker::Expected(param),
+                crate::checker::Actual(used),
+                at.site,
+            )?;
+        }
+        self.unify(
+            state,
+            crate::checker::Expected(used_result),
+            crate::checker::Actual(selected_result),
+            at.site,
+        )
+    }
+
+    /// The selected method's type at one use. A method of the binding group
+    /// being checked is read from its declared type, before the table, which
+    /// may hold the method it replaces; any other from its scheme. Either is
+    /// instantiated, so a use never binds the method's own variables, and an
+    /// undecided result is the use's own copy (traits §7.0.11 rule 6).
+    fn selected_method_type(
+        &self,
+        state: &mut CheckState,
+        at: &DispatchUse<'_>,
+        method: &SelectedMethod,
+    ) -> Result<Type, CranelispError> {
+        let target = FQSymbol {
+            module: method.impl_module.clone(),
+            symbol: Symbol::from(method.mangled_name.as_ref()),
+        };
+        let scheme = if let Some(declared) = state.declared_impl_methods.get(&target) {
+            declared.scheme(&state.subst)
+        } else {
+            self.probe_module_entry_owned(&target.module, target.symbol.as_ref())
+                .and_then(|entry| entry.callable().map(|callable| callable.arm.scheme.clone()))
+                .ok_or_else(|| {
+                    internal_dispatch_error(
+                        at.site,
+                        format!("`{target}` is selected and has no type"),
+                    )
+                })?
+        };
+        Ok(self.instantiate_use(state, &scheme, at.reference))
+    }
+}
+
+fn internal_dispatch_error(site: Span, what: String) -> CranelispError {
+    CranelispError::TypeError {
+        message: format!("internal: {what}"),
+        location: ErrorLocation::from_span(site),
+    }
+}
+
+/// A use being settled: where its resolution is recorded, the reference that
+/// names the trait's method, and the method's type at the use.
+pub(crate) struct DispatchUse<'t> {
+    pub(crate) site: Span,
+    pub(crate) reference: Span,
+    pub(crate) callee_type: &'t Type,
+}
+
+/// The implementation method a use selected.
+#[derive(Clone, Debug)]
+pub(crate) struct SelectedMethod {
+    pub(crate) trait_name: cranelisp_types::FQTraitName,
+    pub(crate) method_name: Symbol,
+    pub(crate) impl_type: cranelisp_types::FQTypeName,
+    pub(crate) mangled_name: cranelisp_types::JitSymbol,
+    /// The implementation writer's module, which stores the method.
+    pub(crate) impl_module: ModuleFullPath,
+}
+
+/// A selection whose use has not met the selected type. Its contents are
+/// private, so [`TypeCheckEnv::settle_dispatch`] is the only way to a
+/// resolution, and no seam can record one without refining its use.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingDispatch(Selected);
+
+#[derive(Clone, Debug)]
+enum Selected {
+    Method(SelectedMethod),
+    Builtin(crate::checker::ResolvedBuiltin),
+}
+
+impl PendingDispatch {
+    pub(crate) fn method(method: SelectedMethod) -> Self {
+        PendingDispatch(Selected::Method(method))
+    }
+
+    pub(crate) fn builtin(builtin: crate::checker::ResolvedBuiltin) -> Self {
+        PendingDispatch(Selected::Builtin(builtin))
+    }
+
+    /// The implementation method selected, for tests of selection alone.
+    #[cfg(test)]
+    pub(crate) fn selected_method(self) -> Option<SelectedMethod> {
+        match self.0 {
+            Selected::Method(method) => Some(method),
+            Selected::Builtin(_) => None,
         }
     }
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod refinement_tests;

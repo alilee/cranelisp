@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::Span;
+use crate::{ReferenceScope, Span};
 
 /// Structural reader form introduced by one of the four quote heads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,7 +21,7 @@ pub enum QuoteHead {
 /// Qualification and any arity other than one subject are deliberately not
 /// quote syntax at this structural boundary.
 pub fn quote_head(children: &[Sexp]) -> Option<QuoteHead> {
-    let [Sexp::Symbol(head, _), _subject] = children else {
+    let [Sexp::Symbol(head, _, _), _subject] = children else {
         return None;
     };
     match head.as_str() {
@@ -36,8 +36,13 @@ pub fn quote_head(children: &[Sexp]) -> Option<QuoteHead> {
 /// S-expression: the reader's structural output.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Sexp {
-    /// Symbol: `foo`, `+`, `defn`, `core/map`
-    Symbol(String, Span),
+    /// Symbol: `foo`, `+`, `defn`, `core/map`.
+    ///
+    /// The scope says where the symbol is read if it is a reference
+    /// ([`ReferenceScope`]); a position that is not a reference carries it
+    /// unread. The reader writes [`ReferenceScope::Enclosing`]. It is no part
+    /// of the symbol's text: [`Sexp::format_flat`] does not print it.
+    Symbol(String, Span, ReferenceScope),
     /// Integer literal: `42`, `-3`
     Int(i64, Span),
     /// Float literal: `3.14`, `-0.5`
@@ -65,7 +70,7 @@ impl Sexp {
     /// Returns the span of this S-expression.
     pub fn span(&self) -> Span {
         match self {
-            Sexp::Symbol(_, s)
+            Sexp::Symbol(_, s, _)
             | Sexp::Int(_, s)
             | Sexp::Float(_, s)
             | Sexp::Bool(_, s)
@@ -80,7 +85,7 @@ impl Sexp {
     /// Format as a single line (no indentation).
     pub fn format_flat(&self) -> String {
         match self {
-            Sexp::Symbol(s, _) => s.clone(),
+            Sexp::Symbol(s, _, _) => s.clone(),
             Sexp::Int(v, _) => v.to_string(),
             Sexp::Float(v, _) => {
                 let s = format!("{v}");
@@ -220,7 +225,7 @@ mod quote_head_tests {
     use super::*;
 
     fn sym(name: &str) -> Sexp {
-        Sexp::Symbol(name.to_string(), Span::SYNTHETIC)
+        Sexp::Symbol(name.to_string(), Span::SYNTHETIC, ReferenceScope::Enclosing)
     }
 
     #[test]

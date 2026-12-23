@@ -12,6 +12,7 @@
 //! no per-file import churn.
 
 use super::*;
+use cranelisp_types::ReferenceScope;
 
 pub(crate) use crate::checker::TestFixture;
 pub(crate) use cranelisp_types::{
@@ -254,10 +255,15 @@ pub(crate) fn register_num_trait_inline(tc: &mut TestFixture) {
     // impl Num for Int: + → add-i64
     let impl_ = TraitImpl {
         head_con_var: None,
-        trait_name: cranelisp_types::TraitRef::new(None, TraitName::from("Num")),
+        trait_name: cranelisp_types::TraitRef::new(
+            None,
+            TraitName::from("Num"),
+            ReferenceScope::Enclosing,
+        ),
         target: cranelisp_types::TypeExpr::Named(cranelisp_types::TypeRef::new(
             None,
             TypeName::from("Int"),
+            ReferenceScope::Enclosing,
         )),
         type_constraints: vec![],
         methods: vec![Defn {
@@ -319,16 +325,36 @@ pub(crate) fn all_var_carriers(expr: &Expr) -> HashMap<Span, cranelisp_types::Va
 /// local / ViaCallee carries `None`) reads unchanged: `VarRef::Global(fq)` /
 /// `ApplyRef::Dispatch(fq)` → `Some(fq)`; `VarRef::Local` / `ApplyRef::ViaCallee`
 /// → `None`.
-pub(crate) fn collect_resolved_targets(e: &MonoExpr, out: &mut Vec<(String, Option<FQSymbol>)>) {
+/// A `Var`'s label for the collectors: a global's symbol, a local's binder.
+/// After typecheck a variable has no other name (row MH-1b).
+pub(crate) fn var_label(resolution: &cranelisp_types::VarRef) -> String {
+    match resolution {
+        cranelisp_types::VarRef::Global(fq) => fq.symbol.to_string(),
+        cranelisp_types::VarRef::Local { binder, .. } => binder.to_string(),
+    }
+}
+
+pub(crate) fn collect_resolved_targets(
+    view: &SpelledView,
+    out: &mut Vec<(String, Option<FQSymbol>)>,
+) {
+    collect_resolved_targets_in(view, &view.body, out)
+}
+
+fn collect_resolved_targets_in(
+    view: &SpelledView,
+    e: &MonoExpr,
+    out: &mut Vec<(String, Option<FQSymbol>)>,
+) {
     match e {
         MonoExpr::Var {
-            name, resolution, ..
+            resolution, span, ..
         } => {
             let rt = match resolution {
                 cranelisp_types::VarRef::Global(fq) => Some(fq.clone()),
                 cranelisp_types::VarRef::Local { .. } => None,
             };
-            out.push((name.as_ref().to_string(), rt));
+            out.push((view.label(*span, resolution), rt));
         }
         MonoExpr::Apply {
             callee,
@@ -341,9 +367,9 @@ pub(crate) fn collect_resolved_targets(e: &MonoExpr, out: &mut Vec<(String, Opti
                 cranelisp_types::ApplyRef::ViaCallee => None,
             };
             out.push(("@apply".to_string(), rt));
-            collect_resolved_targets(callee, out);
+            collect_resolved_targets_in(view, callee, out);
             for a in args {
-                collect_resolved_targets(a, out);
+                collect_resolved_targets_in(view, a, out);
             }
         }
         MonoExpr::If {
@@ -352,42 +378,96 @@ pub(crate) fn collect_resolved_targets(e: &MonoExpr, out: &mut Vec<(String, Opti
             else_branch,
             ..
         } => {
-            collect_resolved_targets(cond, out);
-            collect_resolved_targets(then_branch, out);
-            collect_resolved_targets(else_branch, out);
+            collect_resolved_targets_in(view, cond, out);
+            collect_resolved_targets_in(view, then_branch, out);
+            collect_resolved_targets_in(view, else_branch, out);
         }
         MonoExpr::Let { bindings, body, .. } => {
             for (_, b) in bindings {
-                collect_resolved_targets(b, out);
+                collect_resolved_targets_in(view, b, out);
             }
-            collect_resolved_targets(body, out);
+            collect_resolved_targets_in(view, body, out);
         }
-        MonoExpr::Lambda { body, .. } => collect_resolved_targets(body, out),
+        MonoExpr::Lambda { body, .. } => collect_resolved_targets_in(view, body, out),
         MonoExpr::Match {
             scrutinee, arms, ..
         } => {
-            collect_resolved_targets(scrutinee, out);
+            collect_resolved_targets_in(view, scrutinee, out);
             for arm in arms {
-                collect_resolved_targets(&arm.body, out);
+                collect_resolved_targets_in(view, &arm.body, out);
             }
         }
         _ => {}
     }
 }
 
-pub(crate) fn main_codegen_view_of(tc: &TestFixture, name: &str) -> MonoDefnVariant {
-    tc.symbol_table()
+/// A codegen view with the written spelling of each `Var`, by span, read
+/// from the callable's source AST. After typecheck a view's `Var` carries only
+/// its verdict (row MH-1b), so a test that asks what the reference written `X`
+/// resolved to joins the two by span.
+pub(crate) struct SpelledView {
+    view: MonoDefnVariant,
+    spellings: HashMap<Span, Symbol>,
+}
+
+impl std::ops::Deref for SpelledView {
+    type Target = MonoDefnVariant;
+    fn deref(&self) -> &MonoDefnVariant {
+        &self.view
+    }
+}
+
+impl SpelledView {
+    fn new(view: MonoDefnVariant, ast: Option<&DefnVariant>) -> Self {
+        fn walk(expr: &Expr, out: &mut HashMap<Span, Symbol>) {
+            if let Expr::Var { name, span, .. } = expr {
+                out.insert(*span, name.clone());
+            }
+            crate::program::for_each_child_expr(expr, |child| walk(child, out));
+        }
+        let mut spellings = HashMap::new();
+        if let Some(ast) = ast {
+            walk(&ast.body, &mut spellings);
+        }
+        SpelledView { view, spellings }
+    }
+
+    /// The written spelling of the `Var` at `span`, else its verdict's label.
+    fn label(&self, span: Span, resolution: &cranelisp_types::VarRef) -> String {
+        self.spellings
+            .get(&span)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| var_label(resolution))
+    }
+}
+
+fn source_ast<C: cranelisp_types::CodeStore>(life: &Life<C>) -> Option<&DefnVariant> {
+    match life {
+        Life::Concrete { ast, .. } => ast.as_ref(),
+        _ => None,
+    }
+}
+
+pub(crate) fn main_codegen_view_of(tc: &TestFixture, name: &str) -> SpelledView {
+    let table = tc.symbol_table();
+    let binding = table
         .get(name)
-        .and_then(Binding::codegen_view)
+        .unwrap_or_else(|| panic!("{name} has no codegen_view"));
+    let view = binding
+        .codegen_view()
         .cloned()
-        .unwrap_or_else(|| panic!("{name} has no codegen_view"))
+        .unwrap_or_else(|| panic!("{name} has no codegen_view"));
+    let ast = binding
+        .callable()
+        .and_then(|callable| source_ast(&callable.arm.life));
+    SpelledView::new(view, ast)
 }
 
 pub(crate) fn overload_arm_codegen_view(
     tc: &TestFixture,
     name: &str,
     ordinal: usize,
-) -> MonoDefnVariant {
+) -> SpelledView {
     let table = tc.symbol_table();
     let binding = table
         .get(name)
@@ -402,8 +482,9 @@ pub(crate) fn overload_arm_codegen_view(
     match &arm.callable.life {
         Life::Concrete {
             realization: cranelisp_types::Realization::Body { view, .. },
+            ast,
             ..
-        } => view.clone(),
+        } => SpelledView::new(view.clone(), ast.as_ref()),
         other => panic!("`{name}` arm {ordinal} has no codegen view: {other:?}"),
     }
 }
@@ -421,7 +502,7 @@ pub(crate) fn symbol_names_containing(tc: &TestFixture, substr: &str) -> Vec<Str
 
 /// The `codegen_view` of the first current-module symbol whose key contains
 /// `substr` (the minted mono instance).
-pub(crate) fn mono_instance_view_containing(tc: &TestFixture, substr: &str) -> MonoDefnVariant {
+pub(crate) fn mono_instance_view_containing(tc: &TestFixture, substr: &str) -> SpelledView {
     let key = tc
         .symbol_table()
         .all_symbols()
@@ -435,20 +516,28 @@ pub(crate) fn mono_instance_view_containing(tc: &TestFixture, substr: &str) -> M
 /// typed-carrier sibling of `collect_resolved_targets` (S114 binder-provenance
 /// pins).
 pub(crate) fn collect_var_resolutions(
+    view: &SpelledView,
+    out: &mut Vec<(String, cranelisp_types::VarRef)>,
+) {
+    collect_var_resolutions_in(view, &view.body, out)
+}
+
+fn collect_var_resolutions_in(
+    view: &SpelledView,
     e: &MonoExpr,
     out: &mut Vec<(String, cranelisp_types::VarRef)>,
 ) {
     if let MonoExpr::Var {
-        name, resolution, ..
+        resolution, span, ..
     } = e
     {
-        out.push((name.as_ref().to_string(), resolution.clone()));
+        out.push((view.label(*span, resolution), resolution.clone()));
     }
     match e {
         MonoExpr::Apply { callee, args, .. } => {
-            collect_var_resolutions(callee, out);
+            collect_var_resolutions_in(view, callee, out);
             for a in args {
-                collect_var_resolutions(a, out);
+                collect_var_resolutions_in(view, a, out);
             }
         }
         MonoExpr::If {
@@ -457,23 +546,23 @@ pub(crate) fn collect_var_resolutions(
             else_branch,
             ..
         } => {
-            collect_var_resolutions(cond, out);
-            collect_var_resolutions(then_branch, out);
-            collect_var_resolutions(else_branch, out);
+            collect_var_resolutions_in(view, cond, out);
+            collect_var_resolutions_in(view, then_branch, out);
+            collect_var_resolutions_in(view, else_branch, out);
         }
         MonoExpr::Let { bindings, body, .. } => {
             for (_, b) in bindings {
-                collect_var_resolutions(b, out);
+                collect_var_resolutions_in(view, b, out);
             }
-            collect_var_resolutions(body, out);
+            collect_var_resolutions_in(view, body, out);
         }
-        MonoExpr::Lambda { body, .. } => collect_var_resolutions(body, out),
+        MonoExpr::Lambda { body, .. } => collect_var_resolutions_in(view, body, out),
         MonoExpr::Match {
             scrutinee, arms, ..
         } => {
-            collect_var_resolutions(scrutinee, out);
+            collect_var_resolutions_in(view, scrutinee, out);
             for arm in arms {
-                collect_var_resolutions(&arm.body, out);
+                collect_var_resolutions_in(view, &arm.body, out);
             }
         }
         _ => {}
@@ -642,7 +731,11 @@ pub(crate) fn make_is_red_defn() -> Defn {
                 arms: vec![
                     cranelisp_types::MatchArm {
                         pattern: cranelisp_types::Pattern::Constructor {
-                            name: cranelisp_types::SymbolRef::new(None, Symbol::from("Red")),
+                            name: cranelisp_types::SymbolRef::new(
+                                None,
+                                Symbol::from("Red"),
+                                ReferenceScope::Enclosing,
+                            ),
                             bindings: vec![],
                             span: span(233, 236),
                         },
@@ -841,6 +934,7 @@ pub(crate) fn make_add_multi_sig_int_float() -> Defn {
                         Some(TypeExpr::Named(cranelisp_types::TypeRef::new(
                             None,
                             TypeName::from("Int"),
+                            ReferenceScope::Enclosing,
                         ))),
                     ),
                     (
@@ -848,6 +942,7 @@ pub(crate) fn make_add_multi_sig_int_float() -> Defn {
                         Some(TypeExpr::Named(cranelisp_types::TypeRef::new(
                             None,
                             TypeName::from("Int"),
+                            ReferenceScope::Enclosing,
                         ))),
                     ),
                 ],
@@ -870,6 +965,7 @@ pub(crate) fn make_add_multi_sig_int_float() -> Defn {
                         Some(TypeExpr::Named(cranelisp_types::TypeRef::new(
                             None,
                             TypeName::from("Float"),
+                            ReferenceScope::Enclosing,
                         ))),
                     ),
                     (
@@ -877,6 +973,7 @@ pub(crate) fn make_add_multi_sig_int_float() -> Defn {
                         Some(TypeExpr::Named(cranelisp_types::TypeRef::new(
                             None,
                             TypeName::from("Float"),
+                            ReferenceScope::Enclosing,
                         ))),
                     ),
                 ],
@@ -912,8 +1009,16 @@ pub(crate) fn register_int_returning_trait(tc: &mut TestFixture, name: &str, met
 
     let impl_ = TraitImpl {
         head_con_var: None,
-        trait_name: cranelisp_types::TraitRef::new(None, TraitName::from(name)),
-        target: TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from("Int"))),
+        trait_name: cranelisp_types::TraitRef::new(
+            None,
+            TraitName::from(name),
+            ReferenceScope::Enclosing,
+        ),
+        target: TypeExpr::Named(cranelisp_types::TypeRef::new(
+            None,
+            TypeName::from("Int"),
+            ReferenceScope::Enclosing,
+        )),
         type_constraints: vec![],
         methods: vec![Defn {
             name: Symbol::from(method),
@@ -1214,3 +1319,33 @@ pub(crate) const FOLD_SRC: &str = "\
       (if (ge-i64 i len) acc\n    \
         (vreduce-loop f (match (vec-get v i) [(Some x) (f acc x) None acc]) v len (add-i64 i 1))))\n\
     (defn vconcat [va vb] (vreduce vec-push va vb))";
+
+/// An accessor view's stamps: the scrutinee's, the `match`'s and the arm
+/// body's types, and the arm's constructor identity.
+pub(crate) fn accessor_stamps(
+    view: &cranelisp_types::MonoDefnVariant,
+) -> (
+    cranelisp_types::ConcreteType,
+    cranelisp_types::ConcreteType,
+    cranelisp_types::ConcreteType,
+    Option<FQSymbol>,
+) {
+    let cranelisp_types::MonoExpr::Match {
+        scrutinee,
+        arms,
+        ty,
+        ..
+    } = &view.body
+    else {
+        panic!("an accessor body is a match: {:?}", view.body)
+    };
+    let [arm] = arms.as_slice() else {
+        panic!("one arm: {arms:?}")
+    };
+    (
+        scrutinee.ty().clone(),
+        ty.clone(),
+        arm.body.ty().clone(),
+        arm.resolved_ctor.clone(),
+    )
+}

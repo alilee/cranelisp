@@ -24,7 +24,7 @@ impl Src {
         Span::new(self.next, self.next + 1)
     }
     fn sym(&mut self, name: &str) -> Sexp {
-        Sexp::Symbol(name.to_string(), self.span())
+        Sexp::Symbol(name.to_string(), self.span(), ReferenceScope::Enclosing)
     }
     fn int(&mut self) -> Sexp {
         Sexp::Int(0, self.span())
@@ -393,7 +393,10 @@ fn refusal_of_unwritten_nodes_names_the_innermost_written_ancestor() {
     on_compile_stack(|| {
         let synthetic = |x: Sexp| {
             Sexp::List(
-                vec![Sexp::Symbol("f".into(), Span::SYNTHETIC), x],
+                vec![
+                    Sexp::Symbol("f".into(), Span::SYNTHETIC, ReferenceScope::Enclosing),
+                    x,
+                ],
                 Span::SYNTHETIC,
             )
         };

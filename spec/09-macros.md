@@ -8,6 +8,10 @@ than language-visible functions for its clauses. Compiled clauses transform
 S-expression values before type checking and are invoked during expansion — no
 separate interpreter is required.
 
+Names introduced by macro-produced definitions follow
+[§1.4.9](01-lexical.md#149-names-introduced-by-definitions), including its
+refusal and diagnostic requirements and its auto-gensym exception.
+
 ## 9.1 Sexp Data Model
 <!-- coverage: [Uncovered S121] -->
 
@@ -250,7 +254,7 @@ Bracket destructuring composes with multi-clause dispatch. The `derive` macro us
 ```
 
 ## 9.3 Macro Expansion
-<!-- coverage: [Tested tests/spec_09_macros::macro_used_before_defmacro_is_unresolved] -->
+<!-- coverage: [S130 — partial: §9.3.4's and §9.3.6's template-context paragraphs are condition 99 (S130 evidence delta §6.22); otherwise Tested tests/spec_09_macros::macro_used_before_defmacro_is_unresolved] -->
 
 ### 9.3.1 Pipeline Position
 
@@ -294,11 +298,18 @@ Implementations SHOULD limit the number of expansion iterations to prevent infin
 ```
 
 ### 9.3.4 Macro Availability and Definition Order
-<!-- coverage: [Tested+Neg tests/spec_09_macros::s125_q4_macro_private_outside_run, tests/spec_09_macros::s125_q4_macro_private_submodule_run, tests/spec_09_macros::s125_q4_macro_public_run, tests/spec_09_macros::s125_q4_function_private_outside_run, tests/spec_09_macros::s125_q4_function_private_submodule_run, tests/spec_09_macros::s125_q4_function_public_run, tests/spec_09_macros::s125_q4_macro_private_outside_repl, tests/spec_09_macros::s125_q4_macro_private_submodule_repl, tests/spec_09_macros::s125_q4_macro_public_repl, tests/spec_09_macros::s125_q4_function_private_outside_repl, tests/spec_09_macros::s125_q4_function_private_submodule_repl, tests/spec_09_macros::s125_q4_function_public_repl — a reference introduced by an expansion is checked against the caller's visibility (S125-Q4): a private macro or function of the defining module is refused outside its subtree and accepted inside it, and a public one is accepted, REPL and `--run`] [Tested tests/spec_09_macros::s124_macro_sibling_outerq_subject_repl, tests/spec_09_macros::s124_macro_sibling_outerq_subject_run, tests/spec_09_macros::s124_macro_sibling_outerq_subject_link, tests/spec_09_macros::s124_macro_sibling_outer_subject_repl, tests/spec_09_macros::s124_macro_sibling_outer_subject_run, tests/spec_09_macros::s124_macro_sibling_outer_subject_link, tests/spec_09_macros::s125_1100_expand_parity_preserves_user_argument — an expansion that calls a macro of its own module, bare or qualified, expands in a using module that imports only the outer macro, in every mode; a user argument stays as written] [Tested+Neg tests/s76_macro_availability::macro_used_before_defmacro_is_unresolved_neg, tests/s76_macro_availability::macro_defined_before_use_expands, tests/spec_09_macros::macro_persists_across_evals] -->
+<!-- coverage: [S130 — partial: the template-context rule of §9.8 is uncovered and its cells are allocated, red (condition 99; S130 evidence delta §6.22); otherwise Tested+Neg tests/spec_09_macros::s125_q4_macro_private_outside_run, tests/spec_09_macros::s125_q4_macro_private_submodule_run, tests/spec_09_macros::s125_q4_macro_public_run, tests/spec_09_macros::s125_q4_function_private_outside_run, tests/spec_09_macros::s125_q4_function_private_submodule_run, tests/spec_09_macros::s125_q4_function_public_run, tests/spec_09_macros::s125_q4_macro_private_outside_repl, tests/spec_09_macros::s125_q4_macro_private_submodule_repl, tests/spec_09_macros::s125_q4_macro_public_repl, tests/spec_09_macros::s125_q4_function_private_outside_repl, tests/spec_09_macros::s125_q4_function_private_submodule_repl, tests/spec_09_macros::s125_q4_function_public_repl — a reference introduced by an expansion is checked against the caller's visibility (S125-Q4): a private macro or function of the defining module is refused outside its subtree and accepted inside it, and a public one is accepted, REPL and `--run`] [S130 — partial: the template-context rule of §9.8 is uncovered and its cells are allocated, red (condition 99; S130 evidence delta §6.22); otherwise Tested tests/spec_09_macros::s124_macro_sibling_outerq_subject_repl, tests/spec_09_macros::s124_macro_sibling_outerq_subject_run, tests/spec_09_macros::s124_macro_sibling_outerq_subject_link, tests/spec_09_macros::s124_macro_sibling_outer_subject_repl, tests/spec_09_macros::s124_macro_sibling_outer_subject_run, tests/spec_09_macros::s124_macro_sibling_outer_subject_link, tests/spec_09_macros::s125_1100_expand_parity_preserves_user_argument — an expansion that calls a macro of its own module, bare or qualified, expands in a using module that imports only the outer macro, in every mode; a user argument stays as written] [S130 — partial: the template-context rule of §9.8 is uncovered and its cells are allocated, red (condition 99; S130 evidence delta §6.22); otherwise Tested+Neg tests/s76_macro_availability::macro_used_before_defmacro_is_unresolved_neg, tests/s76_macro_availability::macro_defined_before_use_expands, tests/spec_09_macros::macro_persists_across_evals] -->
 
 **A macro MUST be defined before it is used, in source order.** Within a module (and within a REPL `(begin …)` cluster), a `defmacro` is available only to forms that *follow* its successful compilation checkpoint (§9.12.1). A use of a name that appears textually before its `defmacro`, or after a failed `defmacro` attempt for which no prior definition exists, is **not** a macro call: it is an ordinary reference that passes through to the AST builder, and fails name resolution there if the name is otherwise undefined. (This is the *defmacro-before-use* rule; it is the same rule whether the code runs in the REPL or in a batch file — see [Section 5.13.2](05-definitions.md#5132-repl-input-boundary-and-begin-clusters).) Once a checkpoint succeeds, a failure in a later form does not withdraw that macro.
 
-**A macro's expansion may reference only:** (a) definitions in modules that are **dependencies** of the macro's defining module — i.e. modules typechecked before it (the compiler typechecks-and-compiles such a dependency just-in-time when an expansion first needs it; per §8.5.4 lazy loading); and (b) **macros**, including macros defined earlier in the same module (macros are the compile-time layer and depend only on prior modules). **A macro's expansion MUST NOT reference a same-module non-macro definition** (a `defn`, `def`, `const`, `deftype` constructor, or trait method defined in the same module). Such definitions are processed *after* macro expansion (see the three-pass model, §9.12) and do not exist when the macro expands; a macro that needs a helper MUST place that helper in a dependency module, or inline the logic into the macro body.
+**A macro template's free references may name only:** (a) definitions in modules that are **dependencies** of the macro's defining module — i.e. modules typechecked before it (the compiler typechecks-and-compiles such a dependency just-in-time when an expansion first needs it; per §8.5.4 lazy loading); and (b) **macros**, including macros defined earlier in the same module (macros are the compile-time layer and depend only on prior modules). **Such template references MUST NOT name a same-module non-macro definition** (a `defn`, `def`, `const`, `deftype` constructor, or trait method defined in the same module). Such definitions are processed *after* macro expansion (see the three-pass model, §9.12) and do not exist when the macro expands; a macro that needs a helper MUST place that helper in a dependency module, or inline the logic into the macro body.
+
+Template-authored references MUST retain the defining context specified in
+§9.8, for bare names and qualified names alike, including references to other
+macros during re-expansion. Caller-supplied arguments and deliberately introduced
+names retain the caller's context under that section; the template-reference
+restriction above does not move an argument's references into the macro's
+dependency scope. [S130 — cells allocated, red: condition 99 (S130 evidence delta §6.22), cells J1, J2 and J9)]
 
 References introduced by a macro expansion MUST satisfy visibility from the
 caller's module (§8.7.3). An expansion that references a private macro of its
@@ -314,16 +325,20 @@ Forbidding same-module non-macro expansion-time references is what makes REPL se
 The expanded S-expressions SHOULD carry the source location (span) of the original macro call site. This means that error messages resulting from expanded code point to where the macro was invoked, not where the macro was defined.
 
 ### 9.3.6 Qualified Macro References
-<!-- coverage: [Tested tests/s76_macro_availability::fq_macro_reference_expands_without_import, tests/process_form_dispatch::process_form_dispatch_macro_after_import_succeeds_in_one_eval] -->
+<!-- coverage: [S130 — partial: the template-context rule of §9.8 is uncovered and its cells are allocated, red (condition 99; S130 evidence delta §6.22); otherwise Tested tests/s76_macro_availability::fq_macro_reference_expands_without_import, tests/process_form_dispatch::process_form_dispatch_macro_after_import_succeeds_in_one_eval] -->
 
 Macros MAY be invoked through qualified names (`module/macro-name`) without an explicit `import`. A qualified macro reference is resolved during macro expansion (the compile-time pass): the compiler lazy-loads, typechecks, and compiles the referenced module just-in-time (per §8.5.4), then expands the macro. There is no syntactic distinction between a qualified macro call and a qualified function call; the distinction is made when the compiler resolves the entry.
+
+For a qualified macro reference written in a template, §9.8 determines the
+referring module; a reference supplied in a caller argument keeps the caller
+as its referring module. [S130 — cells allocated, red: condition 99 (S130 evidence delta §6.22), cell J1's macro-head leg and cell J9)]
 
 Qualified macro references are **not** constrained by source order within the referring module — they target a dependency module, which is always typechecked before the referring module (the dependency graph is acyclic, §9.3.4). This asymmetry is intentional: in-module macro availability follows the defmacro-before-use rule (§9.3.4), while cross-module macro references are available as soon as their defining module can be loaded and typechecked.
 
 **Same-spelled macro candidates. [Uncovered S121 — kept at S127: the edit adds only the deferral to §8.6.4, which compares value declarations; no cell selects among same-spelled macro candidates]** Imports, re-exports, and module-local declarations MAY expose several canonical declarations under one bare spelling subject to §8.6.4 registration. Macro expansion occurs before HM inference, so later value-type information MUST NOT select among candidates at a macro call head. If compile-time syntactic resolution does not leave exactly one macro declaration — including when a same-spelled function remains a possible ordinary call — the bare call is ambiguous and MUST use the macro's canonical `module/macro-name`. The macro declaration introduced by `defmacro` is not a value outside invocation position and is eliminated by syntactic context under §8.6.5. Compiler-generated clause bindings are not language-namespace candidates at all (§9.2.6).
 
 ## 9.4 Quasiquote
-<!-- coverage: [Tested+Neg tests/spec_09_macros::quasiquote_with_unquote, crates/cranelisp-frontend/src/quasiquote/tests.rs::quote_and_quasiquote_preserve_annotated_node_shape, crates/cranelisp-frontend/src/quasiquote/tests.rs::annotation_half_splice_is_rejected_in_quasiquote, crates/cranelisp-frontend/src/quasiquote/tests.rs::annotation_subject_splice_is_rejected_in_quasiquote, crates/cranelisp-frontend/src/quasiquote/tests.rs::unquote_is_processed_in_both_annotated_halves] -->
+<!-- coverage: [S130 — partial: the template-context rule of §9.8 is uncovered and its cells are allocated, red (condition 99; S130 evidence delta §6.22); otherwise Tested+Neg tests/spec_09_macros::quasiquote_with_unquote, crates/cranelisp-frontend/src/quasiquote/tests.rs::quote_and_quasiquote_preserve_annotated_node_shape, crates/cranelisp-frontend/src/quasiquote/tests.rs::annotation_half_splice_is_rejected_in_quasiquote, crates/cranelisp-frontend/src/quasiquote/tests.rs::annotation_subject_splice_is_rejected_in_quasiquote, crates/cranelisp-frontend/src/quasiquote/tests.rs::unquote_is_processed_in_both_annotated_halves] -->
 
 Quasiquote is reader syntax for template-based S-expression construction. It avoids the verbosity of manually calling `Sexp` constructors.
 
@@ -344,11 +359,12 @@ Quasiquote is parsed at the S-expression level as syntactic sugar:
 During expansion, quasiquote forms are desugared into explicit `Sexp` constructor calls using `SexpSym`, `SexpInt`, `SexpList`, `SCons`, `SNil`, etc.
 
 ### 9.4.2 Quasiquote Semantics
+<!-- coverage: [S130 — cells allocated, red: condition 99 (S130 evidence delta §6.22), cells J1 to J9, on the two paragraphs tagged below); the constructor mapping itself has no cell of its own] -->
 
 Within a quasiquoted form:
 
 - **Literal atoms** (integers, floats, booleans, strings) are wrapped in their corresponding `Sexp` constructor. For example, `42` becomes `(SexpInt 42)`.
-- **Symbols** become `SexpSym` calls. For example, `foo` becomes `(SexpSym "foo")`.
+- **Symbols** become `SexpSym` calls. For example, `foo` becomes `(SexpSym "foo")`. When a macro template contributes a symbol as a reference in expanded code, its binding context MUST follow §9.8; the symbol-data construction does not make it a caller-authored reference. [S130 — cells allocated, red: condition 99 (S130 evidence delta §6.22), cells J1 to J8)]
 - **Lists** `(a b c)` become `(SexpList (SCons <a> (SCons <b> (SCons <c> SNil))))` where `<a>`, `<b>`, `<c>` are the recursively quasiquoted elements.
 - **Brackets** `[a b c]` become `(SexpBracket (SCons <a> (SCons <b> (SCons <c> SNil))))`.
 - **Unquote** `~expr` evaluates `expr` in the current scope. The result MUST be of type `Sexp` and is spliced into the template at that position.
@@ -357,6 +373,12 @@ Within a quasiquoted form:
   - **Unquote is permitted in either half**: `` `(f : ~t x) `` yields an annotated form whose annotation half is the evaluated `t`, and `` `(:Int ~v) `` one whose subject is the evaluated `v`.
   - **Unquote-splicing MUST NOT be either half.** `~@` produces zero or more forms into a surrounding list, whereas each half of an annotated form is exactly one form; `` `(: ~@ts x) `` is a **located error** naming the annotation slot.
 
+
+Unquote and unquote-splicing insert their results rather than turning them into
+template-authored symbols. In particular, caller-supplied argument forms MUST
+keep the caller's context, including bare names, qualified names, aliases and
+`super`, when inserted by `~` or `~@`. Deliberately introduced bindings and
+`x#` names follow §9.8. [S130 — cell allocated, a fence, green today: condition 99, cell J9; an argument's `super` path is a leg of cell J2, red (S130 evidence delta §6.22)]
 
 ### 9.4.3 Examples
 
@@ -593,9 +615,31 @@ the declaration labels (§5.2.6, §6.2).
 ```
 
 ## 9.8 Hygiene
-<!-- coverage: [Tested tests/spec_09_macros::auto_gensym_introduced_binding_does_not_capture_outer] -->
+<!-- coverage: [S130 — partial: the template-context rule of §9.8 is uncovered and its cells are allocated, red (condition 99; S130 evidence delta §6.22); otherwise Tested tests/spec_09_macros::auto_gensym_introduced_binding_does_not_capture_outer] -->
 
-Cranelisp macros are **unhygienic** by default. Names introduced by macro expansion are subject to capture by the expansion context, and names from the expansion context are visible inside macro-generated code.
+Names the macro author writes as references in a template MUST bind in the
+macro's defining context. A free reference is one not bound by a binding
+introduced within the generated code. Free bare names use the defining module's
+name-resolution scope, including its imports; qualified references use that
+module's aliases and parent for `super` under §8.6.6 and §8.3.8. A same-spelled
+caller local, definition, import or alias MUST NOT capture or redirect such a
+reference. A name absent from the defining context MUST NOT fall back to the
+caller's context. [S130 — cells allocated, red: condition 99 (S130 evidence delta §6.22): cell J1 for a bare name, J2 for a path, J3 to J5 for a caller local with the heap balanced, J6 for type names, J7 for several candidates, J8 for an absent name, J10 from a cache)]
+
+Caller-supplied argument forms MUST retain the caller's context, including when
+inserted through unquote or unquote-splicing (§9.4.2). Names deliberately
+introduced as bindings or declarations in expanded code, and references bound
+by those introductions, take the caller's context. For example,
+`` `(let [doubled ~x] ~body) `` deliberately introduces `doubled` in the
+expansion's lexical scope: a caller-supplied `body` can refer to it, and it can
+shadow a same-spelled caller binding. A generated declaration name belongs to
+the caller's module. These introductions do not turn unrelated free template
+references into caller-context references. [S130 — cells allocated, fences, green today: condition 99, cells J9 and J11 (S130 evidence delta §6.22)]
+
+Auto-gensym names retain §9.8.1's uniqueness and capture prevention; they do not
+name a definition in the macro's module. Template binding identity does not
+convey private access or relax macro availability: §9.3.4 still governs both.
+[S130 — no new cell: tests/spec_09_macros::auto_gensym_introduced_binding_does_not_capture_outer and the `s125_q4` cells of §9.3.4 hold it]
 
 ### 9.8.1 Auto-Gensym
 
@@ -1117,29 +1161,31 @@ succeed (§5.13); they do not roll back an earlier successful `defmacro`
 checkpoint.
 
 ## 9.13 REPL Integration
-<!-- coverage: [Tested+Neg tests/spec_09_macros::defmacro_display_clause_signature, tests/spec_09_macros::macro_persists_across_evals, tests/spec_09_macros::repl_error_recovery_no_partial_macro, tests/repl_introspection::expand_user_defmacro] -->
+<!-- coverage: [Uncovered S130 — was Tested+Neg tests/spec_09_macros::defmacro_display_clause_signature, tests/spec_09_macros::macro_persists_across_evals, tests/spec_09_macros::repl_error_recovery_no_partial_macro, tests/repl_introspection::expand_user_defmacro] -->
 
 In a REPL session:
 
 - A successful `defmacro` checkpoint at the REPL compiles and registers the macro immediately. All subsequent input is expanded through the updated macro environment. A later failure in the same input does not remove that macro; a failed checkpoint leaves no partial macro attempt (§9.12.1).
-- The `/expand` (or `/e`) REPL command shows the result of macro expansion without evaluating it, which is useful for debugging macros.
+- The `/expand` (or `/e`) REPL command shows the result of macro expansion without evaluating it. [REPL §11.1](../repl/spec/11-macro-introspection.md#111-expand-command) governs display of template references: resolved full names and the reading-module comment fallback. [Uncovered S130]
 - Macros appear in REPL introspection commands (`/list`, `/info`, `/sig`, `/doc`) alongside functions and types.
 
+For example, with module `h` loaded and exporting `(defn seven [] 7)`:
+
 ```
-user> (defmacro double [x] `(+ ~x ~x))
-:(Fn [macros/Sexp] macros/Sexp) user/double ; defmacro
-user> /expand (double 21)
-(+ 21 21)
-user> (double 21)
-:primitives/Int 42
+user> (defmacro mk [] `(h/seven))
+:(Fn [] macros/Sexp) user/mk ; defmacro
+user> /expand (mk)
+(h/seven)
+user> (mk)
+:primitives/Int 7
 ```
 
 ## 9.14 Limitations
-<!-- coverage: [Tested tests/spec_09_macros::repl_error_recovery_no_partial_macro] -->
+<!-- coverage: [S130 — partial: limitation 1 is condition 99, cell J9 (S130 evidence delta §6.22); otherwise Tested tests/spec_09_macros::repl_error_recovery_no_partial_macro] -->
 
 The following features are NOT supported by the macro system:
 
-1. **No fully hygienic macros**: Auto-gensym (`x#`) prevents accidental capture in most cases, but macro-introduced names are still subject to capture for names that don't use the `#` suffix (see Section 9.8).
+1. **Deliberately introduced bindings can capture caller forms**: Under [§9.8](#98-hygiene), a binding deliberately introduced without auto-gensym can bind a same-spelled reference in a caller-supplied form. Auto-gensym (`x#`) prevents that capture; free template references retain the macro's defining context. [S130 — cell allocated, a fence, green today: condition 99, cell J9 (S130 evidence delta §6.22)]
 2. **Define-before-use for macros (both REPL and batch)**: A macro must be defined before it is used in source order. A macro's expansion may reference dependency-module definitions and same-module macros, but not same-module non-macro definitions (see §9.3.4, §9.12).
 3. **No user-defined reader macros**: Reader-level extensions (`'`, `` ` ``, `~`, `~@`, `#(...)`) are hardcoded. User-extensible reader macros (`defreader`) are planned but not yet implemented.
 4. **No compile-time type access**: Macro bodies cannot inspect or query the types of their arguments. Macros operate on syntactic structure only.

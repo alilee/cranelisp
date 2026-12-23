@@ -1,9 +1,10 @@
 //! The §3.11 / §3.11.1 codegen-ambiguity scan — the finalize post-pass that
 //! decides whether a residual free type variable REACHES a codegen position
 //! (reject, with the located `AmbiguousForm` diagnostic) or is a legitimately
-//! polymorphic definition / result-only var (admit), plus the §3.11 companion
-//! signal `collect_unresolved_dispatch` (a return-type-polymorphic dispatch that
-//! selected no impl — `design/typecheck/return-poly-dispatch-signal.md`).
+//! polymorphic definition / result-only var (admit). Definitions and clauses
+//! are judged in one pass, each implementation method as it settles. Plus the
+//! §3.11 companion signal `collect_unresolved_dispatch` (a
+//! return-type-polymorphic dispatch that selected no impl — `design/typecheck/return-poly-dispatch-signal.md`).
 //!
 //! Cut out of `program/finalize.rs` at the S115 W4 re-budget (FIXME 0722): the
 //! scan is a self-contained admission decision over the settled substitution,
@@ -11,18 +12,27 @@
 //! `CheckState`.
 
 use super::*;
+use cranelisp_types::EXPRESSION_WRAPPER;
+
+/// The body an ambiguous value is in, as a refusal names it.
+#[derive(Debug)]
+pub(super) enum AmbiguousBody {
+    /// A `defn`, with the clause's arity for a multi-arity one (a single-sig
+    /// defn has one obvious clause, so it keeps the plain message).
+    Definition {
+        name: Symbol,
+        clause_arity: Option<usize>,
+    },
+    ImplMethod(crate::checker::ImplMethodIdentity),
+}
 
 #[derive(Debug)]
 /// A located §3.11.1 codegen-reaching ambiguity, enriched with the offending
 /// arity clause + param for the diagnostic (0576).
 pub(crate) struct AmbiguousForm {
-    /// The enclosing `defn` name.
-    pub(super) name: Symbol,
+    pub(super) body: AmbiguousBody,
     /// The reference-site span of the unpinned value position.
     pub(super) span: Span,
-    /// The offending clause's arity — `Some` only for a MULTI-arity `defn` (a
-    /// single-sig defn has one obvious clause, so it keeps the plain message).
-    pub(super) clause_arity: Option<usize>,
     /// The unpinned param/binder name, when the position is a bare non-synthetic
     /// `Var` (0568: never a `__`-prefixed internal binder).
     pub(super) param: Option<Symbol>,
@@ -42,17 +52,24 @@ impl AmbiguousForm {
     /// naming (arity + param) but cites §3.11 / the standalone-equivalence
     /// rationale, never the retired independence framing.
     pub(super) fn message(&self) -> String {
-        // The synthetic REPL/eval wrapper: never leak the internal `__expr`
-        // binder into user text (0568, spec §3.3.3 MUST (e)). A bare §3.11
-        // ambiguity message naming no internal symbol.
-        if self.name.as_ref() == "__expr" {
-            return "ambiguous type; add a `:Type` annotation to pin the type of \
-                    this expression (spec §3.11)"
-                .to_string();
-        }
-        let where_ = match self.clause_arity {
-            Some(arity) => format!("the {arity}-arg arity clause of `{}`", self.name),
-            None => format!("`{}`", self.name),
+        let where_ = match &self.body {
+            // The synthetic REPL/eval wrapper: never leak its internal name
+            // into user text (0568, spec §3.3.3 MUST (e)). A bare §3.11
+            // ambiguity message naming no internal symbol.
+            AmbiguousBody::Definition { name, .. } if name.as_ref() == EXPRESSION_WRAPPER => {
+                return "ambiguous type; add a `:Type` annotation to pin the type of \
+                        this expression (spec §3.11)"
+                    .to_string();
+            }
+            AmbiguousBody::Definition {
+                name,
+                clause_arity: Some(arity),
+            } => format!("the {arity}-arg arity clause of `{name}`"),
+            AmbiguousBody::Definition { name, .. } => format!("`{name}`"),
+            AmbiguousBody::ImplMethod(method) => format!(
+                "method `{}` of the impl of trait `{}` for `{}`",
+                method.method, method.trait_name, method.impl_type
+            ),
         };
         match &self.param {
             Some(p) => format!(
@@ -66,16 +83,13 @@ impl AmbiguousForm {
             ),
         }
     }
-}
 
-/// How the §3.11 gates read a call: the dispatch outcome, not surface types.
-enum CallDispatch {
-    /// The callee is not a trait method.
-    NotTraitMethod,
-    /// An argument, annotation or context selected the impl.
-    Selected,
-    /// A `Self`-returning method whose return type nothing pinned.
-    UnresolvedReturn,
+    pub(super) fn into_error(self) -> CranelispError {
+        CranelispError::TypeError {
+            message: self.message(),
+            location: ErrorLocation::from_span(self.span),
+        }
+    }
 }
 
 impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEnv<'_, C, L> {
@@ -96,10 +110,10 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
     ///   does not exist while `a` is free.
     ///
     /// - **§3.11.2 (DISPLAY, not error):** a BARE top-level polymorphic value at
-    ///   the REPL (`None`, `[]`) is `__expr`'s own body, NOT a `let`-binding —
+    ///   the REPL (`None`, `[]`) is the expression wrapper's own body, NOT a `let`-binding —
     ///   it is displayed via introspection, never compiled to a runtime value,
     ///   so it is OUT of scope here (the check only inspects `let`-binding values,
-    ///   not the `__expr` result itself).
+    ///   not the result itself).
     ///
     /// - **§3.11.3 (ADMIT):** a named polymorphic defn (`(defn empty [] [])`,
     ///   `(defn ambig [] None)`) is sound and dead-for-codegen until instantiated.
@@ -180,9 +194,11 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                         self.find_ambiguous_value_position(state, &variant.body, &allowed_vars)
                     {
                         return Some(AmbiguousForm {
-                            name: defn.name.clone(),
+                            body: AmbiguousBody::Definition {
+                                name: defn.name.clone(),
+                                clause_arity: Some(variant.params.len()),
+                            },
                             span,
-                            clause_arity: Some(variant.params.len()),
                             param,
                         });
                     }
@@ -190,7 +206,8 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 continue;
             }
 
-            // §3.11.1 value-position scan for SINGLE-CLAUSE defns + `__expr`.
+            // §3.11.1 value-position scan for SINGLE-CLAUSE defns + the
+            // expression wrapper.
             //
             // The vars LEGITIMATELY polymorphic for this defn are the free vars
             // of its finalised function type — these are exactly what generalise
@@ -199,25 +216,14 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             // ALL in this set is sound; a var OUTSIDE it is free-at-root →
             // ambiguous. This admits the polymorphic-accumulator fold while
             // rejecting an unpinned `(Option a)` in a concrete-scheme `main`.
-            // The synthetic `__expr` REPL/eval wrapper is an EXECUTION BOUNDARY
+            // The synthetic REPL/eval wrapper is an EXECUTION BOUNDARY
             // (the value is evaluated NOW), not a reusable polymorphic template:
             // no residual var is legitimately quantifiable, so `allowed_vars` is
-            // EMPTY (except the RD-3 benign resolved-dispatch stale vars) and the
-            // polymorphic-skip below is suppressed (0585 VP-3/4/5).
-            let is_entry_eval = defn.name.as_ref() == "__expr";
+            // EMPTY and the polymorphic-skip below is suppressed (0585 VP-3/4/5).
+            let is_entry_eval = defn.name.as_ref() == EXPRESSION_WRAPPER;
             let sig = accumulator.bodies.registration_for_publication(&defn.name);
             let allowed_vars: std::collections::HashSet<u32> = if is_entry_eval {
-                // `__expr`'s only sound residual vars are the STALE vars left by a
-                // RESOLVED dispatch (`(add2 3 4)` resolves its Int impl by
-                // argument but the method-return var is not always unified back —
-                // RD-3); those compute concretely at runtime. Exempts `r` in
-                // `(let [r (add2 3 4)] r)` while still flagging a genuinely-free
-                // generic value ref (`gcount` in `(if c gcount gother)`, VP-3).
-                let mut benign = std::collections::HashSet::new();
-                for variant in &defn.variants {
-                    self.collect_resolved_dispatch_result_vars(state, &variant.body, &mut benign);
-                }
-                benign
+                HashSet::new()
             } else {
                 sig.map(|registration| {
                     let mut vars = std::collections::HashSet::new();
@@ -246,11 +252,11 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                     self.find_ambiguous_value_position(state, &variant.body, &allowed_vars)
                 {
                     return Some(AmbiguousForm {
-                        name: defn.name.clone(),
+                        body: AmbiguousBody::Definition {
+                            name: defn.name.clone(),
+                            clause_arity: None,
+                        },
                         span,
-                        // Single-clause defn: the plain fn-level message (no arity
-                        // clause qualifier).
-                        clause_arity: None,
                         param,
                     });
                 }
@@ -300,116 +306,54 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         !ty.is_concrete()
     }
 
-    /// The per-node ambiguity verdict for a codegen-reaching VALUE position,
-    /// grounded in the dispatch OUTCOME at a dispatch position (R16/R17;
-    /// `return-poly-dispatch-signal.md` §3.2a) and in surface concreteness
-    /// otherwise.
-    ///
-    /// - **Dispatch position** — the child is an `Apply` whose callee resolves
-    ///   as a trait method. Consult the OUTCOME: the position is ambiguous IFF
-    ///   the dispatch is a genuinely-unresolved return-type-poly dispatch
-    ///   (`method_self_in_return` AND `method_return_dispatch_type` still `None`
-    ///   after subst — `(zed)`, `:Zeroable (zed)`). A RESOLVED dispatch
-    ///   (arg-directed `(add2 3 4)`, or context-pinned) is EXEMPT even when its
-    ///   recorded surface type is a stale residual var — the RD-3 false-positive
-    ///   fence, the exact cell the surface-concreteness gate reverted on (S109).
-    /// - **Every other value** (a bare generic value ref `gcount`, a poly ctor
-    ///   `None`, a `(Vec a)` let-binding) — the surface predicate `!is_concrete()`
-    ///   is the verdict (§3.11.1, unchanged).
-    fn value_position_is_ambiguous(
-        &self,
-        state: &CheckState,
-        child: &Expr,
-        resolved: &Type,
-    ) -> bool {
-        if let Expr::Apply { callee, span, .. } = child {
-            // Dispatch position — the OUTCOME is the discriminator, not the
-            // (possibly stale) surface type.
-            match self.call_dispatch(state, callee, *span) {
-                CallDispatch::Selected => return false,
-                CallDispatch::UnresolvedReturn => return true,
-                CallDispatch::NotTraitMethod => {}
-            }
-        }
-        self.is_codegen_ambiguous_type(resolved)
-    }
-
-    /// Classify a call for the §3.11 gates from the canonical declaration its
-    /// callee's recorded carrier names. Qualification selects a declaration
-    /// without changing its type (spec §8.6.5), so `z`, `Zero.z` and `m/z`
-    /// classify alike.
-    fn call_dispatch(&self, state: &CheckState, callee: &Expr, call_span: Span) -> CallDispatch {
+    /// Whether a call is a `Self`-returning trait-method use whose return type
+    /// nothing pinned (`return-poly-dispatch-signal.md` §3). Read from the
+    /// canonical declaration its callee's recorded carrier names:
+    /// qualification selects a declaration without changing its type (spec
+    /// §8.6.5), so `z`, `Zero.z` and `m/z` classify alike.
+    fn is_unresolved_return_dispatch(&self, state: &CheckState, callee: &Expr) -> bool {
         let Expr::Var { span, .. } = callee else {
-            return CallDispatch::NotTraitMethod;
+            return false;
         };
         let Some(cranelisp_types::VarRef::Global(selected)) =
             state.method_resolutions.var_refs.get(span)
         else {
-            return CallDispatch::NotTraitMethod;
+            return false;
         };
-        let is_trait_method = self
-            .probe_module_entry_owned(&selected.module, selected.symbol.as_ref())
+        self.probe_module_entry_owned(&selected.module, selected.symbol.as_ref())
             .is_some_and(|binding| {
                 matches!(binding.declaration, cranelisp_types::Decl::TraitMethod(_))
-            });
-        if !is_trait_method {
-            CallDispatch::NotTraitMethod
-        } else if self.method_self_in_return(selected)
+            })
+            && self.method_self_in_return(selected)
             && self
-                .method_return_dispatch_type(state, selected, call_span)
+                .method_return_dispatch_type(state, selected, *span)
                 .is_none()
-        {
-            CallDispatch::UnresolvedReturn
-        } else {
-            CallDispatch::Selected
-        }
     }
 
-    /// Collect the free vars in the RESULT type of every RESOLVED trait-method
-    /// dispatch in `expr` — the "benign stale vars" (RD-3). An arg-directed or
-    /// context-pinned dispatch (`(add2 3 4)`) computes concretely at runtime,
-    /// but its recorded result type may retain a residual var that is not
-    /// unified back after subst. Those vars propagate into surrounding value
-    /// positions (`(let [r (add2 3 4)] r)` — `r` inherits the stale var) and
-    /// must NOT be read as §3.11 ambiguity at the `__expr` execution boundary.
-    /// A genuinely-unresolved return-poly dispatch (`(zed)`) is EXCLUDED, so
-    /// its var stays free-at-root and ambiguous.
-    fn collect_resolved_dispatch_result_vars(
+    /// Refuse an implementation method whose body holds an ambiguous value,
+    /// before its code view is built (traits §7.0.9). A method whose own type
+    /// holds a variable is a template: each instance's recheck judges it.
+    pub(crate) fn refuse_ambiguous_impl_method(
         &self,
         state: &CheckState,
-        expr: &Expr,
-        out: &mut std::collections::HashSet<u32>,
-    ) {
-        if let Expr::Apply { callee, span, .. } = expr {
-            // A RESOLVED trait-method dispatch (arg-directed / context-pinned) —
-            // NOT a genuinely-unresolved return-poly dispatch (RD-3, unchanged).
-            let resolved_trait_dispatch = matches!(
-                self.call_dispatch(state, callee, *span),
-                CallDispatch::Selected
-            );
-            // S110 B1 — a RESOLVED multi-sig/overload call (sig-dispatch) is also
-            // benign. The module-wide `resolve_pending_overloads` drain (run BEFORE this
-            // POST-drain LEG-2 scan) unified the call's fresh return var with the
-            // selected variant's concrete return AND recorded a `SigDispatch` at
-            // the span; if any residual var lingers on the recorded surface type
-            // it computes concretely at runtime, exactly like the trait case. This
-            // exempts `r` in `(let [r (h 7 8)] r)` (the 2-arity sibling cell) with
-            // the same discipline as the trait fence — a genuinely-unresolved
-            // overload leaves NO `SigDispatch` and is not exempted.
-            let resolved_overload = matches!(
-                state.method_resolutions.resolved_calls.get(span),
-                Some(cranelisp_types::ResolvedCall::SigDispatch { .. })
-            );
-            if (resolved_trait_dispatch || resolved_overload)
-                && let Some(ty) = state.expr_types.get(span)
-            {
-                let resolved = self.apply_subst(state, ty);
-                out.extend(cranelisp_types::free_vars(&resolved));
-            }
+        scheme: &cranelisp_types::Scheme,
+        body: &Expr,
+        method: &crate::checker::ImplMethodIdentity,
+    ) -> Result<(), CranelispError> {
+        if !scheme.ty.is_concrete() {
+            return Ok(());
         }
-        for_each_child_expr(expr, |child| {
-            self.collect_resolved_dispatch_result_vars(state, child, out);
-        });
+        match self.find_ambiguous_value_position(state, body, &HashSet::new()) {
+            Some((span, param)) => Err(AmbiguousForm {
+                body: AmbiguousBody::ImplMethod(method.clone()),
+                // An inherited default's copy span is lifted to the trait's
+                // text at the checker's exit (traits §4.2).
+                span,
+                param,
+            }
+            .into_error()),
+            None => Ok(()),
+        }
     }
 
     /// Returns the span of the first codegen-reaching value position carrying a
@@ -471,24 +415,10 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 // the unpinned var (the FIXME-0382 direct-constructor skip is
                 // removed; `(is-some None)` is now the clean ambiguity error,
                 // the spec's own worked example).
-                //
-                // BUT at a DISPATCH position (an `Apply` whose callee is a trait
-                // method) the verdict consults the dispatch OUTCOME, not surface
-                // concreteness (R16/R17; `return-poly-dispatch-signal.md` §3.2a):
-                // an ARG-directed dispatch (`(add2 3 4)`) resolves its impl and
-                // computes fine, yet the abstract method-return var recorded at
-                // its span is not always unified back to the concrete return, so
-                // `!is_concrete()` reads a STALE var and false-fires (the exact
-                // S109-revert cell, RD-3). The outcome discriminates: a resolved
-                // dispatch is exempt; only a genuinely-unresolved return-poly
-                // dispatch (`(zed)`, `:Zeroable (zed)`) is ambiguous.
-                && self.value_position_is_ambiguous(state, child, &resolved)
-                // §4.4 nuance: a value position whose free vars are ALL
-                // quantified into the enclosing defn's scheme is SOUND — the var
-                // is pinned per-instantiation by monomorphisation (this admits
-                // the polymorphic-accumulator fold's body positions). Only a var
-                // OUTSIDE the defn's quantified set is free-at-root and genuinely
-                // un-pinnable → ambiguous.
+                // A call with a selected implementation or clause is judged the
+                // same way: its recorded result is the callee's (§7.0.2), so a
+                // variable left in it is real (traits §7.0.9).
+                && self.is_codegen_ambiguous_type(&resolved)
                 // §4.4 nuance: a value position whose free vars are ALL
                 // quantified into the enclosing defn's scheme is SOUND — pinned
                 // per-instantiation by monomorphisation. For a CONCRETE-scheme
@@ -500,12 +430,16 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                     .any(|v| !allowed_vars.contains(v))
             {
                 // Name the unpinned binder when the position is a bare `Var`
-                // (a param / `let` use), skipping synthetic `__`-prefixed
-                // binders so the internal name never leaks (0568/0576).
+                // (a param / `let` use), as the program spelled it: the
+                // compiler's own `__` binders are macro clauses' and never
+                // ambiguous. A reference a macro template wrote names no
+                // binder (§3.10).
                 let binder = match child {
-                    Expr::Var { name, .. } if !name.as_ref().starts_with("__") => {
-                        Some(name.clone())
-                    }
+                    Expr::Var {
+                        name,
+                        scope: cranelisp_types::ReferenceScope::Enclosing,
+                        ..
+                    } => Some(name.clone()),
                     _ => None,
                 };
                 found = Some((child.span(), binder));
@@ -523,7 +457,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
     /// when its callee is a nullary `Self`-returning trait method (`(zed)` with
     /// `zed [] self`) whose return-directed dispatch never selected an impl —
     /// `dispatch.rs::method_return_dispatch_type` still `None` at finalize (the
-    /// recorded return type is still a free var). This is grounded in the
+    /// type recorded at its reference still leaves `self` free). This is grounded in the
     /// dispatch OUTCOME, NOT surface concreteness, so an arg-directed dispatch
     /// (`(add2 3 4)`, whose method is not `Self`-returning and whose args
     /// selected the impl) is NEVER in the set — the S109-revert false-positive
@@ -549,6 +483,44 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         sites
     }
 
+    /// The expression wrapper's root call whose recorded type is not concrete
+    /// (traits §7.0.9): the scan judges a body's children and never its root,
+    /// so an evaluated call would reach code generation undecided. A
+    /// constructor's application and an unresolved return dispatch, which has
+    /// its own record, are not recorded.
+    pub(super) fn find_undecided_value(
+        &self,
+        state: &CheckState,
+        working_program: &[TopLevel],
+    ) -> Option<Span> {
+        working_program.iter().find_map(|top| {
+            let TopLevel::Defn(defn) = top else {
+                return None;
+            };
+            let Expr::Apply { callee, span, .. } = &defn.variants.first()?.body else {
+                return None;
+            };
+            let recorded = state
+                .expr_types
+                .get(span)
+                .map(|ty| apply(&state.subst, ty))?;
+            let constructor = match callee.as_ref() {
+                Expr::Var { name, .. } => self
+                    .callee_constructor_probe(state, callee, name, *span)
+                    .and_then(|binding| binding.callable().map(|callable| callable.origin.clone()))
+                    .is_some_and(|origin| {
+                        matches!(origin, cranelisp_types::CallableOrigin::Ctor { .. })
+                    }),
+                _ => false,
+            };
+            (defn.name.as_ref() == EXPRESSION_WRAPPER
+                && !recorded.is_concrete()
+                && !constructor
+                && !self.is_unresolved_return_dispatch(state, callee))
+            .then_some(*span)
+        })
+    }
+
     /// Recursive worker for [`Self::collect_unresolved_dispatch`]. `under_annotate`
     /// is set when the immediate parent is an `Expr::Annotate` — a `(zed)` that
     /// STAYS unresolved despite an annotation means the annotation is a
@@ -567,10 +539,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         } = expr
             && args.is_empty()
             && let Expr::Var { name, .. } = callee.as_ref()
-            && matches!(
-                self.call_dispatch(state, callee, *span),
-                CallDispatch::UnresolvedReturn
-            )
+            && self.is_unresolved_return_dispatch(state, callee)
         {
             sites.push(UnresolvedDispatchSite {
                 span: *span,
@@ -591,3 +560,5 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod undecided_tests;

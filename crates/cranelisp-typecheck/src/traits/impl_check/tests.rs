@@ -3,6 +3,7 @@
 //! from the pooled `traits/tests.rs` (S102 FIXME 0497 de-pool), now a sibling
 //! of the code it exercises, per METHOD §2.2 / Principle 23.
 
+use cranelisp_types::ReferenceScope;
 use cranelisp_types::{
     Binding, Defn, DefnVariant, Expr, Life, ModuleFullPath, Span, Symbol, TraitDecl, TraitImpl,
     TraitName, Type, TypeExpr, TypeName, Visibility,
@@ -21,10 +22,15 @@ fn unary_trait_decl(name: &str, method: &str) -> TraitDecl {
 fn int_op_impl(trait_name: &str, method: &str) -> TraitImpl {
     TraitImpl {
         head_con_var: None,
-        trait_name: cranelisp_types::TraitRef::new(None, TraitName::from(trait_name)),
+        trait_name: cranelisp_types::TraitRef::new(
+            None,
+            TraitName::from(trait_name),
+            ReferenceScope::Enclosing,
+        ),
         target: TypeExpr::Named(cranelisp_types::TypeRef::new(
             Some(ModuleFullPath::from("primitives")),
             TypeName::from("Int"),
+            ReferenceScope::Enclosing,
         )),
         type_constraints: vec![],
         methods: vec![Defn {
@@ -70,21 +76,25 @@ fn qualified_conventional_impl_uses_canonical_trait_identity_and_mangle() {
         TypeExpr::Named(cranelisp_types::TypeRef::new(
             Some(ModuleFullPath::from("primitives")),
             TypeName::from("Int"),
+            ReferenceScope::Enclosing,
         )),
     );
-    impl_.trait_name =
-        cranelisp_types::TraitRef::new(Some(fmt.clone()), TraitName::from("Display"));
+    impl_.trait_name = cranelisp_types::TraitRef::new(
+        Some(fmt.clone()),
+        TraitName::from("Display"),
+        ReferenceScope::Enclosing,
+    );
 
     tc.register_trait_impl_self(&impl_)
         .expect("qualified trait reference must resolve to fmt/Display");
 
     let writer = tc.modules.get(&user).unwrap();
     assert!(
-        writer.get("Display.shw$primitives/Int").is_some(),
+        writer.get("Display.shw$primitives/Int$fmt").is_some(),
         "method uses the canonical bare trait component"
     );
     assert!(
-        writer.get("fmt/Display.shw$primitives/Int").is_none(),
+        writer.get("fmt/Display.shw$primitives/Int$fmt").is_none(),
         "written qualifier must never become a mangle input"
     );
     drop(writer);
@@ -118,8 +128,16 @@ fn qualified_impl_synthesized_default_uses_canonical_mangle() {
 
     let impl_ = TraitImpl {
         head_con_var: None,
-        trait_name: cranelisp_types::TraitRef::new(Some(fmt), TraitName::from("DisplayDefault")),
-        target: TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from("Int"))),
+        trait_name: cranelisp_types::TraitRef::new(
+            Some(fmt),
+            TraitName::from("DisplayDefault"),
+            ReferenceScope::Enclosing,
+        ),
+        target: TypeExpr::Named(cranelisp_types::TypeRef::new(
+            None,
+            TypeName::from("Int"),
+            ReferenceScope::Enclosing,
+        )),
         type_constraints: vec![],
         methods: vec![],
         span: Span::SYNTHETIC,
@@ -129,13 +147,17 @@ fn qualified_impl_synthesized_default_uses_canonical_mangle() {
     assert_eq!(settled.len(), 1);
     assert_eq!(
         settled[0].name.as_ref(),
-        "DisplayDefault.shw$primitives/Int"
+        "DisplayDefault.shw$primitives/Int$fmt"
     );
     let writer = tc.modules.get(&user).unwrap();
-    assert!(writer.get("DisplayDefault.shw$primitives/Int").is_some());
     assert!(
         writer
-            .get("fmt/DisplayDefault.shw$primitives/Int")
+            .get("DisplayDefault.shw$primitives/Int$fmt")
+            .is_some()
+    );
+    assert!(
+        writer
+            .get("fmt/DisplayDefault.shw$primitives/Int$fmt")
             .is_none()
     );
 }
@@ -157,8 +179,11 @@ fn qualified_failed_reimpl_restores_canonical_entries_without_residue() {
     seed_glob_import(&mut tc, &ModuleFullPath::from("primitives"));
 
     let mut initial = int_op_impl("PairOps", "first");
-    initial.trait_name =
-        cranelisp_types::TraitRef::new(Some(fmt.clone()), TraitName::from("PairOps"));
+    initial.trait_name = cranelisp_types::TraitRef::new(
+        Some(fmt.clone()),
+        TraitName::from("PairOps"),
+        ReferenceScope::Enclosing,
+    );
     let mut second = initial.methods[0].clone();
     second.name = Symbol::from("second");
     initial.methods.push(second);
@@ -175,7 +200,7 @@ fn qualified_failed_reimpl_restores_canonical_entries_without_residue() {
 
     let writer = tc.modules.get(&user).unwrap();
     let Some(first) = writer
-        .get("PairOps.first$primitives/Int")
+        .get("PairOps.first$primitives/Int$fmt")
         .and_then(Binding::callable)
         .and_then(|c| match &c.arm.life {
             Life::Concrete { ast: Some(ast), .. } => Some(ast),
@@ -188,9 +213,13 @@ fn qualified_failed_reimpl_restores_canonical_entries_without_residue() {
         matches!(first.body, Expr::Apply { .. }),
         "failed replacement must restore the prior body"
     );
-    assert!(writer.get("PairOps.second$primitives/Int").is_some());
-    assert!(writer.get("fmt/PairOps.first$primitives/Int").is_none());
-    assert!(writer.get("fmt/PairOps.second$primitives/Int").is_none());
+    assert!(writer.get("PairOps.second$primitives/Int$fmt").is_some());
+    assert!(writer.get("fmt/PairOps.first$primitives/Int$fmt").is_none());
+    assert!(
+        writer
+            .get("fmt/PairOps.second$primitives/Int$fmt")
+            .is_none()
+    );
 }
 
 // spec: 07-traits §7.3 / §8.5 — a failed qualified lookup never retries the
@@ -202,11 +231,16 @@ fn invalid_qualified_impl_trait_does_not_fall_back_to_same_bare_trait() {
     tc.register_trait_decl_self(&disp_decl("Display")).unwrap();
     let mut impl_ = disp_impl(
         "Display",
-        TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from("Int"))),
+        TypeExpr::Named(cranelisp_types::TypeRef::new(
+            None,
+            TypeName::from("Int"),
+            ReferenceScope::Enclosing,
+        )),
     );
     impl_.trait_name = cranelisp_types::TraitRef::new(
         Some(ModuleFullPath::from("nosuch")),
         TraitName::from("Display"),
+        ReferenceScope::Enclosing,
     );
 
     let err = tc.register_trait_impl_self(&impl_).unwrap_err();
@@ -214,7 +248,7 @@ fn invalid_qualified_impl_trait_does_not_fall_back_to_same_bare_trait() {
     assert!(!tc.has_impl(&TraitName::from("Display"), &TypeName::from("Int")));
     assert!(
         tc.symbol_table()
-            .get("Display.shw$primitives/Int")
+            .get("Display.shw$primitives/Int$fmt")
             .is_none()
     );
 }
@@ -235,7 +269,13 @@ fn ambiguous_impl_head_names_both_candidates_and_missing_head_is_unknown() {
     seed_glob_import(&mut tc, &ModuleFullPath::from("primitives"));
     seed_glob_import(&mut tc, &tma);
     seed_glob_import(&mut tc, &tmb);
-    let int = || TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from("Int")));
+    let int = || {
+        TypeExpr::Named(cranelisp_types::TypeRef::new(
+            None,
+            TypeName::from("Int"),
+            ReferenceScope::Enclosing,
+        ))
+    };
 
     let err = tc
         .register_trait_impl_self(&disp_impl("T", int()))
@@ -307,7 +347,7 @@ fn multi_method_failure_rolls_back_earlier_method_write() {
     assert!(!tc.has_impl(&TraitName::from("AtomicPair"), &TypeName::from("Int")));
     assert!(
         tc.symbol_table()
-            .get("AtomicPair.first$primitives/Int")
+            .get("AtomicPair.first$primitives/Int$user")
             .is_none(),
         "the earlier sibling method must be rolled back"
     );
@@ -338,7 +378,7 @@ fn failed_reimpl_restores_prior_method_definition() {
 
     let table = tc.symbol_table();
     let entry = table
-        .get("AtomicReplace.first$primitives/Int")
+        .get("AtomicReplace.first$primitives/Int$user")
         .expect("the prior method remains enrolled");
     let defn = entry
         .callable()
@@ -364,10 +404,15 @@ fn omitted_inferred_default_is_checked_for_concrete_self() {
     .unwrap();
     let impl_ = TraitImpl {
         head_con_var: None,
-        trait_name: cranelisp_types::TraitRef::new(None, TraitName::from("IdentityDefault")),
+        trait_name: cranelisp_types::TraitRef::new(
+            None,
+            TraitName::from("IdentityDefault"),
+            ReferenceScope::Enclosing,
+        ),
         target: TypeExpr::Named(cranelisp_types::TypeRef::new(
             Some(ModuleFullPath::from("primitives")),
             TypeName::from("Int"),
+            ReferenceScope::Enclosing,
         )),
         type_constraints: vec![],
         methods: vec![],
@@ -392,10 +437,15 @@ fn omitted_default_can_dispatch_through_candidate_impl_sibling() {
 
     let impl_ = TraitImpl {
         head_con_var: None,
-        trait_name: cranelisp_types::TraitRef::new(None, TraitName::from("Sized")),
+        trait_name: cranelisp_types::TraitRef::new(
+            None,
+            TraitName::from("Sized"),
+            ReferenceScope::Enclosing,
+        ),
         target: TypeExpr::Named(cranelisp_types::TypeRef::new(
             Some(ModuleFullPath::from("primitives")),
             TypeName::from("Int"),
+            ReferenceScope::Enclosing,
         )),
         type_constraints: vec![],
         methods: vec![Defn {
@@ -417,7 +467,7 @@ fn omitted_default_can_dispatch_through_candidate_impl_sibling() {
     assert!(tc.has_impl(&TraitName::from("Sized"), &TypeName::from("Int")));
     let table = tc.symbol_table();
     let Some(callable) = table
-        .get("Sized.bump$primitives/Int")
+        .get("Sized.bump$primitives/Int$user")
         .and_then(Binding::callable)
     else {
         panic!("the checked default method must be written under its concrete mangle");
@@ -466,6 +516,7 @@ fn omitted_default_for_user_adt_keeps_receiver_type() {
                 type_expr: TypeExpr::Named(cranelisp_types::TypeRef::new(
                     None,
                     TypeName::from("Int"),
+                    ReferenceScope::Enclosing,
                 )),
                 span: Span::SYNTHETIC,
             }],
@@ -496,7 +547,7 @@ fn omitted_default_for_user_adt_keeps_receiver_type() {
         "every variable in the dispatch scheme must be fresh at each use: {dispatch_scheme:?}"
     );
     let scheme = &table
-        .get("Sizeable.weight$user/Box")
+        .get("Sizeable.weight$user/Box$user")
         .and_then(Binding::callable)
         .expect("the omitted default must be settled")
         .arm
@@ -530,10 +581,15 @@ fn annotated_default_result_mismatch_rejects_without_enrollment() {
     .unwrap();
     let impl_ = TraitImpl {
         head_con_var: None,
-        trait_name: cranelisp_types::TraitRef::new(None, TraitName::from("ConstrainedDefault")),
+        trait_name: cranelisp_types::TraitRef::new(
+            None,
+            TraitName::from("ConstrainedDefault"),
+            ReferenceScope::Enclosing,
+        ),
         target: TypeExpr::Named(cranelisp_types::TypeRef::new(
             Some(ModuleFullPath::from("primitives")),
             TypeName::from("Int"),
+            ReferenceScope::Enclosing,
         )),
         type_constraints: vec![],
         methods: vec![],
@@ -557,10 +613,15 @@ fn impl_return_mismatch_reports_trait_method_and_declared_direction() {
         .unwrap();
     let impl_ = TraitImpl {
         head_con_var: None,
-        trait_name: cranelisp_types::TraitRef::new(None, TraitName::from("D2")),
+        trait_name: cranelisp_types::TraitRef::new(
+            None,
+            TraitName::from("D2"),
+            ReferenceScope::Enclosing,
+        ),
         target: TypeExpr::Named(cranelisp_types::TypeRef::new(
             Some(ModuleFullPath::from("primitives")),
             TypeName::from("Int"),
+            ReferenceScope::Enclosing,
         )),
         type_constraints: vec![],
         methods: vec![Defn {
@@ -707,8 +768,16 @@ fn test_register_trait_impl() {
 
     let impl_ = TraitImpl {
         head_con_var: None,
-        trait_name: cranelisp_types::TraitRef::new(None, TraitName::from("TestTrait")),
-        target: TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from("Int"))),
+        trait_name: cranelisp_types::TraitRef::new(
+            None,
+            TraitName::from("TestTrait"),
+            ReferenceScope::Enclosing,
+        ),
+        target: TypeExpr::Named(cranelisp_types::TypeRef::new(
+            None,
+            TypeName::from("Int"),
+            ReferenceScope::Enclosing,
+        )),
         type_constraints: vec![],
         methods: vec![Defn {
             name: Symbol::from("test-op"),
@@ -750,8 +819,16 @@ fn test_has_impl_via_symbol_table() {
 
     let impl_ = TraitImpl {
         head_con_var: None,
-        trait_name: cranelisp_types::TraitRef::new(None, TraitName::from("TestTrait")),
-        target: TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from("Int"))),
+        trait_name: cranelisp_types::TraitRef::new(
+            None,
+            TraitName::from("TestTrait"),
+            ReferenceScope::Enclosing,
+        ),
+        target: TypeExpr::Named(cranelisp_types::TypeRef::new(
+            None,
+            TypeName::from("Int"),
+            ReferenceScope::Enclosing,
+        )),
         type_constraints: vec![],
         methods: vec![Defn {
             name: Symbol::from("test-op"),
@@ -797,8 +874,16 @@ fn test_generate_default_methods_produces_real_bodies() {
 
     let impl_ = TraitImpl {
         head_con_var: None,
-        trait_name: cranelisp_types::TraitRef::new(None, TraitName::from("Eq")),
-        target: TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from("Int"))),
+        trait_name: cranelisp_types::TraitRef::new(
+            None,
+            TraitName::from("Eq"),
+            ReferenceScope::Enclosing,
+        ),
+        target: TypeExpr::Named(cranelisp_types::TypeRef::new(
+            None,
+            TypeName::from("Int"),
+            ReferenceScope::Enclosing,
+        )),
         type_constraints: vec![],
         methods: vec![Defn {
             name: Symbol::from("="),
@@ -832,7 +917,7 @@ fn test_generate_default_methods_produces_real_bodies() {
 
     assert_eq!(defaults.len(), 1, "should generate 1 default method (!=)");
     let neq = &defaults[0];
-    assert_eq!(neq.name.as_ref(), "Eq.!=$primitives/Int");
+    assert_eq!(neq.name.as_ref(), "Eq.!=$primitives/Int$user");
     assert_eq!(neq.params().len(), 2);
 
     // Body should be (not (= x y)), not IntLit 0
@@ -840,8 +925,8 @@ fn test_generate_default_methods_produces_real_bodies() {
 }
 
 // ===========================================================================
-// S112 §7.3.5 Case-3 kind-check seam — slot-1 echo (shape + con_var spelling)
-// and slot-2 kind interpretation (`design/typecheck/hkt.md` §5.4). One
+// S112 §7.3.5 Case-3 kind-check seam — slot-1 echo (shape) and slot-2
+// kind interpretation (`design/typecheck/hkt.md` §5.4). One
 // deterministic path; the trait's DECLARATION is authoritative on its kind.
 // ===========================================================================
 
@@ -904,7 +989,7 @@ fn register_pair(tc: &mut crate::checker::TestFixture) {
 fn functor_impl(head_con_var: Option<&str>, target: TypeExpr, body: Expr) -> TraitImpl {
     TraitImpl {
         head_con_var: head_con_var.map(Symbol::from),
-        trait_name: TraitRef::new(None, TraitName::from("Functor")),
+        trait_name: TraitRef::new(None, TraitName::from("Functor"), ReferenceScope::Enclosing),
         target,
         type_constraints: vec![],
         methods: vec![Defn {
@@ -925,17 +1010,18 @@ fn functor_impl(head_con_var: Option<&str>, target: TypeExpr, body: Expr) -> Tra
 /// `(Trait Constructor)` pairing target — slot 2 of a higher-kinded impl.
 fn pairing(trait_name: &str, con: &str) -> TypeExpr {
     TypeExpr::Applied(
-        cranelisp_types::TypeRef::new(None, TypeName::from(trait_name)),
+        cranelisp_types::TypeRef::new(None, TypeName::from(trait_name), ReferenceScope::Enclosing),
         vec![TypeExpr::Named(cranelisp_types::TypeRef::new(
             None,
             TypeName::from(con),
+            ReferenceScope::Enclosing,
         ))],
     )
 }
 
 // spec: 07-traits §7.3.4/§7.3.5 Case 2 — POSITIVE. The correctly-echoed head
 // `(Functor f)` + a well-kinded pairing `(Functor Option)` registers. The seam
-// passes shape + spelling and the constructor's arity (1) matches `f`.
+// passes the shape check and the constructor's arity (1) matches `f`.
 #[test]
 fn hkt_impl_correct_echo_and_pairing_accepts() {
     let mut tc = tf_prims();
@@ -951,31 +1037,6 @@ fn hkt_impl_correct_echo_and_pairing_accepts() {
     tc.register_trait_impl_self(&impl_)
         .expect("correct echo `(Functor f)` + well-kinded `(Functor Option)` must register");
     assert!(tc.has_impl(&TraitName::from("Functor"), &TypeName::from("Option")));
-}
-
-// spec: 07-traits §7.3 "Slot 1 is fixed" (hkt.md §5.4 step 3, spelling bit) —
-// NEGATIVE. A parenthesized head with the WRONG con_var spelling `(Functor g)`
-// passes the shape bit (`Some(_)`) but its spelling `g` ≠ the declared `f`, so
-// it is rejected with a diagnostic naming BOTH spellings and the expected form.
-#[test]
-fn hkt_impl_wrong_con_var_spelling_rejected() {
-    let mut tc = tf_prims();
-    register_option(&mut tc);
-    tc.register_trait_decl_self(&functor_decl()).unwrap();
-
-    let impl_ = functor_impl(
-        Some("g"), // wrong spelling
-        pairing("Functor", "Option"),
-        Expr::var(Symbol::from("None"), Span::SYNTHETIC),
-    );
-    let err = tc
-        .register_trait_impl_self(&impl_)
-        .expect_err("`(Functor g)` does not echo declared `(Functor f)`");
-    let msg = err.message();
-    assert!(msg.contains('g'), "names the written spelling: {msg}");
-    assert!(msg.contains('f'), "names the declared spelling: {msg}");
-    assert!(msg.contains("Functor"), "names the trait: {msg}");
-    assert!(!tc.has_impl(&TraitName::from("Functor"), &TypeName::from("Option")));
 }
 
 // spec: 07-traits §7.3 "Slot 1 is fixed" (hkt.md §5.4 step 3, shape bit) —
@@ -1017,8 +1078,12 @@ fn conventional_impl_parenthesized_head_rejected() {
 
     let impl_ = TraitImpl {
         head_con_var: Some(Symbol::from("f")), // parenthesized head on a conventional trait
-        trait_name: TraitRef::new(None, TraitName::from("Display")),
-        target: TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from("Int"))),
+        trait_name: TraitRef::new(None, TraitName::from("Display"), ReferenceScope::Enclosing),
+        target: TypeExpr::Named(cranelisp_types::TypeRef::new(
+            None,
+            TypeName::from("Int"),
+            ReferenceScope::Enclosing,
+        )),
         type_constraints: vec![],
         methods: vec![Defn {
             name: Symbol::from("show"),
@@ -1085,12 +1150,17 @@ fn hkt_impl_applied_type_in_pairing_rejected() {
 
     // target = (Functor (Option Int))
     let target = TypeExpr::Applied(
-        cranelisp_types::TypeRef::new(None, TypeName::from("Functor")),
+        cranelisp_types::TypeRef::new(None, TypeName::from("Functor"), ReferenceScope::Enclosing),
         vec![TypeExpr::Applied(
-            cranelisp_types::TypeRef::new(None, TypeName::from("Option")),
+            cranelisp_types::TypeRef::new(
+                None,
+                TypeName::from("Option"),
+                ReferenceScope::Enclosing,
+            ),
             vec![TypeExpr::Named(cranelisp_types::TypeRef::new(
                 None,
                 TypeName::from("Int"),
+                ReferenceScope::Enclosing,
             ))],
         )],
     );
@@ -1148,10 +1218,11 @@ fn conventional_impl_under_applied_constructor_rejected() {
 
     let impl_ = TraitImpl {
         head_con_var: None,
-        trait_name: TraitRef::new(None, TraitName::from("Display")),
+        trait_name: TraitRef::new(None, TraitName::from("Display"), ReferenceScope::Enclosing),
         target: TypeExpr::Named(cranelisp_types::TypeRef::new(
             None,
             TypeName::from("Option"),
+            ReferenceScope::Enclosing,
         )),
         type_constraints: vec![],
         methods: vec![Defn {
@@ -1200,7 +1271,7 @@ fn disp_decl(name: &str) -> TraitDecl {
 fn disp_impl(trait_name: &str, target: TypeExpr) -> TraitImpl {
     TraitImpl {
         head_con_var: None,
-        trait_name: TraitRef::new(None, TraitName::from(trait_name)),
+        trait_name: TraitRef::new(None, TraitName::from(trait_name), ReferenceScope::Enclosing),
         target,
         type_constraints: vec![],
         methods: vec![Defn {
@@ -1327,10 +1398,12 @@ fn pairing_qualified(module: &str, trait_name: &str, con: &str) -> TypeExpr {
         cranelisp_types::TypeRef::new(
             Some(ModuleFullPath::from(module)),
             TypeName::from(trait_name),
+            ReferenceScope::Enclosing,
         ),
         vec![TypeExpr::Named(cranelisp_types::TypeRef::new(
             None,
             TypeName::from(con),
+            ReferenceScope::Enclosing,
         ))],
     )
 }
@@ -1452,10 +1525,18 @@ fn conventional_impl_over_applied_target_rejected() {
     tc.register_trait_decl_self(&disp_decl("Disp")).unwrap();
 
     let target = TypeExpr::Applied(
-        cranelisp_types::TypeRef::new(None, TypeName::from("Option")),
+        cranelisp_types::TypeRef::new(None, TypeName::from("Option"), ReferenceScope::Enclosing),
         vec![
-            TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from("Int"))),
-            TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from("Int"))),
+            TypeExpr::Named(cranelisp_types::TypeRef::new(
+                None,
+                TypeName::from("Int"),
+                ReferenceScope::Enclosing,
+            )),
+            TypeExpr::Named(cranelisp_types::TypeRef::new(
+                None,
+                TypeName::from("Int"),
+                ReferenceScope::Enclosing,
+            )),
         ],
     );
     let err = tc
@@ -1492,10 +1573,11 @@ fn conventional_impl_exactly_arity_target_accepts() {
     tc.register_trait_decl_self(&disp_decl("Disp")).unwrap();
 
     let target = TypeExpr::Applied(
-        cranelisp_types::TypeRef::new(None, TypeName::from("Option")),
+        cranelisp_types::TypeRef::new(None, TypeName::from("Option"), ReferenceScope::Enclosing),
         vec![TypeExpr::Named(cranelisp_types::TypeRef::new(
             None,
             TypeName::from("Int"),
+            ReferenceScope::Enclosing,
         ))],
     );
     tc.register_trait_impl_self(&disp_impl("Disp", target))
@@ -1646,6 +1728,7 @@ fn type_ref_expr(module: Option<&str>, name: &str) -> TypeExpr {
     TypeExpr::Named(cranelisp_types::TypeRef::new(
         module.map(ModuleFullPath::from),
         TypeName::from(name),
+        ReferenceScope::Enclosing,
     ))
 }
 
@@ -1709,8 +1792,11 @@ fn written_record_labels_a_qualified_trait_with_its_qualifier() {
     seed_glob_import(&mut tc, &ModuleFullPath::from("primitives"));
 
     let mut impl_ = disp_impl("Display", type_ref_expr(None, "Int"));
-    impl_.trait_name =
-        cranelisp_types::TraitRef::new(Some(fmt.clone()), TraitName::from("Display"));
+    impl_.trait_name = cranelisp_types::TraitRef::new(
+        Some(fmt.clone()),
+        TraitName::from("Display"),
+        ReferenceScope::Enclosing,
+    );
     tc.register_trait_impl_self(&impl_).unwrap();
 
     let writer = tc.modules.get(&user).unwrap();
@@ -1856,7 +1942,7 @@ fn refused_rollback_does_not_stop_cleanup_and_first_refusal_is_reported() {
     touch_shell(&tc, "V");
 
     env.abandon_pending_trait_impls(pending, &mut frame);
-    let closed = env.close_impl_shell_frame(&tc.state, frame, false);
+    let closed = env.close_impl_shell_frame(&mut tc.state, frame, false);
 
     assert!(!holds_shell(&tc, "T"), "T is rolled back after U's refusal");
     let refusal = closed.expect_err("a refusal is reported");
@@ -1891,7 +1977,7 @@ fn failing_exit_reports_the_recorded_refusal_in_place_of_its_error() {
         location: cranelisp_types::ErrorLocation::from_span(Span::SYNTHETIC),
     };
     let reported = env
-        .close_impl_shell_frame_with(&tc.state, frame, Err::<(), _>(own))
+        .close_impl_shell_frame_with(&mut tc.state, frame, Err::<(), _>(own))
         .expect_err("the exit fails");
     assert!(
         reported.to_string().contains(tr_key("T").as_ref()),
@@ -1900,7 +1986,7 @@ fn failing_exit_reports_the_recorded_refusal_in_place_of_its_error() {
 
     let clean = crate::traits::ImplShellFrame::default();
     assert_eq!(
-        env.close_impl_shell_frame_with(&tc.state, clean, Ok(7))
+        env.close_impl_shell_frame_with(&mut tc.state, clean, Ok(7))
             .ok(),
         Some(7)
     );
@@ -2246,7 +2332,7 @@ fn a_pair_held_by_another_module_is_refused_at_the_impl_form() {
 fn generated_default_result_is_the_family_clause_the_drain_selects() {
     let mut tc = tc_with_prims();
     let source = "(defn pick ([:primitives/Int x] 41) ([:primitives/Bool x] true))\n\
-                  (deftrait T (req [self] self) (value [self] (pick self)))\n\
+                  (deftrait (T [r]) (req [self] self) (value [self] :r (pick self)))\n\
                   (impl T primitives/Int (defn req [x] x))\n\
                   (impl T primitives/Bool (defn req [x] x))";
     let forms = cranelisp_frontend::build_forms(&cranelisp_frontend::parse(source).expect("parse"))
@@ -2257,7 +2343,7 @@ fn generated_default_result_is_the_family_clause_the_drain_selects() {
             ModuleFullPath::from("primitives"),
             TypeName::from(target),
         );
-        let key = crate::traits::mangle_trait_method("T", "value", &fq);
+        let key = crate::traits::mangle_trait_method(&test_fqtn_trait("T"), "value", &fq);
         let scheme = tc
             .modules
             .get(&tc.state.current_module)
@@ -2292,7 +2378,7 @@ fn generic_receiver_method_calling_a_family_stays_a_template() {
         .expect("build");
     tc.check_program_self(&forms).expect("the cluster checks");
     let fq = cranelisp_types::FQTypeName::new(ModuleFullPath::from("test"), TypeName::from("Opt"));
-    let key = crate::traits::mangle_trait_method("Size", "size", &fq);
+    let key = crate::traits::mangle_trait_method(&test_fqtn_trait("Size"), "size", &fq);
     let table = tc.modules.get(&tc.state.current_module).expect("module");
     let callable = table
         .get(key.as_str())
@@ -2325,7 +2411,10 @@ fn generic_receiver_method_calling_a_family_stays_a_template() {
 // caller gets an instance. The control has nothing pending.
 #[test]
 fn independent_pending_work_leaves_a_generic_default_a_template_for_its_caller() {
-    for body in ["(let [unused (pick 1)] [])", "[]"] {
+    for body in [
+        ":(primitives/Vec primitives/Int) (let [unused (pick 1)] [])",
+        ":(primitives/Vec primitives/Int) []",
+    ] {
         let mut tc = tc_with_prims();
         let source = format!(
             "(deftype (Opt a) None (Some [:a v]))\n\
@@ -2342,7 +2431,7 @@ fn independent_pending_work_leaves_a_generic_default_a_template_for_its_caller()
             .unwrap_or_else(|e| panic!("{body}: {e:?}"));
         let fq =
             cranelisp_types::FQTypeName::new(ModuleFullPath::from("test"), TypeName::from("Opt"));
-        let key = crate::traits::mangle_trait_method("T", "values", &fq);
+        let key = crate::traits::mangle_trait_method(&test_fqtn_trait("T"), "values", &fq);
         let table = tc.modules.get(&tc.state.current_module).expect("module");
         let instances = table
             .all_symbols()
@@ -2401,7 +2490,11 @@ fn deferral_cell(
     } else {
         cranelisp_types::FQTypeName::new(ModuleFullPath::from("primitives"), TypeName::from("Int"))
     };
-    let key = crate::traits::mangle_trait_method("T", "value", &target);
+    let key = crate::traits::mangle_trait_method(
+        &cranelisp_types::FQTraitName::new(home.clone(), TraitName::from("T")),
+        "value",
+        &target,
+    );
     let scheme_of = |module: &ModuleFullPath, name: &str| {
         tc.modules
             .get(module)
@@ -2433,7 +2526,7 @@ fn deferral_cell(
 
 const GENERIC: &str = "(Opt a)";
 const CONCRETE: &str = "primitives/Int";
-const INDEPENDENT: &str = "(let [unused (pick 1)] [])";
+const INDEPENDENT: &str = ":(primitives/Vec primitives/Int) (let [unused (pick 1)] [])";
 const INDEPENDENT_USE_GENERIC: &str =
     "(let [v :(primitives/Vec primitives/Int) (value (Some 1))] (primitives/vec-len v))";
 const INDEPENDENT_USE_CONCRETE: &str =
@@ -2488,7 +2581,7 @@ fn deferral_generic_receiver_independent_result() {
         let (method, use_, instances) =
             deferral_cell(GENERIC, INDEPENDENT, INDEPENDENT_USE_GENERIC, later)
                 .unwrap_or_else(|e| panic!("later={later}: {e}"));
-        assert_eq!(method.type_vars.len(), 2, "later={later}: {method:?}");
+        assert_eq!(method.type_vars.len(), 1, "later={later}: {method:?}");
         assert_eq!(use_.ty, int_fn(), "later={later}");
         assert_eq!(instances, 1, "later={later}: the consumer's instance");
     }
@@ -2700,12 +2793,12 @@ fn inherited_copies_in_one_cluster_call_their_own_siblings() {
     tc.check_program_self(&forms).expect("the cluster checks");
     let mut spans = Vec::new();
     for target in ["Bool", "Int"] {
-        let body = published_body(&tc, &format!("E.ne2$primitives/{target}"));
+        let body = published_body(&tc, &format!("E.ne2$primitives/{target}$test"));
         let mut callees = Vec::new();
         eq2_callees(&body.body, &mut callees);
         assert_eq!(callees.len(), 1, "{target}: {callees:?}");
         assert!(
-            callees[0].contains(&format!("E.eq2$primitives/{target}")),
+            callees[0].contains(&format!("E.eq2$primitives/{target}$test")),
             "{target}'s copy calls its own `eq2`: {}",
             callees[0]
         );
@@ -2735,7 +2828,7 @@ fn inherited_copies_in_one_cluster_record_their_own_types() {
         .expect("build");
     tc.check_program_self(&forms).expect("the cluster checks");
     for (target, expected) in [("Int", Type::Int), ("String", Type::String)] {
-        let body = published_body(&tc, &format!("E.ne2$primitives/{target}"));
+        let body = published_body(&tc, &format!("E.ne2$primitives/{target}$test"));
         let mut binding = None;
         fn find_let(expr: &Expr, out: &mut Option<Option<Type>>) {
             if let Expr::Let { bindings, .. } = expr {

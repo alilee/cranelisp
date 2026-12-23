@@ -26,6 +26,9 @@
 //! documented in `examples/AGENTS.md` (training guidance), not in any spec/*.md file. The convention is a project-level
 //! testing pattern, not a language-level normative requirement.
 
+#[path = "helpers/mod.rs"]
+mod helpers;
+
 use std::io::Write;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -113,7 +116,15 @@ fn execute_with_stdin(command: &mut Command, input: Option<&str>) -> Output {
             .write_all(input.as_bytes())
             .expect("write example stdin");
     }
-    child.wait_with_output().expect("failed to run example")
+    child
+        .wait_with_output()
+        .inspect(|out| {
+            helpers::e2e::assert_no_concrete_instance_demand(
+                &String::from_utf8_lossy(&out.stdout),
+                &String::from_utf8_lossy(&out.stderr),
+            )
+        })
+        .expect("failed to run example")
 }
 
 fn run_example(path: &Path) -> Output {
@@ -312,6 +323,12 @@ fn link_and_execute_example_with_stdin(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
+        .inspect(|out| {
+            helpers::e2e::assert_no_concrete_instance_demand(
+                &String::from_utf8_lossy(&out.stdout),
+                &String::from_utf8_lossy(&out.stderr),
+            )
+        })
         .expect("failed to run cranelisp --link");
     if !link.status.success() || !artifact.exists() {
         let stderr = String::from_utf8_lossy(&link.stderr);
@@ -468,7 +485,7 @@ fn multi_file_nested_directory_example_runs_with_documented_exit() {
         "(import [primitives [pure add-i64]])\n\
          (mod math)\n\
          (mod util)\n\
-         (defn main [] (primitives/pure (add-i64 (math/square 5) (util/double 4))))\n",
+         (defn main [] (primitives/pure (add-i64 (main.math/square 5) (main.util/double 4))))\n",
     )
     .expect("write main.cl");
     std::fs::write(
@@ -491,6 +508,12 @@ fn multi_file_nested_directory_example_runs_with_documented_exit() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
+        .inspect(|out| {
+            helpers::e2e::assert_no_concrete_instance_demand(
+                &String::from_utf8_lossy(&out.stdout),
+                &String::from_utf8_lossy(&out.stderr),
+            )
+        })
         .expect("failed to run cranelisp");
 
     // 25 + 8 = 33. The exit code is `main`'s Int return per spec/10-io.md §10.
@@ -636,6 +659,12 @@ fn program_tests_example_reports_four_passes_under_test_mode() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
+        .inspect(|out| {
+            helpers::e2e::assert_no_concrete_instance_demand(
+                &String::from_utf8_lossy(&out.stdout),
+                &String::from_utf8_lossy(&out.stderr),
+            )
+        })
         .expect("failed to run cranelisp --test");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);

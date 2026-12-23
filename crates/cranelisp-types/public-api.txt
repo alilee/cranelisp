@@ -65,6 +65,9 @@ pub cranelisp_types::CranelispError::CodegenError::message: alloc::string::Strin
 pub cranelisp_types::CranelispError::MacroError
 pub cranelisp_types::CranelispError::MacroError::location: cranelisp_types::ErrorLocation
 pub cranelisp_types::CranelispError::MacroError::message: alloc::string::String
+pub cranelisp_types::CranelispError::ModuleCapacity
+pub cranelisp_types::CranelispError::ModuleCapacity::exhausted: cranelisp_types::GotExhausted
+pub cranelisp_types::CranelispError::ModuleCapacity::location: cranelisp_types::ErrorLocation
 pub cranelisp_types::CranelispError::ModuleError
 pub cranelisp_types::CranelispError::ModuleError::location: cranelisp_types::ErrorLocation
 pub cranelisp_types::CranelispError::ModuleError::message: alloc::string::String
@@ -76,6 +79,7 @@ pub cranelisp_types::CranelispError::TypeError
 pub cranelisp_types::CranelispError::TypeError::location: cranelisp_types::ErrorLocation
 pub cranelisp_types::CranelispError::TypeError::message: alloc::string::String
 impl cranelisp_types::CranelispError
+pub fn cranelisp_types::CranelispError::locate_in(&mut self, core::option::Option<&std::path::Path>, &str)
 pub fn cranelisp_types::CranelispError::location(&self) -> &cranelisp_types::ErrorLocation
 pub fn cranelisp_types::CranelispError::message(&self) -> &str
 pub fn cranelisp_types::CranelispError::span(&self) -> cranelisp_types::Span
@@ -186,6 +190,7 @@ pub cranelisp_types::Expr::Var
 pub cranelisp_types::Expr::Var::inferred_type: core::option::Option<alloc::boxed::Box<cranelisp_types::Type>>
 pub cranelisp_types::Expr::Var::name: cranelisp_types::Symbol
 pub cranelisp_types::Expr::Var::resolved_call: core::option::Option<alloc::boxed::Box<cranelisp_types::ResolvedCall>>
+pub cranelisp_types::Expr::Var::scope: cranelisp_types::ReferenceScope
 pub cranelisp_types::Expr::Var::span: cranelisp_types::Span
 pub cranelisp_types::Expr::VecLit
 pub cranelisp_types::Expr::VecLit::elements: alloc::vec::Vec<cranelisp_types::Expr>
@@ -196,6 +201,9 @@ pub fn cranelisp_types::Expr::inferred_type(&self) -> core::option::Option<&cran
 pub fn cranelisp_types::Expr::set_inferred_type(&mut self, core::option::Option<alloc::boxed::Box<cranelisp_types::Type>>)
 pub fn cranelisp_types::Expr::span(&self) -> cranelisp_types::Span
 pub fn cranelisp_types::Expr::var(cranelisp_types::Symbol, cranelisp_types::Span) -> cranelisp_types::Expr
+pub enum cranelisp_types::ImplMethodSource
+pub cranelisp_types::ImplMethodSource::Inherited
+pub cranelisp_types::ImplMethodSource::Written
 #[non_exhaustive] pub enum cranelisp_types::ImportEntry
 pub cranelisp_types::ImportEntry::MemberGlob(cranelisp_types::Symbol)
 pub cranelisp_types::ImportEntry::Name
@@ -265,18 +273,6 @@ pub fn cranelisp_types::LifecycleError::from(cranelisp_types::SlotMintError) -> 
 impl core::error::Error for cranelisp_types::LifecycleError
 impl core::fmt::Display for cranelisp_types::LifecycleError
 pub fn cranelisp_types::LifecycleError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-#[non_exhaustive] pub enum cranelisp_types::MacroInvokeError
-pub cranelisp_types::MacroInvokeError::Aborted
-pub cranelisp_types::MacroInvokeError::Aborted::fq: cranelisp_types::FQSymbol
-pub cranelisp_types::MacroInvokeError::Aborted::message: alloc::string::String
-pub cranelisp_types::MacroInvokeError::Aborted::span: cranelisp_types::Span
-pub cranelisp_types::MacroInvokeError::Malformed
-pub cranelisp_types::MacroInvokeError::Malformed::fq: cranelisp_types::FQSymbol
-pub cranelisp_types::MacroInvokeError::Malformed::message: alloc::string::String
-pub cranelisp_types::MacroInvokeError::Malformed::span: cranelisp_types::Span
-impl core::error::Error for cranelisp_types::MacroInvokeError
-impl core::fmt::Display for cranelisp_types::MacroInvokeError
-pub fn cranelisp_types::MacroInvokeError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub enum cranelisp_types::MacroParam
 pub cranelisp_types::MacroParam::Bracket
 pub cranelisp_types::MacroParam::Bracket::fixed: alloc::vec::Vec<cranelisp_types::Symbol>
@@ -286,6 +282,11 @@ pub enum cranelisp_types::Mode
 pub cranelisp_types::Mode::Borrowed
 pub cranelisp_types::Mode::Copy
 pub cranelisp_types::Mode::Owned
+pub enum cranelisp_types::ModuleReference
+pub cranelisp_types::ModuleReference::Parent(cranelisp_types::ModuleFullPath)
+pub cranelisp_types::ModuleReference::Path(cranelisp_types::ModuleFullPath)
+impl cranelisp_types::ModuleReference
+pub fn cranelisp_types::ModuleReference::read(&cranelisp_types::ModuleFullPath, &str) -> core::option::Option<cranelisp_types::ModuleReference>
 pub enum cranelisp_types::ModuleStrategy
 pub cranelisp_types::ModuleStrategy::Additive
 pub cranelisp_types::ModuleStrategy::Replace
@@ -369,7 +370,6 @@ pub cranelisp_types::MonoExpr::Trace::body: alloc::boxed::Box<cranelisp_types::M
 pub cranelisp_types::MonoExpr::Trace::span: cranelisp_types::Span
 pub cranelisp_types::MonoExpr::Trace::ty: cranelisp_types::ConcreteType
 pub cranelisp_types::MonoExpr::Var
-pub cranelisp_types::MonoExpr::Var::name: cranelisp_types::Symbol
 pub cranelisp_types::MonoExpr::Var::resolution: cranelisp_types::VarRef
 pub cranelisp_types::MonoExpr::Var::resolved_call: core::option::Option<alloc::boxed::Box<cranelisp_types::ResolvedCall>>
 pub cranelisp_types::MonoExpr::Var::span: cranelisp_types::Span
@@ -384,7 +384,6 @@ pub cranelisp_types::MonoExpr::VecLit::unique_static: core::option::Option<bool>
 impl cranelisp_types::MonoExpr
 pub fn cranelisp_types::MonoExpr::from_expr(&cranelisp_types::Expr, &std::collections::hash::map::HashMap<cranelisp_types::Span, cranelisp_types::FQSymbol>, &std::collections::hash::map::HashMap<cranelisp_types::Span, cranelisp_types::VarRef>, &std::collections::hash::map::HashMap<cranelisp_types::Span, cranelisp_types::ApplyRef>) -> core::result::Result<cranelisp_types::MonoExpr, cranelisp_types::ViewBuildError>
 pub fn cranelisp_types::MonoExpr::span(&self) -> cranelisp_types::Span
-pub fn cranelisp_types::MonoExpr::synthetic_local_from_expr(&cranelisp_types::Expr, &std::collections::hash::map::HashMap<cranelisp_types::Span, cranelisp_types::FQSymbol>) -> cranelisp_types::MonoExpr
 pub fn cranelisp_types::MonoExpr::ty(&self) -> &cranelisp_types::ConcreteType
 pub enum cranelisp_types::NotConcrete
 pub cranelisp_types::NotConcrete::HktHead(cranelisp_types::TypeId)
@@ -475,6 +474,9 @@ pub cranelisp_types::Realization::Dll
 pub cranelisp_types::Realization::ExternShim
 pub cranelisp_types::Realization::FacadeOf
 pub cranelisp_types::Realization::FacadeOf::abi_name: cranelisp_types::LinkerSymbol
+pub enum cranelisp_types::ReferenceScope
+pub cranelisp_types::ReferenceScope::Enclosing
+pub cranelisp_types::ReferenceScope::Module(cranelisp_types::ModuleFullPath)
 #[non_exhaustive] pub enum cranelisp_types::ResolutionGap
 pub cranelisp_types::ResolutionGap::SymbolTypechecked(cranelisp_types::FQSymbol)
 pub cranelisp_types::ResolutionGap::Type(cranelisp_types::FQTypeName)
@@ -488,6 +490,10 @@ pub cranelisp_types::ResolveError::ConstructorNotFound
 pub cranelisp_types::ResolveError::ConstructorNotFound::from_module: cranelisp_types::ModuleFullPath
 pub cranelisp_types::ResolveError::ConstructorNotFound::name: cranelisp_types::Symbol
 pub cranelisp_types::ResolveError::ConstructorNotFound::span: cranelisp_types::Span
+pub cranelisp_types::ResolveError::NoParentModule
+pub cranelisp_types::ResolveError::NoParentModule::from_module: cranelisp_types::ModuleFullPath
+pub cranelisp_types::ResolveError::NoParentModule::name: cranelisp_types::Symbol
+pub cranelisp_types::ResolveError::NoParentModule::span: cranelisp_types::Span
 pub cranelisp_types::ResolveError::PrivateInaccessible
 pub cranelisp_types::ResolveError::PrivateInaccessible::defining_module: cranelisp_types::ModuleFullPath
 pub cranelisp_types::ResolveError::PrivateInaccessible::from_module: cranelisp_types::ModuleFullPath
@@ -569,7 +575,7 @@ pub cranelisp_types::Sexp::Float(f64, cranelisp_types::Span)
 pub cranelisp_types::Sexp::Int(i64, cranelisp_types::Span)
 pub cranelisp_types::Sexp::List(alloc::vec::Vec<cranelisp_types::Sexp>, cranelisp_types::Span)
 pub cranelisp_types::Sexp::Str(alloc::string::String, cranelisp_types::Span)
-pub cranelisp_types::Sexp::Symbol(alloc::string::String, cranelisp_types::Span)
+pub cranelisp_types::Sexp::Symbol(alloc::string::String, cranelisp_types::Span, cranelisp_types::ReferenceScope)
 impl cranelisp_types::Sexp
 pub fn cranelisp_types::Sexp::format_flat(&self) -> alloc::string::String
 pub fn cranelisp_types::Sexp::format_indented(&self, usize) -> alloc::string::String
@@ -608,7 +614,7 @@ pub cranelisp_types::TemplateBody::Synth(cranelisp_types::SynthSpec)
 pub cranelisp_types::TemplateBody::UniformRust
 pub cranelisp_types::TemplateBody::UniformRust::abi_name: cranelisp_types::LinkerSymbol
 pub enum cranelisp_types::TemplateKind
-pub cranelisp_types::TemplateKind::Constrained(alloc::boxed::Box<cranelisp_types::ConstrainedMeta>)
+pub cranelisp_types::TemplateKind::Constrained
 pub cranelisp_types::TemplateKind::Parametric
 pub enum cranelisp_types::TopLevel
 pub cranelisp_types::TopLevel::Defn(cranelisp_types::Defn)
@@ -622,6 +628,10 @@ pub cranelisp_types::TopLevel::TypeDef::name: cranelisp_types::TypeName
 pub cranelisp_types::TopLevel::TypeDef::span: cranelisp_types::Span
 pub cranelisp_types::TopLevel::TypeDef::type_params: alloc::vec::Vec<cranelisp_types::Symbol>
 pub cranelisp_types::TopLevel::TypeDef::visibility: cranelisp_types::Visibility
+pub enum cranelisp_types::TraitHead
+pub cranelisp_types::TraitHead::Constructor(cranelisp_types::Symbol)
+pub cranelisp_types::TraitHead::ImplFixed(cranelisp_types::Symbol)
+pub cranelisp_types::TraitHead::Plain
 pub enum cranelisp_types::TraitMethodKind
 pub cranelisp_types::TraitMethodKind::Default
 pub cranelisp_types::TraitMethodKind::Default::body: cranelisp_types::Expr
@@ -647,7 +657,8 @@ impl core::fmt::Display for cranelisp_types::Type
 pub fn cranelisp_types::Type::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub enum cranelisp_types::TypeExpr
 pub cranelisp_types::TypeExpr::Applied(cranelisp_types::TypeRef, alloc::vec::Vec<cranelisp_types::TypeExpr>)
-pub cranelisp_types::TypeExpr::Bounds(alloc::vec::Vec<cranelisp_types::TraitRef>)
+pub cranelisp_types::TypeExpr::BoundedVar(alloc::vec::Vec<cranelisp_types::BoundRef>, cranelisp_types::Symbol)
+pub cranelisp_types::TypeExpr::Bounds(alloc::vec::Vec<cranelisp_types::BoundRef>)
 pub cranelisp_types::TypeExpr::FnType(alloc::vec::Vec<cranelisp_types::TypeExpr>, alloc::boxed::Box<cranelisp_types::TypeExpr>)
 pub cranelisp_types::TypeExpr::Named(cranelisp_types::TypeRef)
 pub cranelisp_types::TypeExpr::SelfType
@@ -712,6 +723,9 @@ pub fn cranelisp_types::Binding<C>::new(cranelisp_types::Decl<C>, cranelisp_type
 pub fn cranelisp_types::Binding<C>::trait_method(&self) -> core::option::Option<&cranelisp_types::TraitMethodRecord>
 pub fn cranelisp_types::Binding<C>::type_def_info(&self) -> core::option::Option<&cranelisp_types::TypeDefInfo>
 pub fn cranelisp_types::Binding<C>::value_use(&self) -> bool
+pub struct cranelisp_types::BoundRef
+pub cranelisp_types::BoundRef::args: alloc::vec::Vec<cranelisp_types::TypeExpr>
+pub cranelisp_types::BoundRef::trait_ref: cranelisp_types::TraitRef
 #[non_exhaustive] pub struct cranelisp_types::Callable<C: cranelisp_types::CodeStore>
 pub cranelisp_types::Callable::arm: cranelisp_types::CallableArm<C>
 pub cranelisp_types::Callable::docstring: core::option::Option<alloc::string::String>
@@ -767,10 +781,6 @@ pub cranelisp_types::ConcurrencyDescriptor::token: u64
 impl cranelisp_types::ConcurrencyDescriptor
 pub const fn cranelisp_types::ConcurrencyDescriptor::from_scheduling_class(cranelisp_types::SchedulingClass) -> Self
 pub const fn cranelisp_types::ConcurrencyDescriptor::nearest_scheduling_class(&self) -> cranelisp_types::SchedulingClass
-#[non_exhaustive] pub struct cranelisp_types::ConstrainedMeta
-pub cranelisp_types::ConstrainedMeta::constraints: std::collections::hash::map::HashMap<cranelisp_types::TypeId, alloc::vec::Vec<cranelisp_types::FQTraitName>>
-impl cranelisp_types::ConstrainedMeta
-pub fn cranelisp_types::ConstrainedMeta::new(std::collections::hash::map::HashMap<cranelisp_types::TypeId, alloc::vec::Vec<cranelisp_types::FQTraitName>>) -> Self
 pub struct cranelisp_types::ConstructorDef
 pub cranelisp_types::ConstructorDef::docstring: core::option::Option<alloc::string::String>
 pub cranelisp_types::ConstructorDef::fields: alloc::vec::Vec<cranelisp_types::FieldDef>
@@ -803,18 +813,21 @@ pub struct cranelisp_types::DisplayInfo
 pub cranelisp_types::DisplayInfo::scheme: core::option::Option<cranelisp_types::Scheme>
 pub cranelisp_types::DisplayInfo::ty: cranelisp_types::Type
 #[non_exhaustive] pub struct cranelisp_types::ErrorLocation
-pub cranelisp_types::ErrorLocation::context: core::option::Option<alloc::string::String>
-pub cranelisp_types::ErrorLocation::file: core::option::Option<std::path::PathBuf>
-pub cranelisp_types::ErrorLocation::fq: core::option::Option<cranelisp_types::FQSymbol>
-pub cranelisp_types::ErrorLocation::line_col: core::option::Option<cranelisp_types::LineColRange>
 pub cranelisp_types::ErrorLocation::span: cranelisp_types::Span
 impl cranelisp_types::ErrorLocation
+pub fn cranelisp_types::ErrorLocation::context(&self) -> core::option::Option<&str>
+pub fn cranelisp_types::ErrorLocation::file(&self) -> core::option::Option<&std::path::Path>
+pub fn cranelisp_types::ErrorLocation::fq(&self) -> core::option::Option<&cranelisp_types::FQSymbol>
 pub fn cranelisp_types::ErrorLocation::from_span(cranelisp_types::Span) -> Self
 pub fn cranelisp_types::ErrorLocation::from_span_file(cranelisp_types::Span, core::option::Option<std::path::PathBuf>) -> Self
+pub fn cranelisp_types::ErrorLocation::line_col(&self) -> core::option::Option<&cranelisp_types::LineColRange>
+pub fn cranelisp_types::ErrorLocation::set_context(&mut self, core::option::Option<alloc::string::String>)
+pub fn cranelisp_types::ErrorLocation::set_file(&mut self, core::option::Option<std::path::PathBuf>)
+pub fn cranelisp_types::ErrorLocation::set_fq(&mut self, core::option::Option<cranelisp_types::FQSymbol>)
 pub fn cranelisp_types::ErrorLocation::unknown() -> Self
 pub struct cranelisp_types::ExportSpec
 pub cranelisp_types::ExportSpec::alias: core::option::Option<cranelisp_types::ModuleName>
-pub cranelisp_types::ExportSpec::module_path: cranelisp_types::ModuleFullPath
+pub cranelisp_types::ExportSpec::module: cranelisp_types::ModuleReference
 pub cranelisp_types::ExportSpec::names: cranelisp_types::ImportNames
 pub cranelisp_types::ExportSpec::span: cranelisp_types::Span
 pub struct cranelisp_types::FQSymbol
@@ -844,6 +857,7 @@ pub struct cranelisp_types::FieldInfo
 pub cranelisp_types::FieldInfo::name: cranelisp_types::Symbol
 pub cranelisp_types::FieldInfo::ty: cranelisp_types::Type
 #[non_exhaustive] pub struct cranelisp_types::GotExhausted
+pub cranelisp_types::GotExhausted::definition: cranelisp_types::Symbol
 pub cranelisp_types::GotExhausted::module: cranelisp_types::ModuleFullPath
 impl core::error::Error for cranelisp_types::GotExhausted
 impl core::fmt::Display for cranelisp_types::GotExhausted
@@ -854,7 +868,7 @@ pub fn cranelisp_types::GotTable::base_ptr(&self) -> *const u8
 pub fn cranelisp_types::GotTable::load_slot(&self, usize) -> *const u8
 pub fn cranelisp_types::GotTable::new() -> Self
 pub fn cranelisp_types::GotTable::store_slot(&self, usize, *const u8)
-pub fn cranelisp_types::GotTable::with_static_backing(&'static [core::sync::atomic::AtomicPtr<u8>; 1024]) -> Self
+pub fn cranelisp_types::GotTable::with_static_backing(&'static [core::sync::atomic::AtomicPtr<u8>; 1024], cranelisp_types::LinkerSymbol) -> Self
 impl core::clone::Clone for cranelisp_types::GotTable
 pub fn cranelisp_types::GotTable::clone(&self) -> Self
 impl core::default::Default for cranelisp_types::GotTable
@@ -870,6 +884,14 @@ impl cranelisp_types::HeapHeader
 pub const cranelisp_types::HeapHeader::ALLOC_SIZE_OFFSET: i32
 pub const cranelisp_types::HeapHeader::RC_OFFSET: i32
 pub const cranelisp_types::HeapHeader::SIZE: usize
+pub struct cranelisp_types::ImplBinding
+impl cranelisp_types::ImplBinding
+pub fn cranelisp_types::ImplBinding::binding(&self) -> &cranelisp_types::Type
+pub fn cranelisp_types::ImplBinding::new(alloc::vec::Vec<cranelisp_types::Type>, cranelisp_types::Type) -> core::option::Option<Self>
+pub fn cranelisp_types::ImplBinding::target_args(&self) -> &[cranelisp_types::Type]
+pub struct cranelisp_types::ImplMethod
+pub cranelisp_types::ImplMethod::name: cranelisp_types::Symbol
+pub cranelisp_types::ImplMethod::source: cranelisp_types::ImplMethodSource
 #[non_exhaustive] pub struct cranelisp_types::ImplShell
 pub cranelisp_types::ImplShell::impl_module: cranelisp_types::ModuleFullPath
 pub cranelisp_types::ImplShell::impl_type: cranelisp_types::FQTypeName
@@ -877,7 +899,7 @@ pub cranelisp_types::ImplShell::methods: alloc::vec::Vec<cranelisp_types::Symbol
 pub cranelisp_types::ImplShell::trait_name: cranelisp_types::FQTraitName
 pub struct cranelisp_types::ImportSpec
 pub cranelisp_types::ImportSpec::alias: core::option::Option<cranelisp_types::ModuleName>
-pub cranelisp_types::ImportSpec::module_path: cranelisp_types::ModuleFullPath
+pub cranelisp_types::ImportSpec::module: cranelisp_types::ModuleReference
 pub cranelisp_types::ImportSpec::names: cranelisp_types::ImportNames
 pub cranelisp_types::ImportSpec::span: cranelisp_types::Span
 #[non_exhaustive] pub struct cranelisp_types::InstanceLink
@@ -1086,7 +1108,7 @@ pub fn cranelisp_types::RetainedCallables<C>::drop(&mut self)
 pub cranelisp_types::RetiredSlot::reason: cranelisp_types::RetireReason
 pub cranelisp_types::RetiredSlot::slot: cranelisp_types::CallableSlot
 pub struct cranelisp_types::Scheme
-pub cranelisp_types::Scheme::constraints: std::collections::hash::map::HashMap<cranelisp_types::TypeId, alloc::vec::Vec<cranelisp_types::FQTraitName>>
+pub cranelisp_types::Scheme::constraints: std::collections::hash::map::HashMap<cranelisp_types::TypeId, alloc::vec::Vec<cranelisp_types::TraitBound>>
 pub cranelisp_types::Scheme::ty: cranelisp_types::Type
 pub cranelisp_types::Scheme::type_vars: alloc::vec::Vec<cranelisp_types::TypeId>
 pub struct cranelisp_types::Span
@@ -1108,6 +1130,7 @@ pub fn cranelisp_types::SpecialFormRecord::new(cranelisp_types::Scheme, alloc::v
 pub struct cranelisp_types::StagedImplShell<C: cranelisp_types::CodeStore>
 impl<C: cranelisp_types::CodeStore> cranelisp_types::StagedImplShell<C>
 pub fn cranelisp_types::StagedImplShell<C>::commit(self)
+pub fn cranelisp_types::StagedImplShell<C>::defer(self)
 pub fn cranelisp_types::StagedImplShell<C>::trait_home(&self) -> &cranelisp_types::ModuleFullPath
 impl<C: cranelisp_types::CodeStore> core::ops::drop::Drop for cranelisp_types::StagedImplShell<C>
 pub fn cranelisp_types::StagedImplShell<C>::drop(&mut self)
@@ -1132,8 +1155,9 @@ pub fn cranelisp_types::Symbol::deref(&self) -> &str
 pub struct cranelisp_types::SymbolRef
 pub cranelisp_types::SymbolRef::module: core::option::Option<cranelisp_types::ModuleFullPath>
 pub cranelisp_types::SymbolRef::name: cranelisp_types::Symbol
+pub cranelisp_types::SymbolRef::scope: cranelisp_types::ReferenceScope
 impl cranelisp_types::SymbolRef
-pub fn cranelisp_types::SymbolRef::new(core::option::Option<cranelisp_types::ModuleFullPath>, cranelisp_types::Symbol) -> Self
+pub fn cranelisp_types::SymbolRef::new(core::option::Option<cranelisp_types::ModuleFullPath>, cranelisp_types::Symbol, cranelisp_types::ReferenceScope) -> Self
 impl core::fmt::Display for cranelisp_types::SymbolRef
 pub fn cranelisp_types::SymbolRef::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct cranelisp_types::SymbolTable<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore>
@@ -1150,7 +1174,6 @@ pub cranelisp_types::SymbolTable::submodules: alloc::vec::Vec<cranelisp_types::M
 pub cranelisp_types::SymbolTable::written_trait_impls: alloc::vec::Vec<cranelisp_types::WrittenTraitImpl>
 impl cranelisp_types::SymbolTable<(), ()>
 pub fn cranelisp_types::SymbolTable<(), ()>::into_concrete<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore>(self) -> cranelisp_types::SymbolTable<C, L>
-pub fn cranelisp_types::SymbolTable<(), ()>::release_callable(&mut self, &cranelisp_types::Symbol) -> core::result::Result<(), cranelisp_types::LifecycleError>
 impl cranelisp_types::SymbolTable<(), ()>
 pub fn cranelisp_types::SymbolTable<(), ()>::new(cranelisp_types::ModuleFullPath) -> Self
 impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> cranelisp_types::SymbolTable<C, L>
@@ -1162,13 +1185,14 @@ pub fn cranelisp_types::SymbolTable<C, L>::declare(&mut self, cranelisp_types::S
 pub fn cranelisp_types::SymbolTable<C, L>::discard_declared(&mut self, &cranelisp_types::Symbol) -> core::result::Result<(), cranelisp_types::LifecycleError>
 pub fn cranelisp_types::SymbolTable<C, L>::expose_candidate(&mut self, cranelisp_types::Symbol, cranelisp_types::FQSymbol, cranelisp_types::Visibility) -> core::result::Result<(), cranelisp_types::LifecycleError>
 pub fn cranelisp_types::SymbolTable<C, L>::get(&self, &str) -> core::option::Option<&cranelisp_types::Binding<C>>
+pub fn cranelisp_types::SymbolTable<C, L>::got_data_symbol(&self) -> cranelisp_types::LinkerSymbol
 pub fn cranelisp_types::SymbolTable<C, L>::hold_staged_impl_shell(&mut self, cranelisp_types::StagedImplShell<C>)
 pub fn cranelisp_types::SymbolTable<C, L>::install_binding(&mut self, cranelisp_types::Symbol, cranelisp_types::Binding<C>) -> core::result::Result<core::option::Option<cranelisp_types::Binding<C>>, cranelisp_types::LifecycleError>
 pub fn cranelisp_types::SymbolTable<C, L>::install_concrete(&mut self, cranelisp_types::Symbol, cranelisp_types::Scheme, alloc::vec::Vec<cranelisp_types::Symbol>, core::option::Option<alloc::string::String>, u64, cranelisp_types::CallableOrigin, cranelisp_types::Realization<C>, core::option::Option<cranelisp_types::DefnVariant>, alloc::vec::Vec<cranelisp_types::FQSymbol>, cranelisp_types::Visibility) -> core::result::Result<cranelisp_types::CallableSlot, cranelisp_types::LifecycleError>
 pub fn cranelisp_types::SymbolTable<C, L>::install_extern(&mut self, cranelisp_types::Symbol, cranelisp_types::Scheme, alloc::vec::Vec<cranelisp_types::Symbol>, core::option::Option<alloc::string::String>, u64, core::option::Option<cranelisp_types::ModeSummary>, cranelisp_types::Visibility) -> core::result::Result<cranelisp_types::CallableSlot, cranelisp_types::LifecycleError>
 pub fn cranelisp_types::SymbolTable<C, L>::install_host_promised(&mut self, cranelisp_types::Symbol, cranelisp_types::Scheme, alloc::vec::Vec<cranelisp_types::Symbol>, core::option::Option<alloc::string::String>, u64, cranelisp_types::Visibility) -> core::result::Result<(), cranelisp_types::LifecycleError>
 pub fn cranelisp_types::SymbolTable<C, L>::install_inline(&mut self, cranelisp_types::Symbol, cranelisp_types::Scheme, alloc::vec::Vec<cranelisp_types::Symbol>, core::option::Option<alloc::string::String>, u64, core::option::Option<cranelisp_types::ModeSummary>, cranelisp_types::Visibility) -> core::result::Result<(), cranelisp_types::LifecycleError>
-pub fn cranelisp_types::SymbolTable<C, L>::install_instance(&mut self, cranelisp_types::InstanceLink, cranelisp_types::Scheme, alloc::vec::Vec<cranelisp_types::Symbol>, core::option::Option<alloc::string::String>, u64, cranelisp_types::CallableOrigin, cranelisp_types::Realization<C>, core::option::Option<cranelisp_types::DefnVariant>, alloc::vec::Vec<cranelisp_types::FQSymbol>, cranelisp_types::Visibility) -> core::result::Result<(cranelisp_types::Symbol, cranelisp_types::CallableSlot), cranelisp_types::LifecycleError>
+pub fn cranelisp_types::SymbolTable<C, L>::install_instance(&mut self, cranelisp_types::InstanceLink, cranelisp_types::Scheme, alloc::vec::Vec<cranelisp_types::Symbol>, core::option::Option<alloc::string::String>, u64, cranelisp_types::CallableOrigin, cranelisp_types::Realization<C>, core::option::Option<cranelisp_types::DefnVariant>, alloc::vec::Vec<cranelisp_types::FQSymbol>) -> core::result::Result<(cranelisp_types::Symbol, cranelisp_types::CallableSlot), cranelisp_types::LifecycleError>
 pub fn cranelisp_types::SymbolTable<C, L>::install_macro(&mut self, cranelisp_types::Symbol, core::option::Option<alloc::string::String>, u64, cranelisp_types::Sexp, alloc::vec::Vec<cranelisp_types::MacroClauseDraft>, cranelisp_types::Visibility) -> core::result::Result<(), cranelisp_types::LifecycleError>
 pub fn cranelisp_types::SymbolTable<C, L>::install_overloaded(&mut self, cranelisp_types::Symbol, core::option::Option<alloc::string::String>, u64, alloc::vec::Vec<cranelisp_types::CallableArmDraft>, cranelisp_types::Visibility) -> core::result::Result<(), cranelisp_types::LifecycleError>
 pub fn cranelisp_types::SymbolTable<C, L>::install_platform(&mut self, cranelisp_types::Symbol, cranelisp_types::Scheme, alloc::vec::Vec<cranelisp_types::Symbol>, core::option::Option<alloc::string::String>, u64, cranelisp_types::SchedulingClass, bool, usize, cranelisp_types::Visibility) -> core::result::Result<cranelisp_types::CallableSlot, cranelisp_types::LifecycleError>
@@ -1190,9 +1214,10 @@ pub fn cranelisp_types::SymbolTable<C, L>::replace_unpublished_synthesized_templ
 pub fn cranelisp_types::SymbolTable<C, L>::retain_callables(&self, &[cranelisp_types::Symbol]) -> core::result::Result<cranelisp_types::RetainedCallables<C>, cranelisp_types::LifecycleError>
 pub fn cranelisp_types::SymbolTable<C, L>::retire_abi_changing(&mut self, &cranelisp_types::Symbol) -> core::result::Result<cranelisp_types::Binding<C>, cranelisp_types::LifecycleError>
 pub fn cranelisp_types::SymbolTable<C, L>::retired_slots(&self) -> &[cranelisp_types::RetiredSlot]
+pub fn cranelisp_types::SymbolTable<C, L>::roll_back_deferred_impl_shells(&mut self) -> alloc::vec::Vec<cranelisp_types::CranelispError>
 pub fn cranelisp_types::SymbolTable<C, L>::rollback_callables(&mut self, cranelisp_types::RetainedCallables<C>) -> core::result::Result<(), cranelisp_types::LifecycleError>
 pub fn cranelisp_types::SymbolTable<C, L>::rollback_trait_impl_shell(&mut self, cranelisp_types::StagedImplShell<C>) -> core::result::Result<(), cranelisp_types::CranelispError>
-pub fn cranelisp_types::SymbolTable<C, L>::set_plain_callable_docstring(&mut self, &cranelisp_types::Symbol, alloc::string::String) -> core::result::Result<(), cranelisp_types::LifecycleError>
+pub fn cranelisp_types::SymbolTable<C, L>::set_function_docstring(&mut self, &cranelisp_types::Symbol, alloc::string::String) -> core::result::Result<(), cranelisp_types::LifecycleError>
 pub fn cranelisp_types::SymbolTable<C, L>::set_value_use(&mut self, &cranelisp_types::Symbol, bool) -> core::result::Result<(), cranelisp_types::LifecycleError>
 pub fn cranelisp_types::SymbolTable<C, L>::settle_checked_concrete(&mut self, &cranelisp_types::Symbol, cranelisp_types::Scheme, cranelisp_types::DefnVariant, cranelisp_types::MonoDefnVariant, alloc::vec::Vec<cranelisp_types::FQSymbol>) -> core::result::Result<cranelisp_types::CallableSlot, cranelisp_types::LifecycleError>
 pub fn cranelisp_types::SymbolTable<C, L>::settle_checked_template(&mut self, &cranelisp_types::Symbol, cranelisp_types::Scheme, cranelisp_types::DefnVariant, cranelisp_types::TemplateKind, alloc::vec::Vec<cranelisp_types::FQSymbol>) -> core::result::Result<(), cranelisp_types::LifecycleError>
@@ -1203,6 +1228,7 @@ pub fn cranelisp_types::SymbolTable<C, L>::upsert_written_trait_impl(&mut self, 
 pub fn cranelisp_types::SymbolTable<C, L>::validate_lifecycle(&self) -> core::result::Result<(), cranelisp_types::LifecycleError>
 pub fn cranelisp_types::SymbolTable<C, L>::validate_name_candidates(&self, &cranelisp_types::SymbolTables<C, L>) -> core::result::Result<(), cranelisp_types::LifecycleError>
 pub fn cranelisp_types::SymbolTable<C, L>::written_origin(&self, &cranelisp_types::Symbol) -> core::option::Option<cranelisp_types::Span>
+pub fn cranelisp_types::SymbolTable<C, L>::written_trait_impl(&self, &cranelisp_types::FQTypeName, &cranelisp_types::FQTraitName) -> core::option::Option<&cranelisp_types::WrittenTraitImpl>
 impl<C: cranelisp_types::CodeStore> cranelisp_types::SymbolTable<C, ()>
 pub fn cranelisp_types::SymbolTable<C, ()>::publish_compiled_staged(&mut self, cranelisp_types::SymbolTable<C, ()>, &[cranelisp_types::StagedPublicationDecision], std::collections::hash::map::HashMap<cranelisp_types::CallableTarget, C>) -> core::result::Result<alloc::vec::Vec<cranelisp_types::PublicationRecord<C>>, cranelisp_types::CompiledPublicationRejection<C>>
 pub fn cranelisp_types::SymbolTable<C, ()>::publish_staged(&mut self, cranelisp_types::SymbolTable<C, ()>, &[cranelisp_types::StagedPublicationDecision]) -> core::result::Result<alloc::vec::Vec<cranelisp_types::PublicationRecord<C>>, cranelisp_types::LifecycleError>
@@ -1210,24 +1236,27 @@ pub fn cranelisp_types::SymbolTable<C, ()>::publish_staged(&mut self, cranelisp_
 pub cranelisp_types::SynthSpec::variant: cranelisp_types::DefnVariant
 impl cranelisp_types::SynthSpec
 pub fn cranelisp_types::SynthSpec::new(cranelisp_types::DefnVariant) -> Self
+pub struct cranelisp_types::TraitBound
+pub cranelisp_types::TraitBound::binding: core::option::Option<cranelisp_types::Type>
+pub cranelisp_types::TraitBound::trait_name: cranelisp_types::FQTraitName
 pub struct cranelisp_types::TraitDecl
 pub cranelisp_types::TraitDecl::docstring: core::option::Option<alloc::string::String>
+pub cranelisp_types::TraitDecl::head: cranelisp_types::TraitHead
 pub cranelisp_types::TraitDecl::methods: alloc::vec::Vec<cranelisp_types::UnresolvedTraitMethodSig>
 pub cranelisp_types::TraitDecl::name: cranelisp_types::TraitName
 pub cranelisp_types::TraitDecl::span: cranelisp_types::Span
-pub cranelisp_types::TraitDecl::type_params: alloc::vec::Vec<cranelisp_types::Symbol>
 pub cranelisp_types::TraitDecl::visibility: cranelisp_types::Visibility
 pub struct cranelisp_types::TraitDeclInfo
+pub cranelisp_types::TraitDeclInfo::head: cranelisp_types::TraitHead
 pub cranelisp_types::TraitDeclInfo::methods: alloc::vec::Vec<cranelisp_types::TraitMethodSig>
 pub cranelisp_types::TraitDeclInfo::name: cranelisp_types::TraitName
-pub cranelisp_types::TraitDeclInfo::type_params: alloc::vec::Vec<cranelisp_types::Symbol>
 pub struct cranelisp_types::TraitImpl
 pub cranelisp_types::TraitImpl::head_con_var: core::option::Option<cranelisp_types::Symbol>
 pub cranelisp_types::TraitImpl::methods: alloc::vec::Vec<cranelisp_types::Defn>
 pub cranelisp_types::TraitImpl::span: cranelisp_types::Span
 pub cranelisp_types::TraitImpl::target: cranelisp_types::TypeExpr
 pub cranelisp_types::TraitImpl::trait_name: cranelisp_types::TraitRef
-pub cranelisp_types::TraitImpl::type_constraints: alloc::vec::Vec<(cranelisp_types::Symbol, cranelisp_types::TraitRef)>
+pub cranelisp_types::TraitImpl::type_constraints: alloc::vec::Vec<(cranelisp_types::Symbol, cranelisp_types::BoundRef)>
 impl cranelisp_types::TraitImpl
 pub fn cranelisp_types::TraitImpl::authored_label(&self) -> cranelisp_types::Symbol
 #[non_exhaustive] pub struct cranelisp_types::TraitMethodRecord
@@ -1236,7 +1265,8 @@ pub cranelisp_types::TraitMethodRecord::param_names: alloc::vec::Vec<cranelisp_t
 pub cranelisp_types::TraitMethodRecord::scheme: cranelisp_types::Scheme
 pub cranelisp_types::TraitMethodRecord::trait_name: cranelisp_types::FQTraitName
 impl cranelisp_types::TraitMethodRecord
-pub fn cranelisp_types::TraitMethodRecord::new(cranelisp_types::Scheme, alloc::vec::Vec<cranelisp_types::Symbol>, core::option::Option<alloc::string::String>, cranelisp_types::FQTraitName) -> Self
+pub fn cranelisp_types::TraitMethodRecord::new(cranelisp_types::Scheme, cranelisp_types::TypeId, alloc::vec::Vec<cranelisp_types::Symbol>, core::option::Option<alloc::string::String>, cranelisp_types::FQTraitName) -> core::option::Option<Self>
+pub fn cranelisp_types::TraitMethodRecord::receiver(&self) -> cranelisp_types::TypeId
 pub struct cranelisp_types::TraitMethodSig
 pub cranelisp_types::TraitMethodSig::docstring: core::option::Option<alloc::string::String>
 pub cranelisp_types::TraitMethodSig::hkt_param_index: core::option::Option<usize>
@@ -1270,8 +1300,9 @@ pub fn cranelisp_types::TraitRecord::new(cranelisp_types::TraitDeclInfo, core::o
 pub struct cranelisp_types::TraitRef
 pub cranelisp_types::TraitRef::module: core::option::Option<cranelisp_types::ModuleFullPath>
 pub cranelisp_types::TraitRef::name: cranelisp_types::TraitName
+pub cranelisp_types::TraitRef::scope: cranelisp_types::ReferenceScope
 impl cranelisp_types::TraitRef
-pub fn cranelisp_types::TraitRef::new(core::option::Option<cranelisp_types::ModuleFullPath>, cranelisp_types::TraitName) -> Self
+pub fn cranelisp_types::TraitRef::new(core::option::Option<cranelisp_types::ModuleFullPath>, cranelisp_types::TraitName, cranelisp_types::ReferenceScope) -> Self
 impl core::fmt::Display for cranelisp_types::TraitRef
 pub fn cranelisp_types::TraitRef::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct cranelisp_types::TypeDefInfo
@@ -1299,8 +1330,9 @@ pub fn cranelisp_types::TypeName::deref(&self) -> &str
 pub struct cranelisp_types::TypeRef
 pub cranelisp_types::TypeRef::module: core::option::Option<cranelisp_types::ModuleFullPath>
 pub cranelisp_types::TypeRef::name: cranelisp_types::TypeName
+pub cranelisp_types::TypeRef::scope: cranelisp_types::ReferenceScope
 impl cranelisp_types::TypeRef
-pub fn cranelisp_types::TypeRef::new(core::option::Option<cranelisp_types::ModuleFullPath>, cranelisp_types::TypeName) -> Self
+pub fn cranelisp_types::TypeRef::new(core::option::Option<cranelisp_types::ModuleFullPath>, cranelisp_types::TypeName, cranelisp_types::ReferenceScope) -> Self
 impl core::fmt::Display for cranelisp_types::TypeRef
 pub fn cranelisp_types::TypeRef::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct cranelisp_types::UnresolvedTraitMethodSig
@@ -1324,14 +1356,16 @@ pub cranelisp_types::Warning::message: alloc::string::String
 pub cranelisp_types::Warning::span: cranelisp_types::Span
 #[non_exhaustive] pub struct cranelisp_types::WrittenTraitImpl
 pub cranelisp_types::WrittenTraitImpl::authored_label: cranelisp_types::Symbol
+pub cranelisp_types::WrittenTraitImpl::binding: core::option::Option<cranelisp_types::ImplBinding>
 pub cranelisp_types::WrittenTraitImpl::impl_module: cranelisp_types::ModuleFullPath
 pub cranelisp_types::WrittenTraitImpl::impl_type: cranelisp_types::FQTypeName
-pub cranelisp_types::WrittenTraitImpl::methods: alloc::vec::Vec<cranelisp_types::Symbol>
+pub cranelisp_types::WrittenTraitImpl::methods: alloc::vec::Vec<cranelisp_types::ImplMethod>
 pub cranelisp_types::WrittenTraitImpl::trait_name: cranelisp_types::FQTraitName
 pub cranelisp_types::WrittenTraitImpl::visibility: cranelisp_types::Visibility
 impl cranelisp_types::WrittenTraitImpl
-pub fn cranelisp_types::WrittenTraitImpl::new(cranelisp_types::FQTraitName, cranelisp_types::FQTypeName, cranelisp_types::ModuleFullPath, alloc::vec::Vec<cranelisp_types::Symbol>, cranelisp_types::Visibility, cranelisp_types::Symbol) -> Self
+pub fn cranelisp_types::WrittenTraitImpl::new(cranelisp_types::FQTraitName, cranelisp_types::FQTypeName, cranelisp_types::ModuleFullPath, alloc::vec::Vec<cranelisp_types::ImplMethod>, cranelisp_types::Visibility, cranelisp_types::Symbol) -> Self
 pub const cranelisp_types::CHAIN_FOLLOW_DEPTH_LIMIT: usize
+pub const cranelisp_types::EXPRESSION_WRAPPER: &str
 pub const cranelisp_types::GOT_TABLE_SIZE: usize
 pub const cranelisp_types::OPTION_REPR: cranelisp_types::SumRepr
 pub const cranelisp_types::SLIST_REPR: cranelisp_types::SumRepr
@@ -1352,8 +1386,6 @@ pub trait cranelisp_types::CodeStore: core::clone::Clone + core::marker::Send + 
 impl<T: core::clone::Clone + core::marker::Send + core::marker::Sync + 'static> cranelisp_types::CodeStore for T
 pub trait cranelisp_types::LinkerStore: core::clone::Clone + core::marker::Send + core::marker::Sync + 'static
 impl<T: core::clone::Clone + core::marker::Send + core::marker::Sync + 'static> cranelisp_types::LinkerStore for T
-pub trait cranelisp_types::MacroExpander: core::marker::Send + core::marker::Sync
-pub fn cranelisp_types::MacroExpander::invoke(&self, &cranelisp_types::FQSymbol, &[cranelisp_types::Sexp], cranelisp_types::Span) -> core::result::Result<cranelisp_types::Sexp, cranelisp_types::MacroInvokeError>
 pub fn cranelisp_types::apply(&cranelisp_types::Subst, &cranelisp_types::Type) -> cranelisp_types::Type
 pub fn cranelisp_types::bare_member_name(&str) -> &str
 pub fn cranelisp_types::build_adt_entries<C: cranelisp_types::CodeStore>(&cranelisp_types::FQTypeName, &[cranelisp_types::Symbol], &[cranelisp_types::TypeId], core::option::Option<&str>, &[cranelisp_types::AdtCtorSpec], cranelisp_types::Visibility) -> alloc::vec::Vec<(cranelisp_types::Symbol, cranelisp_types::AdtEntrySpec<C>)>
@@ -1370,20 +1402,20 @@ pub fn cranelisp_types::free_vars(&cranelisp_types::Type) -> std::collections::h
 pub fn cranelisp_types::free_vars_expr(&cranelisp_types::Expr, &std::collections::hash::set::HashSet<cranelisp_types::Symbol>) -> std::collections::hash::set::HashSet<cranelisp_types::Symbol>
 pub fn cranelisp_types::get_implementing_types_chain<C, L>(&dashmap::DashMap<cranelisp_types::ModuleFullPath, cranelisp_types::SymbolTable<C, L>>, &cranelisp_types::ModuleFullPath, &cranelisp_types::TraitName) -> alloc::vec::Vec<cranelisp_types::TypeName> where C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore
 pub fn cranelisp_types::get_impls_for_type_chain<C, L>(&dashmap::DashMap<cranelisp_types::ModuleFullPath, cranelisp_types::SymbolTable<C, L>>, &cranelisp_types::ModuleFullPath, &cranelisp_types::TypeName) -> alloc::vec::Vec<cranelisp_types::TraitName> where C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore
-pub fn cranelisp_types::got_data_symbol_name(&cranelisp_types::ModuleFullPath) -> alloc::string::String
 pub fn cranelisp_types::install_module<C, L>(&dashmap::DashMap<cranelisp_types::ModuleFullPath, cranelisp_types::SymbolTable<C, L>>, cranelisp_types::ModuleFullPath, cranelisp_types::SymbolTable<C, L>) where C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore
+pub fn cranelisp_types::is_macro_clause_name(&str) -> bool
 pub fn cranelisp_types::is_strict_type_concrete(&cranelisp_types::Expr) -> bool
 pub fn cranelisp_types::lookup_trait_decl_chain<C, L>(&dashmap::DashMap<cranelisp_types::ModuleFullPath, cranelisp_types::SymbolTable<C, L>>, &cranelisp_types::ModuleFullPath, &cranelisp_types::TraitName) -> core::option::Option<cranelisp_types::TraitDeclInfo> where C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore
 pub fn cranelisp_types::lookup_type_def_chain<C, L>(&dashmap::DashMap<cranelisp_types::ModuleFullPath, cranelisp_types::SymbolTable<C, L>>, &cranelisp_types::ModuleFullPath, &cranelisp_types::TypeName) -> core::option::Option<cranelisp_types::TypeDefInfo> where C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore
+pub fn cranelisp_types::macro_clause_name(&str, usize) -> cranelisp_types::Symbol
 pub fn cranelisp_types::max_type_var_id(&cranelisp_types::Type) -> core::option::Option<cranelisp_types::TypeId>
 pub fn cranelisp_types::member_key(&str, &str) -> cranelisp_types::Symbol
 pub fn cranelisp_types::module_alias_key(&cranelisp_types::ModuleFullPath, &str) -> cranelisp_types::ModuleFullPath
 pub fn cranelisp_types::ownership_analysis_off() -> bool
 pub fn cranelisp_types::quote_head(&[cranelisp_types::Sexp]) -> core::option::Option<cranelisp_types::QuoteHead>
 pub fn cranelisp_types::render_type(&cranelisp_types::Type, cranelisp_types::PrimitiveNaming, cranelisp_types::VarNaming<'_>) -> alloc::string::String
-pub fn cranelisp_types::resolve_module_by_name_chain<C, L>(&dashmap::DashMap<cranelisp_types::ModuleFullPath, cranelisp_types::SymbolTable<C, L>>, &cranelisp_types::ModuleFullPath, &str) -> core::option::Option<cranelisp_types::ModuleFullPath> where C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore
 pub fn cranelisp_types::resolve_terminal_entry_and_home<C, L>(&dashmap::DashMap<cranelisp_types::ModuleFullPath, cranelisp_types::SymbolTable<C, L>>, &cranelisp_types::ModuleFullPath, &str) -> core::option::Option<(cranelisp_types::Binding<C>, cranelisp_types::ModuleFullPath)> where C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore
-pub fn cranelisp_types::substitute_module_alias(&cranelisp_types::ModuleAliases, &cranelisp_types::ModuleFullPath, &cranelisp_types::ModuleFullPath) -> cranelisp_types::ModuleFullPath
+pub fn cranelisp_types::substitute_module_alias(&cranelisp_types::ModuleAliases, &cranelisp_types::ModuleFullPath, &cranelisp_types::ModuleFullPath) -> core::option::Option<cranelisp_types::ModuleFullPath>
 pub fn cranelisp_types::sum_repr<C, L>(&cranelisp_types::SymbolTable<C, L>, &cranelisp_types::FQTypeName) -> core::option::Option<cranelisp_types::SumRepr> where C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore
 pub fn cranelisp_types::trait_impl_key(&cranelisp_types::FQTypeName, &cranelisp_types::FQTraitName) -> cranelisp_types::Symbol
 pub fn cranelisp_types::type_ctor_names<C, L>(&cranelisp_types::SymbolTable<C, L>, &cranelisp_types::FQTypeName) -> core::option::Option<alloc::vec::Vec<cranelisp_types::Symbol>> where C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore

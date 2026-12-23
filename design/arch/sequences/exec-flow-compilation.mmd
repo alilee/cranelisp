@@ -83,7 +83,7 @@ sequenceDiagram
                 PW ->> Shared: Sess.shared.symbol_tables.get(&m1)<br/>(shared shard read lock — concurrent with other workers' shared reads)
                 Shared -->> PW: Some(Ref[SymbolTable]) ≡ [&SymbolTable]
 
-                Note over PW, Sched: PASS 1 — SOURCE-ORDER EXPANSION + MACRO CHECKPOINTS. int recognises heads via resolve_macro_head over committed tables, executes only committed clauses via MacroExpander, builds results, and re-enters to fixpoint.<br/>At each direct or generated defmacro, int prepares the complete parent and clauses, closes and codegenerates the full expansion-time dependency/generated-realization closure, and publishes once for m1 through the existing module-local prepared commit plus publish_compiled_staged. Failure publishes none of that macro. Success is durable. No unpublished-candidate invocation, temporary GOT stack, cross-module transaction, or MacroObservationFence.<br/>defmacro-before-use is normative. Expansion may reference dependency-module defs plus same-module macros, never same-module non-macro defs. Frontend does only quasiquote desugaring.
+                Note over PW, Sched: PASS 1 — SOURCE-ORDER EXPANSION + MACRO CHECKPOINTS. int recognises heads via resolve_macro_head over committed tables, executes only committed clauses through its one executor, builds results, and re-enters to fixpoint.<br/>At each direct or generated defmacro, int prepares the complete parent and clauses, closes and codegenerates the full expansion-time dependency/generated-realization closure, and publishes once for m1 through the existing module-local prepared commit plus publish_compiled_staged. Failure publishes none of that macro. Success is durable. No unpublished-candidate invocation, temporary GOT stack, cross-module transaction, or MacroObservationFence.<br/>defmacro-before-use is normative. Expansion may reference dependency-module defs plus same-module macros, never same-module non-macro defs. Frontend does only quasiquote desugaring.
 
                 loop Pass 1 source-order expand/checkpoint loop to fixpoint
                     opt direct or expansion-produced defmacro encountered
@@ -105,11 +105,11 @@ sequenceDiagram
                         end
                     end
 
-                    opt committed macro head recognised — snapshot parent plus chosen clause under the existing module read guard, then EXECUTE via MacroExpander
-                        create participant Expander as MacroExpander impl<br/>cranelisp_types::MacroExpander (int-owned)<br/>src::expander invocation core + src::marshal
-                        PW ->> Expander: MacroExpander::invoke(fq: &FQSymbol, args: &[Sexp], call_span: Span) -> Result[Sexp, MacroInvokeError]
-                        Note over PW, Expander: int marshals args to runtime ADT (src::marshal), transmutes the GOT'd clause to extern "C" fn(i64)->i64, calls it under sigsetjmp/siglongjmp signal protection, unmarshals + rewrites spans (fresh synthetic spans).
-                        Expander -->> PW: Ok(Sexp) — expanded result. int build_forms it and re-enters the loop — nested-macro fixpoint plus structural-form re-entry (def to begin-defn-defmacro) per macro-availability-model.md section 5.
+                    opt committed macro head recognised — snapshot parent plus chosen clause under the existing module read guard, then EXECUTE in the binary
+                        create participant Expander as JitMacroExpander (int-private)<br/>src::expander invocation core + src::marshal
+                        PW ->> Expander: JitMacroExpander::invoke_expansion(fq: &FQSymbol, args: &[Sexp], call_span: Span) -> Result[Expansion, MacroInvokeError]
+                        Note over PW, Expander: int marshals args to runtime ADT (src::marshal), transmutes the GOT'd clause to extern "C" fn(i64)->i64, calls it (a trap ends the process), unmarshals + rewrites spans (fresh synthetic spans).
+                        Expander -->> PW: Ok(Expansion) — the output Sexp and which symbols are the caller text. int build_forms it and re-enters the loop — nested-macro fixpoint plus structural-form re-entry (def to begin-defn-defmacro) per macro-availability-model.md section 5.
                     end
                 end
 

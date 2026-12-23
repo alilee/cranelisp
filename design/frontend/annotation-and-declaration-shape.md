@@ -68,6 +68,13 @@ a located error at the field name. A written type variable must be declared by
 the parenthesized head; otherwise the error is also located at the field name.
 Named and applied concrete types continue to resolve downstream under §8.5.
 
+A bound type variable in a field type, `[:(Box :Eq a) v]`, is built (row IV-1,
+[AST builder §4.3](ast-builder.md#43-a-bound-type-variable-in-a-type-position))
+and refused by typecheck, which does not admit a bound in a field. The frontend's
+declared-parameter check still treats its subject as an occurrence of `a` and walks
+its bounds' arguments, so an undeclared variable is reported here first, as it
+would be without the bound.
+
 The parsed representation keeps `TypeParamMode::{Omitted, Written}` so a bare
 head cannot be confused with a malformed empty parenthesized head. A parsed
 field temporarily carries `Option<TypeExpr>` only to preserve a precise error

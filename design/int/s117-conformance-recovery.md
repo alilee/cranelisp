@@ -240,7 +240,9 @@ definition unit, compiles the complete clause batch, and publishes that table
 through the ordinary one-module `publish_compiled_staged` path. A failed
 clause check, dependency resolution, codegen, or publication publishes neither
 the parent nor any clause. Once publication succeeds, a later form cannot roll
-it back.
+it back. An earlier form of the same REPL turn whose failure is found after
+the walk withdraws it
+([S130 band §11.3](s130-src-defects.md#113-withdrawing-a-checkpoint)).
 
 This ordering is the availability rule:
 
@@ -302,8 +304,10 @@ the approved absent-key meaning of `ChangeAbi`: retire this exact prior
 callable, retain its slot as an `AbiChanging` tombstone, and publish no binding
 at the key. Int never emits an absent-key decision for `Plain`, `Clause`,
 trait-method, platform, primitive, constructor, accessor, or any other
-ordinary callable removal; only the validated surplus `MacroClause` set is
-eligible. The decision list for plan and final publication is identical.
+ordinary callable removal. Two sets are eligible: the validated surplus
+`MacroClause` set, and a macro binding that a checkpoint of the same turn
+published where no binding stood, withdrawn because an earlier form failed
+([S130 band §11.3](s130-src-defects.md#113-withdrawing-a-checkpoint)). The decision list for plan and final publication is identical.
 
 The publication record for each retired clause returns its displaced owner.
 Int moves all such owners into session retention before releasing the writer
@@ -681,117 +685,126 @@ the last bullet.
     replaces the reliance on declaration order.
   - The owner is never dropped while a caller holds a `get_mut` on any
     table. `review` checks every owner's scope for a live guard.
-  - **A held table defers the rollback; nothing waits** (revised
-    2026-12-09 after the review of the built owner withdrew the 5 s bound).
+  - **A held table defers the rollback into its home; nothing waits**
+    (revised 2026-12-09 after the review of the built owner withdrew the
+    5 s bound; revised again 2026-12-15 to `arch`'s row SH-2,
+    [S130 review §3.12](../../sprints/s130-architecture-review.md#312-row-sh-2-a-deferred-rollback-lives-with-its-trait-home)).
     Codegen holds a module's write guard for the whole compile, and a
-    `DashMap` shard can be held by an unrelated module. A bounded wait
-    therefore abandoned a transaction under legitimate contention, leaving
-    a live shell whose methods never published. It also accumulated per
-    token.
+    `DashMap` shard can be held by an unrelated module, so a rollback must
+    not wait for its home.
+
+    *Why it changed.* Until SH-2 a deferred token went to a queue on the
+    session, and the key stayed reserved in its home's registry until a
+    drain site found the home free. `qa` reproduced the falsifier this
+    section named: a REPL `begin` prepares its definitions, drops the
+    cluster while another thread holds the home's shard, and the next
+    `prepare_unit` restages the key under typecheck's blocking guard and is
+    refused, "already has an active staging token". A drain before each
+    restage could not close it, because a drain must not wait. The guard
+    that holds the home at a restage is the types crate's own: the `&mut
+    self` receiver of `SymbolTable::stage_trait_impl_shell`. The earlier
+    statement here, that the guard is taken in the typecheck crate, was
+    wrong; typecheck only acquires the table it then hands to types.
 
     The policy:
-    - each rollback first tries the home table without waiting
-      (`try_get_mut`);
-    - if the table is held, the token goes to a queue of pending rollbacks
-      on the session (`SharedState`), in the owner's latest-first order;
-    - the queue drains, latest first (`drain_pending_rollbacks`), at the
-      sites below, without waiting: each token whose home table is free
-      rolls back. Each token whose home is held stays queued, in order,
-      for the next site. This is `dev`'s build, agreed 2026-12-09, with one
-      revision: only tokens of the same home stay behind a held one,
-      because latest-first order matters only within one home, and tokens
-      of a free home roll back past it. A blocking drain at a turn's end or
-      at a settle cannot be proved finite. The negative-leg row's holder,
-      for one, is not a compile.
-
-      The drain sites:
+    - **Free home: roll back.** Each token tries its home table without
+      waiting (`try_get_mut`). Present: `rollback_trait_impl_shell`, as
+      before. Absent: the unloaded home took the shell with it.
+    - **Held home: park the rollback with the home.** The owner calls
+      `StagedImplShell::defer` on the token. It takes only the home
+      registry's lock, never the table, so it is safe on any thread and
+      under any guard but the home's own write guard, which the owner never
+      holds (the bullet above). The key stays reserved until the parked
+      rollback is applied.
+    - **Every writer of the key applies it first.** `stage_trait_impl_shell`
+      and `enrol_written_trait_impl` apply their key's parked rollback,
+      under the guard they already hold, before they read the key. So a
+      restage cannot meet a pending rollback, for any caller: the begin
+      stop, a gap retry, or a pattern not yet written. A refusal of the
+      parked rollback is that write's error.
+    - **Order across tokens is immaterial.** The registry admits one live
+      token per key, so the owner no longer keeps tokens of a held home
+      behind one another; each token is rolled back or parked on its own.
+    - **The session keeps homes to visit, not tokens.** The queue of tokens
+      on `SharedState` goes. What stays is a set of home modules in which
+      the owner parked a rollback, a hint for the drain sites; the parked
+      rollback itself is the registry's single fact. A home missing from
+      the set loses nothing: its next writer applies the rollback.
+    - **The drain sites stay, to shorten the window** in which a reader that
+      is not a writer of the key, such as a lookup of the trait's impls,
+      sees a shell whose rollback is parked. Each site takes the set and,
+      for each home, tries its table without waiting: free, it calls
+      `SymbolTable::roll_back_deferred_impl_shells` and reports each
+      refusal it returns; held, the home stays in the set. The sites are
+      unchanged:
       1. `settle_loads`, after `wait_no_load_in_flight`;
       2. the end of `run_reload_plan`, the save route's plan;
       3. the end of every code turn, on the eval thread, before the answer
-         is returned. A turn settles only at a dependency gap;
-      4. a compile worker's start of a cluster pass, before it checks. This
-         covers a retry after a gap, and every load under `--run` and
-         `--link`, which no settle reaches;
-      5. before `main` runs. This is the return of `wait_inmem_complete`,
-         for `--run` and the test child, and both returns of
-         `wait_object_complete`, for `--link`. Placement agreed 2026-12-09:
-         `--run` never calls `wait_execution_ready`. The REPL relies on
-         site 3.
+         is returned;
+      4. a compile worker's start of a cluster pass, before it checks;
+      5. before `main` runs: the return of `wait_inmem_complete`, for
+         `--run` and the test child, and both returns of
+         `wait_object_complete`, for `--link`.
 
     **A held shard, not only a held home** (`qa` §19.59; verified against
     source 2026-12-10). The session's table map is a `DashMap` with 64
     shards, and a guard on one module's table holds its whole shard, read
-    guards included. The drain and the drop path both *try* the lock
-    (`roll_back_free`, `try_get_mut`). `Locked` covers a shard-mate's
-    guard, so a token can be deferred because an unrelated module in the
-    same shard is held. For about one module pair in 64 the rollback
-    therefore waits for the next drain site at which the shard is free.
-    That is a later rollback, not a blocked thread: no path in the session
-    waits on a home's table to roll back. The only waiting rollback is
-    `ImplShells::discard_in`, for a caller with no session, whose tables
-    no other thread shares. So a held table cannot block an unrelated
-    module's progress, and the drain cannot deadlock with the holder.
+    guards included. `Locked` therefore covers a shard-mate's guard, so a
+    rollback can be parked because an unrelated module in the same shard is
+    held. Under SH-2 that costs only a later rollback: the parked rollback
+    is applied by the key's next writer or the next drain site that finds
+    the shard free, and no path waits on a home's table to roll back. The
+    only waiting rollback is `ImplShells::discard_in`, for a caller with no
+    session, whose tables no other thread shares.
 
-    The cost of shard sharing falls on the residual hazard below: a
-    deferral can now come from a shard-mate as well as from the home. The
-    falsifiers below measure it. The held-home row's claim that "a held
-    home holds back only its own rollbacks" is false, and it is stated as
-    "a held shard defers its rollbacks". The row must hold a shard-mate,
-    not only the home, to show it.
-
-    **Not reopened, under sustained contention.** A token stays queued only
-    while its home table is held at every site the session passes through.
-    It is not abandoned, as it was under the 5 s bound: it rolls back at
-    the first site that finds its home free. While it is queued it cannot
-    be observed silently:
-    - any reader of its shell must take the home table, which is the
-      moment a drain would succeed;
-    - a pass that restages the same key is refused by the types crate's
-      typed staging-token check ("already has an active staging token"),
-      not bound to the stale shell.
-
-    That refusal is the residual hazard: a gap retry whose home is held at
-    its pass start, and then freed before its check stages the key. It is
-    nondeterministic but loud, and it is the falsifier below.
-
-    **The bound is a teardown check, not a block.** When the session is
-    dropped, it runs a last non-blocking drain. By then no compile exists.
-    It then `debug_assert`s that the queue is empty, skipping while
-    panicking. Every debug test session therefore measures that no token
-    outlives its session. The detection proof is a planted holder kept past
-    teardown, which turns a module row red. Taking the drain under the
-    guard that already holds the home would bound the queue structurally,
-    but that guard is taken in the typecheck crate. That would mean an
-    inter-crate change for `arch`, and the residual does not justify it
-    while the falsifier stays silent.
+    **The teardown assertion retires.** `drain_at_teardown` asserted that
+    the session's token queue was empty, measuring that no token outlived
+    its session. There is no queue now: a parked rollback lives in its
+    home's registry, so it cannot outlive the table whose shell it would
+    undo, and a dropped table takes the shell and the parked rollback
+    together. The teardown keeps one last non-blocking drain of the visit
+    set, which reports any refusal, and asserts nothing.
 
     So the transaction is never abandoned: a token leaves the owner only by
-    commit, by rollback, or onto the queue. An owner dropped on its own
-    thread under its own guard queues the token instead of deadlocking.
-
-    The window between the queueing and the drain is the transaction's
-    existing window, in which a shell is live and uncommitted, extended to
-    the next drain site.
+    commit, by rollback, or by being parked with its home, and a parked
+    rollback is applied by the key's next writer, by a drain site, or with
+    its table's end.
 
     Taking the rollback under publication's guard was not chosen: it covers
     only the exits at publication, not an `Err` before it, `/type` or the
     dry run. An unbounded wait at the drop was not chosen either: no
     structure can prove that a `DashMap` guard is absent on the dropping
     thread.
+  - **Grade of the restage refusal: structural** (row SH-2). Every writer
+    of a shell key applies the key's parked rollback first, under the guard
+    it holds, so a second staging of a key whose rollback is pending cannot
+    be expressed.
   - **Falsifiers:**
-    - a deadlock or a `DashMap` re-entrancy panic in a rollback;
-    - a pending rollback still queued after a drain site that found its home
-      free;
-    - an "already has an active staging token" refusal for a key whose token
-      is queued, observed in the suite or reported by a user. If it is
-      observed, the drain moves under the home guard through `arch`;
-    - a non-empty queue at session teardown in a debug run;
+    - a deadlock or a `DashMap` re-entrancy panic in a rollback or a
+      `defer`;
+    - a home left in the visit set with a parked rollback after a drain
+      site that found its table free;
     - a cluster published after the settle that binds to a shell whose
       methods never published;
     - the module row for a held home table: hold the table on another
       thread, drop the owner, release it and settle, then read the home
       table. The shell must be absent, and a planted drain that skips the
-      queue must turn the row red.
+      visit set must turn the row red.
+  - **The begin-stop row** (`qa`'s, for SH-2; beside the `begin` stop's
+    rows in `src/eval.rs`). A session whose trait home `h` holds a trait,
+    and a REPL `begin` holding an `impl` of that trait for a new type. The
+    `begin` first prepares its definitions as one cluster to find its stop
+    (band §11.2) and drops that preparation; its units are then prepared
+    and published one by one, which stages the `impl`'s key again. The row
+    has another thread hold `h`'s `DashMap` shard, by a guard on `h` or on
+    a shard-mate, around that first preparation only, so the dropped owner
+    finds the home held; the thread releases before the units are
+    prepared, and the `begin` runs on. Red before SH-2: the unit's staging
+    is refused, "already has an active staging token". Green after: the
+    `begin` publishes the `impl`, `h` holds one shell for the key, and no
+    refusal is reported. Detection proof: with `ImplShells`' drop queuing
+    the token on the session again instead of calling `defer`, the row is
+    red; with the holder removed, both versions are green.
 - **A refused rollback is reported** on stderr as
   `error: internal: impl shell rollback refused: …`, and module tests
   capture it per thread. The 2026-12-05 design named a "session diagnostic
@@ -824,9 +837,10 @@ the last bullet.
   Each row reads the trait home's live table after a settle, and each has a
   planted control that skips the rollback, which turns the row red.
 
-  - **Observable for every row under the queue.** After the route returns
+  - **Observable for every row under SH-2.** After the route returns
     and the session settles:
-    - the pending-rollback queue is empty;
+    - the visit set is empty and the home holds no parked rollback for the
+      key;
     - the home table holds no shell for the key;
     - no refusal was reported.
 
@@ -834,8 +848,9 @@ the last bullet.
     rollback wait" is not an observable.
   - **The refused target** (`publish_prepared_generation_with`'s early
     return) also requires the key to take a fresh `impl` after the settle.
-  - **A guard still held when the owner drops** shows as a token queued
-    before the settle and drained by it. It is never a refusal.
+  - **A guard still held when the owner drops** shows as a rollback parked
+    with the home before the settle and applied by it, or by the key's
+    next writer. It is never a refusal.
 
 ## 3. Failed-unit diagnostic attribution (0817, separate cell)
 

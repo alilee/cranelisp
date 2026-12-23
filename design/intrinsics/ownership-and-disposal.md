@@ -4,29 +4,8 @@ Owner: `/design` (intrinsics). The interior design for how this crate holds,
 mints and releases counted references to runtime heap values, and how it tears
 the two tag-directed node families down.
 
-**S126 status:** the anchored borrows and typed entries of §2 (row B18) are in
-the uncommitted tree (read 2026-12-01), as is the per-force poll-leaf state of
-§6.4 (row PR-1).
-
-**S127 status:** the depth-independent `Sexp` release of §5.1 is built,
-uncommitted, as `drop.rs`'s private `release_walk` (read 2026-12-09). The
-binary's temporary releaser is deleted: `src/marshal.rs` releases a refused
-macro result through `consume_sexp`. `qa` rules the evidence adequate
-([S127 evidence delta §19.38](../../tests/plan/s127-evidence-delta.md#1938-adequacy-of-the-depth-independent-release)).
-
-**S129 status:** §2.1 is the S129 Phase 3 design for rows SR-5 and SR-6
-([S129 review §3](../../sprints/s129-architecture-review.md#3-the-rows)):
-every reader and producer on this surface decides tag or block from the
-value's type, and §6.1's witness is stamped per value. Not in source. SR-6's
-public-API lines return to `arch` (§2.1.3).
-
-**Open questions for `arch` (S129).**
-
-- Approve SR-6's two lines and SR-5's reader line exactly as §2.1.3 states
-  them, including the name `to_owned_as`.
-- The per-value witness of §6.1 changes what the backend's two `Pure`
-  stamping sites emit, and no node layout. Confirm that it needs no step of
-  `ABI_VERSION` of its own: the platform writes only the `0` sentinel.
+**Status.** Built: every mechanism below is in source. Extensions that are not
+built are §9's.
 
 Consumes without restating: [intrinsics bounded context](../arch/bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics), invariants 2
 (intrinsics owns the runtime heap layout) and 3 (the atomic-RC discipline and
@@ -72,6 +51,12 @@ Out of scope here: reactor scheduling and executor lifetime
    asking `cranelisp_types::SumRepr`. A value whose type has no field-less
    constructor held as a tag reaches only block operations, which test
    nothing (§2.1).
+9. Releasing a value uses stack that does not grow with its depth, whatever
+   mix of generated glue and runtime walks its release passes through. A final
+   release of an ADT, a closure or an IO node that owns children is handed to
+   this thread's drain, never run beneath another discharge's frame (§4.1,
+   §6.5). The `Sexp` walk keeps its own work list (invariant 7). The trace
+   walk is the one exception (§9).
 
 ## 2. The typed handle vocabulary
 
@@ -88,8 +73,7 @@ operation sets, which are not widened here:
   `classify` and `to_owned_as` take the value's `SumRepr` (§2.1).
 
 **No public function returns a `'static` borrow of a runtime value** (row
-[B18](../arch/interfaces.md#the-typed-intrinsics-batch-row-b18) part 5; in the
-uncommitted tree, which no longer has a `Borrowed<'static>` return):
+[B18](../arch/interfaces.md#the-typed-intrinsics-batch-row-b18) part 5):
 
 - `Borrowed::from_abi` takes the variable that holds the raw word and returns
   a borrow that cannot outlive it.
@@ -216,7 +200,7 @@ a count being silently skipped.
 | Site | The value | Decided by |
 |---|---|---|
 | `rc::consume_shallow` | a block: `String`, `TraceCall` field, `Par` buffer | its type; no test |
-| the crate-private retain behind `to_owned` (today `rc::rc_inc`) | a block | its caller (§3); no test |
+| `rc::rc_inc`, the crate-private retain behind `to_owned` | a block | its caller (§3); no test |
 | `Borrowed::to_owned_as` | a word of a sum type | `repr.classify`; a tag mints with no count |
 | `drop::{consume_vec_with, consume_vec_of_string, consume_io_tree, dec_shallow_io, consume_closure}` | a block | its type; no test |
 | `drop::consume_sexp` and the walk's `Sexp` items | a `Sexp` block | `Blocks` under every policy; no test |
@@ -229,7 +213,7 @@ a count being silently skipped.
 | `trace_format`'s ADT arm | a value of any ADT | the case in its descriptor (row SR-5) |
 | `io`'s force of a `Pure` node | its payload | the witness, stamped per value (§6.1): `Owned` means a block |
 | `io`'s `Launch` and `EffectPoll` mints, and `read_bind_transition` | an `IO` node or a closure | its type; no test |
-| `io::read_select_branches`, field 0 of a `Select` node | the branch carrier, a `Vec (IO a)` block | its type; no test. Its `vec_ptr == 0` early return goes (§2.1.2) |
+| `io::read_select_branches`, field 0 of a `Select` node | the branch carrier, a `Vec (IO a)` block | its type; no test. It tests no carrier word for zero (§2.1.2) |
 | `cranelisp_alloc_with_tag` | a block of a constructor the platform builds | the platform, from its schema's case (row SR-3); a field count of zero builds a field-less constructor's block |
 
 #### 2.1.2 The rc split (row SR-6)
@@ -238,41 +222,35 @@ The untyped helpers split by what the caller knows
 ([ACT-1141](https://github.com/alilee/cranelisp/blob/43a34ad3f5d1dcfb0b6ba6506c1d84c0009fa454/sprints/actions/ACT-1141-the-type-decides-tag-or-block.md)
 tranche B):
 
-- **The caller knows a block.** `Borrowed::to_owned` and `rc::consume_shallow`
-  keep their signatures and lose their skip: each now requires a block. The
-  consuming entries that each take one layout (`consume_sexp`,
+- **The caller knows a block.** `Borrowed::to_owned`, `rc::consume_shallow`
+  and the consuming entries that each take one layout (`consume_sexp`,
   `consume_vec_with`, `consume_vec_of_string`, `consume_io_tree`,
-  `consume_closure`, `dec_shallow_io`, `consume_trace_call`) lose theirs the
-  same way. Their rustdoc stops saying "or a bare nullary tag".
+  `consume_closure`, `dec_shallow_io`, `consume_trace_call`) each require a
+  block and skip nothing.
 - **The caller knows a sum type's case.** `Borrowed::to_owned_as(repr)` mints
   a reference to a word of a type held as `repr`: a tag is returned as an
   `Owned` with no count taken, a block is retained. It is the one mint for a
   word that may be a tag; the classified tag came from a live borrow of a value
   of that type, so it is a valid owned value. `consume_slist` is the release
   for the one sum type this crate releases, and decides through `SLIST_REPR`.
-- **`rc::rc_inc` leaves the public surface.** It becomes crate-private and
-  block-only, and is the retain behind both mints and `io`'s raw sites (§3).
-  Outside the crate, only backend test code calls it, which mints through
-  `Borrowed` instead.
+- **`rc::rc_inc` is crate-private and block-only.** It is the retain behind
+  both mints and `io`'s raw sites (§3). Outside the crate a retain is minted
+  through `Borrowed`.
 - **No public sum-typed shallow release.** Every external `consume_shallow`
   call releases a `String` (primitives' string and `Int` operations, the
   binary's held names and probes).
 - **`Owned::from_abi` and `Borrowed::from_abi` keep "or a tag".** A tag is a
   valid value of a type that holds it as a tag; adoption does not test it.
-- **`read_select_branches` loses its zero test on the carrier.** It returns
-  no branches when field 0 is `0`, a word read without its type. Field 0 is
-  a `Vec`, which is always an allocated block: the backend's
-  `compile_select` and `compile_race` always store a built vector, and nothing
-  writes the node after publication. So `0` is not a state of the row
-  (Principle 20), as for the `Launch` sub-tree (§6.3). The test also hides a
-  defect rather than refusing it: a zero carrier would make the select never
-  complete (the no-branch rule), where teardown's `consume_vec_with`, which
-  no longer tests, faults. Removal is scheduled for `dev` with row SR-6's
-  change-set; no line or meaning of a public item changes. Its `data_ptr == 0`
-  test stays: it is the `Vec` layout's own fact, a null buffer at capacity
-  zero, not a tag-or-block decision.
+- **`read_select_branches` does not test the carrier for zero.** Field 0 is a
+  `Vec`, which is always an allocated block: the backend's `compile_select`
+  always stores a built vector, and nothing writes the node after
+  publication. So `0` is not a state of the row (Principle 20), as for the
+  `Launch` sub-tree (§6.3). A test would hide a defect rather than refuse it:
+  a zero carrier would make the select never complete (the no-branch rule).
+  Its `data_ptr == 0` test stays: it is the `Vec` layout's own fact, a null
+  buffer at capacity zero, not a tag-or-block decision.
 - **The trusted-base allow-list (§2) enumerates `to_owned_as` beside
-  `to_owned`**, in the same change-set: it is a mint.
+  `to_owned`**: it is a mint.
 
 #### 2.1.3 Public-API lines for `arch`
 
@@ -359,7 +337,7 @@ not visible to this instrument.
 
 | Claim | Grade |
 |---|---|
-| No reader in this crate compares a word with a bound | *Structural* once row SR-2 lands: the threshold is private to `cranelisp-types`, and the one comparison is `SumRepr::classify` |
+| No reader in this crate compares a word with a bound | *Structural*: the threshold is private to `cranelisp-types`, and the one comparison is `SumRepr::classify` |
 | An `SList` or ADT word is read as its type's case says | *Structural by convergence:* each such site asks `SLIST_REPR` or the descriptor's case |
 | A block-only operation never receives a tag | *Asserted, with a named falsifier,* backed by §2.1.4's measurement. Falsifier: a fault at an address below 1,040 inside one of §2.1.2's block operations, or a debug liveness assertion there naming a word below 1,024. A tag there fails stopped, never silently |
 | A `Pure` payload whose witness names a release is a block | *Asserted, with a named falsifier* (§6.1) |
@@ -371,29 +349,25 @@ case. The measurement found no traffic for it to absorb.
 
 #### 2.1.6 What the neighbours need from this design
 
-- **Primitives** (a later dispatch): `Borrowed::classify(SLIST_REPR)` for its
-  list walk, which tests `raw_for_read() != TAG_SNIL` today;
-  `to_owned_as(SLIST_REPR)` in `shallow_rc_inc`, the measured `SNil` traffic;
-  `to_owned` for `String` fields; `consume_shallow` for `String`s only, as
-  today. Its empty-list producer asks `SLIST_REPR.fieldless_is_tag()`. *Lead,
-  not this surface's:* `int.rs::option_int` builds `None` as the word 0 for
-  `primitives/Option`, with no representation constant to ask; it is the same
-  unasked assumption as `SList`'s.
-- **Backend:** the per-value `Pure` stamp at its two writing sites (§6.1); the
-  descriptor's case word (row SR-4); calling `rc_dec_check` only in a block
-  arm, as all four sites do today.
-- **The binary:** `Borrowed::classify` in place of its own `is_tag_word`
-  copy and of `Owned::is_nullary_tag`. `take_clause_result` tests a `Sexp`
-  result, which is a block under every policy; whether that check stays is
-  the binary's design (226 calls, no small word).
+Each is in source.
+
+- **Primitives** reads and mints `SList` words through `classify` and
+  `to_owned_as` with `SLIST_REPR`, and builds a field-less constructor as
+  `SLIST_REPR` or `OPTION_REPR` says. It uses `to_owned` and
+  `consume_shallow` for `String`s only.
+- **The backend** stamps each `Pure` payload per value at its two writing
+  sites (§6.1), writes the case into an ADT descriptor (row SR-4), and calls
+  `rc_dec_check` only in a block arm.
+- **The binary** classifies through `Borrowed::classify`. A macro clause's
+  result is a `Sexp`, so `take_clause_result` adopts it as a block untested.
 
 ## 3. `rc_inc` — the blessed inc entry point
 
 `rc::rc_inc(ptr: i64)` is the single extern-Rust RC-increment, the inc-half
 mirror of `rc::consume_shallow`'s dec: a block's base only, as for the dec
 (§2.1.2), the same RC field derived from `HeapHeader::RC_OFFSET`, an atomic
-`fetch_add(1, Release)`, and `rc_trace("inc", ptr, new_count)`. Under row
-SR-6 it is crate-private and tests no word. Release is the
+`fetch_add(1, Release)`, and `rc_trace("inc", ptr, new_count)`. It is
+crate-private and tests no word. Release is the
 NFR §C.4.1 floor and is no weaker than the backend's inline SeqCst `atomic_rmw`
 inc, so a value incremented on both paths sees one consistent discipline. Its
 env-gated seam validation runs as a *precheck*, per
@@ -447,6 +421,184 @@ constants' own cardinality pins.
 discharge shape is this crate's. Not a header type-word. Not a generic visitor:
 two families, two tables, one dispatcher shape; a third family is the trigger to
 generalise, not a reason to pre-generalise.
+
+### 4.1 The release drain (row DG-1)
+
+One per-thread record of pending discharges, entered through
+`runtime/drain_discharge`, lets a value's release spend stack that does not
+grow with its depth. The requirement and the backend's half are
+[transitive drop glue §3.5](../backend/transitive-drop-glue.md#35-release-at-any-depth-the-drain-row-dg-1);
+the entry's contract is the conventions table and invariant 16 of
+[bounded contexts §4b](../arch/bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics).
+This section is the runtime's interior.
+
+**The entry.** `drain_discharge(block, discharge)` lives in `drop.rs`,
+crate-private, exported under the row's name, with one catalog row whose
+classes derive from its type ([intrinsics table
+§2.1](intrinsics-table.md#21-the-classes-are-derived-from-the-functions-type)).
+`block` stays a raw word, as `free_io_node`'s does (§2): its count is spent,
+so it is neither `Owned` nor `Borrowed`, and the trusted-base allow-list does
+not move. `discharge` is the typed `extern "C" fn(i64)` that releases what the
+block owns and frees it.
+
+- If no drain is active on the calling thread, the call *is* the thread's
+  drain: it runs `discharge(block)`, then takes pending pairs, last recorded
+  first, and runs each until none remain, then returns.
+- If a drain is active, the call appends the pair and returns.
+
+That is the whole behaviour. The drain reads no field, tag or count of a block
+([bounded contexts
+§4b](../arch/bounded-contexts.md#4b-intrinsics--cratescranelisp-intrinsics),
+invariant 16); what a block owns is its discharge's knowledge. The guarantees
+below are stated over pairs and hold for every caller alike. "A zero-count
+block" is what an emitted caller and a runtime walk pass, not a condition the
+entry checks: a Rust-path caller in this crate may hand a word its own
+discharge owns, as the release callback does ("Retention across a deferral").
+
+**The record lives in the outermost drain's frame.** The thread-local state
+is one pointer cell, const-initialised with no destructor, holding the active
+drain's record or null: the shape `io_guard`'s armed jump context already
+uses. The outermost call owns a growable array of pairs in its frame,
+publishes its address in the cell, and clears the cell before it returns,
+through a guard that restores the previous value. The case for this shape
+over a retained per-thread array:
+
+- *Callable at thread teardown, by representation.* A thread-local with no
+  destructor is never torn down, so the entry reaches it from any thread at
+  any point: a thread-local destructor running at thread exit, and a thread a
+  platform started that releases a value through the host's `release`
+  callback. A retained array would need a destructor, and the entry would
+  have to detect a destroyed record. The entry still reads the cell through
+  the non-panicking accessor and runs the discharge directly if it is
+  refused; under this representation that branch is not expected to run, and
+  it costs nothing.
+- *No capacity is retained.* The array is freed when the outermost drain
+  returns, so a large release leaves nothing behind on a long-lived worker.
+- *The published address has a retention owner*
+  ([Principle 22](../arch/principles/22-published-pointers-have-retention-owners.md)):
+  the outermost drain's extent. The cell is cleared before that frame ends,
+  and nothing else keeps the address.
+- *Cost.* An outermost drain whose discharge records nothing allocates
+  nothing. One that nests allocates its array once, growing by doubling. That
+  is one Rust allocation and free for each outermost release that nests,
+  beside the release's own frees: a constant factor, not a gate
+  ([Principle 27](../arch/principles/27-dev-tier-optimises-only-against-blow-up.md)).
+
+**Aliasing.** No Rust reference to the array is live across a discharge
+call. The drain takes a pair, ends its borrow, then calls; a nested call
+appends through the cell under the same rule. The `// SAFETY:` comments on
+the cell's two uses state this.
+
+**The guarantees, as realised.**
+
+| Guarantee (DG-1) | How the runtime meets it | Module row (`drop/tests.rs`) |
+|---|---|---|
+| Call: two words, no result | The exported function's type; the catalog's classes derive from it | the catalog's closed-name guard, +1 name |
+| Exactly once | A pair is appended once and taken once; the outermost drain loops until the array is empty | `drain_runs_each_pair_once` |
+| Before the outermost drain returns, on the recording thread | The array is the outermost frame's; nothing else can reach it | `drain_completes_before_outermost_returns`, `drain_record_is_per_thread` |
+| Order: last recorded, first discharged | The array is a stack | `drain_discharges_last_recorded_first` |
+| Memory outside the counted heap | An ordinary Rust allocation, outside `alloc_with_rc` | `drain_record_is_outside_the_counted_ledgers` |
+| Scope per thread | The cell is thread-local | `drain_record_is_per_thread` |
+| Reentry is unconditional | An active cell records whatever the caller: glue, a runtime teardown, a host callback | `drain_records_from_a_runtime_teardown` |
+| Callable at thread teardown | The cell has no destructor; a refused read runs the discharge directly | `drain_runs_during_thread_teardown` |
+| Rust-path callers admitted | `free_io_node` and the closure discharge (§6.5); the release callback's retention (below) | §6.5's rows; platform host §8 |
+
+**Faults and allocation.** A discharge cannot unwind: it is `extern "C"`,
+and a fault ends the process from the faulting thread
+([process lifecycle §1.2](process-lifecycle.md#12-threads)). Pairs pending at
+that point are never discharged; they are leaks `spec/12-runtime.md` §12.7.8
+permits. The array's growth takes Rust's allocation-failure path
+([process lifecycle §1.10](process-lifecycle.md#110-allocation-failure)).
+Being outside `alloc_with_rc`, it is invisible to the alloc counters,
+`CRANELISP_RC_STATS` and the M1–M3 ledgers
+([diagnostic modes](diagnostic-modes.md) §3), so a release's balance is
+unchanged. A pending block stays allocated with count zero until its
+discharge frees it; the A3 liveness check sees it live, and nothing
+decrements it, because nothing holds it.
+
+**Ordering other code relies on.** Deferral moves a child's discharge later
+inside the same outermost release call, never past its return and never to
+another thread. An ordering established against a release call's return is
+therefore unchanged: the bridge join's ([reactor
+§2.21](reactor.md#221-the-rayonreactor-bridge-join)), a balance check's, the
+trampoline's release of a fresh `Bind`'s parent (§7). The zero-observing
+decrement and its Acquire fence precede the recording on the same thread, so a
+discharge needs no further fence.
+
+**Retention across a deferral.** A holder that keeps code mapped only for the
+extent of one release call now keeps it for less than that release's work,
+because the call can return with the block's discharge still pending.
+Generated releases on runtime threads hold no such owner: their code's
+retention is the session's, and redefinition does not run inside a release
+([transitive drop glue
+§3.5.2](../backend/transitive-drop-glue.md#352-identity-retention-and-the-registry)).
+The one holder is the host's `release` callback, whose in-flight clone exists
+because a platform can release on a thread of its own while the binary
+replaces the code ([platform host
+§4](platform-host.md#4-the-release-callback-entered-at-zero)). It hands its
+retention to the drain as a pair recorded *before* it enters the release, so
+the retention's drop is taken after the block's discharge and everything that
+discharge records. Every other caller of a release on this surface holds no
+retention; a new one that does follows the same rule.
+
+**Who calls the entry.** The backend's `drop<T>` of a deferring shape and its
+closure free path. In this crate, the IO walk's two last-reference paths
+(§6.5) and the release callback. The `Sexp` walk keeps its private
+work list (§5.1): its items are typed handles before their decrement, which a
+`(block, discharge)` pair cannot carry, and nothing a `Sexp` owns is released
+through glue, so it never meets the drain.
+
+**The bound.** A release holds on the native stack at most the drain, one
+discharge, the runtime teardown that discharge calls (a Vec's element loop, an IO node's field walk, a platform thunk's
+destructor through the host callback), one release entry and the drain entry,
+whatever the value's depth. The record never holds more pairs than there are
+pending blocks, and a pending block is at least four words, so the record
+stays under half the unreleased value's memory. A Vec released inside a
+drain records one pair for each element that owns something; that is the
+bound's worst ordinary case, not an exception to it.
+
+**Grade: measured.** The depth row executes the entry at a depth that
+exhausts a small stack under direct recursion; the order, once-only and
+thread rows observe the record's behaviour. *Falsifier:* a release that
+faults on stack exhaustion at a depth whose record fits in memory, or a
+discharge observed twice, never, or on another thread.
+
+**Module rows**, in `drop/tests.rs`, each driving the entry with test
+discharges over `alloc_with_rc` blocks that count their calls:
+
+- `drain_runs_each_pair_once` and `drain_completes_before_outermost_returns`:
+  a discharge that records three further pairs; each runs exactly once, all
+  before the outermost call returns, and the ledger balances.
+- `drain_discharges_last_recorded_first`: the observed order is the reverse
+  of the recording order.
+- `drain_nested_call_records_and_returns`: inside a discharge, the nested
+  call returns before its discharge has run.
+- `drain_record_is_per_thread`: two threads drain at once; every discharge
+  runs on the thread that recorded it, and a call on a thread with no active
+  drain runs at once though another thread's drain is active.
+- `drain_releases_a_synthetic_chain_at_depth`: a chain of 1,000,000 blocks,
+  each discharge releasing the next through the entry, released on a thread
+  with a 256 KiB stack; allocations equal frees, and the test-only peak of
+  the record is one pair. **Detection proof:** under a plant in which an
+  active entry runs the discharge instead of recording it, the depth rows
+  overflow the stack and the order, nested-return, peak and
+  teardown-reentry rows fail; the rows whose property the plant keeps stay
+  green ([S130 evidence delta](../../tests/plan/s130-evidence-delta.md) §11).
+- `drain_record_peak_is_constant_for_a_last_field_chain`: blocks with two
+  owning fields, discharged last field first, reach a peak of two pairs
+  whatever the chain's length.
+- `drain_records_from_a_runtime_teardown`: a discharge releases a Vec through
+  `consume_vec_with`, whose element callback enters the entry; the elements
+  are recorded, then discharged, and the ledger balances.
+- `drain_runs_during_thread_teardown`: a thread-local whose destructor
+  releases a chain through the entry at thread exit; every discharge runs and
+  the thread joins without a panic.
+- `drain_record_is_outside_the_counted_ledgers`: around a nested drain, the
+  allocation and free counts and the current bytes move only by the test
+  blocks' own.
+
+The negative leg is the existing release rows in `drop/tests.rs`,
+`drop/rc_balance.rs` and `io/tests.rs`, which stay green.
 
 ## 5. The `Sexp` family
 
@@ -562,8 +714,9 @@ depth guarantee as a stated outcome.
   Either becomes worth its cost if a profile shows the stack's allocation, or
   if a release must run where Rust may not allocate.
 
-**As built.** The build follows this section. The decrement-and-fence step
-is one private helper both item kinds share. A test-only, thread-local record
+**As built.** The decrement-and-fence step is one private helper,
+`take_last_reference`, which both item kinds share with `consume_io_tree` and
+`consume_closure`. A test-only, thread-local record
 of the deferred stack's peak lets the module rows assert the depth bound
 directly; it is absent from non-test builds.
 
@@ -705,8 +858,9 @@ so an `Owned(glue)` payload is `String`, a closure, a `Vec`, a nested IO node,
 or an ADT held as blocks or as tag-or-block. All five emitted glue shapes share
 one skeleton: the type's own tag test where its case has one, one atomic
 decrement at `HeapHeader::RC_OFFSET`, and *every* structural act — element
-decs, capture decs, field decs, the IO teardown tail, `dealloc` — strictly
-inside the `old_rc == 1` branch. The per-value stamp hands the force only a
+decs, capture decs, field decs, the IO teardown tail, `dealloc` — reached only
+from the `old_rc == 1` branch, in place or in the discharge that branch hands
+to the drain (§4.1). The per-value stamp hands the force only a
 block, which the glue's tag test also classes a block. So one `rc_inc` adds one
 reference at `+8` and one `drop<T>` removes one, for every payload that can
 carry `Owned(glue)`. This is not a new balance premise: it is the
@@ -726,7 +880,7 @@ classified `NeverHeap`-equivalent, stamps `Scalar`, and is handed on untouched.
 | A force mints the consumer's reference and the node keeps its own | *Measured*: the retain cells of §8 were observed failing on a force without the mint |
 | Teardown discharges the payload once under both dispositions | *Measured*: §8 |
 | No write to a published node's words | *Asserted, with a named falsifier.* It is an as-built fact: the claim writer was deleted and `review` confirmed its absence at source once. Nothing enforces it against re-introduction, so it is **not** structural. Falsifier: any new write to a published `Pure` node's field 1 |
-| One `rc_inc` inverts one `drop<T>` | *Asserted, with a named falsifier*: a `GlueShape` whose emitted body discharges owned substructure or deallocates outside its `old_rc == 1` branch. That observation belongs to the backend's own glue evidence; this crate depends on the property no more than every inline release site already does |
+| One `rc_inc` inverts one `drop<T>` | *Asserted, with a named falsifier*: a `GlueShape` whose emitted body discharges owned substructure or deallocates on a path its `old_rc == 1` branch does not reach, itself or through the drain. That observation belongs to the backend's own glue evidence; this crate depends on the property no more than every inline release site already does |
 | `Owned(glue)` is stamped only over a block (row SR-6) | *Asserted, with a named falsifier*: a force faulting at an address below 1,040 in the retain, or the debug A1 check naming a word below 1,024 there. The stamp's discriminating evidence is the backend's: a `TagOrBlock` payload stamped once as a tag and once as a block |
 
 **Cost, derived rather than measured.** Counting atomic read-modify-writes over
@@ -897,6 +1051,95 @@ R20).
   blocks; the node's closure bytes are unchanged after a force; and allocations
   balance after a force completes and after one is dropped while pending.
 
+### 6.5 The IO walk at depth
+
+**The problem.** A `Bind` inner tree, `Par` branch, `Launch` sub-tree or
+`Select` branch released by a call from `consume_io_tree`'s own frame, and
+capture glue run in `consume_closure`'s, would spend frames for each level of
+a `bind` chain, and of a chain that alternates `IO` nodes and the closures
+they hold. The backend's deferral cannot reach either: the recursion would be
+inside these two functions
+([transitive drop glue §3.5.4](../backend/transitive-drop-glue.md#354-not-chosen)).
+
+**The shape.** The two last-reference paths defer through the entry of §4.1:
+
+1. **`consume_io_tree`**, after its zero-observing decrement and fence, calls
+   the entry with the node and `free_io_node`. `free_io_node` is already a
+   discharge: an `extern "C" fn(i64)` whose precondition is a count at zero,
+   which releases the fields the tag declares and frees the node. Every node
+   defers, without reading its tag first: every tag but the unknown one
+   declares a field, so the test would almost never say no, and making it
+   would read the field table in a second place ([Principle
+   07](../arch/principles/07-single-source-of-truth.md)).
+2. **`consume_closure`**, on its last reference, frees a box whose glue word
+   is zero in place, and hands a box with glue to the entry with
+   **the closure discharge**: read the glue word, call it, free the box. It
+   performs the backend's closure discharge
+   ([transitive drop glue §3.5.1](../backend/transitive-drop-glue.md#351-the-shape))
+   in Rust, as `consume_closure` already mirrors the backend's closure
+   release.
+
+**What deferral leaves alone.**
+
+- `free_io_node_with_disposition` stays the one place an IO node is freed
+  (invariant 4), the field table and the two dispositions are as §6 states,
+  and the trampoline's transitions are as §7 states. The trampoline releases
+  outside any drain, because a discharge runs no IO, so each of its releases
+  is an outermost drain and is complete when it returns.
+- `dec_shallow_io` does not defer. Only the trampoline calls it, never a
+  discharge, so its frame is the bottom of the stack, and the fields it
+  releases defer through (1) and (2).
+- The backend's `drop<IO T>` keeps calling `runtime/free_io_node` in place on
+  its own last reference. Inside a drain that is one frame of a discharge;
+  the node's children defer through (1) and (2).
+- **Public surface: +0.** `consume_io_tree` and `consume_closure` keep their
+  signatures; their rustdoc states the depth outcome, as §5.1's entries' does.
+  The trusted base does not move: the closure discharge reads the glue word
+  through `heap_access`, as `consume_closure` does, and mints nothing.
+
+**Order and the record.** The field table lists `Bind`'s inner before its
+continuation, so the inner is recorded first and taken last. A chain deep
+through its inner trees, which repeated `bind` on an accumulated action
+builds, holds two pairs plus what one continuation needs, whatever its
+length. A chain deep through continuations that capture the next action
+holds one pending inner node for each level, within §4.1's memory bound. A
+`Par` node records one pair for each branch.
+
+**Evidence.** Module rows in `drop/tests.rs`, in §5.1's form: each value is
+built iteratively and released on a thread with a 256 KiB stack at a depth of
+100,000, and allocations equal frees.
+
+- `io_bind_chain_through_inner_released_at_depth`, whose record peak is at
+  most two pairs.
+- `io_closure_chain_released_at_depth`: each `Bind`'s continuation is a
+  closure whose glue releases a captured node through `consume_io_tree`.
+- `io_every_recursive_field_released_at_depth`: `Par`, `Launch` and
+  `Select` nesting, alternating, beside `Bind`.
+- `io_shared_node_survives_a_deep_release`: a node with count two at the
+  bottom of a deep chain is live with count one afterwards, and its second
+  release frees it and balances.
+- `closure_capturing_closure_chain_released_at_depth`: closures capturing
+  closures with no node between, whose record peak is one pair. The
+  closure-chain row above alternates nodes and closures, so
+  `consume_io_tree`'s deferral alone bounds it; only this row discriminates
+  `consume_closure`'s.
+- **Detection proof:** §4.1's plant overflows these depth rows.
+- The negative leg is §8's IO rows: the fresh-`Bind` pair, the `Select`
+  loser, the `Effect` lifetimes, the `Launch` cells and the `Pure` witness
+  rows.
+
+**End to end**, in `tests/spec_12_runtime.rs`, each chain built iteratively so
+that construction spends no stack, at sizes up to 10^6:
+
+- `unforced_bind_chain_release_does_not_exhaust_the_stack_run` and its
+  `_link` twin: a chain of `bind` on an accumulated action, dropped unrun;
+- `forced_bind_chain_does_not_exhaust_the_stack_run`: the same chain run, then
+  released;
+- `unforced_continuation_deep_bind_chain_release_does_not_exhaust_the_stack_run`:
+  continuations each capturing the next action, dropped unrun.
+
+**Grade: measured,** by these rows and cells. *Falsifier:* §4.1's.
+
 ## 7. Trampoline ownership transitions
 
 `current_is_fresh` means the trampoline owns one continuation-produced
@@ -964,30 +1207,27 @@ fields.
 
 ## 8. Evidence
 
-Module-tier evidence and its detection limits:
+The release drain's rows and the IO walk's are listed with their designs
+(§4.1, §6.5). The other module-tier evidence and its detection limits:
 
 - the handle drop-bomb triplet in `handle/tests.rs` — a deliberate leak fires
   with the located prefix, the same fixture consumed through `consume_shallow`
   is silent and balanced, and an unrelated unwind stays survivable;
 - the trusted-base allow-list guard (§2), armed by a same-count move of an
   approved adoption into an unauthorized helper;
-- the case readers of §2.1, owed by row SR-5 and SR-6's change-set in
-  `handle/tests.rs`: `Borrowed::classify` under each case on `0`, the bound
-  less one, the bound, a live block and a negative word, the last read as a
-  block; `to_owned_as` on a tag takes no count and on a block takes one, with
-  the allocation ledger unchanged. They replace the threshold-predicate cell.
-  The cells that pinned a removed skip (`consume_shallow`, `rc_inc` and
-  `dec_shallow_io` over a tag) retire with it, and so does the `Annotated`
-  cell built over two tag halves, a value no program can make. The `SList`
-  skip cell stays, now through `SLIST_REPR`. New `SList` decode rows: an
-  `SNil` built as a block with no fields, alone and as an `SCons` tail, is
-  freed and balances with no field read (the binary's proposed cell); an
-  unknown stored tag frees the cell under the gated report. The same two rows
-  cover `trace`'s two list releases in `trace/tests.rs`;
+- the case readers of §2.1 in `handle/tests.rs`: `Borrowed::classify` under
+  each case on `0`, the bound less one, the bound, a live block and a
+  negative word, the last read as a block; `to_owned_as` on a tag takes no
+  count and on a block takes one, with the allocation ledger unchanged;
+- the `SList` decode rows in `drop/tests.rs`: the `SNil` tag is a no-op
+  through `SLIST_REPR`; an `SNil` built as a block with no fields, alone and
+  as an `SCons` tail, is freed and balances with no field read; an unknown
+  stored tag frees the cell under the gated report. `trace/tests.rs` covers
+  the block `SNil` and the unknown tag for `trace`'s two list releases;
 - the `Sexp` decode-coverage, declared-field, `Annotated`, scalar-tag and
   unknown-tag rows in `drop/tests.rs`, with the balance walk in
   `drop/rc_balance.rs`;
-- the §5.1 depth rows in `drop/tests.rs` (S127, uncommitted). Each builds its
+- the §5.1 depth rows in `drop/tests.rs`. Each builds its
   value iteratively and releases it on a thread with a 256 KiB stack, at a
   nesting depth of 100,000.
   The recursive walk spends at least one frame of at least 16 bytes for each
@@ -1065,13 +1305,13 @@ Module attribution and public acceptance are distinct, and both belong to
 
 ## 9. Potential extensions, with triggers
 
-- **The IO walk at depth.** `consume_io_tree` recurses for each `Bind` inner
-  tree, `Par` branch and `Launch` sub-tree, and the trace module's
-  `consume_slist_of_trace` for each trace level. Nothing bounds their depth
-  today. Trigger: a released IO tree or trace deep enough to exhaust a
-  worker's stack, which the row SD-1 report would show. The §5.1 walk is the
-  shape to reuse.
-
+- **The trace walk at depth.** The trace module's `consume_slist_of_trace`
+  recurses for each trace level. Trigger: a released trace deep enough to
+  exhaust the recording thread's stack. Its children are typed handles, so
+  §5.1's private walk is the shape to reuse, not the drain.
+- **Inline capacity for the drain's record.** A few pairs in the outermost
+  drain's frame before the array allocates (§4.1). Trigger: the record's
+  allocation measured as material in a release-heavy profile.
 - **Deriving the hand-written extern shims.** The crate's extern shims carry
   their ownership facts as rustdoc rather than deriving them; the natural
   derivation home is `intrinsics_table()`

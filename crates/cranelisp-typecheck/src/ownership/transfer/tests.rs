@@ -5,6 +5,7 @@
 //! `HashMap`-backed [`TransferEnv`]. Matrices: mode/flow join, escape edge,
 //! projection depth, and the increment-I negatives.
 
+use cranelisp_types::ReferenceScope;
 use std::collections::HashMap;
 
 use cranelisp_types::{
@@ -12,7 +13,7 @@ use cranelisp_types::{
     MonoExpr, MonoMatchArm, ParamFlow, Pattern, ResultMode, Span, Symbol, TypeName,
 };
 
-use super::super::classify::TerminalKind;
+use super::super::classify::{CalleeKey, TerminalKind};
 use super::*;
 
 // --- test harness ---
@@ -31,10 +32,11 @@ impl TestEnv {
 }
 
 impl TransferEnv for TestEnv {
-    fn terminal_kind(&self, name: &Symbol) -> Option<TerminalKind> {
-        self.kinds.get(name).copied()
+    fn terminal_kind(&self, global: &FQSymbol) -> Option<TerminalKind> {
+        self.kinds.get(&global.symbol).copied()
     }
-    fn summary_of(&self, name: &Symbol) -> Option<(FQSymbol, ModeSummary)> {
+    fn summary_of(&self, callee: &CalleeKey) -> Option<(FQSymbol, ModeSummary)> {
+        let name = callee.symbol();
         self.summaries.get(name).map(|s| {
             (
                 FQSymbol {
@@ -52,7 +54,6 @@ fn s() -> Span {
 }
 fn var(n: &str) -> MonoExpr {
     MonoExpr::Var {
-        name: Symbol::from(n),
         span: s(),
         resolved_call: None,
         ty: ConcreteType::String,
@@ -62,12 +63,31 @@ fn var(n: &str) -> MonoExpr {
         },
     }
 }
+fn user_fq(n: &str) -> FQSymbol {
+    FQSymbol {
+        module: ModuleFullPath::from("user"),
+        symbol: Symbol::from(n),
+    }
+}
+/// A reference to the global `user/{n}` (row MH-1b: a global's identity is
+/// its verdict).
+fn global(n: &str) -> MonoExpr {
+    MonoExpr::Var {
+        span: s(),
+        resolved_call: None,
+        ty: ConcreteType::String,
+        resolution: cranelisp_types::VarRef::Global(FQSymbol {
+            module: ModuleFullPath::from("user"),
+            symbol: Symbol::from(n),
+        }),
+    }
+}
 /// A statically-resolved call `(name args...)` via SigDispatch (classifies
 /// Summarised(name), consulting the summary registered under `name`).
 fn call(name: &str, args: Vec<MonoExpr>) -> MonoExpr {
     MonoExpr::Apply {
         dispatch: cranelisp_types::ApplyRef::ViaCallee,
-        callee: Box::new(var(name)),
+        callee: Box::new(global(name)),
         args,
         span: s(),
         resolved_call: Some(Box::new(cranelisp_types::ResolvedCall::SigDispatch {
@@ -87,7 +107,7 @@ fn call(name: &str, args: Vec<MonoExpr>) -> MonoExpr {
 fn bare_call(name: &str, args: Vec<MonoExpr>) -> MonoExpr {
     MonoExpr::Apply {
         dispatch: cranelisp_types::ApplyRef::ViaCallee,
-        callee: Box::new(var(name)),
+        callee: Box::new(global(name)),
         args,
         span: s(),
         resolved_call: None,
@@ -122,7 +142,7 @@ fn adt_sp(span: Span, fields: Vec<MonoExpr>) -> MonoExpr {
 fn call_sp(span: Span, name: &str, args: Vec<MonoExpr>) -> MonoExpr {
     MonoExpr::Apply {
         dispatch: cranelisp_types::ApplyRef::ViaCallee,
-        callee: Box::new(var(name)),
+        callee: Box::new(global(name)),
         args,
         span,
         resolved_call: Some(Box::new(cranelisp_types::ResolvedCall::SigDispatch {
@@ -512,6 +532,7 @@ fn match_arm_shadow_drops_ambiguous_provenance() {
             name: cranelisp_types::SymbolRef {
                 module: None,
                 name: Symbol::from("Box"),
+                scope: ReferenceScope::Enclosing,
             },
             bindings: vec![Symbol::from("g")],
             span: s(),
@@ -554,6 +575,7 @@ fn match_arm_no_shadow_keeps_provenance() {
             name: cranelisp_types::SymbolRef {
                 module: None,
                 name: Symbol::from("Box"),
+                scope: ReferenceScope::Enclosing,
             },
             bindings: vec![Symbol::from("k")],
             span: s(),
@@ -822,6 +844,7 @@ fn match_arm_binding_is_projection_of_scrutinee() {
             name: cranelisp_types::SymbolRef {
                 module: None,
                 name: Symbol::from("Box"),
+                scope: ReferenceScope::Enclosing,
             },
             bindings: vec![Symbol::from("inner")],
             span: s(),
@@ -1418,6 +1441,7 @@ fn shadowed_root_emits_no_provenance() {
             name: cranelisp_types::SymbolRef {
                 module: None,
                 name: Symbol::from("Box"),
+                scope: ReferenceScope::Enclosing,
             },
             bindings: vec![Symbol::from("p")],
             span: s(),
@@ -1449,6 +1473,7 @@ fn boxed_field_match_body(binder: &str) -> MonoExpr {
             name: cranelisp_types::SymbolRef {
                 module: None,
                 name: Symbol::from("Box"),
+                scope: ReferenceScope::Enclosing,
             },
             bindings: vec![Symbol::from(binder)],
             span: s(),
@@ -1604,6 +1629,7 @@ fn partial_match_some_arms_param_others_fresh_is_alias_not_fresh() {
             name: cranelisp_types::SymbolRef {
                 module: None,
                 name: Symbol::from("Box"),
+                scope: ReferenceScope::Enclosing,
             },
             bindings: vec![Symbol::from("k")],
             span: s(),
@@ -1752,6 +1778,7 @@ fn match_bound_conditional_widens_every_reaching_param() {
             name: cranelisp_types::SymbolRef {
                 module: None,
                 name: Symbol::from("Box"),
+                scope: ReferenceScope::Enclosing,
             },
             bindings: vec![Symbol::from("y")],
             span: s(),
@@ -1826,6 +1853,7 @@ fn escaping_capture_widens_every_reaching_param() {
             name: cranelisp_types::SymbolRef {
                 module: None,
                 name: Symbol::from("Box"),
+                scope: ReferenceScope::Enclosing,
             },
             bindings: vec![Symbol::from("y")],
             span: s(),
@@ -2498,6 +2526,7 @@ fn match_arm_binding_does_not_leak_past_arm() {
             name: cranelisp_types::SymbolRef {
                 module: None,
                 name: Symbol::from("Box"),
+                scope: ReferenceScope::Enclosing,
             },
             bindings: vec![Symbol::from("a")],
             span: s(),
@@ -2981,6 +3010,7 @@ fn lambda_body_return_in_match_arm_escapes() {
             name: cranelisp_types::SymbolRef {
                 module: None,
                 name: Symbol::from("Box"),
+                scope: ReferenceScope::Enclosing,
             },
             bindings: vec![Symbol::from("k")],
             span: s(),
@@ -3141,11 +3171,11 @@ fn value_use_marked_only_in_non_callee_position() {
             vec![ParamFlow::Consumed],
         ),
     );
-    let body = call("consume", vec![var("helper")]);
+    let body = call("consume", vec![global("helper")]);
     let r = run(&[], body, env);
-    assert!(r.value_uses.contains(&Symbol::from("helper")));
+    assert!(r.value_uses.contains(&user_fq("helper")));
     // The callee `consume` itself is NOT a value-use.
-    assert!(!r.value_uses.contains(&Symbol::from("consume")));
+    assert!(!r.value_uses.contains(&user_fq("consume")));
 }
 
 #[test]
@@ -3221,21 +3251,23 @@ fn inner_scope_binding_removed_on_exit_unresolved_after() {
     // spec: §13.6(i) (F4) — restore-REMOVES arm. A name UNBOUND on entry (`t`) is
     // bound inside an inner scope, then used after that scope closes; the frame
     // must REMOVE it (prior was `None`) so the later use is unresolved/free again —
-    // the inner binding did not leak. Observable: a use of `t` after the scope
-    // resolves as a free/global name ⇒ recorded in `value_uses` (§8.3). Had the
-    // inner binding leaked, `t` would resolve to the leaked `Fresh` binding and
-    // would NOT be a value-use.
-    // `(defn f [p] (let [x (let [t (Some p)] 0)] (consume t)))`.
-    let env = TestEnv::default().summary(
-        "consume",
-        sm(
-            vec![Mode::Owned],
-            ResultMode::Fresh,
-            vec![ParamFlow::Consumed],
-        ),
-    );
+    // the inner binding did not leak. Observable: `t` is bound to the parameter
+    // `p` inside the inner scope, and the body returns `(id t)` after it closes.
+    // With the binding removed the result reaches no parameter (`Fresh`); had it
+    // leaked, the result would alias `p`.
+    // `(defn f [p] (let [x (let [t p] 0)] (id t)))`.
+    let id = || {
+        TestEnv::default().summary(
+            "id",
+            sm(
+                vec![Mode::Borrowed],
+                ResultMode::AliasOf(0),
+                vec![ParamFlow::IntoResult],
+            ),
+        )
+    };
     let inner_let = MonoExpr::Let {
-        bindings: vec![(Symbol::from("t"), adt(vec![var("p")]))],
+        bindings: vec![(Symbol::from("t"), var("p"))],
         body: Box::new(MonoExpr::IntLit {
             value: 0,
             span: s(),
@@ -3246,15 +3278,25 @@ fn inner_scope_binding_removed_on_exit_unresolved_after() {
     };
     let body = MonoExpr::Let {
         bindings: vec![(Symbol::from("x"), inner_let)],
-        body: Box::new(call("consume", vec![var("t")])),
+        body: Box::new(call("id", vec![var("t")])),
         span: s(),
         ty: ConcreteType::String,
     };
-    let r = run(&[strparam("p")], body, env);
-    assert!(
-        r.value_uses.contains(&Symbol::from("t")),
-        "t must be unresolved (free) after its inner scope closes — the frame removed it, no leak"
+    let r = run(&[strparam("p")], body, id());
+    assert_eq!(
+        r.summary.result,
+        ResultMode::Fresh,
+        "t must be unresolved after its inner scope closes — the frame removed it, no leak"
     );
+    // Control: with `t` still in scope the result aliases `p`.
+    let in_scope = MonoExpr::Let {
+        bindings: vec![(Symbol::from("t"), var("p"))],
+        body: Box::new(call("id", vec![var("t")])),
+        span: s(),
+        ty: ConcreteType::String,
+    };
+    let leaked = run(&[strparam("p")], in_scope, id());
+    assert_ne!(leaked.summary.result, ResultMode::Fresh);
 }
 
 #[test]
@@ -3338,6 +3380,7 @@ fn two_match_arms_same_name_independent_param_restored() {
             name: cranelisp_types::SymbolRef {
                 module: None,
                 name: Symbol::from("Box"),
+                scope: ReferenceScope::Enclosing,
             },
             bindings: vec![Symbol::from("g")],
             span: s(),
@@ -3352,6 +3395,7 @@ fn two_match_arms_same_name_independent_param_restored() {
             name: cranelisp_types::SymbolRef {
                 module: None,
                 name: Symbol::from("Cell"),
+                scope: ReferenceScope::Enclosing,
             },
             bindings: vec![Symbol::from("g")],
             span: s(),
@@ -3773,4 +3817,43 @@ fn join_lattice_single_reaching_param_keeps_its_definite_claim() {
         );
         assert_eq!(origin_to_result_mode(&joined), expected);
     }
+}
+
+fn global_m(n: &str) -> MonoExpr {
+    MonoExpr::Var {
+        span: s(),
+        resolved_call: None,
+        ty: ConcreteType::String,
+        resolution: cranelisp_types::VarRef::Global(FQSymbol {
+            module: ModuleFullPath::from("m"),
+            symbol: Symbol::from(n),
+        }),
+    }
+}
+
+// spec: design/typecheck/typecheck.md §3.10 row W2 — a `Global(m/f)` value use
+// beside a parameter `f` is a value use of `m/f` and widens no parameter; the
+// capture set of a lambda using it holds no `f`.
+#[test]
+fn w2_global_value_use_beside_a_parameter_widens_no_parameter() {
+    let env = TestEnv::default().summary(
+        "consume",
+        sm(
+            vec![Mode::Owned],
+            ResultMode::Fresh,
+            vec![ParamFlow::Consumed],
+        ),
+    );
+    let r = run(&[strparam("f")], call("consume", vec![global_m("f")]), env);
+    assert_eq!(r.summary.param_modes, vec![Mode::Borrowed], "f is not used");
+    assert!(r.value_uses.contains(&FQSymbol {
+        module: ModuleFullPath::from("m"),
+        symbol: Symbol::from("f"),
+    }));
+    let mut captures = std::collections::HashSet::new();
+    free_vars(&global_m("f"), &[], &mut captures);
+    assert!(
+        captures.is_empty(),
+        "a global is never a capture: {captures:?}"
+    );
 }

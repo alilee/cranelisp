@@ -81,6 +81,14 @@ it. Visibility and declaration class are checked by the guard, not the
 comparand. Macro, gate-exempt internal and slot-less-prior shapes classify
 without a language-type comparison.
 
+A bound is part of the language type with its binding (row IV-1, designed
+S130; not in source). One renaming of variables covers the type and every
+binding, so `:(Lookup Int)` and `:(Lookup String)` differ while two checks of
+one source agree. The walk that numbers the variables is
+[S130 band §9.4](s130-src-defects.md#94-the-redefinition-comparand).
+A trait's head is not compared here: trait re-establishment is typecheck's
+identity probe.
+
 ### 2.3 Body-only cost
 
 A same-language-type redefinition pays one comparison and the in-place slot
@@ -129,6 +137,11 @@ ordinary callable redefinition of the implementation's method bodies and uses
 the same guard, gate, slot policy and retention; there is no impl-specific
 admission or commit path (Principles 7 and 11).
 
+When the method is a template, its existing instances in the module are compiled
+again in the same turn, into their slots (RG1; built in S130, not yet
+accepted). Instances held by another module are not: §10 and
+[S130 band §23](s130-src-defects.md#23-a-replaced-template-replaces-its-instances-rg1).
+
 - Trait conformance, checked before anything publishes, fixes each method's
   language type for an unchanged trait. A conforming re-impl therefore
   classifies `AbiPreserving` and its bodies patch the existing slots. A non-conforming body is rejected with the
@@ -152,10 +165,9 @@ admission or commit path (Principles 7 and 11).
   - **Live siblings.** A live implementation of the same trait that the turn
     does not re-stage is not recompiled. A parametric impl, whose methods are
     templates, therefore compiles nothing at its own turn.
-  - **Consequence for preloaded tables.** A live concrete body can be
-    compiled only by a turn that stages it. A table installed without code
-    for its bodies must therefore leave none of them live unless the next
-    compile restages it under the same key (§8.2).
+  - **Consequence.** A live concrete body can be compiled only by a turn that
+    stages it, so no table is installed without code for its bodies and then
+    compiled onto (§8.2).
 - **Guards.** At the `worker` seam:
   `derive_codegen_batch_enrolls_omitted_default_method_of_the_impl` (both
   the provided method and the re-staged default compile),
@@ -416,9 +428,11 @@ has no `callees` edge but still loads the old slot.
 Every slot writer derives its index from a live binding, and after an
 `AbiChanging` commit no live binding carries the old index. The allocator scans
 live claims together with `retired_slots`, so a retired index is never reissued
-by that table (Principle 20). Retirement is per table: a whole-file rebuild's
-fresh table starts with no claims and no retired slots, and its safety rests on
-the plan invariant instead (§7.3.3). A retention entry's `(module, slot)` is
+by that table (Principle 20). Retirement is per table and lasts for the table
+(row TS-1, designed S130; not in source): a whole-file rebuild's fresh table
+starts with no claims and no retired slots, and its safety rests on the plan
+invariant instead (§7.3.3); a table decoded from `.meta.json` holds none
+(§8.1), and its safety rests on its fresh GOT (§8.4). A retention entry's `(module, slot)` is
 for observation, not a gate.
 
 ### 7.3 The watcher and reload path
@@ -582,18 +596,14 @@ are [REPL lifecycle §1.2–§1.3](repl-lifecycle.md#12-poll-and-reload).
   FQR-1, FQR-2 and the lookup-dependency cells for edge kinds; the order,
   order-check and recurrence units (§1.2); the executor for callers.
 - **Residuals.**
-  - A dependent with compiled definitions and no mapped backing file is not
-    rebuilt. Regeneration maps every file it writes, so this needs a module
-    that started without a file and whose regeneration never wrote one: one
-    that declares an inline `(mod name body…)` in the REPL, which FIXME 0343's
-    guard exempts from regeneration. Unmeasured.
-  - A dependent whose file is still recorded absent is not rebuilt either
-    ([REPL lifecycle §1.2](repl-lifecycle.md#12-poll-and-reload), Reload
-    set). It is safe only while that module holds no compiled definition.
-    A defining turn's regeneration replaces the absent record, so the
-    falsifier is a module with compiled definitions whose regeneration
-    failed to write: a write error or the FIXME 0343 exemption above.
-    Unmeasured.
+  - A dependent with no path in `file_to_module` is not rebuilt. Every loaded
+    source module has one, and the entry is mapped at start, whether or not its
+    file exists. Asserted; the falsifier is a loaded module with an edge to a
+    source module and no path.
+  - *Closed in S130 (rows XM2 and RL4):* a dependent with no file was
+    skipped, or failed if its file had been deleted, and its compiled code then called reused slots. It is now rebuilt
+    from the text the session holds
+    ([S130 band §23.8](s130-src-defects.md#238-a-reload-skips-a-module-with-no-file-memory-safety)).
   - The pool grows by one displaced table's owners per rebuild, the same
     order as its growth under redefinition (§6.2).
   - `/search` rows for a failed module stay at their last publication.
@@ -621,7 +631,7 @@ cells and the watcher cascade cells.
 
 - **Clear in place and tombstone every slot.** It needs a types funnel, and a
   module with `k` callables would use up the GOT after about
-  `GOT_TABLE_SIZE / k` saves, with the tombstones persisted in `.meta.json`.
+  `GOT_TABLE_SIZE / k` saves in one session.
 - **A fresh GOT per generation.** Other modules' relocations and the JIT data
   symbol would need backend work.
 - **An attempt-private table published on success.** The specified failure
@@ -641,20 +651,28 @@ not a new kind of growth.
 
 Each module GOT has `GOT_TABLE_SIZE` slots and a table never reuses its retired
 slots, so repeated language-type-changing redefinition by increments consumes
-capacity until the module's next whole-file rebuild. A rebuild starts a fresh
-table on the same GOT and consumes none (§7.3.3).
+capacity for the rest of that table's life. Two events end it and return the
+capacity:
 
-A restart returns capacity only when the module's cache entry does not
-restore. Retired slots serialize (§8.1, §8.4). An entry whose cache stays
-valid is preloaded with its persisted tombstones (§8.2), and a cache-restored
-dependency installs its persisted table. As built, the entry preload adds
-`k + 1` tombstones per launch, which is a confirmed defect (§8.2). The
-persisted tombstones of ABI-changing redefinitions are backlog item 0466,
-which the user deferred.
+- a whole-file rebuild starts a fresh table on the same GOT and consumes none
+  (§7.3.3);
+- a restart decodes each cached table with no retirement (§8.1), so a
+  cache-restored dependency starts with only its persisted claims, and the entry
+  with none (§8.2) (row TS-1, user decision 2026-12-13, designed S130;
+  not in source).
+
+A cached restart of unchanged source consumes nothing either: the entry is
+compiled into a new table (§8.2). The residual is inside one session: each type-changing redefinition,
+or change of a macro's clause count, holds a slot until the module is saved
+or the session restarts. Reusing a retired slot inside a session needs a
+retention owner for every holder of the old index
+([review §2.2](../../sprints/s130-architecture-review.md#22-act-1128-the-module-definition-cap)),
+and is not designed.
 
 The types-owned mint refuses an index at or beyond the table size with a
-diagnosed "GOT slot table exhausted" error rather than writing past the slab
-(`redefine.rs` unit `got_exhaustion_surfaces_error_not_ub`).
+diagnosed exhaustion error rather than writing past the slab
+(`redefine.rs` unit `got_exhaustion_surfaces_error_not_ub`); its presentation
+is [S130 band §5](s130-src-defects.md#5-the-module-capacity-diagnostic).
 
 ---
 
@@ -662,65 +680,24 @@ diagnosed "GOT slot table exhausted" error rather than writing past the slab
 
 ### 8.1 Slot assignments serialize
 
-Each callable's slot and the table's `retired_slots` serialize with the symbol
-table into `.meta.json`. Slot numbers are load-bearing against cached `.o` code,
-so no path renumbers or compacts them.
+Each callable's slot serializes with the symbol table into `.meta.json`. Slot
+numbers are load-bearing against cached `.o` code, so no path renumbers or
+compacts them. The table's `retired_slots` does not serialize (row TS-1,
+designed S130; not in source): a retirement protects code compiled against
+the table that recorded it, and a decoded table has compiled nothing (§8.4).
 
 ### 8.2 Faithful writes
 
 `regenerate_backing_file` runs after every successful defining turn; a rejected
 redefinition is never written (REPL §18.8).
 
-**The entry slot preload.** At registration, every mode pre-seeds the entry
-module's table from a `.meta.json` that the manifest validates against the
-current source, then recompiles the module from source onto it
-(`session_v4::lifecycle::preload_entry_slot_assignments`). Each authored
-definition keeps its persisted slot, and new definitions mint above them.
-
-- **What the preload releases** (packet row P15, built in the S123 W4 tree,
-  not yet committed; read 2026-11-16). `release_bodies_the_recompile_restages`
-  releases the synthetic `__expr` wrapper and each `minted_from: Some(_)`
-  instance on the decoded table, before `into_concrete`, through the
-  types-owned `SymbolTable<(), ()>::release_callable`. That call removes one
-  callable from a decoded, code-free table and drops its slot claim without a
-  tombstone; a refusal leaves the table unchanged, and the preload then
-  installs nothing. The recompile restages each instance a definition demands
-  under a fresh slot, rather than replacing it in place. A preloaded instance
-  left live would hold a slot with no code, because the batch compiles only
-  staged bodies (§2.5). Releasing it removes that state by construction.
-  Which bodies to release is int's policy, recorded here; existing tombstones
-  are kept. No cache-schema bump and no ABI effect
-  (S123 packet row P15, retired and in Git at `d4e930a7`).
-- **Defect P15 closes: the tombstones accumulated** (confirmed by `qa`,
-  2026-11-16, [evidence plan](../../tests/plan/s123-evidence-delta.md) §3.6
-  R-5). The earlier preload retired these bodies through
-  `retire_abi_changing`, and each retirement recorded a tombstone in
-  `retired_slots`, which serializes (§8.1). The nice worker rewrites the
-  entry's `.meta.json` after the from-source compile, and an unchanged source
-  keeps the cache valid, so every cached launch of an entry with `k`
-  instances lost `k + 1` slots for good. With 128 generic identities, five
-  cached launches persisted 645 tombstones and the seventh exhausted the GOT
-  (§7.5). The release records none, so a cached restart consumes no GOT
-  capacity. The guard is R-5's cell,
-  `tests/cache.rs::cached_restarts_keep_generic_instance_slot_capacity_across_modes`;
-  its flip to green awaits the suite run.
-- **Why a release is safe** (`arch`'s ground, P15; it replaces the earlier
-  "no module cycle" ground, which fails for a module `/mod` loads that
-  imports the entry). A tombstone protects code that embeds the old index
-  (§7.2). There are three possible holders:
-  - *This process.* A decoded table holds no compiled owner, and its GOT is
-    the fresh slab deserialization creates. Nothing has compiled against it.
-    Grade: structural.
-  - *Other modules' cached objects.* Instances are minted in the demanding
-    module with their own slot
-    ([monomorphisation §3.7](../typecheck/monomorphisation.md#37-cross-module-body-recheck-scoping)),
-    and `__expr` is never referenced across modules, so such code embeds
-    only authored slots, which the preload keeps. Grade: asserted with a
-    named falsifier: another module's cached object that relocates against
-    the entry's GOT at an index the entry's table holds for a minted
-    instance or for `__expr`.
-  - *The entry's own earlier object.* The entry is compiled from source, and
-    one compile writes its new object and `.meta.json` together.
+**The entry is compiled from its file** at every start, into an empty table, in every
+mode. Its stored table is not read for it; other modules' stored records of the entry
+are checked against the slots the compile gives. A preload that kept the stored slots
+was deleted in S130, with its release of instances and of the expression's wrapper
+([S130 band §29](s130-src-defects.md#the-preload-goes) has the faults it caused and the
+one cost). A cached restart uses no more slots than the first start:
+`tests/cache.rs::cached_restarts_keep_generic_instance_slot_capacity_across_modes`.
 
 ### 8.3 Broken modules are not persisted
 
@@ -729,11 +706,25 @@ No module can hold a `Life::Broken` entry, because `src/` constructs none
 `.meta.json` holds the variant. P13 relies on this to remove it without a
 cache-schema bump.
 
-### 8.4 High water across sessions
+### 8.4 Across sessions
 
-Retired indices survive in `.meta.json` as holes. A new session mints strictly
-above every index a cache references; the retained code of frozen slots dies
-with the old session.
+A new session holds no retirement from an earlier one (§8.1), so its next mint
+may take any index no claim holds, an earlier session's retired index
+included. That is safe because no code that embeds the old index can run
+against the new GOT:
+
+- every decoded table brings the fresh GOT deserialization creates, and the
+  one replacement that keeps a GOT, the rebuild's (§7.3.1), installs a fresh
+  empty table, never a decoded one;
+- another module's cached object that embeds the old index was keyed by a
+  slot layout the module no longer has, so it is a miss
+  ([int §7.6.3](int.md#763-slot-layout-identity-act-1052));
+- the retained code of frozen slots dies with the old session.
+
+Grade: asserted with named falsifiers,
+[S130 band §10.2](s130-src-defects.md#102-why-reissue-is-safe-in-the-binary).
+Row TS-1 is designed S130 and not in source; until it lands, retirements
+persist and a restart mints above them.
 
 ### 8.5 The backing file holds definitions only
 
@@ -772,6 +763,12 @@ edit of a generic definition rematerializes its prior instances in the turn's
 own candidate, so a compiled caller reaches the new body without being
 re-typechecked (REPL §18.1; `design/int/s122-closure.md` §2).
 
+This holds only for instances in the edited module. Another module's instances
+of the definition keep the old body until a restart, or until a reload that
+rebuilds that module: a defect, carried to S131, where one compiled copy of each
+instance ends it (ACT-1148;
+[S130 band §23.5](s130-src-defects.md#235-step-2-instances-held-by-another-module)).
+
 ---
 
 ## §13. Implementation map (`src/`)
@@ -784,5 +781,5 @@ re-typechecked (REPL §18.1; `design/int/s122-closure.md` §2).
 | Codegen batch and its refusal (§2.5) | `worker::derive_codegen_batch`, `worker::refuse_unstaged_codegen_targets` |
 | Whole-file rebuild (§7.3) | prologue and reference hold: `session_v4::lifecycle::reload_module`; whole-source provenance and the reference it carries: `scheduler::SourceContinuation`, read by `process_form::process_cluster_once` and handed to the prepare step by `process_form::finalize_cluster`; plan, order check and executor: `session_v4::lifecycle` ([REPL lifecycle §1.2](repl-lifecycle.md#12-poll-and-reload)) |
 | Retention pool | `redefine::RetainedCode`, `RetentionPool`; `SharedState.retained_code` |
-| Persistence | `session_v4::lifecycle::regenerate_backing_file`, `reload_module`, `preload_entry_slot_assignments` (§8.2); `session_v4::nice_worker::compile_module_object` |
+| Persistence | `session_v4::lifecycle::regenerate_backing_file`, `reload_module` (§8.2); `session_v4::nice_worker::compile_module_object` |
 | Reverse index for `/refs` (§3.3) | `redefine::ReverseIndex`, `redefine::base_fq_from_tables` |

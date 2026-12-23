@@ -1,11 +1,11 @@
-// Backend-unit CLIF guards for the S96 Chunk-C race/select node bake
-// (`design/backend/io-trampoline.md §16`). `compile_select`/`compile_race`
-// (`select.rs`) are name-matched at the `BuiltinFn` apply arm; these units pin
+// Backend-unit CLIF guards for the S96 Chunk-C select node bake
+// (`design/backend/io-trampoline.md §16`). `compile_select`
+// (`select.rs`) is name-matched at the `BuiltinFn` apply arm; these units pin
 // the emitted `IO_TAG_SELECT` (= 6) node SHAPE at the CLIF layer, in the default
 // lane, independent of the reactor/runtime (the end-to-end winner/loser-drop
 // behaviour is the `tests/concurrency_cancellation.rs` /qa seam).
 //
-// Harness: compile a zero-arg `defn` whose body is `(race a b)` / `(select [..])`,
+// Harness: compile a zero-arg `defn` whose body is `(select [..])`,
 // with the call's `resolved_call` set directly to `BuiltinFn { name }` (the
 // typecheck output the backend name-matches on). The branches are plain `int_lit`s
 // — the tag bake does not depend on the branch shape, and the runtime semantics
@@ -179,23 +179,26 @@ fn continuation_lit(input: Type) -> Expr {
     }
 }
 
+/// A Vec literal of `elements`, typed by its first element.
 fn vec_lit(elements: Vec<Expr>) -> Expr {
+    let element_type = elements[0].inferred_type().cloned().expect("typed element");
     Expr::VecLit {
         elements,
         span: Span::SYNTHETIC,
         inferred_type: Some(Box::new(Type::ADT(
             FQTypeName::new(ModuleFullPath::from("primitives"), TypeName::from("Vec")),
-            vec![io_int_type()],
+            vec![element_type],
         ))),
     }
 }
 
 /// An `(name args...)` call whose `resolved_call` is `BuiltinFn { name }` — the
-/// shape typecheck produces for `race`/`select` (the `bind` precedent).
+/// shape typecheck produces for `select` (the `bind` precedent).
 fn builtin_call(name: &str, args: Vec<Expr>) -> Expr {
     let n = Symbol::from(name);
     Expr::Apply {
         callee: Box::new(Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: n.clone(),
             span: Span::SYNTHETIC,
             resolved_call: Some(Box::new(ResolvedCall::BuiltinFn { name: n.clone() })),
@@ -246,18 +249,7 @@ fn clif_and_jit_of_body(body: Expr) -> (String, Jit) {
     (clif, jit)
 }
 
-// spec: io-trampoline.md §16.4 — `(race a b)` bakes the one `IO_TAG_SELECT` (= 6)
-// node over a 2-element branch Vec (the literal `6` at TAG_OFFSET).
-#[test]
-fn race_builds_select_node_tag_six() {
-    let clif = clif_of_body(builtin_call("race", vec![io_int_lit(1), io_int_lit(2)]));
-    assert!(
-        clif.contains("iconst.i64 6"),
-        "`race` must construct an IO_TAG_SELECT (tag 6) node; CLIF:\n{clif}"
-    );
-}
-
-// spec: io-trampoline.md §16.4 — `(select [a b])` bakes the SAME `IO_TAG_SELECT`
+// spec: io-trampoline.md §16.4 — `(select [a b])` bakes the `IO_TAG_SELECT`
 // (= 6) node over its Vec-literal branch carrier.
 #[test]
 fn select_builds_select_node_tag_six() {
@@ -274,11 +266,14 @@ fn select_builds_select_node_tag_six() {
 // spec: spec/10-io.md §10.12.9 item 4 + design/backend/io-trampoline.md §16.4 —
 // a Select result ownership edge carries the canonical disposer for `a`.
 #[test]
-fn race_carries_result_disposer_only_for_owning_payload() {
-    let scalar = clif_of_body(builtin_call("race", vec![io_int_lit(1), io_int_lit(2)]));
+fn select_carries_result_disposer_only_for_owning_payload() {
+    let scalar = clif_of_body(builtin_call(
+        "select",
+        vec![vec_lit(vec![io_int_lit(1), io_int_lit(2)])],
+    ));
     let owning = clif_of_body(builtin_call(
-        "race",
-        vec![io_string_lit(1), io_string_lit(2)],
+        "select",
+        vec![vec_lit(vec![io_string_lit(1), io_string_lit(2)])],
     ));
     assert_eq!(HeapAdt::payload_size(2), 24);
     assert_eq!(HeapAdt::field_offset(1), 32);
@@ -325,7 +320,7 @@ fn bind_carries_inner_result_disposer_only_for_owning_payload() {
 }
 
 // spec: io-trampoline.md §16.9 — the structural no-regression guard: an ordinary
-// program (no race/select) constructs NO IO_TAG_SELECT node.
+// program (no select) constructs NO IO_TAG_SELECT node.
 #[test]
 fn no_combinator_builds_no_select_node_neg() {
     let clif = clif_of_body(int_lit(7));

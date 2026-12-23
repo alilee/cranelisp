@@ -2,8 +2,11 @@
 function %(user/call1 [(Fn [primitives/Int] primitives/Int) primitives/Int] primitives/Int)(i64, i64) -> i64 system_v {
     sig0 = (i64, i64) -> i64 system_v
     sig1 = (i64) system_v
-    sig2 = (i64) -> i64 system_v
-    fn0 = u0:1 sig2
+    sig2 = (i64, i64) system_v
+    sig3 = (i64) -> i64 system_v
+    fn0 = colocated u0:52 sig1
+    fn1 = u0:13 sig2
+    fn2 = u0:1 sig3
 
 block0(v0: i64, v1: i64):
     jump block1(v0, v1)
@@ -25,11 +28,12 @@ block3:
     brif v12, block4, block5
 
 block4:
-    call_indirect.i64 sig1, v10(v2)
-    jump block5
+    v13 = func_addr.i64 fn0
+    call fn1(v2, v13)
+    jump block2
 
 block5:
-    v13 = call fn0(v2)
+    v14 = call fn2(v2)
     jump block2
 
 block2:
@@ -57,12 +61,15 @@ function %main() -> i64 system_v {
     sig3 = (i64) -> i64 system_v
     sig4 = (i64, i64) -> i64 system_v
     sig5 = (i64) system_v
-    sig6 = (i64) -> i64 system_v
+    sig6 = (i64, i64) system_v
     sig7 = (i64) -> i64 system_v
+    sig8 = (i64) -> i64 system_v
     fn0 = u0:0 sig0
-    fn1 = colocated u0:51 sig1
-    fn2 = u0:1 sig6
-    fn3 = u0:0 sig7
+    fn1 = colocated u0:53 sig1
+    fn2 = colocated u0:52 sig5
+    fn3 = u0:13 sig6
+    fn4 = u0:1 sig7
+    fn5 = u0:0 sig8
 
 block0:
     jump block1
@@ -101,23 +108,24 @@ block3:
     brif v23, block4, block5
 
 block4:
-    call_indirect.i64 sig5, v21(v13)
-    jump block5
+    v24 = func_addr.i64 fn2
+    call fn3(v13, v24)
+    jump block2
 
 block5:
-    v24 = call fn2(v13)
+    v25 = call fn4(v13)
     jump block2
 
 block2:
-    v25 = iadd.i64 v8, v16
-    v26 = iconst.i64 0
-    v27 = iconst.i64 24
-    v28 = call fn3(v27)  ; v27 = 24
-    v29 = iconst.i64 0
-    store notrap aligned v29, v28+16  ; v29 = 0
-    store notrap aligned v25, v28+24
-    store notrap aligned v26, v28+32  ; v26 = 0
-    return v28
+    v26 = iadd.i64 v8, v16
+    v27 = iconst.i64 0
+    v28 = iconst.i64 24
+    v29 = call fn5(v28)  ; v28 = 24
+    v30 = iconst.i64 0
+    store notrap aligned v30, v29+16  ; v30 = 0
+    store notrap aligned v26, v29+24
+    store notrap aligned v27, v29+32  ; v27 = 0
+    return v29
 }
 ; === end CLIF user::main ===
 ; === CLIF user::make-adder ===
@@ -125,7 +133,7 @@ function %make-adder(i64) -> i64 system_v {
     sig0 = (i64) -> i64 system_v
     sig1 = (i64, i64) -> i64 system_v
     fn0 = u0:0 sig0
-    fn1 = colocated u0:52 sig1
+    fn1 = colocated u0:54 sig1
 
 block0(v0: i64):
     jump block1(v0)

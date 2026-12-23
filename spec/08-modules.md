@@ -1,5 +1,5 @@
 # 8. Modules
-<!-- coverage: [Tested] -->
+<!-- coverage: [Uncovered S130 — Q-0065 source-module name refusal; was Tested] -->
 
 This section defines the module system of Cranelisp -- how source files map to modules, how names are imported and exported across module boundaries, and how name resolution operates in the presence of multiple modules.
 
@@ -35,8 +35,30 @@ Referencing the child MUST compile its parent; a failure in the parent MUST be
 reported even when the referencing program uses no parent member. [Tested+Neg tests/s127_module_rules::undeclared_child_not_accessible_neg, tests/s127_module_rules::undeclared_child_not_accessible_neg_qualified_run, tests/s127_module_rules::undeclared_child_not_accessible_neg_export_run, tests/s127_module_rules::child_without_parent_source_neg, tests/s127_module_rules::child_without_parent_source_neg_undeclared_middle, tests/s127_module_rules::parent_failure_reported_through_child, tests/s127_module_rules::parent_failure_reported_through_child_qualified_run, tests/s127_module_rules::undeclared_child_declared_control, tests/s127_module_rules::parent_failure_repaired_control — a child whose parent has no source, or does not declare it, is not accessible by import, qualified reference or export, at any level of the path; a parent's failure is reported through a reference to its child; declared and repaired, both compile (green from S127 wave 3; S127 evidence delta §12, condition 52)]
 
 ### 8.1.2 No Inline Module Declaration
+<!-- coverage: [Uncovered S130 — Q-0065 source-module name refusal] -->
 
 A file's module identity is determined entirely by its filesystem path. There is no in-file declaration of module identity -- a file does not name itself.
+
+**Source-module name restriction.** A source module MUST NOT have the name
+`platform`, whether the name comes from a file or a `mod`/`mod-` declaration.
+This includes top-level `platform.cl`, an entry file named `platform.cl`,
+and a child named `platform` such as `app/platform.cl` or `(mod platform)`.
+The restriction is on the exact module-name component `platform`, not on a
+prefix: `platform_x` and `platform-x` remain legal names. [Uncovered S130]
+
+The implementation MUST refuse the illegal name when the source module is
+requested or selected as the entry, identifying the offending source-module
+name. A file's unused presence on disk is not itself an error; module loading
+and reachability remain governed by §8.1.1 and §8.11.2. Since a dotted source
+module requires its source parents (§8.1.1), a source module under `platform.`
+cannot be loaded either. The synthetic modules `platform.<name>` registered by
+`(platform name)` are governed by §8.9.3, not this source-module prohibition.
+[Uncovered S130]
+
+Authority: user ruling of 2026-12-16, verbatim: "platform is an illegal name for a module"
+([Appendix D, Q-0065](appendix-d-open-questions.md#q-0065-platform-is-an-illegal-source-module-name)).
+This ruling does not extend the file-derived-name prohibition to other
+reserved words; their existing binder restrictions (§2.9) remain unchanged.
 
 ## 8.2 Module Declaration
 <!-- coverage: [Tested tests/spec_08_modules::mod_test_child_in_trait_module_does_not_redefine_parent_trait] -->
@@ -56,7 +78,7 @@ mod_decl = '(' 'mod' symbol ')'
 (mod handler)
 ```
 
-Declares `handler` as a public submodule of the current module. If the current module is `app`, this makes `app.handler` available.
+Declares `handler` as a public submodule of the current module. If the current module is `app`, this makes `app.handler` available. It creates no implicit alias `handler` (§8.11.2.1). [S130 — cell allocated, red: condition 96, cell C1 (S130 evidence delta §6.19)]
 
 ### 8.2.2 Inline Submodule Declaration
 
@@ -133,16 +155,17 @@ project/
 ```
 
 ## 8.3 Import
-<!-- coverage: [Tested tests/spec_08_modules::import_specific_name_compiles_and_runs] -->
+<!-- coverage: [S130 — partial: the `(super alias)` pair is a control of cell C21, allocated (S130 evidence delta §6.19); otherwise Tested tests/spec_08_modules::import_specific_name_compiles_and_runs] -->
 
 The `import` special form brings names from other modules into the current module's scope as bare (unqualified) symbols.
 
 ```ebnf
 import_form  = '(' 'import' '[' import_entry+ ']' ')'
 import_entry = module_spec names_list
-module_spec  = symbol                            ; bare module path
+module_spec  = module_ref
+             | '(' module_ref symbol ')'         ; (module alias) pair, including (super alias)
+module_ref   = symbol                            ; bare module path
              | 'super'                           ; parent module reference
-             | '(' symbol symbol ')'             ; (module alias) pair
 names_list   = '[' name+ ']'                     ; specific names (each entry independently classified)
              | '[' '*' ']'                        ; all public names from the source module
              | '[' member_glob ']'                ; all members of a type or trait
@@ -169,7 +192,9 @@ Imports `Some` and `None` from module `core.option` as bare names. Each listed n
 (import [core.math [*]])
 ```
 
-Imports all public names from `core.math`. Private names (defined with `-` suffix forms) are excluded.
+Imports all public names from `core.math`. Private names are excluded. For a
+`deftype-` definition, the type name is public; its constructors and generated
+accessors are private (§5.2, §8.7.3). [S130 — cell allocated, red; not built in S130: condition 97, the glob leg of cell G1 (S130 evidence delta §6.20)]
 
 The `*` in `[*]` is reserved for the glob-all form and only has that meaning when it is the sole element in the names list. To import the `*` operator (multiplication) alongside other names, include it in a specific names list: `(import [core.numerics [+ - * /]])`. With multiple names present, `*` is treated as an operator symbol, not a glob.
 
@@ -249,13 +274,23 @@ Registers `opt` as an alias for `core.option` without importing any bare names. 
 Imports nothing and does not trigger module loading or resolution. Useful to suppress the implicit prelude import (§8.8.1) — an explicit `(import [prelude []])` replaces the implicit glob without loading the prelude module.
 
 ### 8.3.8 Super Import
-<!-- coverage: [Tested+Neg tests/spec_08_modules::super_import_resolves_parent_fn] -->
+<!-- coverage: [S130 — partial: the parent reached when a child shares a segment of the expanded path is uncovered and its cell is allocated, red (condition 96, cell C3; S130 evidence delta §6.19); a saved import is fenced by cell C22; otherwise Tested+Neg tests/spec_08_modules::super_import_resolves_parent_fn] -->
 
 ```clojure
 (import [super [*]])
 ```
 
-Inside a submodule, `super` resolves to the parent module by stripping the last component from the current module's full path. For example, inside `math.test`, `super` resolves to `math`.
+Inside a submodule, `super` expands to the parent module path by stripping the
+last component from the current module's full path. For example, inside
+`math.test`, it expands to `math`; inside `a.b.c`, it expands to `a.b`.
+`super` is the explicit relative reference to the parent. Its expansion reaches
+that parent even when a child shares a segment of the expanded path; a child
+declaration installs no implicit alias (§8.11.2.1).
+
+For a `super` reference written in a macro template, the current module is
+the macro's defining module; for one supplied in a caller argument it is the
+caller, as specified in §9.8. Thus a template's `super/f` keeps the macro's
+parent when invoked from another module. [S130 — cells allocated, red: condition 99 (S130 evidence delta §6.22), cell J2)]
 
 `super` MAY be used with any name list form (specific names, glob, member glob):
 
@@ -365,7 +400,7 @@ export_entry = module_spec names_list      ; same module_spec and names_list as 
 The full §8.3 grammar (`module_spec` including the `(module alias)` pair form; `names_list` including the symbol-rename forms `(symbol symbol)` and `(dotted_symbol symbol)`) applies symmetrically to exports. Anywhere an import may rename a name or alias a module, an export may do the same.
 
 ### 8.4.0 Import and Export Are One Operation, Differing Only in Visibility
-<!-- coverage: [S102] -->
+<!-- coverage: [S130 — no cell for the section; its `deftype-` sentence is condition 97, cell G1, allocated, red and not built in S130 (S130 evidence delta §6.20); was S102] -->
 
 Arbitrated S102. `import` and `export` are the **same** "bring the name into the current module's bare scope" operation. They differ in exactly one respect: the **visibility** attached to each resulting local candidate exposure.
 
@@ -374,7 +409,7 @@ Arbitrated S102. `import` and `export` are the **same** "bring the name into the
 
 **A module can always use a name it exports.** Export provides import semantics (the name is in the exporting module's bare scope, resolving per §8.6.2) *plus* public visibility. It was never the case that a module cannot reference its own public API. Every accessibility-after-import statement of §8.3.11 (bare-scope effect of `Symbol` / `Symbol.member` / `Symbol.*` / `*` entries, the `:Type` annotation matrix, derived dotted access, renames) applies **identically** to an `export` entry — an exported name is in bare scope on exactly the same terms as an imported one.
 
-This parallels the local-definition split (§5.7): `def` binds a public named value, `def-` a private one; `defn`/`defn-`, `deftype`/`deftype-`, etc., all carry the same public/private accessor on a name (§8.7.2). `export`/`import` is that same public/private accessor applied to a **brought-in** name rather than a locally-defined one — public vs private is the sole axis in both cases.
+This parallels visibility on locally defined names (§8.7.2): `defn` binds a public function name and `defn-` a private one. `export`/`import` applies public/private visibility to a **brought-in** name. For type definitions, §5.2 governs visibility separately: `deftype-` leaves the type name publicly nameable while making constructors and generated accessors private.
 
 **Consequence — import-then-export of the same name is redundant.** Because `export` already brings the name into bare scope, an `(import [m [X]])` followed by `(export [m [X]])` for the same `X` is redundant: the export alone makes `X` usable in the module *and* public; the private import adds nothing (a private binding wholly subsumed by the public one). Both entries name the same terminal source (`m/X`), so they dedup per §8.6.4 rather than colliding — but the import is dead weight. The previously-common "import a name, then re-export it" pattern is unnecessary: **export it directly.** (See the /stdlib import-hygiene consequence under §8.6.4.)
 
@@ -632,7 +667,7 @@ The load-on-reference obligation is subject to the following normative edges.
 
 1. **Scope of the MUST — all modes, all positions, all symbol kinds.** Load-on-reference applies uniformly in every mode (REPL, `--run`, `--link`) and in every position a qualified name may appear: value position, call position, and **pattern** position (a qualified constructor pattern, §6.2.1). It applies to every kind of symbol the qualified name may resolve to — functions, **macros**, and **types** (a fully-qualified type name in an annotation participates: an unresolved FQ type is a resolution-layer `Type` gap, not a later failure). A qualified name MAY resolve to a **macro**; when it does, the compiler invokes its expansion at the qualified call site exactly as for a bare-name macro, and the auto-load MAY trigger registration and typechecking-and-compilation of the defining module (see §9.3.6 for the macro-specific mechanics). [Tested+Neg tests/spec_08_modules::fq_type_annotation_alone_loads_its_module, tests/spec_08_modules::fq_type_annotation_through_alias_only_import_loads_its_target, tests/cache::fq_type_only_reference_loads_its_module_on_a_fresh_compile, tests/spec_08_modules::fq_type_annotation_to_missing_module_errors_at_reference_site_neg, tests/spec_08_modules::fq_value_annotation_neg_missing_module_rejected_unloaded_trait_accepted, tests/spec_08_modules::fq_param_trait_annotation_resolves_in_named_module_neg_not_captured_by_bare_trait, tests/spec_08_modules::fq_ctor_pattern_as_only_reference_loads_its_module, tests/spec_08_modules::fq_stacked_bound_trait_to_missing_module_rejected_neg — types and type-or-trait names in parameter, value and `deftype`-field annotations, and a qualified constructor pattern as a module's only reference, `--run` only; a qualified trait in a trait-only position is observed only for its missing-module refusal, and its load is unexecuted, tests/plan/s122-evidence-delta.md FT-1 to FT-4, FA-1, FB-1, LB-2, LP-3]
 
-2. **Search rules — same resolution as `import`, no new semantics.** Auto-load uses the SAME module-file resolution that `import` uses (§8.11.2: project root plus configured library directories); it introduces no new search semantics. The `module_path` of a qualified name is resolved as an **absolute** module path. Child-of-current resolution (a bare qualifier read as `<current-module>.<qualifier>`) applies only to already-registered submodules and aliases (per §8.6.6 / §8.11.2.1), NOT to auto-load — auto-load never invents a phantom child module from an unqualified segment. This keeps §8.5.4 consistent with §8.6.1's "qualified names bypass layers 1 and 2": the bypass targets the named absolute module, auto-loading it first if necessary.
+2. **Search rules — same resolution as `import`, no new semantics.** Auto-load uses the SAME module-file resolution that `import` uses (§8.11.2: project root plus configured library directories); it introduces no new search semantics. The `module_path` of a qualified name is resolved as an **absolute** module path. A declared child supplies no implicit shorthand; explicit aliases retain their rules (§8.6.6 / §8.11.2.1). This keeps §8.5.4 consistent with §8.6.1's "qualified names bypass layers 1 and 2": the bypass targets the named absolute module, auto-loading it first if necessary.
 
 3. **File not found.** If auto-load cannot locate a backing file for the referenced module, the reference is a **compile-time error at the reference site**, naming both the referenced module and the referencing module (or REPL form). This diagnostic is produced at the **resolution layer** and MUST NOT surface as a codegen-layer "undefined variable" leak.
 
@@ -789,14 +824,22 @@ Candidate filtering is not a runtime overload and creates no union value. It MUS
 Diagnostics for ambiguity MUST list the surviving canonical alternatives. Explicit qualification bypasses only the contested unqualified spelling; it does not change either declaration's type, visibility, or identity.
 
 ### 8.6.6 Qualified Name Resolution Order
+<!-- coverage: [S130 — partial: step 3 and the macro-template paragraph have cells allocated, red (conditions 96 and 99; S130 evidence delta §6.19, §6.22); the other steps are tested on their rows] -->
+
+The referring module for a macro-template reference is determined by
+[§9.8](09-macros.md#98-hygiene). Its explicit aliases and parent supply the
+context for the resolution below; caller-supplied arguments keep the caller's
+context. Resolving identity does not change visibility from the caller
+(§9.3.4). [S130 — cells allocated, red: condition 99 (S130 evidence delta §6.22), cell J2; access from the caller is held by the `s125_q4` cells of language §9.3.4)]
 
 For a qualified name `module_path/local_name` (per §1.4.3, where `module_path` is one or more dot-separated segments and `local_name` is a single symbol, dotted symbol, or operator symbol), resolution proceeds:
 
 1. If `module_path` matches a module alias (from an aliased import, §8.3.4), resolve in the aliased module. [Tested+Neg tests/spec_08_modules::alias_only_import_alias_resolves_qualified_call, tests/spec_08_modules::undeclared_alias_qualifier_is_not_resolved_neg, tests/spec_08_modules::fq_stacked_bound_trait_through_alias_resolves_in_aliased_module, tests/spec_08_modules::fq_ctor_pattern_through_alias_resolves_in_aliased_module]
 2. If `module_path` (or one of its dot-separated prefixes) matches a module that declares a public mount alias (from an aliased export, §8.4.4) for the next unmatched segment, follow the alias chain through the mounted source module.
-3. If `module_path` matches a child module of the current module, resolve there.
-4. If `module_path` is a full module path matching a known module, resolve directly.
-5. Otherwise, it is a compile-time error: unknown module. [Tested tests/spec_08_modules::undeclared_alias_qualifier_is_not_resolved_neg, tests/spec_08_modules::qualified_ref_to_missing_module_errors_neg, tests/spec_08_modules::fq_stacked_bound_trait_to_missing_module_rejected_neg]
+3. Resolve the written module path from the top level under §8.11.2.1,
+   subject to the explicit aliases above and the `super` expansion (§8.3.8).
+   A child declaration supplies no implicit short alias. [S130 — cells allocated, red: condition 96, cells C1 and C6 for a child's short name and cell C21 for `super` (S130 evidence delta §6.19)]
+4. Otherwise, it is a compile-time error: unknown module. [Tested tests/spec_08_modules::undeclared_alias_qualifier_is_not_resolved_neg, tests/spec_08_modules::qualified_ref_to_missing_module_errors_neg, tests/spec_08_modules::fq_stacked_bound_trait_to_missing_module_rejected_neg]
 
 **Alias substitution operates on dot-separated segments of `module_path` (per §1.4.3), NOT across `/`.** The resolver walks `module_path` segment-by-segment, looking for the longest dot-separated prefix that resolves to a known module. At that hit, it checks the resolved module's alias table for the next segment; on hit, the alias's target replaces the matched segment, and resolution restarts on the rewritten `module_path`. This continues until either a full `module_path` match resolves, the chain-follow depth limit is reached, or no further substitution is possible (unknown module). The single `/` in the qualified name is reached only AFTER `module_path` resolves to a known module; the `/` is never crossed during alias substitution.
 
@@ -827,7 +870,7 @@ Private variants of definition forms use a `-` suffix on the form name:
 | Form | Private variant | Purpose |
 |---|---|---|
 | `defn` | `defn-` | Private function |
-| `deftype` | `deftype-` | Private type |
+| `deftype` | `deftype-` | Opaque type: publicly nameable type, private constructors and generated accessors (§5.2) [S130 — cell allocated, red; not built in S130: condition 97, cell G1 (S130 evidence delta §6.20)] |
 | `deftrait` | `deftrait-` | Private trait |
 | `defmacro` | `defmacro-` | Private macro |
 | `mod` | `mod-` | Private submodule |
@@ -835,7 +878,14 @@ Private variants of definition forms use a `-` suffix on the form name:
 These are special forms, not macros.
 
 ### 8.7.3 Private Name Semantics
-<!-- coverage: [S127 — partial: annotated per rule below; the subtree, re-export, import-locality and glob rules are tested on their rows (green by S127 wave 3; S127 evidence delta §3, §4, §6, §12 condition 49). The bare name in a submodule without an import has no cell] -->
+<!-- coverage: [S130 — partial: the opaque type's name written outside its module is uncovered; its cell is allocated, red, and is not built in S130 (condition 97, cell G1; S130 evidence delta §6.20); otherwise S127 — partial: annotated per rule below; the subtree, re-export, import-locality and glob rules are tested on their rows (green by S127 wave 3; S127 evidence delta §3, §4, §6, §12 condition 49). The bare name in a submodule without an import has no cell] -->
+
+`deftype-` separates type-name visibility from private operations as specified
+in [§5.2](05-definitions.md#52-type-definition-deftype--deftype-). Naming its
+type in an outside annotation does not grant access to its constructors,
+constructor patterns or generated accessors. Those names follow the private
+access rules below; defining-module and subtree access, explicit re-export
+and public-only glob rules are unchanged. [S130 — cell allocated, red; not built in S130: condition 97, cell G1 (S130 evidence delta §6.20)]
 
 A private name:
 
@@ -900,7 +950,9 @@ The implicit import is a dependency on `prelude` in the module dependency graph 
 (defn one [] 1)
 ```
 
-A `(mod prelude)` declaration does not suppress the implicit fallback, but the declared submodule shadows the library prelude during module resolution.
+A `(mod prelude)` declaration does not suppress the implicit fallback. It
+declares a child without installing a short alias; the written path `prelude`
+follows §8.11.2.1, just like any other module path. [S130 — no cell: a declared child installs no short name by condition 96, cell C1 (S130 evidence delta §6.19); the fallback beside a declared `prelude` child is unprobed]
 
 ### 8.8.2 Regular Module Semantics
 
@@ -954,9 +1006,9 @@ The `macros` module contains the `Sexp` and `SList` algebraic data types used by
 The `macros` module is NOT implicitly imported. The macro expander and `quote-sexp` primitive emit qualified references (`macros/SexpSym`, `macros/SCons`, etc.), so quasiquote-based macros work without importing the module. Modules that directly reference Sexp constructors (e.g., for pattern matching on macro arguments) MUST import or use qualified references eg. `(import [macros [*]])`.
 
 ### 8.9.3 Platform Modules
-<!-- coverage: [Tested+Neg src/platform/tests.rs::platform_fn_io_return_accepted, src/platform/tests.rs::platform_fn_non_io_return_is_rejected] -->
+<!-- coverage: [Uncovered S130 — Q-0065 accepted-name boundary; was Tested+Neg src/platform/tests.rs::platform_fn_io_return_accepted, src/platform/tests.rs::platform_fn_non_io_return_is_rejected] -->
 
-**User ruling, 2026-11-15.** Accepted platform and ordinary-module source names MUST remain accepted when their internal symbol encodings would otherwise collide. The implementation MUST distinguish their internal identities rather than impose a new source-name restriction.
+**User ruling, 2026-11-15.** Accepted platform and ordinary-module source names MUST remain accepted when their internal symbol encodings would otherwise collide. The implementation MUST distinguish their internal identities rather than impose a new source-name restriction. This governs encoding collisions between names accepted by the language; it does not authorize a source-module name prohibited by §8.1.2. The 2026-12-16 ruling excludes the source name `platform` regardless of how it is derived, so a source `platform.x` cannot compete with a synthetic `platform.x`. Distinct accepted names, including names beginning with `platform` such as `platform-x`, retain the November guarantee. [Uncovered S130]
 
 Platform modules are loaded from dynamic libraries (DLLs) via the `platform` special form:
 
@@ -1026,6 +1078,13 @@ main.cl                 ; depends on prelude (implicit)
 ```
 
 ## 8.11 Search Paths
+<!-- coverage: [Uncovered S130 — Q-0065 lookup restriction] -->
+
+All source-module lookup, including selection of the entry file, is subject to
+[§8.1.2](#812-no-inline-module-declaration)'s name restriction. Search-path
+precedence cannot make a source module named `platform` legal. An unused
+`platform.cl` does not by its mere presence prevent loading a native platform.
+[Uncovered S130]
 
 ### 8.11.1 Project Root
 <!-- coverage: [Tested tests/spec_08_modules::project_root_shadows_stdlib] -->
@@ -1033,13 +1092,17 @@ main.cl                 ; depends on prelude (implicit)
 The **project root** is the directory containing the entry file (the `.cl` file passed to the compiler or the REPL's working directory). It anchors all relative path resolution for both modules and platform DLLs.
 
 ### 8.11.2 Module Resolution Search Order
-<!-- coverage: [Tested+Neg tests/spec_08_modules::project_root_shadows_stdlib, tests/spec_08_modules::qualified_name_to_undeclared_registered_child_resolves_to_root_module, tests/spec_08_modules::import_and_export_of_undeclared_file_backed_child_resolve_to_root_module, tests/spec_08_modules::s124_declared_child_project_module_override_control, tests/search::s124_child_index_not_offering_project_file, tests/search::s124_child_index_offering_library_child, tests/search::s124_child_index_qualified_project_member_not_callable — the search order, and a project file at a library child's path is neither loaded nor offered] -->
+<!-- coverage: [S130 — partial: the opening paragraph is uncovered and its cells are allocated, red (condition 96; S130 evidence delta §6.19). The top-level search order: Tested+Neg tests/spec_08_modules::project_root_shadows_stdlib, tests/spec_08_modules::s124_declared_child_project_module_override_control, tests/search::s124_child_index_not_offering_project_file, tests/search::s124_child_index_offering_library_child, tests/search::s124_child_index_qualified_project_member_not_callable — a project file at a library child's path is neither loaded nor offered. tests/spec_08_modules::qualified_name_to_undeclared_registered_child_resolves_to_root_module and tests/spec_08_modules::import_and_export_of_undeclared_file_backed_child_resolve_to_root_module hold that an undeclared file-backed child is not a child; their declared-child legs, and tests/spec_08_modules::project_root_shadows_stdlib, are respelled to the child's full path in the S130 dispatch (S130 evidence delta §6.17)] -->
 
-When resolving a module name to a file, the implementation MUST search in this order:
+Written module paths start at the top level under §8.11.2.1, subject to
+explicit aliases and `super`. A declared child's file is fixed by §8.2.5;
+it is not replaced by a project or library file at another location.
+For top-level file lookup, the implementation MUST search in this order:
 
-1. **Submodule of current module** -- already registered via `(mod name)` in the current module. No file search is required because the submodule was loaded when the `mod` declaration was processed.
-2. **Project root** -- `{project_root}/{name}.cl`. The directory containing the entry file.
-3. **Lib directories** -- `{lib_dir}/{name}.cl` for each lib directory, in order.
+1. **Project root** -- `{project_root}/{name}.cl`.
+2. **Lib directories** -- `{lib_dir}/{name}.cl` for each lib directory, in order.
+
+The first matching location wins.
 
 A module in the project root shadows a module with the same name in a lib directory. This is intentional -- it allows projects to override library modules.
 
@@ -1048,36 +1111,53 @@ When `m` resolves to the library file `lib/m.cl`, a project file
 loaded, because it cannot be addressed from a fully-qualified name. Its
 presence alone MUST NOT be an error.
 
-#### 8.11.2.1 Bare-Name Precedence: Current-Module-Relative Submodule Wins
-<!-- coverage: [S126 — partial: Tested+Neg tests/spec_08_modules::import_and_export_of_undeclared_file_backed_child_resolve_to_root_module, tests/spec_08_modules::qualified_name_to_undeclared_registered_child_resolves_to_root_module, tests/spec_08_modules::project_root_shadows_stdlib — the precedence rule, unchanged by S125-Q10-R1, in `import`, `export`, alias and qualified position under `--run`: a declared child wins over the root module, also when the root was loaded first, and an undeclared file-backed child does not. The later-declaration refusal and its unchanged-state clause are unimplemented, no cell (ACT-0995; condition in the S125 evidence delta §26.2)] -->
+#### 8.11.2.1 Module-Path Ambiguity
+<!-- coverage: [Uncovered S130 — route-target order; was S130 — nonconforming: a declared child's short name reaches the child; beside a top-level module of that name the position of a path decides which module it takes (S130 evidence delta §3.19). Cells allocated, red: condition 96, cells C1, C3, C6, C8, C9, C17 and C20 (S130 evidence delta §6.19). Existing cells that write a child's short name are respelled or deleted in that dispatch (§6.17)] -->
 
-The search order above is **first-match**: the first tier that yields a file resolves the name, and later tiers are not consulted. This is normative in the one shape where two tiers can both match a bare name — the **dual-name shape**:
+A declaration `(mod q)` or `(mod- q)` in module `M` establishes the child
+`M.q` and its visibility. It MUST NOT install an implicit short alias `q`.
+A distinct top-level module `q` does not make that declaration illegal.
+This applies to file-backed and inline children, including a child named like
+its top-level ancestor, and to top-level modules with or without source files. [S130 — cells allocated, red: condition 96, cell C1 for each declaration form and cell C3 for a child named as its ancestor (S130 evidence delta §6.19); a top-level module with no source file has no cell]
 
-> When a bare module name `name` is resolved from **inside** module `M`, and **both** a current-module-relative submodule `M.name` (tier 1, registered via `(mod name)` in `M`) **and** a root module `name` (tier 2, `{project_root}/name.cl`) exist, the resolution MUST bind the **submodule** `M.name`. The current-module-relative submodule wins; the root module is not consulted for that bare reference.
+Every written module path in an import, export, qualified reference or
+module-name REPL command MUST start at the top level, subject to an explicitly
+declared alias (§8.3.4 / §8.4.4) or the explicit parent reference `super`
+(§8.3.8). A child is reached by its full path or an alias the writer declares
+explicitly. No new syntax is introduced. Declaration and visibility requirements
+still apply to every dotted path (§8.1.1 / §8.7). [S130 — cells allocated, red: cells C1 and C6 for a short name, C20 for a path an alias leads and C21 for `super`; the commands at REPL §3.5 and §3.9 (S130 evidence delta §6.19)]
 
-This is the nearest-scope reading: a bare name inside a module first means "the submodule I declared," and only falls through to the project root and lib directories when no such submodule exists. It holds uniformly for every position that resolves a bare module name — `(import [name …])`, `(export [name …])`, and the `(mod name)`-registered reference itself — so a bare name never resolves to the submodule in one position and the root module in another within the same module `M`. No root-addressing form is provided to bypass this precedence. To address root `q` from inside `M` when child `M.q` captures bare `q`, the user MUST remove the naming collision. [S125 — no cell allocated: the sentence states that no form exists and adds no observable to the precedence rule, which the heading's cells evidence (S125 evidence delta §27.1)]
+**Route-target order: imports, then mounts.** A module MUST resolve its
+import-alias targets in their written order, then its export-mount targets in
+their written order, regardless of how imports and exports are interleaved in
+source. Each target MUST read through only the routes preceding it in that
+sequence, never itself or a later route. Thus an import-alias target cannot
+read through an export mount; an export-mount target can read through an
+import alias or an earlier mount. [Uncovered S130]
 
-**Later REPL declaration after an import.** If an earlier REPL turn in
-module `M` imported root module `q` through bare `q`, a later `(mod q)`
-declaring child `M.q` MUST be rejected as an ambiguous-import error. This
-applies to `(import [q])` and to an import selecting names from `q`, such as
-`(import [q [g]])`. [S126 — unimplemented, no cell (ACT-0995)]
+For example, with `(export [(x m) []])` written before
+`(import [(m.k a) []])`, alias `a` targets top-level `m.k`, not `x.k`.
+Conversely, `(export [(m.k a) []])` targets `x.k` when the module also declares
+`(import [(x m) []])`, even if that import is written after the export.
 
-A turn refused by this ambiguous-import error MUST leave the session and its
-backing source unchanged; it MUST NOT retain the proposed child declaration.
-[S126 — unimplemented, no cell (ACT-0995; condition in the S125 evidence delta §26.2)]
+For a path written in a macro template, the explicit aliases and `super`
+above belong to the macro's defining context under
+[§9.8](09-macros.md#98-hygiene); for a path supplied by a caller argument,
+they belong to the caller. The top-level-path rule applies in either context.
+[S130 — cells allocated, red: condition 99 (S130 evidence delta §6.22), cell J2)]
 
-**Example.** Given a project with a root module `child.cl` **and** a submodule `parent.child` (declared by `(mod child)` inside `parent.cl`):
+**Example.** Inside `user`, `(mod q)` declares `user.q`. A subsequent
+`q.r/h` addresses top-level `q.r`; `user.q.r/h` addresses the child's
+subtree. `(import [(user.q local-q) []])` explicitly permits `local-q.r/h`.
+The declaration does not change the meaning of an earlier `(import [q [g]])`
+or `(import [q.r [h]])`, and neither import is a reason to refuse it.
+The same paths have the same meanings in saved source and at the prompt,
+regardless of which modules have already been loaded. [S130 — cells allocated, red: cell C8 at the prompt and in saved source, cell C9 for a restored module (S130 evidence delta §6.19)]
 
-```
-project/
-  parent.cl           ; contains (mod child)  → loads parent/child.cl as parent.child
-  parent/
-    child.cl          ; module "parent.child"
-  child.cl            ; root module "child" (a peer)
-```
-
-Inside `parent`, `(import [child [f]])` resolves `child` to the submodule `parent.child` (tier 1), **not** the root module `child` (tier 2). Both resolution stages of a conforming implementation MUST agree on this: whichever code path binds the name early and whichever collects it late resolve the same bare `child` to `parent.child`. (Implementation follow-up, if the two stages disagree, is `/int`-internal — the semantics pinned here is the contract they must both meet.)
+A top-level `q` appearing later does not invalidate the declaration of `M.q`
+or capture a path to that child. Project/library file precedence remains
+§8.11.2's rule. This rule does not change value-candidate ambiguity under
+§8.6.5. [Uncovered S130 — Q-0065 removes the illegal `platform` child example; was S130 — cell allocated, red: cell C17 for a top-level module that arrives in a running session (S130 evidence delta §6.19); a child named `platform` had no cell]
 
 The standard library is not a special language feature beyond this search mechanism. Modules named `core`, `prelude`, `std`, or anything else are ordinary Cranelisp source files found through the module search order — there is no distinction at the language level between "standard library" modules and user modules.
 
@@ -1149,7 +1229,7 @@ These directories are searched after project root and lib directories (§8.11.3,
 There is no language-level requirement for the standard library structure.
 
 ## 8.12 Macro Interaction
-<!-- coverage: [Tested crates/cranelisp-frontend/src/module_extract/tests.rs::test_passthrough, tests/spec_09_macros.rs::cross_module_macro_calls_helper_in_other_module] -->
+<!-- coverage: [S130 — partial: §8.12.1's refusal of a macro-emitted declaration is uncovered and its cell is allocated, red (condition 100, cell ME1; S130 evidence delta §6.23), and §8.12.3 is condition 99 (§6.22); otherwise Tested crates/cranelisp-frontend/src/module_extract/tests.rs::test_passthrough, tests/spec_09_macros.rs::cross_module_macro_calls_helper_in_other_module] -->
 
 ### 8.12.1 Pre-Expansion Processing
 
@@ -1160,8 +1240,13 @@ The `mod`, `import`, and `export` forms MUST be extracted from raw S-expressions
 Macros from imported modules are available for expansion in the importing module. Since modules compile in topological order, a macro's compiled expansion function is available by the time any importer needs it.
 
 ### 8.12.3 Macro Hygiene
+<!-- coverage: [S130 — cells allocated, red: condition 99 (S130 evidence delta §6.22), cells J1 to J9)] -->
 
-Macro authors SHOULD use qualified names for non-prelude references within macro bodies to avoid capture by the importing module's local names.
+Macro-template references follow [§9.8](09-macros.md#98-hygiene): free bare
+and qualified names bind in the macro's defining context, so an importing
+module's local names cannot capture them. Qualification is not required to
+prevent that capture. Caller-supplied arguments and deliberately introduced
+bindings or declarations retain the caller's context under §9.8.
 
 ## 8.13 REPL Integration
 <!-- coverage: [Tested crates/cranelisp-typecheck/src/checker/tests.rs::test_default_module_is_user] -->
@@ -1347,7 +1432,13 @@ When a module's source is regenerated — the same source-regeneration path that
 - The preamble MUST be re-emitted in its canonical leading position (§8.16.1) — the contiguous comment block at the head of the file, above the first form — so that a regenerated file re-parses to the same preamble.
 - Setting a preamble on a module that has none inserts the leading comment block at the head of the file; clearing a preamble removes that block and MUST leave the rest of the file byte-stable.
 
-This byte-stability requirement **coordinates with the live FIXME 0423 fix.** The round-trip leans on `Sexp::Comment` preservation (added Sprint 24, §1.2): the **frontend reader captures the leading comment block** (rather than discarding it, §8.16.3), and the **regen pretty-printer must re-emit it verbatim** — the same source-regen path FIXME 0423 is correcting (CWD-relative write + annotation spacing) for `(mod …)` backing-file regeneration (§8.2.5). The preamble comment block participates in that round-trip on equal footing with the rest of the file: an extraction or regen that touches a module carrying a preamble MUST preserve the preamble comment block verbatim unless the preamble itself is the thing being edited. The preamble round-trip and the 0423 fix therefore share, and must be reconciled on, the one regen pretty-printer path.
+A source regeneration MUST preserve an unmodified preamble verbatim, including
+when writing a `(mod …)` backing file (§8.2.5). REPL saves also preserve the
+rest of the hand-written text under
+[REPL §15.4 rule 5](../repl/spec/15-session-persistence.md#154-regeneration-integrity):
+a save changes only the form added, changed or removed. Setting, replacing or
+clearing the preamble edits that leading block; it does not authorize
+reformatting the rest of the file.
 
 ### 8.16.6 Why a Comment Block, Not a String Literal
 <!-- coverage: [S88] -->

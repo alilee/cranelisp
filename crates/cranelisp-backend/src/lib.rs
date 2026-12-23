@@ -68,9 +68,9 @@
 //! entire JIT symbol set from the same `&SymbolTables<C, L>` that feeds codegen
 //! — (1) the intrinsic Import targets from
 //! `cranelisp_intrinsics::intrinsics_table()`, (2) one `__cranelisp_got_{M}` →
-//! `got().base_ptr()` data symbol per module (via the types-crate
-//! `got_data_symbol_name`), and (3) every `DefKind::PlatformEffect` jit-name →
-//! GOT-slot ptr (walking defs + `Import` edges). The body is `<C, L>`-blind
+//! `got().base_ptr()` data symbol per module (named by that module's table,
+//! `SymbolTable::got_data_symbol`), and (3) every `DefKind::PlatformEffect`
+//! jit-name → GOT-slot ptr (walking defs + `Import` edges). The body is `<C, L>`-blind
 //! (reads only `got`/`kind`/`got_slot`), preserving the Decision 0048
 //! primitives dep-ban. After construction the caller hands off
 //! `jit.jit_module()` to [`compile_to_module`] and holds `Arc<Jit>` for
@@ -454,8 +454,8 @@ pub trait CodeFinalizer {
     /// section GOT half of the two-GOT model (`/arch` Decision 23 + 36).
     ///
     /// Parameters:
-    /// - `name`: the `__cranelisp_got_{flat_path}` data symbol name
-    ///   (single source of truth: `compiler::got_data_symbol_name`).
+    /// - `name`: the module's GOT data symbol, as its table answers it
+    ///   (`SymbolTable::got_data_symbol`).
     /// - `slot_count`: total slot count = `max(slot_index) + 1`. The data
     ///   symbol is sized as `max(GOT_TABLE_SIZE, slot_count) * 8` bytes
     ///   (zero-initialized), matching the runtime `GotTable`.
@@ -1284,11 +1284,11 @@ where
         )
         .max()
         .map_or(0, |slot| slot + 1);
+    let got_symbol = table.got_data_symbol();
     // Drop the read guard before potentially mutating other tables.
     drop(table);
 
-    let got_name = crate::compiler::got_data_symbol_name(module_path);
-    module.define_module_got_data(&got_name, slot_count, &slot_funcs)
+    module.define_module_got_data(got_symbol.as_ref(), slot_count, &slot_funcs)
 }
 
 /// Step 5 (compile-to-module §8.2, §9.1.3): for each target in collection

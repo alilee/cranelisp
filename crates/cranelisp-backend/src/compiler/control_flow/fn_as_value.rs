@@ -69,6 +69,9 @@ mod unclaimed_builtin_tests;
 #[cfg(test)]
 mod slot_call_tests;
 
+#[cfg(test)]
+mod wrapper_name_tests;
+
 /// The forwarding template (`uniform-counting.md` §3.3): the argument vector
 /// of a generated wrapper's one saturated call of its target, and the only RC
 /// emission in a wrapper body. Every function-as-value, trait-method-as-value
@@ -208,13 +211,14 @@ where
     /// for the §12.7 wrapper emission; `None` elsewhere is harmless.
     pub(crate) fn compile_fn_as_value(
         &mut self,
-        name: &Symbol,
+        // The Var's storage key: drives the arity read, the wrapper's name
+        // and its body's keyed reads.
+        target: &FQSymbol,
         span: Span,
         fn_type: Option<&Type>,
-        // S110 W2 (§4): the Var's terminal STORAGE key — drives the S14 arity
-        // read and the S10/S15/S16/S17 wrapper-body keyed reads.
-        target_fq: Option<&FQSymbol>,
     ) -> Result<Value, CranelispError> {
+        let name = &target.symbol;
+        let target_fq = Some(target);
         let alloc_id = self
             .ctx
             .alloc_func_id
@@ -224,19 +228,23 @@ where
             })?;
 
         // The callee's own arity, read off the carrier (§19.3).
-        let arity = target_fq
-            .and_then(|fq| self.ctx.arity_at(fq))
+        let arity = self
+            .ctx
+            .arity_at(target)
             .ok_or_else(|| CranelispError::CodegenError {
-                message: format!("unknown arity for function: {name}"),
+                message: format!("unknown arity for function: {target}"),
                 location: ErrorLocation::from_span(span),
             })?;
 
-        // Compile the wrapper function. Span-derived + mono-discriminated name
-        // (FIXME 0347 defect 1) so monomorphic copies of the enclosing fn do not
-        // collide on a shared fn-as-value wrapper symbol.
+        // Compile the wrapper function. Its name is composed from the whole
+        // target `fq`, the enclosing function's discriminator and the use's
+        // span: two value uses of different targets never share a name, even
+        // when the targets share a symbol and the uses a span (FIXME 0347
+        // defect 1 for the discriminator).
         let disc = self.inner_fn_discriminator();
+        let target_text = target.to_string();
         let wrapper_name = local_function_name(LocalFunction::ValueWrapper {
-            target: name,
+            target: &target_text,
             disc: &disc,
             span,
         });
@@ -649,14 +657,7 @@ where
         user_params: &[Value],
         span: Span,
     ) -> Result<Value, CranelispError> {
-        let got_sym = crate::compiler::got_data_symbol_name(module_path);
-        let data_id = self
-            .module
-            .declare_data(&got_sym, cranelift_module::Linkage::Import, false, false)
-            .map_err(|e| CranelispError::CodegenError {
-                message: format!("failed to declare GOT data '{}': {e}", got_sym),
-                location: ErrorLocation::from_span(span),
-            })?;
+        let data_id = self.ctx.import_module_got(self.module, module_path, span)?;
 
         // Decision 23 (Wave 2 follow-on): the symbol address IS the slab base
         // — no extra pointer-cell deref. One load reaches the slot.
@@ -1081,7 +1082,7 @@ where
         // is no table symbol and no GOT slot to dispatch through: load the
         // captured closure and call its embedded `CODE_PTR` with the closure
         // itself as the env pointer. This is the auto-curry analogue of
-        // `compile_closure_call` (the FULL-application locals-first path in
+        // `compile_closure_call` (the FULL-application local-callee path in
         // `compile_var_apply`), extended from full to PARTIAL application.
         //
         // The target is called with the environment's reference: the

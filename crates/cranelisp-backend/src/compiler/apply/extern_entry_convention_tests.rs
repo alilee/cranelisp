@@ -10,6 +10,7 @@ use cranelisp_types::{FQSymbol, Mode, ModeSummary, ParamFlow, ResultMode, Scheme
 
 pub(in crate::compiler) fn string_var(name: &str, start: u32) -> Expr {
     Expr::Var {
+        scope: cranelisp_types::ReferenceScope::Enclosing,
         name: name.into(),
         span: Span::new(start, start + 1),
         resolved_call: None,
@@ -28,6 +29,7 @@ pub(in crate::compiler) fn call(
 ) -> Expr {
     Expr::Apply {
         callee: Box::new(Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: callee.into(),
             span: Span::new(start + 1, start + 2),
             resolved_call: None,

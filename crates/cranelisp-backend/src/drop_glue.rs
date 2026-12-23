@@ -21,7 +21,18 @@ use cranelisp_intrinsics::alloc::HeapAdt;
 enum DefinitionState {
     Declared,
     Defining,
-    Defined,
+    /// Both of the type's bodies are defined.
+    Defined(Release),
+}
+
+/// What `drop<T>`'s final branch does with the block (§3.5.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Release {
+    /// The block owns no child: it is freed in the branch.
+    InPlace,
+    /// The block owns a child: the branch hands it to the drain with
+    /// `discharge<T>`, which releases the fields and frees it.
+    Deferred { discharge: FuncId },
 }
 
 #[derive(Debug, Clone)]
@@ -51,7 +62,17 @@ pub(crate) struct DropGlueRegistry {
     module_path: ModuleFullPath,
     dealloc_id: FuncId,
     entries: HashMap<ConcreteType, RegistryEntry>,
+    /// Each body this registry defined, as CLIF text, for module cells.
+    #[cfg(test)]
+    bodies: HashMap<FuncId, String>,
 }
+
+/// Detection-proof plant (`transitive-drop-glue.md` §3.5.5): when set before
+/// emission, a deferring final branch calls its discharge directly instead of
+/// handing it to the drain, which is the recursion the drain removes.
+#[cfg(test)]
+pub(crate) static DIRECT_DISCHARGE_PLANT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 impl DropGlueRegistry {
     pub(crate) fn new(module_path: ModuleFullPath, dealloc_id: FuncId) -> Self {
@@ -59,7 +80,24 @@ impl DropGlueRegistry {
             module_path,
             dealloc_id,
             entries: HashMap::new(),
+            #[cfg(test)]
+            bodies: HashMap::new(),
         }
+    }
+
+    /// The id of `ty`'s discharge, when its final branch defers.
+    #[cfg(test)]
+    pub(crate) fn discharge_of(&self, ty: &ConcreteType) -> Option<FuncId> {
+        match self.entries.get(ty)?.state {
+            DefinitionState::Defined(Release::Deferred { discharge }) => Some(discharge),
+            _ => None,
+        }
+    }
+
+    /// The CLIF of the body this registry defined as `id`.
+    #[cfg(test)]
+    pub(crate) fn body_clif(&self, id: FuncId) -> Option<&str> {
+        self.bodies.get(&id).map(String::as_str)
     }
 
     /// Request canonical glue for `ty`, or `None` when the type owns nothing
@@ -162,7 +200,10 @@ impl DropGlueRegistry {
         L: LinkerStore,
     {
         let RegistryEntry { state, span, .. } = *self.entries.get(&ty).expect("declared entry");
-        if matches!(state, DefinitionState::Defining | DefinitionState::Defined) {
+        if matches!(
+            state,
+            DefinitionState::Defining | DefinitionState::Defined(_)
+        ) {
             return Ok(());
         }
         self.entries.get_mut(&ty).expect("declared entry").state = DefinitionState::Defining;
@@ -184,6 +225,12 @@ impl DropGlueRegistry {
                 None => ElementRelease::Scalar,
             },
             _ => ElementRelease::Scalar,
+        };
+        let release = match &shape {
+            GlueShape::Adt { ctors, .. } if !child_ids.is_empty() => Release::Deferred {
+                discharge: self.define_discharge(module, &ty, ctors, &child_ids, span)?,
+            },
+            _ => Release::InPlace,
         };
 
         let func_id = self.entries[&ty].func_id;
@@ -225,22 +272,86 @@ impl DropGlueRegistry {
                     module,
                     value,
                     self.dealloc_id,
-                );
+                    span,
+                )?;
             }
             GlueShape::Io => self.emit_io_drop(module, &mut builder, value, span)?,
-            other => self.emit_outer_drop(module, &mut builder, value, &other, &child_ids)?,
+            other => self.emit_outer_drop(
+                module,
+                &mut builder,
+                value,
+                &other,
+                &child_ids,
+                release,
+                span,
+            )?,
         }
         builder.ins().return_(&[]);
         builder.seal_all_blocks();
         builder.finalize();
+        #[cfg(test)]
+        self.bodies.insert(func_id, ctx.func.display().to_string());
         module.define_function(func_id, &mut ctx).map_err(|e| {
             error(
                 span,
                 format!("failed to define drop glue for '{ty:?}': {e}"),
             )
         })?;
-        self.entries.get_mut(&ty).expect("declared entry").state = DefinitionState::Defined;
+        self.entries.get_mut(&ty).expect("declared entry").state =
+            DefinitionState::Defined(release);
         Ok(())
+    }
+
+    /// Define `discharge<T>`: `drop<T>`'s final branch as its own function,
+    /// which the drain runs. It releases each owning field through its glue,
+    /// then frees the block; it performs no count operation on the block.
+    fn define_discharge<M: Module>(
+        &mut self,
+        module: &mut M,
+        ty: &ConcreteType,
+        ctors: &[CtorShape],
+        child_ids: &HashMap<ConcreteType, FuncId>,
+        span: Span,
+    ) -> Result<FuncId, CranelispError> {
+        let glue = self.entries[ty].symbol.clone();
+        let name =
+            crate::compiler::local_function_name(crate::compiler::LocalFunction::Discharge {
+                glue: glue.as_ref(),
+            });
+        let mut sig = module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        let id = module
+            .declare_function(&name, Linkage::Local, &sig)
+            .map_err(|e| {
+                error(
+                    span,
+                    format!("failed to declare the discharge of '{glue}': {e}"),
+                )
+            })?;
+        let mut ctx = module.make_context();
+        ctx.func.signature = sig;
+        let mut fb_ctx = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+        let block = builder.block_params(entry)[0];
+        self.emit_adt_fields(module, &mut builder, block, ctors, child_ids)?;
+        let dealloc = module.declare_func_in_func(self.dealloc_id, builder.func);
+        builder.ins().call(dealloc, &[block]);
+        builder.ins().return_(&[]);
+        builder.seal_all_blocks();
+        builder.finalize();
+        #[cfg(test)]
+        self.bodies.insert(id, ctx.func.display().to_string());
+        module.define_function(id, &mut ctx).map_err(|e| {
+            error(
+                span,
+                format!("failed to define the discharge of '{glue}': {e}"),
+            )
+        })?;
+        Ok(id)
     }
 
     /// Adapt canonical `(i64) -> ()` glue to the established Vec runtime
@@ -286,6 +397,7 @@ impl DropGlueRegistry {
         Ok(id)
     }
 
+    #[allow(clippy::too_many_arguments)] // the body's shape, children, release and span
     fn emit_outer_drop<M: Module>(
         &mut self,
         module: &mut M,
@@ -293,6 +405,8 @@ impl DropGlueRegistry {
         value: Value,
         shape: &GlueShape,
         child_ids: &HashMap<ConcreteType, FuncId>,
+        release: Release,
+        span: Span,
     ) -> Result<(), CranelispError> {
         let done = builder.create_block();
         if let GlueShape::Adt {
@@ -322,17 +436,24 @@ impl DropGlueRegistry {
         builder.seal_block(free);
         builder.ins().fence();
 
-        match shape {
-            GlueShape::String => {}
-            GlueShape::Adt { ctors, .. } => {
-                self.emit_adt_fields(module, builder, value, ctors, child_ids)?
+        match release {
+            Release::Deferred { discharge } => {
+                emit_defer_to_drain(builder, module, value, discharge, span)?
             }
-            // Both handled before `emit_outer_drop`: `Vec` by the rc-gated
-            // Vec teardown seam, `Closure` by `emit_closure_dec_into` (D8).
-            GlueShape::Closure | GlueShape::Vec(_) | GlueShape::Io => unreachable!(),
+            Release::InPlace => {
+                match shape {
+                    GlueShape::String => {}
+                    GlueShape::Adt { ctors, .. } => {
+                        self.emit_adt_fields(module, builder, value, ctors, child_ids)?
+                    }
+                    // Both handled before `emit_outer_drop`: `Vec` by the rc-gated
+                    // Vec teardown seam, `Closure` by `emit_closure_dec_into` (D8).
+                    GlueShape::Closure | GlueShape::Vec(_) | GlueShape::Io => unreachable!(),
+                }
+                let dealloc = module.declare_func_in_func(self.dealloc_id, builder.func);
+                builder.ins().call(dealloc, &[value]);
+            }
         }
-        let dealloc = module.declare_func_in_func(self.dealloc_id, builder.func);
-        builder.ins().call(dealloc, &[value]);
         builder.ins().jump(done, &[]);
         builder.switch_to_block(done);
         builder.seal_block(done);
@@ -410,7 +531,10 @@ impl DropGlueRegistry {
             builder.ins().brif(matches, arm, &[], next, &[]);
             builder.switch_to_block(arm);
             builder.seal_block(arm);
-            for (field_index, field_ty) in ctor.fields.iter().enumerate() {
+            // Last field first: the drain runs the last recorded pair first, so
+            // a type recursing through its last field keeps a constant record
+            // (§3.5.1 "Order of fields").
+            for (field_index, field_ty) in ctor.fields.iter().enumerate().rev() {
                 if let Some(id) = child_ids.get(field_ty) {
                     let field = heap::heap_load(builder, value, HeapAdt::field_offset(field_index));
                     let rf = module.declare_func_in_func(*id, builder.func);
@@ -614,7 +738,7 @@ impl DropGlueRegistry {
         if let Some((ty, entry)) = self
             .entries
             .iter()
-            .find(|(_, e)| e.state != DefinitionState::Defined)
+            .find(|(_, e)| !matches!(e.state, DefinitionState::Defined(_)))
         {
             return Err(error(
                 entry.span,
@@ -627,6 +751,33 @@ impl DropGlueRegistry {
             .map(|(ty, e)| (ty, (e.symbol, e.func_id)))
             .collect())
     }
+}
+
+/// Hand `block`, whose last reference this frame has released and fenced, to
+/// the release drain with `discharge`, which releases what the block owns and
+/// frees it (§3.5.1). Nothing else takes a discharge's address.
+pub(crate) fn emit_defer_to_drain<M: Module + ?Sized>(
+    builder: &mut FunctionBuilder,
+    module: &mut M,
+    block: Value,
+    discharge: FuncId,
+    span: Span,
+) -> Result<(), CranelispError> {
+    let discharge = module.declare_func_in_func(discharge, builder.func);
+    #[cfg(test)]
+    if DIRECT_DISCHARGE_PLANT.load(std::sync::atomic::Ordering::SeqCst) {
+        builder.ins().call(discharge, &[block]);
+        return Ok(());
+    }
+    let address = builder.ins().func_addr(types::I64, discharge);
+    crate::intrinsic_call::emit_intrinsic_call(
+        builder,
+        module,
+        "runtime/drain_discharge",
+        &[block, address],
+        span,
+    )?;
+    Ok(())
 }
 
 /// A registry refusal, located at the request it serves; there is no default
@@ -675,6 +826,9 @@ mod vec_arm_rc_gate_tests;
 mod sum_case_tests;
 
 #[cfg(test)]
+mod deferral_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::CodeFinalizer;
@@ -696,11 +850,12 @@ mod tests {
         )
     }
 
+    /// Declare the intrinsics catalog, which glue calls into, and return
+    /// `runtime/dealloc`.
     fn declare_dealloc(module: &mut ObjectModule) -> FuncId {
-        let mut sig = module.make_signature();
-        sig.params.push(AbiParam::new(types::I64));
-        module
-            .declare_function("runtime/dealloc", Linkage::Import, &sig)
+        crate::jit::declare_intrinsics_generic(module)
+            .unwrap()
+            .dealloc
             .unwrap()
     }
 

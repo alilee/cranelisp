@@ -731,11 +731,11 @@ fn refuse_unfixed_main_type(
 }
 
 /// The ONE §3.11 ambiguity diagnostic shared by both class-(b) consumers — the
-/// REPL `__expr` eval path and [`validate_main`] (Principle 7 single source). An
+/// REPL `(expression)` eval path and [`validate_main`] (Principle 7 single source). An
 /// unresolved return-type-polymorphic dispatch (`(zed)` with no argument,
 /// annotation, or context to select an impl) reaching an execution boundary is
 /// a §3.11 ambiguity, NOT a backend GOT-slot leak. The message deliberately
-/// omits `GOT slot` / `__expr` / `codegen error` / `has no \`main\`` — the
+/// omits `GOT slot` / `(expression)` / `codegen error` / `has no \`main\`` — the
 /// 0568 message-quality contract (spec §3.3.3 MUST (e)).
 pub fn unresolved_dispatch_error(
     site: &cranelisp_typecheck::UnresolvedDispatchSite,
@@ -801,9 +801,10 @@ pub fn first_dispatch_within(
 /// being scanned (`design/int/io-integration.md` §1.4). Bodies restored from
 /// the module cache are scanned too, and a restored table carries its
 /// origins. A function with no origin falls back to its declaration span.
+/// `locate` fixes the refusal's position in the text of the module it names.
 pub(crate) fn refuse_dev_session_externs(
     symbol_tables: &dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
-    module_file: impl Fn(&ModuleFullPath) -> Option<std::path::PathBuf>,
+    locate: impl Fn(&ModuleFullPath, CranelispError) -> CranelispError,
 ) -> Result<(), CranelispError> {
     // Is FQ `fq` a dev-session-only `PrimitiveExtern` (the structural
     // confirmation: named in the single-source list AND its home entry really is
@@ -855,8 +856,8 @@ pub(crate) fn refuse_dev_session_externs(
     match named {
         None => Ok(()),
         Some(reference) => {
-            let file = module_file(&reference.function.module);
-            Err(dev_session_extern_error(&reference, file))
+            let module = &reference.function.module;
+            Err(locate(module, dev_session_extern_error(&reference)))
         }
     }
 }
@@ -888,19 +889,16 @@ impl DevSessionReference {
 
 /// The one §16.6 refusal: the primitive, one referencing function, the REPL
 /// as where it is available and `--test` as the way to run the tests.
-/// Located at the referencing function's written form in its module's file;
+/// Located at the referencing function's written form in its module;
 /// an unlocated function keeps the synthetic location (§7.3, Residual).
-fn dev_session_extern_error(
-    reference: &DevSessionReference,
-    module_file: Option<std::path::PathBuf>,
-) -> CranelispError {
+fn dev_session_extern_error(reference: &DevSessionReference) -> CranelispError {
     let DevSessionReference {
         function: FQSymbol { module, symbol },
         span,
         sym,
     } = reference;
     let location = match span {
-        Some(span) => ErrorLocation::from_span_file(*span, module_file),
+        Some(span) => ErrorLocation::from_span(*span),
         None => ErrorLocation::from_span(Span::SYNTHETIC),
     };
     CranelispError::CodegenError {
@@ -1078,8 +1076,8 @@ fn type_display_brief(ty: &Type) -> String {
 /// so the alias `.o` can resolve it at link time.
 ///
 /// # Arguments
-/// * `entry_module` — module path of the entry module (e.g. `zero`, `main`,
-///   `hello`). Used to compute the GOT data-symbol name.
+/// * `entry_got_symbol` — the entry module's GOT data symbol, as its table
+///   answers it (`SymbolTable::got_data_symbol`).
 /// * `main_got_slot` — the GOT slot index that the entry module's symbol
 ///   table allocated for `main`. Read off
 ///   `symbol_tables[entry_module].symbols["main"].got_slot.unwrap()`.
@@ -1091,10 +1089,10 @@ fn type_display_brief(ty: &Type) -> String {
 /// # Returns
 /// Raw bytes of a relocatable ELF/Mach-O `.o` file containing one Export symbol
 /// (`user_main_symbol`) whose body loads
-/// `__cranelisp_got_{entry_module}[main_got_slot]` and tail-calls the resulting
+/// `entry_got_symbol[main_got_slot]` and tail-calls the resulting
 /// function pointer.
 pub fn generate_main_alias_object(
-    entry_module: &ModuleFullPath,
+    entry_got_symbol: &cranelisp_types::LinkerSymbol,
     main_got_slot: usize,
     user_main_symbol: &str,
 ) -> Result<Vec<u8>, CranelispError> {
@@ -1113,11 +1111,10 @@ pub fn generate_main_alias_object(
     // Declare the per-entry-module GOT data symbol as Linkage::Import.
     // The entry module's `.o` defines this symbol as Export (per Bug B fix
     // in `define_module_got_data` — Sprint 58 Wave 2 / Decision 23).
-    let got_name = cranelisp_types::got_data_symbol_name(entry_module);
     let got_data_id = obj_module
-        .declare_data(&got_name, Linkage::Import, false, false)
+        .declare_data(entry_got_symbol.as_ref(), Linkage::Import, false, false)
         .map_err(|e| CranelispError::CodegenError {
-            message: format!("failed to declare {got_name} as Import: {e}"),
+            message: format!("failed to declare {entry_got_symbol} as Import: {e}"),
             location: ErrorLocation::from_span(Span::SYNTHETIC),
         })?;
 
@@ -1474,6 +1471,27 @@ pub fn write_release_object(
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────
+
+/// The GOT data symbols the object `bytes` imports, and those it defines,
+/// each without Mach-O's added underscore.
+#[cfg(test)]
+pub(crate) fn got_symbols(bytes: &[u8]) -> (Vec<String>, Vec<String>) {
+    use cranelisp_backend::cranelift_object::object::{self, Object, ObjectSymbol};
+    let object = object::File::parse(bytes).expect("the emitted object parses");
+    let macho = object.format() == object::BinaryFormat::MachO;
+    let (imported, defined): (Vec<_>, Vec<_>) = object
+        .symbols()
+        .filter(|symbol| symbol.name().unwrap_or("").contains("cranelisp_got"))
+        .partition(|symbol| symbol.is_undefined());
+    let name = |symbol: object::Symbol<'_, '_>| {
+        let name = symbol.name().unwrap_or("");
+        name[usize::from(macho)..].to_string()
+    };
+    (
+        imported.into_iter().map(name).collect(),
+        defined.into_iter().map(name).collect(),
+    )
+}
 
 #[cfg(test)]
 mod tests {
@@ -1968,7 +1986,7 @@ mod tests {
             let refusal = gate(table).expect_err(label);
             assert_eq!(refusal.span(), MAIN_ORIGIN, "{label}: {refusal}");
             assert_eq!(
-                refusal.location().file.as_deref(),
+                refusal.location().file(),
                 Some(Path::new("p.cl")),
                 "{label}"
             );
@@ -2224,6 +2242,16 @@ mod tests {
         }
     }
 
+    // spec: spec/08-modules.md §8.9.3 — GOT symbol encoding: the alias
+    // imports the symbol it is given and no other.
+    #[test]
+    fn main_alias_imports_exactly_the_got_symbol_it_is_given() {
+        for symbol in ["__cranelisp_got_user", "__cranelisp_got__u000070latform__x"] {
+            let bytes = generate_main_alias_object(&symbol.into(), 3, "user_main").unwrap();
+            assert_eq!(got_symbols(&bytes), (vec![symbol.to_string()], vec![]));
+        }
+    }
+
     // spec: design/backend/executable-generation.md §12.6 — `for_host()` returns
     // a `Box<dyn Linker>` on the two supported aarch64 hosts (macOS Apple-ld /
     // Linux cc). The driver identity is now the impl type, not an enum field.
@@ -2322,7 +2350,7 @@ mod tests {
         install_user_fn_with_body(&mut runner, "run-all", body);
         tables.insert(ModuleFullPath::from("runner"), runner);
 
-        let err = refuse_dev_session_externs(&tables, |_| None).unwrap_err();
+        let err = refuse_dev_session_externs(&tables, |_, refusal| refusal).unwrap_err();
         match err {
             CranelispError::CodegenError { message, .. } => {
                 for token in ["discover-tests", "runner/run-all", "REPL", "--test"] {
@@ -2378,7 +2406,7 @@ mod tests {
         );
         tables.insert(ModuleFullPath::from("runner"), runner);
         assert!(
-            refuse_dev_session_externs(&tables, |_| None).is_ok(),
+            refuse_dev_session_externs(&tables, |_, refusal| refusal).is_ok(),
             "an unused import of discover-tests does not drag it into the link"
         );
     }
@@ -2414,7 +2442,7 @@ mod tests {
         install_user_fn_with_body(&mut user, "main", body);
         tables.insert(ModuleFullPath::from("user"), user);
 
-        let err = refuse_dev_session_externs(&tables, |_| None).unwrap_err();
+        let err = refuse_dev_session_externs(&tables, |_, refusal| refusal).unwrap_err();
         assert!(
             matches!(&err, CranelispError::CodegenError { message, .. } if message.contains("discover-tests")),
             "FQ body reference must be rejected naming the symbol: {err:?}"
@@ -2449,7 +2477,7 @@ mod tests {
         install_user_fn_with_body(&mut safe, "guarded", body);
         tables.insert(ModuleFullPath::from("safe"), safe);
         assert!(
-            refuse_dev_session_externs(&tables, |_| None).is_ok(),
+            refuse_dev_session_externs(&tables, |_, refusal| refusal).is_ok(),
             "an extern that links must not be rejected"
         );
     }
@@ -2479,7 +2507,7 @@ mod tests {
         install_user_fn_with_body(&mut user, "main", body);
         tables.insert(ModuleFullPath::from("user"), user);
         assert!(
-            refuse_dev_session_externs(&tables, |_| None).is_ok(),
+            refuse_dev_session_externs(&tables, |_, refusal| refusal).is_ok(),
             "a user FQ symbol (user/discover-tests, a UserFn) is not a dev-session extern"
         );
     }
@@ -2506,7 +2534,7 @@ mod tests {
             crate::code::SessionSymbolTable::new_with_params(ModuleFullPath::from("user"));
         install_user_fn_with_body(&mut user, "main", body);
         tables.insert(ModuleFullPath::from("user"), user);
-        assert!(refuse_dev_session_externs(&tables, |_| None).is_ok());
+        assert!(refuse_dev_session_externs(&tables, |_, refusal| refusal).is_ok());
     }
 
     /// `(discover-tests [])`, the body of every referencing fixture below.
@@ -2556,14 +2584,15 @@ mod tests {
         tables.insert(ModuleFullPath::from(module), table);
     }
 
-    fn module_file(module: &ModuleFullPath) -> Option<std::path::PathBuf> {
-        Some(std::path::PathBuf::from(format!("/proj/{module}.cl")))
+    fn in_module_file(module: &ModuleFullPath, refusal: CranelispError) -> CranelispError {
+        let file = std::path::PathBuf::from(format!("/proj/{module}.cl"));
+        crate::source_text::SourceText::of_file(&file, " ".repeat(100)).located(refusal)
     }
 
     fn refusal(
         tables: &dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
     ) -> (String, ErrorLocation) {
-        match refuse_dev_session_externs(tables, module_file) {
+        match refuse_dev_session_externs(tables, in_module_file) {
             Err(CranelispError::CodegenError { message, location }) => (message, location),
             other => panic!("expected the §16.6 refusal, got {other:?}"),
         }
@@ -2594,8 +2623,8 @@ mod tests {
         assert!(message.contains("runner/run-all"), "{message}");
         assert_eq!(location.span, Span::new(20, 64));
         assert_eq!(
-            location.file,
-            Some(std::path::PathBuf::from("/proj/runner.cl"))
+            location.file(),
+            Some(std::path::Path::new("/proj/runner.cl"))
         );
     }
 
@@ -2622,8 +2651,8 @@ mod tests {
         let (_, location) = refusal(&tables);
         assert_eq!(location.span, Span::new(7, 51));
         assert_eq!(
-            location.file,
-            Some(std::path::PathBuf::from("/proj/restored.cl"))
+            location.file(),
+            Some(std::path::Path::new("/proj/restored.cl"))
         );
     }
 

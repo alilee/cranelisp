@@ -33,6 +33,7 @@ fn run_operator_named_global_as_value(op: &str) -> i64 {
         bindings: vec![(
             Symbol::from("f"),
             Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from(op),
                 span: Span::new(100, 101),
                 resolved_call: None,
@@ -41,6 +42,7 @@ fn run_operator_named_global_as_value(op: &str) -> i64 {
         )],
         body: Box::new(Expr::Apply {
             callee: Box::new(Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("f"),
                 span: Span::new(110, 111),
                 resolved_call: None,
@@ -81,12 +83,11 @@ fn run_operator_named_global_as_value(op: &str) -> i64 {
         install_def_entry_at_slot_with_targets(&mut st, consumer_defn.clone(), 1, &targets);
         tables.insert(module.clone(), st);
     }
-    let got_data_name = crate::compiler::got_data_symbol_name(&module);
-    let got_base = tables
+    let (got_data_name, got_base) = tables
         .get(&module)
-        .map(|st| st.got.base_ptr())
+        .map(|st| (st.got_data_symbol(), st.got.base_ptr()))
         .expect("user table just inserted");
-    let extras: Vec<(&str, *const u8)> = vec![(got_data_name.as_str(), got_base)];
+    let extras: Vec<(&str, *const u8)> = vec![(got_data_name.as_ref(), got_base)];
     let mut jit = Jit::new_with_symbols(&extras).expect("jit init");
     let names = vec![op_defn.name.clone(), consumer_defn.name.clone()];
     compile_names_to_module(module, &names, &tables, jit.jit_module(), true)

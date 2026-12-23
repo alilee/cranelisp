@@ -1,8 +1,9 @@
 use super::*;
 use cranelisp_types::{
     Binding, CallableSlot, Defn, DefnVariant, ExportSpec, Expr, FQSymbol, FQTraitName, FQTypeName,
-    ImportEntry, ImportSpec, Life, ModuleFullPath, ModuleName, Realization, SchedulingClass,
-    Scheme, Span as TSpan, Symbol, TraitName, Type, TypeName, Visibility, WrittenTraitImpl,
+    ImplMethod, ImplMethodSource, ImportEntry, ImportSpec, Life, ModuleFullPath, ModuleName,
+    ModuleReference, Realization, SchedulingClass, Scheme, Span as TSpan, Symbol, TraitName, Type,
+    TypeName, Visibility, WrittenTraitImpl,
 };
 use std::collections::HashMap;
 
@@ -69,7 +70,6 @@ fn result_context_instances() -> SymbolTable {
                 Realization::Body { view, code: None },
                 None,
                 Vec::new(),
-                Visibility::Private,
             )
             .unwrap();
     }
@@ -82,7 +82,7 @@ fn result_context_instances_round_trip_complete_links() {
     // Bump tripwire: the round trip below is version-agnostic, so this literal
     // exists only to make a `CACHE_SCHEMA_VERSION` change re-read this cell.
     // Advance it with the bump, whose reason is recorded in Git history.
-    assert_eq!(super::super::CACHE_SCHEMA_VERSION, 44);
+    assert_eq!(super::super::CACHE_SCHEMA_VERSION, 50);
     let table = result_context_instances();
     let bytes = serialise_meta(&table, super::super::CACHE_SCHEMA_VERSION).unwrap();
     let loaded = deserialise_meta(
@@ -644,30 +644,41 @@ fn cache_round_trip_multi_field_symbol_table() {
         ImportEntry::MemberGlob(Symbol::from("Colour")),
     ]);
     table.imports.push(ImportSpec {
-        module_path: ModuleFullPath::from("other"),
+        module: ModuleReference::Path(ModuleFullPath::from("other")),
         alias: None,
         names: entries.clone(),
         span: TSpan::new(0, 30),
     });
     // An export with and without a mount alias (D3).
     table.exports.push(ExportSpec {
-        module_path: ModuleFullPath::from("other"),
+        module: ModuleReference::Path(ModuleFullPath::from("other")),
         alias: Some(ModuleName::from("o")),
         names: entries.clone(),
         span: TSpan::new(31, 60),
     });
+    // A `super` export persists its arm, not a spelling.
     table.exports.push(ExportSpec {
-        module_path: ModuleFullPath::from("third"),
+        module: ModuleReference::Parent(ModuleFullPath::from("third")),
         alias: None,
         names: cranelisp_types::ImportNames::Glob,
         span: TSpan::new(61, 80),
     });
-    // A written impl record carries its authored label (D10).
+    // A written impl record carries its authored label (D10), and whether each
+    // method was written or inherited (row WI-1).
     let written = WrittenTraitImpl::new(
         FQTraitName::new(ModuleFullPath::from("traits"), TraitName::from("Display")),
         FQTypeName::new(ModuleFullPath::from("types"), TypeName::from("Thing")),
         ModuleFullPath::from("multi"),
-        vec![Symbol::from("show")],
+        vec![
+            ImplMethod {
+                name: Symbol::from("show"),
+                source: ImplMethodSource::Written,
+            },
+            ImplMethod {
+                name: Symbol::from("show-all"),
+                source: ImplMethodSource::Inherited,
+            },
+        ],
         Visibility::Public,
         Symbol::from("t/Display.ty/Thing"),
     );
@@ -687,15 +698,10 @@ fn cache_round_trip_multi_field_symbol_table() {
     assert_eq!(loaded.schema_version, super::super::CACHE_SCHEMA_VERSION);
 
     // The first ImportSpec round-trips on its module + names shape.
-    assert_eq!(loaded.imports[0].module_path, table.imports[0].module_path);
+    assert_eq!(loaded.imports[0].module, table.imports[0].module);
     assert_eq!(loaded.imports[0].names, entries);
-    let export_shape = |spec: &ExportSpec| {
-        (
-            spec.module_path.clone(),
-            spec.alias.clone(),
-            spec.names.clone(),
-        )
-    };
+    let export_shape =
+        |spec: &ExportSpec| (spec.module.clone(), spec.alias.clone(), spec.names.clone());
     assert_eq!(
         loaded.exports.iter().map(export_shape).collect::<Vec<_>>(),
         table.exports.iter().map(export_shape).collect::<Vec<_>>(),

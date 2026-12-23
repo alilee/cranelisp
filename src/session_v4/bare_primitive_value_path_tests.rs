@@ -173,7 +173,11 @@ fn bare_reexported_primitive_formats_as_primitives_qualified() {
     stage_primitive_reexport_chain(&s, name, add_i64_ty, Some("Add two i64 values."));
 
     // Drive the bare-value introspection handler directly.
-    let sexp = Sexp::Symbol(name.to_string(), Span::SYNTHETIC);
+    let sexp = Sexp::Symbol(
+        name.to_string(),
+        Span::SYNTHETIC,
+        cranelisp_types::ReferenceScope::Enclosing,
+    );
     let result = s.check_bare_symbol_introspection(&sexp).expect(
         "re-exported primitive MUST resolve on the bare-value path \
                  (S61 Slice 1 acceptance)",
@@ -219,7 +223,11 @@ fn bare_unknown_symbol_returns_none_for_introspection() {
         None,
     );
 
-    let sexp = Sexp::Symbol("unknown-primitive-xyz".to_string(), Span::SYNTHETIC);
+    let sexp = Sexp::Symbol(
+        "unknown-primitive-xyz".to_string(),
+        Span::SYNTHETIC,
+        cranelisp_types::ReferenceScope::Enclosing,
+    );
     let result = s.check_bare_symbol_introspection(&sexp);
     assert!(
         result.is_none(),

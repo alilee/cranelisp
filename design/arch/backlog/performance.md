@@ -405,24 +405,23 @@ Re-entry trigger: measured GOT slab growth from redefinition churn.
 - **Origin** — FIXME 0466 · filed_by `/sprint` · target `/design` · sprint 100; status **deferred
   indefinitely** by user direction (S100 design discussion 2026-07-02).
 - **`refers_to`** — `design/arch/ownership-inference.md` §5.6; `crates/cranelisp-types/src/module.rs`
-  (`allocate_got_slot`, `next_got_slot` serde); `design/int/` (the session load path).
+  (`retired_slots`, `allocate_got_slot_with_claims`); `design/int/` (the session load path).
 - **Pinned analysis** — under the R3 ABI-epoch slot-versioning model (`ownership-inference.md` §5.6)
   an ABI-changing REPL redefinition allocates a fresh GOT slot + freezes the old one. Because REPL
   definitions persist (regenerated backing file + `.o`/`.meta.json` via the nice-worker path) and the
   `.meta.json` must record slot numbers **faithfully** — slot indices are baked into the `.o` machine
   code (`load(slab_base + slot*8)`), so `.meta`/`.o` renumbering desync is impossible by construction —
-  the superseded slot survives restart as a **permanent hole**: `next_got_slot` is a serialized
-  monotone high-water mark (`module.rs:135`, allocator `:609`) with no free list, and a valid cache
-  reloads its holes indefinitely (compaction only ever rides the cache-invalid full-recompile path).
-  Reuse at the session boundary would be **SOUND**: after restart no referent survives (heap gone, old
-  body absent from the rewritten `.o`, cross-module stale `.o`s conservatively invalidated by the
-  backing-file source-hash change per §5.1). The optimisation would be **load-time reclamation**: scan
-  loaded entries' slots against the high-water mark, rebuild a free list, enforce reuse-only-at-load
-  (never in-session while a freeze is live). **Do NOT implement now** — cost is 8 bytes of GOT slab per
-  ABI-changing *persisted* redefinition (body-only edits take the §5.4 summary-diff fast path and keep
-  their slot); a pathological session wastes a few KB, recovered on any genuine recompile. The
-  reclamation invariant would be a new correctness obligation on the redefinition subsystem — the
-  hottest new machinery in the memory-model design — for negligible return.
+  the superseded slot survives restart as a **permanent hole**: the table's `retired_slots` serialize,
+  the allocator skips them, and the entry preload restores them from a valid cache. Reuse at the
+  session boundary would be **SOUND**: after restart no referent survives (heap gone, old body absent
+  from the rewritten `.o`, and a dependent's cached object is keyed by its dependency's source hash and
+  written slot layout, `src/cache/dependency_record.rs`).
+- **Cost, corrected S130 (`arch`, 2026-12-13, measured).** The S100 analysis costed a hole at 8 bytes
+  of slab. The slab is fixed at `GOT_TABLE_SIZE`, so a hole costs **capacity**: a one-definition entry
+  module whose callable changed type 1,023 times refuses every new definition, in that session and
+  after each restart, until its file is edited outside the REPL. The S100 deferral rested on the
+  byte cost. The change that ends it is batch row TS-1
+  ([boundary types](../interfaces.md#approved-changes-not-yet-in-source-s124)), which waits on the user.
 - **Current state (source read 2026-11-16)** — the pinned allocator facts are superseded. No
   `next_got_slot` cursor exists: allocation takes the first index absent from live claims and
   tombstones (`SymbolTable::allocate_got_slot_with_claims`), and each module GOT has a fixed 1,024

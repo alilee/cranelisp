@@ -92,16 +92,15 @@ Design rules:
     template. The stdlib's `core.syntax` helpers `annotated?`, `annotation`
     and `unannotate` are conveniences, not part of the mechanism
     ([macro-authoring guide](../../user/guide/syntax-command.md#macro-authoring-reader-annotations)).
-- **Expansion and qualification walks treat the halves alike.** The
-  expander's scoped walk and int's qualify walk share one binder model
+- **Expansion walks treat the halves alike.** The expander's scoped walk
+  and the template-scope pass (`src/expander/template_scope.rs`) share one
+  binder model
   ([expansion-qualification scope](../int/expansion-qualification-scope.md)):
-  - the **subject** is expression position and is walked normally;
-  - a **bare `Symbol` half** is held verbatim;
-  - a **compound half** is recursed, which qualifies cross-module type names
-    inside compound annotations.
-
-  Namespace-aware qualification of simple annotation names is an unopened
-  `spec`/`design` question; the parity rule is complete without it.
+  - the **subject** is expression position and is walked normally; in a
+    parameter list it is the binder;
+  - the **annotation half** is walked for its references and binds nothing.
+    No walk rewrites a spelling: a template symbol in either half keeps its
+    scope ([row MH-1](interfaces.md#a-macro-templates-references-row-mh-1)).
 
 ## 4. Printing and round-trip
 

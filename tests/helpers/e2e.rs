@@ -180,6 +180,7 @@ pub struct Cranelisp {
     /// Hard wall-clock cap.
     timeout: Duration,
     address_space_limit: Option<u64>,
+    file_size_limit: Option<u64>,
 }
 
 impl Cranelisp {
@@ -201,6 +202,7 @@ impl Cranelisp {
             use_workspace_platforms: false,
             timeout: Duration::from_secs(30),
             address_space_limit: None,
+            file_size_limit: None,
         }
     }
 
@@ -455,6 +457,15 @@ impl Cranelisp {
         self
     }
 
+    /// Refuse compiler writes beyond this size, reporting EFBIG instead of
+    /// ending on SIGXFSZ. Existing files may be larger. Linked output is not run
+    /// under the limit; this control observes source persistence (WS8).
+    #[cfg(unix)]
+    pub fn file_size_limit(mut self, bytes: u64) -> Self {
+        self.file_size_limit = Some(bytes);
+        self
+    }
+
     /// Override the hard wall-clock cap (default 30s).
     /// A timeout retains stderr in `CrError::TimeoutCaptured` for ordinary output.
     pub fn timeout(mut self, dur: Duration) -> Self {
@@ -477,6 +488,17 @@ impl Cranelisp {
     pub fn try_output(self) -> Result<CrOutput, CrError> {
         let invocation = self.materialise();
         invocation.spawn_and_capture()
+    }
+
+    /// Capture a REPL answer by the configured bound, then allow one second
+    /// for diagnostics before stopping the child. Status is not an exit claim;
+    /// absence of `answer` in stdout is the caller's timeout assertion.
+    /// `elapsed` records the answer observation, or the elapsed bound if absent.
+    pub fn output_until_answer(self, answer: &str) -> CrOutput {
+        assert!(matches!(self.mode, Mode::Repl));
+        self.materialise()
+            .spawn_until_answer(answer)
+            .unwrap_or_else(|e| panic!("Cranelisp::output_until_answer failed: {e}"))
     }
 
     /// Run the REPL through `stages`, each gated on its prompt: a `Line` is
@@ -583,6 +605,7 @@ impl Cranelisp {
             stdin_unread_ok: self.stdin_unread_ok,
             timeout: self.timeout,
             address_space_limit: self.address_space_limit,
+            file_size_limit: self.file_size_limit,
             tmpdir: self.tmpdir,
             link_then_run: mode_post,
             linked_environment: self.linked_environment,
@@ -617,6 +640,10 @@ pub enum Stage<'a> {
     Observe(fn(&Path) -> Result<(), String>),
     /// Leave the REPL idle to allow filesystem events and save coalescing.
     Wait(Duration),
+    /// End the REPL with this signal while it waits at its prompt. It is the
+    /// last stage, and the captured status is the signal's.
+    #[cfg(unix)]
+    Signal(i32),
     /// Write the bytes to a path under the TempDir once the duration has
     /// passed since spawn, without waiting for a prompt. It places a save
     /// inside startup, which no prompt marks, so it may only precede every
@@ -684,6 +711,7 @@ struct CrInvocationOwned {
     stdin_unread_ok: bool,
     timeout: Duration,
     address_space_limit: Option<u64>,
+    file_size_limit: Option<u64>,
     tmpdir: tempfile::TempDir,
     /// If Some, after the child completes successfully, exec the produced
     /// binary; its absence is `CrError::LinkedExecutableMissing`.
@@ -713,6 +741,52 @@ fn apply_address_space_limit(cmd: &mut Command, limit: Option<u64>) {
 }
 
 impl CrInvocationOwned {
+    fn spawn_until_answer(self, answer: &str) -> Result<CrOutput, CrError> {
+        let started = Instant::now();
+        let mut child = self.command().spawn().map_err(CrError::SpawnFailed)?;
+        let stdout = drain(child.stdout.take().expect("piped stdout"));
+        let stderr = drain(child.stderr.take().expect("piped stderr"));
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        stdin
+            .write_all(self.stdin.as_bytes())
+            .map_err(CrError::StdinWriteFailed)?;
+        drop(stdin);
+        let mut answered_at = None;
+        loop {
+            if answered_at.is_none()
+                && String::from_utf8_lossy(&stdout.0.lock().unwrap()).contains(answer)
+            {
+                answered_at = Some(Instant::now());
+            }
+            if child.try_wait().map_err(CrError::SpawnFailed)?.is_some()
+                || answered_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(1))
+                || (answered_at.is_none() && started.elapsed() >= self.timeout)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        let status = child.wait().map_err(CrError::SpawnFailed)?;
+        let collect = |(buf, reader): Drained| {
+            let _ = reader.join();
+            String::from_utf8_lossy(&buf.lock().unwrap()).into_owned()
+        };
+        let stdout = collect(stdout);
+        let stderr = collect(stderr);
+        assert_no_concrete_instance_demand(&stdout, &stderr);
+        Ok(CrOutput {
+            status,
+            stdout,
+            stderr,
+            elapsed: answered_at.map_or(started.elapsed(), |at| at - started),
+            linked_execution_elapsed: None,
+            linked_stderr: None,
+            tmpdir: self.tmpdir.path().to_path_buf(),
+            _td: Some(self.tmpdir),
+        })
+    }
+
     /// The child command with all three standard streams piped.
     fn command(&self) -> Command {
         let mut cmd = Command::new(&self.binary);
@@ -729,6 +803,23 @@ impl CrInvocationOwned {
         }
         if self.link_then_run.is_none() {
             apply_address_space_limit(&mut cmd, self.address_space_limit);
+        }
+        #[cfg(unix)]
+        if let Some(bytes) = self.file_size_limit {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                cmd.pre_exec(move || {
+                    libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                    let bound = libc::rlimit {
+                        rlim_cur: bytes,
+                        rlim_max: bytes,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_FSIZE, &bound) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
         }
         cmd
     }
@@ -777,6 +868,10 @@ impl CrInvocationOwned {
                 Ok(None) if Instant::now() >= deadline => {
                     let _ = child.kill();
                     let _ = child.wait();
+                    assert_no_concrete_instance_demand(
+                        &String::from_utf8_lossy(&stdout.0.lock().unwrap()),
+                        &String::from_utf8_lossy(&stderr.0.lock().unwrap()),
+                    );
                     return Err(CrError::Timeout(self.timeout));
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(10)),
@@ -830,6 +925,13 @@ impl CrInvocationOwned {
                     }
                 }
                 Stage::Wait(delay) => std::thread::sleep(*delay),
+                #[cfg(unix)]
+                Stage::Signal(signal) => {
+                    // SAFETY: the child is not reaped, so its id is still its own.
+                    let sent = unsafe { libc::kill(child.id() as libc::pid_t, *signal) };
+                    assert_eq!(sent, 0, "signal {signal} reaches the REPL");
+                    live = false;
+                }
                 Stage::WriteAfterSpawn(..) => unreachable!("timed stages precede the rest"),
             }
         }
@@ -841,6 +943,10 @@ impl CrInvocationOwned {
                 Ok(None) if Instant::now() >= deadline => {
                     let _ = child.kill();
                     let _ = child.wait();
+                    assert_no_concrete_instance_demand(
+                        &String::from_utf8_lossy(&stdout.0.lock().unwrap()),
+                        &String::from_utf8_lossy(&stderr.0.lock().unwrap()),
+                    );
                     return Err(CrError::Timeout(self.timeout));
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(20)),
@@ -853,11 +959,14 @@ impl CrInvocationOwned {
             let bytes = std::mem::take(&mut *buf.lock().unwrap());
             String::from_utf8_lossy(&bytes).into_owned()
         };
+        let stdout = collect(stdout);
+        let stderr = collect(stderr);
+        assert_no_concrete_instance_demand(&stdout, &stderr);
         let tmpdir_path = self.tmpdir.path().to_path_buf();
         Ok(CrOutput {
             status,
-            stdout: collect(stdout),
-            stderr: collect(stderr),
+            stdout,
+            stderr,
             elapsed,
             linked_execution_elapsed: None,
             linked_stderr: None,
@@ -900,6 +1009,10 @@ impl CrInvocationOwned {
                     if Instant::now() >= deadline {
                         let _ = child.kill();
                         let output = child.wait_with_output().map_err(CrError::SpawnFailed)?;
+                        assert_no_concrete_instance_demand(
+                            &String::from_utf8_lossy(&output.stdout),
+                            &String::from_utf8_lossy(&output.stderr),
+                        );
                         return Err(CrError::TimeoutCaptured {
                             duration: self.timeout,
                             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
@@ -914,6 +1027,10 @@ impl CrInvocationOwned {
         let output = child.wait_with_output().map_err(CrError::SpawnFailed)?;
         let elapsed = started.elapsed();
 
+        assert_no_concrete_instance_demand(
+            &String::from_utf8_lossy(&output.stdout),
+            &String::from_utf8_lossy(&output.stderr),
+        );
         let mut status = output.status;
         let mut stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -965,11 +1082,18 @@ impl CrInvocationOwned {
                     if started2.elapsed() >= self.timeout {
                         let _ = linked_child.kill();
                         let _ = linked_child.wait();
-                        let _ = linked_stdout.join();
+                        let stdout = linked_stdout
+                            .join()
+                            .unwrap()
+                            .map_err(CrError::SpawnFailed)?;
                         let stderr = linked_stderr
                             .join()
                             .unwrap()
                             .map_err(CrError::SpawnFailed)?;
+                        assert_no_concrete_instance_demand(
+                            &String::from_utf8_lossy(&stdout),
+                            &String::from_utf8_lossy(&stderr),
+                        );
                         return Err(CrError::TimeoutCaptured {
                             duration: self.timeout,
                             stderr: String::from_utf8_lossy(&stderr).into_owned(),
@@ -988,6 +1112,10 @@ impl CrInvocationOwned {
                         .unwrap()
                         .map_err(CrError::SpawnFailed)?,
                 };
+                assert_no_concrete_instance_demand(
+                    &String::from_utf8_lossy(&out2.stdout),
+                    &String::from_utf8_lossy(&out2.stderr),
+                );
                 stdout.push_str(&String::from_utf8_lossy(&out2.stdout));
                 linked_stderr_capture = Some(String::from_utf8_lossy(&out2.stderr).into_owned());
                 stderr.push_str(linked_stderr_capture.as_ref().unwrap());
@@ -1033,6 +1161,33 @@ pub struct CrOutput {
 }
 
 impl CrOutput {
+    /// Execute an artifact in this output's live fixture directory, capturing it
+    /// with the existing timeout control and a Linux address-space limit.
+    pub fn run_executable(
+        &self,
+        relative_path: &str,
+        timeout: Duration,
+        address_space_bytes: u64,
+    ) -> Result<CrOutput, CrError> {
+        CrInvocationOwned {
+            binary: self.tmpdir.join(relative_path),
+            args: Vec::new(),
+            cwd: self.tmpdir.clone(),
+            env: Vec::new(),
+            env_remove: Vec::new(),
+            linked_environment: None,
+            linked_directory: None,
+            stdin: String::new(),
+            stdin_unread_ok: false,
+            timeout,
+            address_space_limit: Some(address_space_bytes),
+            file_size_limit: None,
+            tmpdir: tempfile::tempdir().map_err(CrError::SpawnFailed)?,
+            link_then_run: None,
+        }
+        .spawn_and_capture()
+    }
+
     // === Exit-code shortcuts ================================================
 
     /// Assert the child exited with code 0.
@@ -1141,7 +1296,9 @@ impl CrOutput {
             "ModuleFullPath(",
             "Symbol(",
             "__expr",
+            "(expression)",
             "__macro_",
+            "(macro ",
             "at 0..0",
             "'...'",
         ];
@@ -1313,6 +1470,7 @@ impl CrOutput {
             use_workspace_platforms: false,
             timeout: Duration::from_secs(30),
             address_space_limit: None,
+            file_size_limit: None,
         }
     }
 }
@@ -1344,6 +1502,15 @@ pub fn workspace_root() -> PathBuf {
 /// `pub` so sibling harness modules (`helpers::marginal`) spawn the SAME lane's
 /// binary rather than re-deriving the path and re-opening the 0615 race.
 pub fn binary_path() -> PathBuf {
+    // Baseline comparisons keep the saved compiler immutable while rebuilding tests.
+    if let Some(binary) = std::env::var_os("CRANELISP_TEST_BINARY") {
+        let binary = PathBuf::from(binary);
+        assert!(
+            binary.is_absolute(),
+            "CRANELISP_TEST_BINARY must be absolute"
+        );
+        return binary;
+    }
     let target_dir = match std::env::var_os("CARGO_TARGET_DIR") {
         Some(dir) if !dir.is_empty() => {
             let p = PathBuf::from(dir);
@@ -2266,6 +2433,15 @@ pub fn assert_spark_spawns(out: &CrOutput, minimum: u64) {
         spawns.is_some_and(|n| n >= minimum),
         "expected at least {minimum} sparks: {spawns:?}\n{}",
         out.stderr
+    );
+}
+
+/// Binary design §26: no source program can demand an instance of a concrete clause.
+pub fn assert_no_concrete_instance_demand(stdout: &str, stderr: &str) {
+    const IMPOSSIBLE: &str = "internal: the demand for instance";
+    assert!(
+        !stdout.contains(IMPOSSIBLE) && !stderr.contains(IMPOSSIBLE),
+        "source program reached the concrete-instance refusal\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }
 

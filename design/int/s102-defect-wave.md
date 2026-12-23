@@ -104,7 +104,7 @@ dependents cascade, all through the §7.3 Replace gate). The honest sizing:
   eval-synchronous); (b) report integration (module-grain reload outcomes rendered
   through the §9.1 channel — needs a /repl wording increment for module-grain
   reporting); (c) edge handling (reload failure → §14.4 error-blocked, never lockout;
-  `should_regenerate`-suppressed modules keep the `stale:` print).
+  modules whose save the inline-`mod` guard suppresses keep the `stale:` print).
 - **But it sits BEHIND this sprint's own Block A2/A4 fixes as hard preconditions**:
   the reload's input is the regenerated backing file, so D1 (expansion-artifact
   double-persist → reload dies at `defmacro name must be a symbol`), D2 (authorship

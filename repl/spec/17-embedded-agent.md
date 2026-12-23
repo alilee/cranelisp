@@ -5,6 +5,10 @@
 
 This section is **additive and behaviorally feature-gated.** It specifies the user-visible experience of the optional embedded LLM agent — a development partner that lives inside the live REPL session ([design/arch/repl-embedded-agent.md](../../design/arch/repl-embedded-agent.md)). **None of §1–§16 changes.** Apart from the startup state banner (§0.6.1), when the agent is compiled out, disabled or dormant (§17.4), the REPL follows the deterministic behavior of §1–§16 — every requirement below that references the agent is gated on it being **both compiled-in and runtime-enabled**.
 
+**Teaching through the user's REPL (user ruling, 2026-12-17, Q-0066).** Throughout §17, including its language-awareness and observability subsections (§17.17–§17.22), the agent is a teaching tool: it MUST use only tools available to the user and MUST work by driving the REPL for the user.
+
+> **Status: not yet implemented in full; S131 planned.** The agent's `set-preamble` and `set-doc` tools have no user REPL command, and the agent cannot yet issue `/mod`. Today a user changes a module's opening comment by editing its file and a function's docstring by entering its definition again. Shared user commands for documentation edits and the agent's use of `/mod` are planned for S131; the new commands' names and behavior remain undecided.
+
 The agent extends the self-documentation principle (§4) into a conversational partner, but it does **not** replace, alter, or contend with the deterministic surface. Three invariants hold unconditionally:
 
 - **The deterministic REPL is untouched.** Any **single form** (a bare atom, a fully-qualified symbol, or a compound form) and any slash command routes exactly as §1–§16 specify, whether or not the agent is enabled (§17.1) — a single symbol is always introspected (§4), never sent to the agent. The agent is a new destination for **multi-form / unparseable prose** (a line that parses to ≥2 forms, or a genuine parse error, §17.1) — and for the explicit `/ask` door — nothing more.
@@ -161,8 +165,8 @@ A **module preamble** (`spec/08-modules.md §8.16`) is module-level documentatio
 The module-preamble read MUST:
 
 - Print the preamble text. The text is presented as documentation prose, not as source comments — the stored form (§8.16.2) has the `;;` markers already stripped — so the user sees the documentation content directly, consistent with how `/doc <name>` shows a docstring's content (not its surrounding quotes). [S88]
-- Indicate clearly when the module has **no preamble** — the module-level analogue of a definition with no docstring (§8.16.4). The no-preamble indication MUST be distinguishable from "module not found" (a resolution error per §3.5) and from an empty-but-present preamble. A module with no leading comment block is the common, valid case (§8.16.1) and MUST NOT be reported as an error. [S88]
-- Resolve the module argument using the same logic as `/exports <module>` (§3.5) — submodule paths, root modules, stdlib modules; load-on-demand if not yet loaded; `Module '<name>' not found` if unresolvable. [S88]
+- Indicate clearly when the module has **no preamble** — the module-level analogue of a definition with no docstring (§8.16.4). The no-preamble indication MUST be distinguishable from "module not found" (a resolution error per §3.5) and from an empty-but-present preamble. A module with no leading comment block is the common, valid case (§8.16.1) and MUST NOT be reported as an error. [S130 — cell allocated, red: a loaded module with no preamble gets an indication that is not an error and differs from the unknown-name report (cell C19; S130 evidence delta §6.19); an empty-but-present preamble has no cell]
+- Resolve the module argument using the same logic as `/exports <module>` (§3.5) — paths starting at the top level, explicit aliases and `super`, with no implicit child shorthand; load-on-demand if not yet loaded; `Module '<name>' not found` if unresolvable. [S130 — cells allocated, red: a child's short name (cell C15), an alias (cell C23), `super` (cell C24) and the load on demand (cell C19; S130 evidence delta §6.19)]
 
 Suggested shape (illustrative; the exact framing is at implementation discretion within these requirements):
 
@@ -183,7 +187,9 @@ The `; module <name>` header and the no-preamble line are comment-drawer lines (
 #### 17.5.2 Module-Preamble Edit UX (read now; consultative edit in S89)
 <!-- coverage: [S88] -->
 
-The preamble is **editable in-session** (`spec/08-modules.md §8.16.5`): setting or replacing a module's preamble rewrites the leading comment block in the module's backing file, and the change MUST round-trip byte-stably through source regeneration (§8.16.5; coordinated with the FIXME 0423 regen fix). The S88 work specs the **read** (§17.5.1) and the **shape** of the edit UX; the edit flow itself is the agent's **Document mode**, which is **consultative** and lands in S89 (§17.3).
+**Current-module target (user ruling, 2026-12-17, Q-0066).** The agent MUST record a module's opening comment only for the current module. A request to record it for any other module MUST be refused before any proposed text is shown or any confirmation is asked. To record another module's opening comment, the agent MUST first change the current module with `/mod` (§3.9), as a user would. The current-module refusal is built in S130; the agent's use of `/mod` remains unbuilt as noted at the start of §17.
+
+The preamble is **editable in-session** (`spec/08-modules.md §8.16.5`): setting or replacing a module's preamble rewrites the leading comment block in the module's backing file, and the change MUST round-trip byte-stably through source regeneration (§8.16.5 and §15.4 rule 5). The S88 work specs the **read** (§17.5.1) and the **shape** of the edit UX; the edit flow itself is the agent's **Document mode**, which is **consultative** and lands in S89 (§17.3).
 
 The edit UX shape (normative on the experience when implemented in S89; specified now so the read and the edit are designed together):
 
@@ -499,6 +505,8 @@ S88 specified **reading** a module preamble (`/doc <module>`, §17.5.1) and the 
 #### 17.15.1 The Consultative Gate — Distinct From the Build Confirm
 <!-- coverage: [S89] -->
 
+For a module preamble, the current-module target check (§17.5.2) MUST precede this gate, including its proposal echo; it also precedes an autonomous edit (§17.15.2a).
+
 A Document write (set/replace a module preamble or a definition docstring) is **consultative**, not a terse code-submit confirm. The two write classes are distinguished **by the question the user is asked**, so the user always knows whether the agent is changing **code** or changing **documentation**:
 
 - **Build (code) — confirm posture** (§17.14): `submit this definition? [y/N]` — a terse, default-decline confirm for a code change. [S89]
@@ -509,7 +517,7 @@ Before asking, the agent MUST **show exactly what it proposes to record** — th
 #### 17.15.2 Accept and Decline
 <!-- coverage: [S89] -->
 
-- **On accept**: the preamble/docstring is written durably into the code — for a module preamble, as the canonical leading `;;` block at the head of the module's backing file (§17.5.2); for a docstring, into the definition. The edit is shown as a normal REPL line (§17.2) and becomes part of the replayable transcript (§15). The **rest of the file MUST remain byte-stable** (§8.16.5) — an unrelated regeneration MUST leave the hand-written text verbatim (the §17.5.2 no-reflow guarantee). [S89]
+- **On accept**: the preamble/docstring is written durably into the code — for a module preamble, as the canonical leading `;;` block at the head of the module's backing file (§17.5.2); for a docstring, into the definition. The edit is shown as a normal REPL line (§17.2) and becomes part of the replayable transcript (§15). The **rest of the file MUST remain byte-stable** (§8.16.5) — an unrelated regeneration MUST leave the hand-written text verbatim (§15.4 rule 5, including saves after definitions typed at the prompt; §17.5.2). [S89]
 - **On decline**: nothing is written; the existing preamble/docstring (or its absence) is unchanged; the agent is told the user declined and the turn continues. [S89]
 
 #### 17.15.2a Autonomous Edit Under `--yes` — Auto-Accept the Consultative Gate

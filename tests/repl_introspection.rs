@@ -148,15 +148,15 @@ fn defn_display_polymorphic_id() {
 
 // spec: repl/spec.md §1.1 — a host-promised extern builtin (`DefKind::PrimitiveExtern`)
 // in the `primitives` module classifies as `; primitive`, NOT `; defn`. The S96
-// concurrency builtins `race`/`select`/`sleep` are `PrimitiveExtern`s; before the
+// concurrency builtins `select`/`sleep` are `PrimitiveExtern`s; before the
 // FIXME-0481 fix the classifier matched only `DefKind::Primitive`, so they (and
 // `bind`) mis-rendered as `; defn`. A got-slotted `Primitive` (`add-i64`) was
 // always correct; this pins the extern arm.
 #[test]
 fn extern_primitive_classifies_as_primitive_not_defn() {
-    let out = repl_prims("(import [primitives [race]])\nrace\n");
-    out.assert_stdout_contains("primitives/race ; primitive")
-        .assert_stdout_does_not_contain("primitives/race ; defn");
+    let out = repl_prims("(import [primitives [select]])\nselect\n");
+    out.assert_stdout_contains("primitives/select ; primitive")
+        .assert_stdout_does_not_contain("primitives/select ; defn");
 }
 
 // spec: repl/spec.md §1.3 — defn classification is `; defn`, not `closure`
@@ -284,7 +284,7 @@ fn list_neg_empty_categories_omitted() {
 fn list_neg_no_synthetic_expr_wrapper() {
     let out = repl("3\n/list\n");
     assert!(
-        !out.stdout.contains("__expr"),
+        !out.stdout.contains("__expr") && !out.stdout.contains("(expression)"),
         "/list MUST NOT show the internal `__expr` top-level-expression wrapper \
          per §3.3 (it is not a user definition); got:\n{}",
         out.stdout
@@ -3485,10 +3485,10 @@ fn info_trait_and_type_impl_views_are_inverse_twins() {
 fn info_type_impls_include_local_and_imported_traits_in_canonical_order() {
     let out = repl_prims(
         "(mod foreign (deftrait Imported (imported [self] Int)))\n\
-         (import [foreign [Imported imported]])\n\
+         (import [user.foreign [Imported imported]])\n\
          (deftrait Local (local [self] Int))\n\
          (deftype Box (MkBox [:Int n]))\n\
-         (impl foreign/Imported Box (defn imported [_] 1))\n\
+         (impl user.foreign/Imported Box (defn imported [_] 1))\n\
          (impl Local Box (defn local [_] 2))\n\
          /info Box\n",
     );
@@ -6487,24 +6487,22 @@ fn s124_markers_input_refused_session_continues() {
 // defect: class=partial-record-update locus=src/repl/commands.rs found=S125 owner=/dev
 #[test]
 fn s125_ty2_type_leaves_no_expr() {
-    let out = Cranelisp::new()
-        .stdin(
-            "/type 1
-/info user/__expr
-",
-        )
-        .output()
-        .assert_ok();
-    let response = out.stdout.rsplit("; user> ").nth(1).unwrap_or(&out.stdout);
-    assert!(
-        response.contains("not found")
-            || response.contains("Unknown")
-            || response.contains("unknown")
-            || response.contains("undefined"),
-        "type must leave no __expr: {}{}",
-        out.stdout,
-        out.stderr
-    );
+    for name in ["__expr", "(expression)"] {
+        let out = Cranelisp::new()
+            .stdin(&format!("/type 1\n/info user/{name}\n"))
+            .output()
+            .assert_ok();
+        let response = out.stdout.rsplit("; user> ").nth(1).unwrap_or(&out.stdout);
+        assert!(
+            response.contains("not found")
+                || response.contains("Unknown")
+                || response.contains("unknown")
+                || response.contains("undefined"),
+            "type must leave no {name}: {}{}",
+            out.stdout,
+            out.stderr
+        );
+    }
 }
 
 // spec: repl/spec.md §3
@@ -6711,12 +6709,14 @@ fn s125_resid_display_unused_user_type_parameter() {
 // defect: class=check-domain-overreach locus=src/display.rs found=S125 owner=/dev
 #[test]
 fn s125_resid_display_unused_result_type_parameter() {
-    let out = repl_prims("(primitives/Err \"boom\")\n(primitives/Ok 1)\n").assert_ok();
+    let out =
+        repl_prims("(deftype (Result a e) (Ok [:a val]) (Err [:e err]))\n(Err \"boom\")\n(Ok 1)\n")
+            .assert_ok();
     assert_residual_value_forms(
         &out,
         &[
-            ":(primitives/Result a primitives/String) (Result.Err \"boom\")",
-            ":(primitives/Result primitives/Int a) (Result.Ok 1)",
+            ":(user/Result a primitives/String) (Result.Err \"boom\")",
+            ":(user/Result primitives/Int a) (Result.Ok 1)",
         ],
     );
 }
@@ -6738,11 +6738,12 @@ fn assert_residual_value_forms(out: &helpers::e2e::CrOutput, forms: &[&str]) {
 #[test]
 fn s125_resid_display_pinned_values_control() {
     let out = repl_prims(
-        r#"(deftype (Two a b) (L [:a x]) (R [:b y]))
+        r#"(deftype (Result a e) (Ok [:a val]) (Err [:e err]))
+(deftype (Two a b) (L [:a x]) (R [:b y]))
 :(Two Int String) (L 5)
 :(Two Int String) (R "s")
-:(primitives/Result Int String) (primitives/Err "boom")
-:(primitives/Result Int String) (primitives/Ok 1)
+:(user/Result Int String) (Err "boom")
+:(user/Result Int String) (Ok 1)
 "#,
     )
     .assert_ok();
@@ -6751,8 +6752,8 @@ fn s125_resid_display_pinned_values_control() {
         &[
             ":(user/Two primitives/Int primitives/String) (Two.L 5)",
             ":(user/Two primitives/Int primitives/String) (Two.R \"s\")",
-            ":(primitives/Result primitives/Int primitives/String) (Result.Err \"boom\")",
-            ":(primitives/Result primitives/Int primitives/String) (Result.Ok 1)",
+            ":(user/Result primitives/Int primitives/String) (Result.Err \"boom\")",
+            ":(user/Result primitives/Int primitives/String) (Result.Ok 1)",
         ],
     );
 }
@@ -7152,4 +7153,285 @@ fn s129_measure_neg_failed_expansion_installs_nothing() {
         out.stdout,
         out.stderr
     );
+}
+
+fn s130_capture(forms: &str, expression: &str, mode: &str) -> helpers::e2e::CrOutput {
+    let cr = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .env("CRANELISP_NO_LENIENT", "1");
+    if mode == "repl" {
+        cr.stdin(&format!("{forms}\n{expression}\n/quit\n"))
+            .output()
+    } else {
+        let cr = cr.user(&format!(
+            "{forms}\n(defn main [] (primitives/pure {expression}))\n"
+        ));
+        if mode == "link" {
+            cr.link_then_run("user.cl").output()
+        } else {
+            cr.run("user.cl").output()
+        }
+    }
+}
+
+fn s130_record(errors: &mut Vec<String>, label: &str, ok: bool, out: &helpers::e2e::CrOutput) {
+    eprintln!("{label}: {:?}\n{}\n{}", out.status, out.stdout, out.stderr);
+    if !ok {
+        errors.push(format!(
+            "{label}: {:?}\n{}\n{}",
+            out.status, out.stdout, out.stderr
+        ));
+    }
+}
+
+// spec: repl/spec/01-display-format.md §1.4
+// defect: class=display-envelope-mirror locus=src/display.rs::format_type_with_inline_constraints found=S130 owner=/dev
+#[test]
+fn constraint_inside_an_applied_type_is_displayed() {
+    let o = s130_capture(
+        r#"(deftrait Disp (disp [x] primitives/Int))
+(impl Disp primitives/Int (defn disp [x] x))
+(deftype (Opt a) Non (Som [:a v]))
+(defn viaret [x] (disp x))
+(defn nest [:(Opt a) o] (match o [Non 0 (Som v) (disp v)]))"#,
+        "nest\n/sig nest\nviaret",
+        "repl",
+    );
+    assert!(
+        o.stdout
+            .matches("(Fn [(user/Opt :user/Disp a)] primitives/Int)")
+            .count()
+            == 3
+            && o.stdout
+                .contains("(Fn [:user/Disp a] primitives/Int) user/viaret"),
+        "{}{}",
+        o.stdout,
+        o.stderr
+    );
+}
+
+// spec: spec/08-modules.md §8.11.2.1; repl/spec/03-slash-commands.md §3.5, §3.9; repl/spec/17-embedded-agent.md §17.5.1
+// defect: class=wrong-scope-lookup locus=src/ found=S130 owner=/dev
+#[test]
+fn s130_module_commands_read_a_name_from_the_top_level() {
+    let mut errors = Vec::new();
+    for top in [false, true] {
+        for command in ["/doc", "/exports", "/mod"] {
+            for control in [false, true] {
+                let path = if control { "user.q" } else { "q" };
+                let cr = Cranelisp::new()
+                    .env("CRANELISP_NO_LENIENT", "1")
+                    .user("(mod q)\n")
+                    .file("user/q.cl", ";; child preamble\n(defn child-only [] 11)\n");
+                let cr = if top {
+                    cr.file("q.cl", ";; top preamble\n(defn top-only [] 99)\n")
+                } else {
+                    cr
+                };
+                let o = cr
+                    .stdin(&format!(
+                        "({path}/{} )\n{command} {path}\n/quit\n",
+                        if control { "child-only" } else { "top-only" }
+                    ))
+                    .output();
+                let response = helpers::regex::compiler::prompt_fragment()
+                    .split(&o.stdout)
+                    .nth(2)
+                    .unwrap_or("");
+                let ok = if !control && !top {
+                    if command == "/mod" {
+                        response.contains("q")
+                            && (response.contains("not found") || response.contains("unknown"))
+                            && !o.stdout.contains("user.q> ")
+                    } else {
+                        response.contains("Module 'q' not found")
+                    }
+                } else if command == "/doc" {
+                    response.contains(if control {
+                        "child preamble"
+                    } else {
+                        "top preamble"
+                    })
+                } else if command == "/exports" {
+                    response.contains(if control { "child-only" } else { "top-only" })
+                        && !response.contains(if control { "top-only" } else { "child-only" })
+                } else {
+                    o.stdout.contains(&format!("; {path}> "))
+                };
+                s130_record(&mut errors, &format!("{command} {path}, top={top}"), ok, &o);
+            }
+        }
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+// spec: repl/spec/17-embedded-agent.md §17.5.1
+// defect: class=wrong-diagnostic locus=src/ found=S130 owner=/dev
+#[test]
+fn s130_doc_of_a_module_loads_it_and_reports_a_missing_preamble() {
+    let mut errors = Vec::new();
+    for loaded in [false, true] {
+        let o = Cranelisp::new()
+            .env("CRANELISP_NO_LENIENT", "1")
+            .file("q.cl", ";; top preamble\n(defn g [] 99)\n")
+            .stdin(&format!(
+                "{}/doc q\n/quit\n",
+                if loaded { "(q/g)\n" } else { "" }
+            ))
+            .output();
+        s130_record(
+            &mut errors,
+            "module preamble",
+            o.stdout.contains("top preamble") && !o.stdout.contains("unknown symbol"),
+            &o,
+        );
+    }
+    let o = Cranelisp::new()
+        .env("CRANELISP_NO_LENIENT", "1")
+        .file("np.cl", "(defn g [] 1)\n")
+        .stdin("(np/g)\n/doc np\n/doc nosuch\n/quit\n")
+        .output();
+    let parts: Vec<_> = helpers::regex::compiler::prompt_fragment()
+        .split(&o.stdout)
+        .collect();
+    let np = parts.get(2).copied().unwrap_or("");
+    let missing = parts.get(3).copied().unwrap_or("");
+    s130_record(
+        &mut errors,
+        "no preamble differs from no module",
+        np != missing
+            && np.contains("np")
+            && !np.to_lowercase().contains("error")
+            && !np.contains("unknown")
+            && !np.contains("not found"),
+        &o,
+    );
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+// spec: repl/spec/11-macro-introspection.md §11.1, row 1; spec/09-macros.md §9.8
+#[test]
+fn s130_expand_template_reference_names_its_defining_module() {
+    let out = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .file("h.cl", "(defn seven [] 7)\n")
+        .file("m.cl", "(import [h [seven]]) (defmacro mk [] `(seven))\n")
+        .stdin("(import [m [mk]])\n(defn seven [] 3)\n/expand (mk)\n/quit\n")
+        .output()
+        .assert_ok();
+    let turns = s126_command_responses(&out, 1);
+    assert_eq!(turns[0].trim(), "(h/seven)", "{}{}", out.stdout, out.stderr);
+    assert!(
+        !out.stdout.contains(":primitives/Int 7"),
+        "expansion evaluated: {}",
+        out.stdout
+    );
+}
+
+// spec: repl/spec/11-macro-introspection.md §11.1, row 2; spec/09-macros.md §9.3.3
+#[test]
+fn s130_expand_nested_template_reference_reaches_fixed_point() {
+    let out = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .file("h.cl", "(defn seven [] 7)\n")
+        .file(
+            "m.cl",
+            "(import [h [seven]]) (defmacro inner [] `(seven)) (defmacro mk [] `(inner))\n",
+        )
+        .stdin("(import [m [mk]])\n(defn seven [] 3)\n/expand (mk)\n/quit\n")
+        .output()
+        .assert_ok();
+    let turns = s126_command_responses(&out, 1);
+    assert_eq!(turns[0].trim(), "(h/seven)", "{}{}", out.stdout, out.stderr);
+    assert!(
+        !out.stdout.contains(":primitives/Int 7"),
+        "expansion evaluated: {}",
+        out.stdout
+    );
+}
+
+// spec: repl/spec/11-macro-introspection.md §11.1; spec/09-macros.md §9.8
+// defect: class=wrong-scope-lookup locus=src/repl/commands.rs::handle_expand found=S130 owner=/dev
+#[test]
+fn s130_expand_trait_declaration_names_print_as_written() {
+    let out = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .file(
+            "m.cl",
+            "(defmacro mk [] `(deftrait Fresh (fresh [x] primitives/Int)))\n",
+        )
+        .stdin("(import [m [mk]])\n/expand (deftrait Fresh (fresh [x] primitives/Int))\n/expand (mk)\n/quit\n")
+        .output()
+        .assert_ok();
+    let turns = s126_command_responses(&out, 2);
+    assert_eq!(
+        turns[0].trim(),
+        "(deftrait Fresh (fresh [x] primitives/Int))",
+        "literal declaration control: {}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert_eq!(
+        turns[1].trim(),
+        "(deftrait Fresh (fresh [x] primitives/Int))",
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+}
+
+// spec: repl/spec/11-macro-introspection.md §11.1; spec/09-macros.md §9.8, §9.4.2
+// defect: class=wrong-scope-lookup locus=src/repl/commands.rs::handle_expand found=S130 owner=/dev
+#[test]
+fn s130_expand_annotated_quasiquote_shows_live_unquote_context() {
+    let out = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .file("h.cl", "(defn seven [] 7)\n")
+        .file(
+            "m.cl",
+            "(import [h [seven]]) (defmacro plain [] '(quasiquote (unquote seven))) (defmacro mk [] '(quasiquote :primitives/Int (unquote seven)))\n",
+        )
+        .stdin("(import [m [mk plain]])\n(defn seven [] 3)\n/expand (plain)\n/expand (mk)\n/quit\n")
+        .output()
+        .assert_ok();
+    let turns = s126_command_responses(&out, 2);
+    assert_eq!(
+        turns[0].trim(),
+        "(quasiquote (unquote h/seven))",
+        "unannotated control: {}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert_eq!(
+        turns[1].trim(),
+        "(quasiquote :primitives/Int (unquote h/seven))",
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+}
+
+// spec: AGENTS.md §Assurance — the internal-artifact guard detects both new compiler spellings and stays silent on ordinary output.
+#[test]
+fn internal_artifact_guard_detects_new_compiler_names() {
+    let clean = Cranelisp::new().stdin("41\n/quit\n").output().assert_ok();
+    clean.assert_no_internal_artifacts();
+    for name in ["(expression)", "(macro m 0)"] {
+        let o = Cranelisp::new()
+            .stdin(&format!("/sh echo '{name}'\n/quit\n"))
+            .output()
+            .assert_ok();
+        assert!(
+            o.stdout.contains(name),
+            "plant did not reach stdout: {}",
+            o.stdout
+        );
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || o.assert_no_internal_artifacts()
+            ))
+            .is_err(),
+            "guard missed {name}"
+        );
+    }
 }

@@ -59,7 +59,7 @@ actually resolved. Per kind:
 | Product constructor | `m/Type` — the dual-facet single key | the same constructor arm |
 | Platform effect | `m/effname` — the defining entry | poll vs blocking vs stamp, all off the one fetched binding |
 | Host-promised extern | `primitives/discover-tests` | the symbol is the ABI key (`Linkage::Import`) |
-| Trait-method / sig-dispatch leg | the module-bearing FQ of the selected mangled entry (`m/Trait.method$Type`, `m/f$Int+Int`); storage module per §1.1.1 | the concrete-fn arm |
+| Trait-method / sig-dispatch leg | the module-bearing FQ of the selected mangled entry (`m/Trait.method$Type`, `m/f$Int+Int`); storage module per §1.1.1. Approved and not built: the method key gains its trait's module, `m/Trait.method$Type$trait-module` ([row TK-1](interfaces.md#an-implementation-methods-key-names-its-traits-module-row-tk-1)) | the concrete-fn arm |
 | Local variable / lambda parameter | `VarRef::Local { binder, binding_span }` — not table-resolved | the backend's scope stack; a binder absent from it is a producer breach and fails hard with the binder named |
 | Slot-less polymorphic template referenced as a value | the template's storage key | `is_slotless_template_at` → the §7 loud backstop, never a silent leak |
 | Entry with no call mechanism reached as a direct callee — a slot-less template, an unsettled declaration, an inline primitive past its intercept, a non-callable binding | the recorded storage key | refused with a located `CodegenError` about the recorded callee (§1.2, §7); not built at `66561a42` |
@@ -289,8 +289,7 @@ are recorded in [backend design §2](../backend/backend.md#2-the-reading-discipl
   (`crates/cranelisp-backend/src/compiler/literals.rs`). No spelling-to-primitive
   map exists ([backend §7.5](../backend/backend.md#75-the-operator-spelling-map-goes)).
 - `crates/cranelisp-backend/src/compiler/resolution.rs` retains only name
-  *composition*: `got_data_symbol_name` (a forward to the types-owned mint),
-  `inner_fn_discriminator_for` and the closure/curry glue names. Composition
+  *composition*: `inner_fn_discriminator_for` and the closure/curry glue names. Composition
   is not resolution.
 - *Not built (S127):* the same file owns the one function that spells a
   module-level name for anything the backend defines (§1.3).
@@ -365,18 +364,20 @@ producer never recording a self-`SigDispatch` for a shadowed call (Principle
   is a hard error. Both view builders live in `cranelisp-types` beside each
   other with the same required sidecar parameters: the public
   `MonoExpr::from_expr` and a crate-private lenient walk.
-- The lenient walk tolerates **types only**. Its one production entry is
-  `MonoExpr::synthetic_local_from_expr`; other crates' test fixtures reach it
-  through `cranelisp_types::test_support::lenient_from_expr`. No production
-  code outside `cranelisp-types` builds a lenient view. Resolution verdicts
+- The lenient walk tolerates **types only**. It has no production entry
+  (row R18-1, in `cranelisp-types` source since 2026-12-15): it is compiled
+  only under `test` or `test-support`, and other crates' test fixtures reach
+  it through `cranelisp_types::test_support::lenient_from_expr`. No
+  production code builds a lenient view. Resolution verdicts
   are total in both builders; a real-span miss in the lenient walk is an
   always-on seam assertion, never a manufactured local.
   `tests/golden_clif_w0b.rs` pins the CLIF of the entry classes that took the
   lenient arm when typecheck became the sole view producer.
 - **Synthetic bodies get their carriers directly.** Every synthesised node is
   `Span::SYNTHETIC`, so a span-keyed sidecar structurally cannot address them.
-  Synthesis holds the identities: accessor bodies take
-  `MonoExpr::synthetic_local_from_expr` and their single pattern arm's
+  Synthesis holds the identities: accessor bodies are built by
+  `MonoExpr::from_expr` with empty maps, where a synthetic-span node takes
+  the all-local verdict, and their single pattern arm's
   `resolved_ctor` is the just-registered canonical constructor key;
   constructor bodies are `ConstrADT` and reference nothing.
 - **Standing invariant, asserted with a named falsifier.** No producer writes
@@ -481,7 +482,7 @@ Exact promises live in rustdoc; this is the inventory a schema reader needs.
 - `cranelisp-types`: `MethodResolutions.{pattern_ctors, var_refs, apply_refs}`
   (`check.rs`); `MonoExpr::Var.resolution: VarRef`,
   `MonoExpr::Apply.dispatch: ApplyRef`, `MonoMatchArm.resolved_ctor`
-  (`mono_expr.rs`); `MonoExpr::{from_expr, synthetic_local_from_expr}`; `ResolvedCall::TraitMethod.impl_module` and
+  (`mono_expr.rs`); `MonoExpr::from_expr`; `ResolvedCall::TraitMethod.impl_module` and
   `ImplShell.impl_module` (both required, no serde default);
   `Resolved.canonical` on the resolution walk.
 - `cranelisp-backend`: the `CompileContext` reader of §1.3; the unit harness

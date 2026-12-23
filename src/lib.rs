@@ -63,6 +63,7 @@ pub(crate) mod display;
 pub(crate) mod exe;
 pub(crate) mod expander;
 pub(crate) mod imports;
+pub(crate) mod inline_mod;
 pub(crate) mod link;
 pub(crate) mod marshal;
 // session_setup — session-construction helpers independent of `CompilerSession`
@@ -86,6 +87,8 @@ pub(crate) mod pretty;
 pub(crate) mod readiness;
 pub mod result_owner;
 pub(crate) mod session_setup;
+pub(crate) mod source_file;
+pub(crate) mod source_text;
 // process_form — the cluster / per-form gap-orchestration family extracted
 // from worker.rs (FIXME 0109 Wave C). `process_cluster_once` +
 // the form walk (`form_walk`) + their family-private helpers. The permanent home
@@ -112,6 +115,9 @@ pub(crate) mod scheduler;
 // command is not feature-gated; only the agent *pull* of it rides the `agent`
 // feature. A pure delimiter parser over the embedded `syntax/cheatsheet.txt`.
 pub(crate) mod syntax;
+// The template-reference census (`design/int/expansion-qualification-scope.md`
+// §5.8): measurement only, on when `CRANELISP_TEMPLATE_CENSUS` names a file.
+pub(crate) mod template_census;
 pub(crate) mod thread_util;
 // trace — DELETED S76 (FIXME 0256, trace ruling 2026-06-04). The 12
 // `cranelisp_trace_*` bodies + the descriptor-driven formatter now live in

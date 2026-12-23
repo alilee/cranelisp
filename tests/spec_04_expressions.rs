@@ -1147,3 +1147,201 @@ fn nested_fn_corefering_var_pinned_by_body() {
     )
     .assert_all_equal(1);
 }
+
+fn s130_capture(forms: &str, expression: &str, mode: &str) -> helpers::e2e::CrOutput {
+    let cr = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .env("CRANELISP_NO_LENIENT", "1");
+    if mode == "repl" {
+        cr.stdin(&format!("{forms}\n{expression}\n/quit\n"))
+            .output()
+    } else {
+        let cr = cr.user(&format!(
+            "{forms}\n(defn main [] (primitives/pure {expression}))\n"
+        ));
+        if mode == "link" {
+            cr.link_then_run("user.cl").output()
+        } else {
+            cr.run("user.cl").output()
+        }
+    }
+}
+fn s130_value(out: &helpers::e2e::CrOutput, mode: &str, n: i32) -> bool {
+    let text = format!("{}{}", out.stdout, out.stderr);
+    !text.to_lowercase().contains("error")
+        && if mode == "repl" {
+            out.status.success() && out.stdout.contains(&format!(":primitives/Int {n}"))
+        } else {
+            out.status.code() == Some(n)
+        }
+}
+fn s130_refusal(out: &helpers::e2e::CrOutput, names: &[&str]) -> bool {
+    let t = format!("{}{}", out.stdout, out.stderr);
+    let diagnostics = t
+        .lines()
+        .filter(|l| l.to_lowercase().contains("error"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    !diagnostics.is_empty()
+        && names.iter().all(|n| {
+            if *n == "error" {
+                diagnostics.to_lowercase().contains(n)
+            } else {
+                diagnostics.contains(n)
+            }
+        })
+        && !t.contains("codegen")
+}
+fn s130_record(errors: &mut Vec<String>, label: &str, ok: bool, out: &helpers::e2e::CrOutput) {
+    eprintln!("{label}: {:?}\n{}\n{}", out.status, out.stdout, out.stderr);
+    if !ok {
+        errors.push(format!(
+            "{label}: {:?}\n{}\n{}",
+            out.status, out.stdout, out.stderr
+        ));
+    }
+}
+
+// spec: spec/04-expressions.md §4.5.2; spec/03-types.md §3.9.2
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/infer.rs::infer_lambda found=S130 owner=/dev
+#[test]
+fn fn_parameter_trait_annotation_adds_a_constraint() {
+    let mut errors = Vec::new();
+    for mode in ["run", "link", "repl"] {
+        let out = s130_capture(
+            r#"(deftype NoShow NS)
+(deftrait Disp (disp [x] primitives/Int))
+(impl Disp primitives/Int (defn disp [x] x))
+"#,
+            r#"((fn [:Disp y] (disp y)) 3)"#,
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "inline lambda",
+            s130_value(&out, mode, 3),
+            &out,
+        );
+    }
+    for mode in ["run", "link", "repl"] {
+        let out = s130_capture(
+            r#"(deftype NoShow NS)
+(deftrait Disp (disp [x] primitives/Int))
+(impl Disp primitives/Int (defn disp [x] x))
+"#,
+            r#"(let [g (fn [:Disp y] (disp y))] (g 4))"#,
+            mode,
+        );
+        s130_record(&mut errors, "let lambda", s130_value(&out, mode, 4), &out);
+    }
+    for mode in ["run", "link", "repl"] {
+        let out = s130_capture(
+            r#"(deftype NoShow NS)
+(deftrait Disp (disp [x] primitives/Int))
+(impl Disp primitives/Int (defn disp [x] x))
+(defn mk [] (fn [:Disp y] (disp y)))"#,
+            r#"((mk) 3)"#,
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "returned lambda",
+            s130_value(&out, mode, 3),
+            &out,
+        );
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+// spec: spec/04-expressions.md §4.5.2; spec/03-types.md §3.9.2
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/infer.rs::infer_lambda found=S130 owner=/dev
+#[test]
+fn fn_parameter_trait_bound_is_enforced_neg() {
+    let mut errors = Vec::new();
+    for mode in ["run", "repl"] {
+        let out = s130_capture(
+            r#"(deftype NoShow NS)
+(deftrait Disp (disp [x] primitives/Int))
+(impl Disp primitives/Int (defn disp [x] x))
+(defn mk [] (fn [:Disp y] (disp y)))"#,
+            r#"((mk) 3)"#,
+            mode,
+        );
+        s130_record(&mut errors, "control", s130_value(&out, mode, 3), &out);
+    }
+    for mode in ["run", "repl"] {
+        let out = s130_capture(
+            r#"(deftype NoShow NS)
+(deftrait Disp (disp [x] primitives/Int))
+(impl Disp primitives/Int (defn disp [x] x))
+"#,
+            r#"((fn [:Disp y] 7) NS)"#,
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "unused bound",
+            s130_refusal(&out, &["Disp", "NoShow"]),
+            &out,
+        );
+    }
+    for mode in ["run", "repl"] {
+        let out = s130_capture(
+            r#"(deftype NoShow NS)
+(deftrait Disp (disp [x] primitives/Int))
+(impl Disp primitives/Int (defn disp [x] x))
+"#,
+            r#"((fn [:Disp y] (primitives/add-i64 y 1)) 3)"#,
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "rigid body",
+            s130_refusal(&out, &["error"]),
+            &out,
+        );
+    }
+    for mode in ["run", "repl"] {
+        let out = s130_capture(
+            r#"(deftype NoShow NS)
+(deftrait Disp (disp [x] primitives/Int))
+(impl Disp primitives/Int (defn disp [x] x))
+(defn mk [] (fn [:Disp y] (disp y)))"#,
+            r#"((mk) NS)"#,
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "returned bound",
+            s130_refusal(&out, &["Disp", "NoShow"]),
+            &out,
+        );
+    }
+    for expr in [
+        "((fn [:Disp y] 7) NS)",
+        "((fn [:Disp y] (primitives/add-i64 y 1)) 3)",
+        "((mk) NS)",
+    ] {
+        let o = s130_capture(
+            "(deftype NoShow NS)\n(deftrait Disp (disp [x] primitives/Int))\n(impl Disp primitives/Int (defn disp [x] x))\n(defn mk [] (fn [:Disp y] (disp y)))",
+            expr,
+            "repl",
+        );
+        let t = format!("{}{}", o.stdout, o.stderr);
+        s130_record(
+            &mut errors,
+            "lambda diagnostic",
+            !t.contains("unknown type") && !t.contains("codegen"),
+            &o,
+        );
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+    let o = s130_capture(
+        r#"(deftype NoShow NS)
+(deftrait Disp (disp [x] primitives/Int))
+(impl Disp primitives/Int (defn disp [x] x))"#,
+        "((fn [:Disp y] 7) NS)",
+        "repl",
+    );
+    assert!(!format!("{}{}", o.stdout, o.stderr).contains("unknown type"));
+}

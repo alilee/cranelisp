@@ -39,96 +39,99 @@ block1:
 }
 ; === end CLIF user::main ===
 ; === CLIF user::twice$macro-clause$0 ===
-function %twice$macro-clause$0(i64) -> i64 system_v {
-    gv0 = symbol colocated userextname1
-    gv1 = symbol userextname4
-    gv2 = symbol userextname4
-    gv3 = symbol userextname4
+function %twice$macro-clause$0(i64, i64) -> i64 system_v {
+    gv0 = symbol colocated userextname2
+    gv1 = symbol userextname5
+    gv2 = symbol userextname5
+    gv3 = symbol userextname5
     sig0 = (i64) system_v
-    sig1 = (i64, i64) -> i64 system_v
-    sig2 = (i64) -> i64 system_v
-    sig3 = (i64, i64) -> i64 system_v
+    sig1 = (i64) system_v
+    sig2 = (i64, i64) -> i64 system_v
+    sig3 = (i64) -> i64 system_v
     sig4 = (i64, i64) -> i64 system_v
     sig5 = (i64, i64) -> i64 system_v
-    sig6 = (i64) -> i64 system_v
-    sig7 = (i64) system_v
-    sig8 = (i64) -> i64 system_v
-    fn0 = colocated u0:48 sig0
-    fn1 = u0:8 sig1
-    fn2 = u0:0 sig2
-    fn3 = u0:0 sig6
-    fn4 = colocated u0:48 sig7
-    fn5 = u0:0 sig8
+    sig6 = (i64, i64) -> i64 system_v
+    sig7 = (i64) -> i64 system_v
+    sig8 = (i64) system_v
+    sig9 = (i64) -> i64 system_v
+    fn0 = colocated u0:51 sig0
+    fn1 = colocated u0:49 sig1
+    fn2 = u0:8 sig2
+    fn3 = u0:0 sig3
+    fn4 = u0:0 sig7
+    fn5 = colocated u0:49 sig8
+    fn6 = u0:0 sig9
 
-block0(v0: i64):
-    jump block1(v0)
+block0(v0: i64, v1: i64):
+    jump block1(v0, v1)
 
-block1(v1: i64):
+block1(v2: i64, v3: i64):
+    call fn0(v3)
     jump block4
 
 block4:
-    v3 = iconst.i64 1024
-    v4 = icmp.i64 uge v1, v3  ; v3 = 1024
-    brif v4, block6, block5
+    v5 = iconst.i64 1024
+    v6 = icmp.i64 uge v2, v5  ; v5 = 1024
+    brif v6, block6, block5
 
 block6:
-    v5 = load.i64 notrap aligned v1+16
-    v6 = iconst.i64 1
-    v7 = icmp eq v5, v6  ; v6 = 1
-    brif v7, block7, block5
+    v7 = load.i64 notrap aligned v2+16
+    v8 = iconst.i64 1
+    v9 = icmp eq v7, v8  ; v8 = 1
+    brif v9, block7, block5
 
 block7:
-    v8 = load.i64 notrap aligned v1+24
-    v9 = load.i64 notrap aligned v1+32
-    v10 = iadd_imm v8, 8
-    v11 = iconst.i64 1
-    v12 = atomic_rmw.i64 add v10, v11  ; v11 = 1
-    call fn0(v1)
-    v13 = global_value.i64 gv0
-    v14 = iconst.i64 7
-    v15 = call fn1(v13, v14)  ; v14 = 7
-    v16 = iconst.i64 16
-    v17 = call fn2(v16)  ; v16 = 16
-    v18 = iconst.i64 4
-    store notrap aligned v18, v17+16  ; v18 = 4
-    store notrap aligned v15, v17+24
-    v19 = iadd_imm v8, 8
-    v20 = iconst.i64 1
-    v21 = atomic_rmw.i64 add v19, v20  ; v20 = 1
-    v22 = iconst.i64 0
-    v23 = global_value.i64 gv1
-    v24 = iadd_imm v23, 0
-    v25 = load.i64 notrap aligned v24
-    v26 = call_indirect sig3, v25(v8, v22)  ; v22 = 0
-    v27 = global_value.i64 gv2
-    v28 = iadd_imm v27, 0
-    v29 = load.i64 notrap aligned v28
-    v30 = call_indirect sig4, v29(v8, v26)
-    v31 = global_value.i64 gv3
-    v32 = iadd_imm v31, 0
-    v33 = load.i64 notrap aligned v32
-    v34 = call_indirect sig5, v33(v17, v30)
-    v35 = iconst.i64 16
-    v36 = call fn3(v35)  ; v35 = 16
-    v37 = iconst.i64 5
-    store notrap aligned v37, v36+16  ; v37 = 5
-    store notrap aligned v34, v36+24
-    jump block2(v36)
+    v10 = load.i64 notrap aligned v2+24
+    v11 = load.i64 notrap aligned v2+32
+    v12 = iadd_imm v10, 8
+    v13 = iconst.i64 1
+    v14 = atomic_rmw.i64 add v12, v13  ; v13 = 1
+    call fn1(v2)
+    v15 = global_value.i64 gv0
+    v16 = iconst.i64 7
+    v17 = call fn2(v15, v16)  ; v16 = 7
+    v18 = iconst.i64 16
+    v19 = call fn3(v18)  ; v18 = 16
+    v20 = iconst.i64 4
+    store notrap aligned v20, v19+16  ; v20 = 4
+    store notrap aligned v17, v19+24
+    v21 = iadd_imm v10, 8
+    v22 = iconst.i64 1
+    v23 = atomic_rmw.i64 add v21, v22  ; v22 = 1
+    v24 = iconst.i64 0
+    v25 = global_value.i64 gv1
+    v26 = iadd_imm v25, 0
+    v27 = load.i64 notrap aligned v26
+    v28 = call_indirect sig4, v27(v10, v24)  ; v24 = 0
+    v29 = global_value.i64 gv2
+    v30 = iadd_imm v29, 0
+    v31 = load.i64 notrap aligned v30
+    v32 = call_indirect sig5, v31(v10, v28)
+    v33 = global_value.i64 gv3
+    v34 = iadd_imm v33, 0
+    v35 = load.i64 notrap aligned v34
+    v36 = call_indirect sig6, v35(v19, v32)
+    v37 = iconst.i64 16
+    v38 = call fn4(v37)  ; v37 = 16
+    v39 = iconst.i64 5
+    store notrap aligned v39, v38+16  ; v39 = 5
+    store notrap aligned v36, v38+24
+    jump block2(v38)
 
 block5:
-    call fn4(v1)
-    v38 = iconst.i64 0
-    v39 = iconst.i64 16
-    v40 = call fn5(v39)  ; v39 = 16
-    v41 = iconst.i64 0
-    store notrap aligned v41, v40+16  ; v41 = 0
-    store notrap aligned v38, v40+24  ; v38 = 0
-    jump block2(v40)
+    call fn5(v2)
+    v40 = iconst.i64 0
+    v41 = iconst.i64 16
+    v42 = call fn6(v41)  ; v41 = 16
+    v43 = iconst.i64 0
+    store notrap aligned v43, v42+16  ; v43 = 0
+    store notrap aligned v40, v42+24  ; v40 = 0
+    jump block2(v42)
 
 block3:
     trap user1
 
-block2(v2: i64):
-    return v2
+block2(v4: i64):
+    return v4
 }
 ; === end CLIF user::twice$macro-clause$0 ===

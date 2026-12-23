@@ -1,5 +1,5 @@
 use super::*;
-use cranelisp_types::Scheme;
+use cranelisp_types::{EXPRESSION_WRAPPER, Scheme};
 mod ambiguity;
 #[cfg(test)]
 pub(super) use ambiguity::AmbiguousForm;
@@ -88,15 +88,17 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
     ) -> Result<(), CranelispError> {
         for body in accumulator.bodies.checked_bodies() {
             let registration = &body.registration;
-            let fn_type = Type::Fn(
-                registration
-                    .param_types
-                    .iter()
-                    .map(|t| self.apply_subst(state, t))
-                    .collect(),
-                Box::new(self.apply_subst(state, &registration.ret_ty)),
+            let scheme = self.generalize(
+                state,
+                &Type::Fn(
+                    registration
+                        .param_types
+                        .iter()
+                        .map(|t| self.apply_subst(state, t))
+                        .collect(),
+                    Box::new(self.apply_subst(state, &registration.ret_ty)),
+                ),
             );
-            let scheme = self.generalize(state, &fn_type);
             self.current_symbol_table_mut(state)
                 .update_declared_scheme(&registration.publication_name, scheme)
                 .map_err(crate::result::lifecycle_error)?;
@@ -117,103 +119,22 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
     ) -> Result<(), CranelispError> {
         for body in accumulator.bodies.checked_bodies() {
             let registration = &body.registration;
-            let fn_type = Type::Fn(
-                registration
-                    .param_types
-                    .iter()
-                    .map(|t| self.apply_subst(state, t))
-                    .collect(),
-                Box::new(self.apply_subst(state, &registration.ret_ty)),
+            let scheme = self.generalize(
+                state,
+                &Type::Fn(
+                    registration
+                        .param_types
+                        .iter()
+                        .map(|t| self.apply_subst(state, t))
+                        .collect(),
+                    Box::new(self.apply_subst(state, &registration.ret_ty)),
+                ),
             );
-            let scheme = self.generalize(state, &fn_type);
             self.current_symbol_table_mut(state)
                 .update_declared_scheme(&registration.publication_name, scheme)
                 .map_err(crate::result::lifecycle_error)?;
         }
 
-        Ok(())
-    }
-
-    /// Re-settle the stored schemes of already-determined **`Polymorphic`**
-    /// cluster members from their registered body monotypes through the
-    /// current global substitution — scheme-only, no re-slotting (FIXME 0488
-    /// sig c).
-    ///
-    /// **The ordering bug this fixes.** A fn that FORWARD-references a
-    /// same-cluster helper (`vreduce` calling the later-defined `vreduce-loop`)
-    /// has its 0344 generalize-writeback run at the END of its OWN body check —
-    /// BEFORE the helper's body ties the accumulator↔result vars. The writeback
-    /// therefore freezes an UNDER-tied scheme (`vreduce : (Fn [f a (Vec b)] c)`,
-    /// result untied). A LATER sibling (`vconcat = (vreduce vec-push va vb)`)
-    /// then instantiates that stale scheme and inherits the under-tie into its
-    /// OWN scheme (`(Fn [a (Vec b)] c)`), which fails pass-4's all-args-concrete
-    /// guard at every composed consumer turn (`undefined function: <outer>`).
-    /// `finalize`'s [`Self::regeneralize_defn_schemes`] re-ties the
-    /// forward-referencing fn correctly — but only AFTER the sibling's body was
-    /// already checked against the stale scheme.
-    ///
-    /// Running this once BEFORE each subsequent form's body check settles the
-    /// forward-reference chain (`vreduce-loop`'s body has run → its ties are in
-    /// `state.subst` → `vreduce` re-ties) so the sibling sees the tied scheme.
-    /// It re-runs the SAME idempotent generalization `finalize` already
-    /// performs, only earlier; it does not change HOW generalization computes.
-    ///
-    /// **Scoped by construction (does not touch the 0344 balance).** A sibling
-    /// that USES a member instantiates a FRESH copy of the member's (now
-    /// generalized) scheme, so re-generalizing the member later never disturbs
-    /// the sibling's already-done inference — it only picks up ties from the
-    /// member's OWN forward-referenced helpers. Restricted to already-determined
-    /// `Polymorphic` templates (`NotDetermined` = not-yet-body-checked members
-    /// are skipped so a forward reference still binds their shared Pass-1 vars,
-    /// which 0349's mono-time result pinning relies on) and gated constraint-free
-    /// (mirroring the 0344 body-check writeback) so a `Constrained` fn's mono
-    /// Pass-1 entry is never disturbed. Concrete members carry no re-tieable vars
-    /// and are skipped after a cheap lookup.
-    pub(super) fn resettle_polymorphic_schemes(
-        &self,
-        state: &mut CheckState,
-        accumulator: &ModuleCheckAccumulator,
-    ) -> Result<(), CranelispError> {
-        for body in accumulator.bodies.checked_bodies() {
-            let registration = &body.registration;
-            // This pre-sibling refresh is the former `Polymorphic`-only gate.
-            // Checked bodies remain `Life::Declared` until final publication,
-            // so lifecycle state can no longer distinguish a pure-parametric
-            // body from an eagerly detected constrained body. The accumulator
-            // owns that checked-body classification during this window.
-            if accumulator
-                .constrained_fn_names
-                .contains(&registration.publication_name)
-            {
-                continue;
-            }
-            // A member of the open recursive binding group stays monomorphic
-            // until the group closes (spec §3.10, `close_binding_group`).
-            if state.binding_group.as_ref().is_some_and(|group| {
-                group
-                    .iter()
-                    .any(|(name, _)| *name == registration.publication_name)
-            }) {
-                continue;
-            }
-            let fn_type = Type::Fn(
-                registration
-                    .param_types
-                    .iter()
-                    .map(|t| self.apply_subst(state, t))
-                    .collect(),
-                Box::new(self.apply_subst(state, &registration.ret_ty)),
-            );
-            let scheme = self.generalize(state, &fn_type);
-            // Pure-parametric only (mirror the 0344 writeback gate). A scheme
-            // that acquired constraints is left to the constrained-fn path.
-            if !scheme.constraints.is_empty() {
-                continue;
-            }
-            self.current_symbol_table_mut(state)
-                .update_declared_scheme(&registration.publication_name, scheme)
-                .map_err(crate::result::lifecycle_error)?;
-        }
         Ok(())
     }
 
@@ -229,86 +150,160 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
     /// other step checks it. A still-variable parameter is left to
     /// generalisation and the mint. Visits the ledger in source order, so the
     /// reported failure is deterministic; records nothing.
-    #[allow(clippy::result_large_err)] // CranelispError is the crate-wide error carrier
     pub(super) fn check_declared_bounds(
         &self,
-        state: &CheckState,
+        state: &mut CheckState,
         accumulator: &ModuleCheckAccumulator,
     ) -> Result<(), CranelispError> {
         for body in accumulator.bodies.checked_bodies() {
             let registration = body.registration;
-            for bound in &registration.declared_bounds {
-                let settled = self.apply_subst(state, &registration.param_types[bound.param_index]);
-                if self.trait_satisfaction(&bound.trait_ref, &settled)
-                    != crate::traits::TraitSatisfaction::Unsatisfied
-                {
-                    continue;
-                }
+            for declared in &registration.declared_bounds {
                 let definition = match &registration.target {
-                    BodyTarget::Direct(name) => name,
-                    BodyTarget::MultiSignatureClause { group, .. } => group,
+                    BodyTarget::Direct(name) => name.to_string(),
+                    BodyTarget::MultiSignatureClause { group, .. } => group.to_string(),
                 };
-                return Err(CranelispError::TypeError {
-                    message: format!(
-                        "no impl of trait {} for type {} (declared bound of parameter `{}` of `{}`)",
-                        bound.trait_ref,
-                        cranelisp_types::render_type(
-                            &settled,
-                            cranelisp_types::PrimitiveNaming::Qualified,
-                            cranelisp_types::VarNaming::Numbered,
+                self.judge_declared_bound(
+                    state,
+                    declared,
+                    &format!("`{definition}`"),
+                    registration.span,
+                )?;
+            }
+        }
+        let recorded = std::mem::take(&mut state.recorded_bounds);
+        self.judge_recorded_bounds(state, recorded)
+    }
+
+    /// Judge each written bound recorded while its body was checked, now that
+    /// the types there are settled (traits §3.11, "A value's bound that is
+    /// undetermined where it stands"). A type still a variable is left to the
+    /// ambiguity verdict or to an instance. Each is refused in the words of its
+    /// own site, and decides nothing.
+    pub(crate) fn judge_recorded_bounds(
+        &self,
+        state: &mut CheckState,
+        recorded: Vec<RecordedBound>,
+    ) -> Result<(), CranelispError> {
+        for recorded in recorded {
+            match recorded {
+                RecordedBound::Lambda(declared, span) => {
+                    self.judge_declared_bound(state, &declared, "a `fn`", span)?;
+                }
+                RecordedBound::Value {
+                    bound,
+                    ty,
+                    subject,
+                    span,
+                } => self.judge_again(state, &bound, &ty, span, |checker, state| {
+                    checker.judge_value_bound(state, &bound, &ty, subject.as_ref(), span)
+                })?,
+                RecordedBound::MethodParameter {
+                    parameter,
+                    subject,
+                    bound,
+                    held,
+                    span,
+                    conformance,
+                } => {
+                    // Reported as the form reports it: the method's
+                    // nonconformance (traits §3.11).
+                    let conform = |error| match &conformance {
+                        Some(method) => crate::traits::impl_conformance_error(
+                            error,
+                            &method.trait_name,
+                            &method.method,
+                            &method.impl_type,
                         ),
-                        bound.param,
-                        definition,
-                    ),
-                    location: ErrorLocation::from_span(registration.span),
-                });
+                        None => error,
+                    };
+                    let ty = Type::Var(subject);
+                    self.judge_again(state, &bound, &ty, span, |checker, state| {
+                        checker.judge_impl_param_bound(state, &parameter, subject, &bound, span)
+                    })
+                    .map_err(conform)?;
+                    // The signature guarantees the bound, or the method claims
+                    // more than its trait gives it (traits §3.3.4).
+                    let settled = self.apply_subst(state, &ty);
+                    if !self.bound_is_guaranteed(state, &bound, &settled, &held) {
+                        return Err(conform(crate::traits::parameter_bound_not_known(
+                            &parameter, &bound, &settled, span,
+                        )));
+                    }
+                }
             }
         }
         Ok(())
     }
 
-    /// Phase 3 (finalize): re-resolve deferred trait calls with the final
-    /// substitution across every defn body (`design/typecheck/monomorphisation.md` §3.3 step 1).
-    /// Per-defn resolution already ran in `check_form_body`, but cross-defn
-    /// substitution refinement (e.g. constrained fns pinned by call sites) may
-    /// enable additional resolutions. Updates the side maps for backward
-    /// compatibility; AST annotation is already done per-defn. A multi-sig defn
-    /// fans per `__v{i}` variant (the register-side internal-defn keys).
-    pub(super) fn reresolve_deferred_calls(
+    /// Judge `bound` at `ty` once more. `refusal` is its site's own judgement,
+    /// asked for the words of a refusal alone: what it decides or records is
+    /// dropped.
+    fn judge_again(
         &self,
         state: &mut CheckState,
-        working_program: &[TopLevel],
+        bound: &cranelisp_types::TraitBound,
+        ty: &Type,
+        span: Span,
+        refusal: impl FnOnce(&Self, &mut CheckState) -> Result<(), CranelispError>,
     ) -> Result<(), CranelispError> {
-        for top in working_program {
-            if let TopLevel::Defn(defn) = top {
-                if defn.is_multi_sig() {
-                    for (i, variant) in defn.variants.iter().enumerate() {
-                        let internal_name = Symbol::from(format!("{}__v{}", defn.name, i));
-                        let internal_defn = Defn {
-                            name: internal_name,
-                            docstring: defn.docstring.clone(),
-                            variants: vec![DefnVariant {
-                                params: variant.params.clone(),
-                                body: variant.body.clone(),
-                                span: variant.span,
-                            }],
-                            visibility: defn.visibility,
-                            span: variant.span,
-                        };
-                        self.resolve_deferred_trait_calls(state, internal_defn.body())?;
-                        self.resolve_value_position_trait_methods(
-                            state,
-                            internal_defn.body(),
-                            false,
-                        )?;
-                    }
-                } else {
-                    self.resolve_deferred_trait_calls(state, defn.body())?;
-                    self.resolve_value_position_trait_methods(state, defn.body(), false)?;
-                }
-            }
+        let settled = self.apply_subst(state, ty);
+        if matches!(
+            self.bound_satisfaction(state, &bound.trait_name, bound.binding.as_ref(), &settled),
+            crate::traits::TraitSatisfaction::Satisfied
+                | crate::traits::TraitSatisfaction::Undetermined
+        ) {
+            return Ok(());
         }
-        Ok(())
+        let subst = state.subst.clone();
+        let recorded = state.recorded_bounds.len();
+        let refused = refusal(self, state);
+        state.subst = subst;
+        state.recorded_bounds.truncate(recorded);
+        refused.and_then(|()| {
+            debug_assert!(false, "a site judges a bound otherwise than settlement");
+            Err(CranelispError::TypeError {
+                message: format!("internal: the bound `{}` is judged twice", bound.trait_name),
+                location: ErrorLocation::from_span(span),
+            })
+        })
+    }
+
+    /// One declared bound against its subject's settled type, through the
+    /// shared satisfaction step; a still-variable subject is skipped.
+    fn judge_declared_bound(
+        &self,
+        state: &CheckState,
+        declared: &crate::program::DeclaredBound,
+        definition: &str,
+        span: cranelisp_types::Span,
+    ) -> Result<(), CranelispError> {
+        let settled = self.apply_subst(state, &Type::Var(declared.subject));
+        let trait_name = &declared.bound.trait_name;
+        let binding = declared.bound.binding.as_ref();
+        let verdict = self.bound_satisfaction(state, trait_name, binding, &settled);
+        let reason = match verdict {
+            crate::traits::TraitSatisfaction::Unsatisfied(unsatisfied) => unsatisfied.text(|| {
+                let [settled] = crate::message_types::message_types([&settled]);
+                format!("no impl of trait {trait_name} for type {settled}")
+            }),
+            crate::traits::TraitSatisfaction::BindingDiffers => crate::traits::binding_differs(
+                trait_name,
+                &settled,
+                &self.apply_subst(state, binding.expect("a judged binding")),
+                span,
+            )
+            .message()
+            .to_string(),
+            crate::traits::TraitSatisfaction::Satisfied
+            | crate::traits::TraitSatisfaction::Undetermined => return Ok(()),
+        };
+        Err(CranelispError::TypeError {
+            message: format!(
+                "{reason} (declared bound of {} of {definition})",
+                declared.subject_name
+            ),
+            location: ErrorLocation::from_span(span),
+        })
     }
 
     /// Pass 3 (finalize): the complete set of constrained/parametric fn names to
@@ -349,8 +344,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
     }
 
     /// Sweep post-pass outputs from `state` into the accumulator. Post-passes
-    /// (resolve_deferred_trait_calls, pass4_monomorphise, resolve_pending_overloads,
-    /// resolve_auto_curry) write new method resolutions into
+    /// (the drain's rounds, pass4_monomorphise) write new method resolutions into
     /// `state.method_resolutions`; merge these into the accumulator so it becomes
     /// the single authoritative source.
     pub(super) fn sweep_post_pass_outputs(
@@ -377,11 +371,6 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // Phase 2: generalize all functions (matching pass2_check_bodies Phase 2).
         // Clear false-positive constrained markers.
         self.regeneralize_defn_schemes(state, accumulator)?;
-
-        // Phase 3: re-resolve deferred trait calls with final substitution.
-        // Propagates the F-D2-10 no-impl reject (nullary return-dispatch to a
-        // type with no impl) as a located typecheck error.
-        self.reresolve_deferred_calls(state, working_program)?;
 
         // Pass 2.5: resolve multi-sig overloads.
         // Side effect: registers mangled variants on the symbol table.
@@ -430,26 +419,17 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // view — the outer pendings here are unaffected by that scoped drain.
         // A refusal inside a held implementation method's body is that
         // method's nonconformance (spec §7.1.5), named as at its body check.
-        self.resolve_pending_overloads(state, Some(&accumulator.bodies))
-            .map_err(|error| {
-                crate::traits::held_method_conformance_error(&state.pending_impl_views, error)
-            })?;
-        // S115 W4 — the SETTLED auto-curry window. Re-admit every entry a
-        // pre-settlement body drain held back because its only carrier was a
-        // trait-method-declaration FQ (`mono_collect::AutoCurryDrain`); by here
-        // the call sites have pinned the operand types, so the operator
-        // re-resolves to its real impl (`primitives/eq-i64`) and rides a slotted
-        // carrier. This is the ONE drain of `deferred_auto_curry` — never inside
-        // a mono/impl body recheck, whose resolution maps and module scope are
-        // swapped.
-        let deferred = std::mem::take(&mut state.deferred_auto_curry);
-        state.pending_auto_curry.splice(0..0, deferred);
-        self.resolve_auto_curry(state, AutoCurryDrain::Final);
+        // The pending impls' target variables stay held through the drain
+        // and the discharge: they are part of the one rigid set.
+        self.drain_and_discharge(state, accumulator)?;
         // The settlement point of every held implementation method
         // (design/typecheck/traits.md §3 step 8): after the final drain, so
         // each scheme is read from the drained substitution, and before both
         // harvest windows, so a template's demands are minted.
         self.settle_held_impl_methods(state, accumulator)?;
+        // After the held methods settle, every implementation's record is
+        // published from settled state (traits §3.3.3).
+        let settled_impls = self.publish_pending_impls(state)?;
 
         // S110 C-4 — re-settle any caller whose stored scheme was left spuriously
         // `Polymorphic` because the call in its body was an overloaded/multi-arity
@@ -482,6 +462,18 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // follows the overlap.
         self.check_cluster_overlaps(state, working_program)?;
 
+        // Every scheme an implementation is compared by is final here (traits
+        // §3.6).
+        self.check_default_conformance(
+            state,
+            &accumulator.bodies,
+            working_program,
+            &settled_impls,
+        )?;
+        // After it, so that a type the trait forbids is reported against the
+        // trait.
+        self.check_replaced_method_types(state, &settled_impls)?;
+
         // Test entry roots are the final scheme refinement for their checked
         // ledger records. Run after every source-monotype re-generalization so
         // the concrete `(Option String)` root cannot be overwritten before the
@@ -489,7 +481,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         self.register_test_fn_mono_roots(state, &mut accumulator.bodies)?;
 
         // §3.11.1 value-position scan for ALL top-level forms — single-clause
-        // defns, `__expr`, AND multi-arity clauses (S112 leg a: the former
+        // defns, the expression wrapper, AND multi-arity clauses (S112 leg a: the former
         // pre-drain `ClauseIndependence` leg is collapsed into this ONE post-drain
         // pass). It runs AFTER `resolve_pending_overloads` (so a clause pinned by a
         // sibling self-call — `rp4`'s `p`/`rot` — has acquired the concrete param
@@ -502,10 +494,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // `state.expr_types` that both this scan and `collect_unresolved_dispatch`
         // read by span.
         if let Some(amb) = self.find_ambiguous_top_level_form(state, accumulator, working_program) {
-            return Err(CranelispError::TypeError {
-                message: amb.message(),
-                location: ErrorLocation::from_span(amb.span),
-            });
+            return Err(amb.into_error());
         }
 
         // The unresolved-return-poly-dispatch signal (carrier (A), FIXME 0611
@@ -514,12 +503,13 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // Computed HERE — POST-drain alongside the LEG-2 value scan, BEFORE
         // `sweep_post_pass_outputs` drains `state.expr_types` — so the
         // dispatch-outcome read (`method_return_dispatch_type`, which reads the
-        // per-span recorded type) sees the settled types, NOT an emptied map. The
-        // drain does not resolve trait-method dispatch (that is
-        // `reresolve_deferred_calls`, above), so this signal is unchanged by the
-        // move; it is co-located with LEG 2 to keep the two span-map readers
+        // per-span recorded type) sees the settled types, NOT an emptied map, and
+        // every dispatch the drain could select is selected. It is co-located
+        // with LEG 2 to keep the two span-map readers
         // adjacent within the same pre-sweep window. EMPTY for every valid program.
         let unresolved_dispatch = self.collect_unresolved_dispatch(state, working_program);
+        // Read in the same window (traits §7.0.9, row UV-1).
+        let undecided_value = self.find_undecided_value(state, working_program);
 
         // Post-drain multi-sig variant finalisation (S112 leg a §11.3(B), extends
         // the S91 Wave-7 / FIXME 0432 Face A return-type refresh). Runs AFTER the
@@ -649,6 +639,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             display: None,
             // Computed above (before the `expr_types` sweep) — the 0611 carrier.
             unresolved_dispatch,
+            undecided_value,
         };
 
         Ok(result)
@@ -691,6 +682,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 .collect();
             annotate_variant_from_maps(&mut ast, &expr_types, &late);
             apply_subst_to_variant(&state.subst, &mut ast);
+            self.refuse_ambiguous_impl_method(state, &scheme, &ast.body, &pending.conformance)?;
             let mut callees = pending.callees;
             callees.extend(self.harvest_callees(state, &late, &HashMap::new()));
             callees.sort_by(|a, b| {
@@ -719,9 +711,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 let kind = if scheme.constraints.is_empty() {
                     TemplateKind::Parametric
                 } else {
-                    TemplateKind::Constrained(Box::new(ConstrainedMeta::new(
-                        scheme.constraints.clone(),
-                    )))
+                    TemplateKind::Constrained
                 };
                 self.current_symbol_table_mut(state)
                     .settle_checked_template(&name, scheme, ast, kind, callees)
@@ -916,6 +906,38 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             checked
                 .callees
                 .extend(self.harvest_callees(state, &late_resolutions, &HashMap::new()));
+            // A clause calling its own family is a self-edge: the skip
+            // compares the family, not the clause (FD1).
+            if let BodyTarget::MultiSignatureClause { group, .. } = &checked.registration.target {
+                checked.callees.retain(|callee| {
+                    callee.module != state.current_module || callee.symbol != *group
+                });
+            }
+            // FD1's invariant 2, where the body's callees are finished.
+            #[cfg(test)]
+            {
+                let owner = FQSymbol {
+                    module: state.current_module.clone(),
+                    symbol: name.clone(),
+                };
+                let family = match &checked.registration.target {
+                    BodyTarget::MultiSignatureClause { group, .. } => Some(FQSymbol {
+                        module: state.current_module.clone(),
+                        symbol: group.clone(),
+                    }),
+                    BodyTarget::Direct(_) => None,
+                };
+                self.assert_markers_have_edges(
+                    &owner,
+                    family.as_ref(),
+                    &body_spans,
+                    &[
+                        &accumulator.resolutions.var_refs,
+                        &state.method_resolutions.var_refs,
+                    ],
+                    &checked.callees,
+                );
+            }
             checked.callees.sort_by(|a, b| {
                 a.module
                     .as_ref()
@@ -934,7 +956,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                     message: format!("internal: missing declaration for checked body `{name}`"),
                     location: ErrorLocation::from_span(checked.registration.span),
                 })?;
-            // `__expr` is an execution boundary, not a reusable polymorphic
+            // The expression wrapper is an execution boundary, not a reusable polymorphic
             // definition. A result-only residual below a preserved constructor
             // therefore takes the already-approved bounded-defaulting path and
             // receives a concrete execution scheme/view. Keep the checked AST
@@ -944,14 +966,14 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             // The two §3.11.2 display-only shapes stay templates: a bare name
             // or literal empty vector is rendered without execution, so minting
             // a runtime capability for it would be the wrong lifecycle.
-            let display_only_expr = name.as_ref() == "__expr"
+            let display_only_expr = name.as_ref() == EXPRESSION_WRAPPER
                 && match &checked.ast.body {
                     Expr::Var { .. } => true,
                     Expr::VecLit { elements, .. } => elements.is_empty(),
                     _ => false,
                 };
             let defaulted_expr =
-                if name.as_ref() == "__expr"
+                if name.as_ref() == EXPRESSION_WRAPPER
                     && !display_only_expr
                     && !scheme.ty.is_concrete()
                     && scheme.constraints.is_empty()
@@ -959,7 +981,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                     let ast = default_residual_parameters(&checked.ast, &scheme)?;
                     let result = ast.body.inferred_type().cloned().ok_or_else(|| {
                         CranelispError::TypeError {
-                            message: "internal: defaulted `__expr` body has no inferred type"
+                            message: "internal: defaulted expression body has no inferred type"
                                 .into(),
                             location: ErrorLocation::from_span(ast.span),
                         }
@@ -1008,7 +1030,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                     &accumulator.resolutions.apply_refs,
                 )?
                 .ok_or_else(|| CranelispError::TypeError {
-                    message: "could not build concrete view for `__expr`".into(),
+                    message: "could not build concrete view for the expression".into(),
                     location: ErrorLocation::from_span(checked.registration.span),
                 })?;
                 CallableArmDraft::concrete_body(
@@ -1022,9 +1044,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 let kind = if scheme.constraints.is_empty() {
                     TemplateKind::Parametric
                 } else {
-                    TemplateKind::Constrained(Box::new(ConstrainedMeta::new(
-                        scheme.constraints.clone(),
-                    )))
+                    TemplateKind::Constrained
                 };
                 CallableArmDraft::template(
                     scheme.clone(),
@@ -1179,5 +1199,11 @@ pub(super) enum MonoDefnFamily {
     MultiSig,
 }
 
+#[cfg(test)]
+mod drain_order_tests;
+#[cfg(test)]
+mod drain_rounds_tests;
+#[cfg(test)]
+mod group_shared_tests;
 #[cfg(test)]
 mod tests;

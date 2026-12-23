@@ -34,7 +34,7 @@ fn snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
 }
 
 fn contending_run(root: &Path) -> Result<(), String> {
-    // The prompt precedes the owner's asynchronous object and manifest writes.
+    // The prompt precedes the owner's asynchronous object write.
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut previous = snapshot(root);
     let mut stable_since = Instant::now();
@@ -45,18 +45,14 @@ fn contending_run(root: &Path) -> Result<(), String> {
             stable_since = Instant::now();
             previous = current;
         }
-        let user_published = previous.contains_key(".cranelisp-cache/user.o")
-            && previous.contains_key(".cranelisp-cache/user.meta.json")
-            && previous
-                .get(".cranelisp-cache/manifest.json")
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
-                .is_some_and(|manifest| manifest["modules"].get("user").is_some());
+        // The pass publishes the object last; the entry waits for the next flush.
+        let user_published = previous.contains_key(".cranelisp-cache/user.o");
         if user_published && stable_since.elapsed() >= Duration::from_millis(200) {
             break previous;
         }
         if Instant::now() >= deadline {
             return Err(format!(
-                "owner cache did not settle with user object and manifest entry; files: {:?}",
+                "owner cache did not settle with the user object; files: {:?}",
                 previous.keys().collect::<Vec<_>>()
             ));
         }
@@ -72,7 +68,7 @@ fn contending_run(root: &Path) -> Result<(), String> {
         .current_dir(root)
         .env("CRANELISP_LIB", root.join("lib"))
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
@@ -88,6 +84,11 @@ fn contending_run(root: &Path) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(10));
     };
+    let captured = child.wait_with_output().map_err(|e| e.to_string())?;
+    helpers::e2e::assert_no_concrete_instance_demand(
+        &String::from_utf8_lossy(&captured.stdout),
+        &String::from_utf8_lossy(&captured.stderr),
+    );
     if status.code() != Some(41) {
         return Err(format!("contender must execute uncached, got {status}"));
     }

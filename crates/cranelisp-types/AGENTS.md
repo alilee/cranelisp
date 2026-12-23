@@ -32,9 +32,18 @@ the backend's `.meta.json` sidecars.
   `record_written_origin`, into staging for a cluster; both publish funnels
   carry it into the live table, a later record replacing an earlier one
   ([each definition's written origin](../../design/arch/interfaces.md#each-definitions-written-origin-row-wo-1)).
-- `#[serde(skip)]` runtime fields: `got`, `linker` and `Realization::Body.code`.
-  Caches deserialise as `SymbolTable<(), ()>`; int rehydrates through
-  `SymbolTable::into_concrete`, which leaves every `code` as `None`.
+- `#[serde(skip)]` runtime fields: `got`, `linker`, `retired_slots` and
+  `Realization::Body.code`. Caches deserialise as `SymbolTable<(), ()>`; int
+  rehydrates through `SymbolTable::into_concrete`, which leaves every `code`
+  as `None`.
+- **A retired slot lasts for its table, not for its file.** A decoded table
+  holds no retirement, so a serialised form does not show one. A test of a
+  refusal's atomicity compares the serialised form together with
+  `retired_slots()`.
+- **Two records decode through their constructors.** `TraitMethodRecord` and
+  `ImplBinding` use `#[serde(try_from)]`, so a stored value that breaks the
+  record's rule is a decode error. Do not replace either with a derived
+  decode, and add no second constructor.
 - The `#[serde(bound = "")]` on `SymbolTable` and the generic lifecycle
   carriers is load-bearing: without it the derives demand `C: Serialize` even
   for skipped fields, and the `()` instantiation stops compiling.
@@ -98,8 +107,10 @@ Use the read-throughs; never re-pattern the lifecycle set:
 - **Public non-exhaustive lifecycle records have explicit authoring paths.**
   Construct `Callable`, `CallableArm`, `OverloadedCallable`,
   `MacroDeclaration`, `MacroClause`, `TraitRecord`, `TraitMethodRecord`,
-  `SpecialFormRecord`, `SynthSpec` and `ConstrainedMeta` through their
-  role-specific `new` functions or the `SymbolTable` installers.
+  `SpecialFormRecord` and `SynthSpec` through their role-specific `new`
+  functions or the `SymbolTable` installers. `TraitMethodRecord::new` takes
+  the receiver and answers `None` unless the scheme quantifies it and bounds
+  it by the record's trait; a fixture passes a scheme that does.
   Do not add raw field-literal or lifecycle-state escape hatches. `RetiredSlot`
   stays private; `ImplShell` is authored only through
   `enrol_written_trait_impl`. `NameCandidate` is read-only to consumers; only
@@ -127,9 +138,26 @@ Use the read-throughs; never re-pattern the lifecycle set:
   discards the table. The holder clones to empty, is not serialised, and its
   `Drop` asserts in debug builds that no token is left, except while
   unwinding ([row SH-1](../../design/arch/interfaces.md#an-impl-shell-is-published-with-its-cluster-row-sh-1)).
+- **A rollback whose home is held is parked with the home.**
+  `StagedImplShell::defer` parks it in the home table's transaction registry
+  and keeps the key reserved. Every writer of a shell key calls the private
+  `apply_parked_shell_rollback` before writing the key, as
+  `stage_trait_impl_shell`, `enrol_written_trait_impl`, both publication
+  entry points, `install_binding` and `remove_non_callable` do. The other
+  writers refuse a shell-occupied key by precondition. A new writer that
+  can reach a shell key and skips the call reopens the refusal row SH-2
+  closed. A parked rollback holds no `Arc` to its registry, which would leak
+  the table's transactions, and owns the key's reservation: the deferred
+  token's drop never releases it.
 - **ADT construction is slotless until settlement.** `build_adt_entries`
   returns `AdtCallableSpec` recipes and `Binding<C>` values; callers submit
   each recipe to the table funnel.
+- **A re-established trait publishes; an install does not replace.**
+  `publish_staged` admits a staged trait-method record over a live one of the
+  same visibility and language type, and a staged trait record over a live
+  one naming the same methods. `install_trait_method` still accepts a second
+  record only when it is identical, receiver included, and `install_binding`
+  still refuses to displace a trait with projected methods.
 - **A synthesized member keeps its scheme across publication.**
   `validate_publication_collision` refuses a staged constructor or accessor
   whose scheme is not alpha-equivalent to the live member's, because values
@@ -140,14 +168,9 @@ Use the read-throughs; never re-pattern the lifecycle set:
   rollback; `discard_declared` accepts only `Declared { prior: None }`. A live
   table has no generic callable remove, rename, mutable binding projection or
   caller-side slot reclamation.
-- **`release_callable` exists only on the decoded `SymbolTable<(), ()>`.** It
-  removes one callable and drops its slot claim with no tombstone, so the index
-  may be reissued; the receiver type admits no compiled owner. Its one
-  consumer is int's entry preload, before `into_concrete`. The caller must
-  release only an index that no loadable code embeds (rustdoc;
-  [symbol-table lifecycle §4.3](../../design/arch/symbol-table-lifecycle.md#43-slot-identity)).
-  Do not add a live-table twin: on a live table, tombstones protect published
-  code.
+- **A decoded table has no release operation.** `release_callable` left with
+  its one consumer, the entry module's slot preload (row RC-1). Do not add a
+  callable remove on a live table: tombstones protect published code.
 
 ## Resolution primitive traps
 
@@ -182,6 +205,14 @@ Use the read-throughs; never re-pattern the lifecycle set:
   overflow
   (`alias_walk_refuses_more_than_the_shared_depth_limit` in
   `crates/cranelisp-types/src/resolve/tests.rs`).
+- **`super` has one reader, `ModuleReference::read`.** The walk answers the
+  parent with no alias applied, and `None` in a top-level module. A caller
+  handles `None` with no path in hand: never look up, load or report a module
+  named `super` from it. `resolve` reports `ResolveError::NoParentModule`,
+  which is not the load-and-retry signal `QualifiedModuleUnknown` is.
+- **A spec's module is a `ModuleReference`, with no path accessor.** A reader
+  of `ImportSpec::module` or `ExportSpec::module` decides both arms: `Parent`
+  names the module itself, and only `Path` is read through aliases.
 - The generic miss from `not_found` in `crates/cranelisp-types/src/resolve.rs`
   is `TypeNotFound`-shaped whatever the entry kind; never infer entry kind
   from the error variant.
@@ -217,18 +248,23 @@ Use the read-throughs; never re-pattern the lifecycle set:
 - `is_strict_type_concrete` (`mono_expr.rs`) is the pure-type half of the
   `from_expr` gate and the ownership fixpoint's universe pin. Ask it rather
   than re-walking the gate; probing through `from_expr` with empty maps
-  answers `Unresolved`, not the type question.
+  answers `Unresolved`, not the type question. A concrete declaration's
+  synthesised constructor body is stamped by `build_adt_entries` and answers
+  `true`; select synthesised bodies by `CallableOrigin`, not by this
+  predicate.
 - `Type::is_concrete()` is the GOT-slot eligibility gate: strictly stronger
   than "no constraints", and `TyConApp` counts as non-concrete.
 - `render_type` is the single `Type`-to-string walk. `apply` carries a direct
   self-map cycle guard that debug-asserts and treats the variable as unbound
   in release.
-- `got_data_symbol_name` is injective over ordinary module paths, and
-  alphanumeric paths are fixed points (`__cranelisp_got_primitives` is a
-  link-time ABI literal). The synthetic `platform.*` namespace keeps the
-  platform's own export literal and is outside that guarantee; the rustdoc
-  names the residual. Changing the scheme renames every cached object's
-  relocations, so it is a schema event.
+- `SymbolTable::got_data_symbol` is the one answer to a module's GOT symbol.
+  A table over an exported slab answers the symbol given to
+  `GotTable::with_static_backing`; every other table answers an injective
+  escape of its path, in which alphanumeric paths are fixed points and no
+  image begins `platform_`. `module/got_symbol_tests.rs` holds the round-trip
+  battery. Changing the scheme renames cached objects' relocations, so it is a
+  schema event
+  ([row GS-1](../../design/arch/interfaces.md#a-table-names-its-own-got-symbol-row-gs-1)).
 
 ## Ownership vocabulary
 
@@ -249,12 +285,48 @@ Use the read-throughs; never re-pattern the lifecycle set:
 - **`ViewBuildError` routing is load-bearing.** `NotConcrete` is the caller's
   to retry or report; `Unresolved` — a real-span `Var`/`Apply` with no typed
   verdict — is a located typecheck error and must never take that route.
-  The lenient builder is `pub(crate)` and reaches other crates' tests only
-  through `test_support::lenient_from_expr`; it tolerates types only, and a
-  real-span verdict miss panics.
-  `MonoExpr::synthetic_local_from_expr` is the one all-local builder for
-  `Span::SYNTHETIC` bodies, and asserts that span; never widen it for a real
-  body.
+- **No production build fabricates a node type.** `MonoExpr::from_expr` is
+  the one production view builder; a synthesised constructor or accessor body
+  carries its declaration's types and is built by it with empty resolution
+  maps. The lenient builder is compiled only under `test` or `test-support`
+  and reaches other crates' tests through `test_support::lenient_from_expr`.
+  Never call it from an ungated function: the suite's build enables
+  `test-support` for the binary under test, so the call compiles there and
+  fails only in a build without tests. The concrete-boundary census reports
+  an ungated mention.
+- **A resolved variable has no name.** `MonoExpr::Var` holds its `VarRef` and
+  no spelling: `Local { binder, .. }` or `Global(fq)`. Do not add a name back
+  for a reader's convenience; a reader that needs a global's written spelling
+  returns to `arch`.
+
+## Errors
+
+- **`CranelispError` stays under 128 bytes**, clippy's `result_large_err`
+  limit, because it is the error of every typecheck signature.
+  `ErrorLocation` is its span and one pointer; its `file`, `fq`, `line_col`
+  and `context` are read and set through methods. `PlatformError`'s largest
+  variant sets the size: one more string-sized field there brings the lint
+  back in four crates. `error/tests.rs` holds the bound.
+- **`GotExhausted::definition` is a table key, not text.** Use it for a typed
+  read such as `written_origin`; it may be a generated key, and neither
+  rendering prints it. Both private mints take the key; a new mint caller
+  passes the key it mints for.
+- `CranelispError::ModuleCapacity` renders no position while its location is
+  synthetic. The binary locates it.
+
+## Reference scope
+
+- **`ReferenceScope` is read only where a symbol is a reference.** `Sexp`
+  carries one on every symbol because a macro handles a form as data; the
+  syntax tree carries one only on `Expr::Var`, `SymbolRef`, `TypeRef` and
+  `TraitRef`. A binder, a declaration name, a syntax head, a type variable
+  and quoted data ignore it.
+- `Expr::var(name, span)` and a compiler-synthesised reference are
+  `Enclosing`. A reference built from a source symbol copies that symbol's
+  scope.
+- The scope is part of `Sexp`'s and each reference type's `PartialEq`, and
+  no part of `format_flat` or `Display`. A comparison that must ignore it
+  compares the spelling.
 
 ## Known asymmetries that look like bugs
 
@@ -297,8 +369,12 @@ Use the read-throughs; never re-pattern the lifecycle set:
     `TypeRecord`, `Life`, `TemplateBody`, `TemplateKind`, `CallableOrigin`,
     `Realization`, `RetireReason`); `AdtEntrySpec`; `QuoteHead`; the typed
     resolution sums `VarRef`/`ApplyRef`, for which "unresolved" has no
-    constructor; `ViewBuildError`; and the sum-type representation
-    `SumRepr`/`SumWord`.
+    constructor; `ViewBuildError`; the sum-type representation
+    `SumRepr`/`SumWord`; and the written-form sums `TraitHead`,
+    `ReferenceScope` and `ModuleReference`.
+  - `TraitHead` derives no `PartialEq`, on purpose: a binder's spelling is
+    not part of a trait's interface, so `==` on two heads does not compile.
+    Match the variant.
 - Payload structs of those sums remain non-exhaustive, and cross-crate
   construction goes through the sanctioned constructors and funnels.
 - A variant added to `ResultMode` re-runs the `_ =>` and `== Fresh` escape

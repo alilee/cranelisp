@@ -1,0 +1,4 @@
+(deftype (Box a) (Bx [:a v]))
+(deftrait (Q [e]) (q1 [self] e))
+(impl Q (Box t) (defn q1 [x] (match x [(Bx v) (if true v (let [k (primitives/add-i64 0 (q1 (Bx 3)))] v))])))
+(defn main [] (primitives/pure (primitives/str-len (q1 (Bx "s")))))

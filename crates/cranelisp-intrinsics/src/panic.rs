@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// kinds, so a supervisor cannot classify an ending by status alone.
 pub(crate) const FAULT_EXIT_STATUS: i32 = 1;
 
-/// The exit status of the `OneShot` backstop (`reactor.md` §8.2), distinct so a
-/// hung batch program is distinguishable from a program error at the shell.
+/// The exit status of the reactor backstop (`reactor.md` §8.2), distinct so a
+/// program it ended is distinguishable from a program error at the shell.
 const BACKSTOP_EXIT_STATUS: i32 = 70;
 
 /// Why the process is ending. Each kind fixes its report and exit status.
@@ -28,7 +28,7 @@ pub(crate) enum Fault<'a> {
     /// A Rust panic inside runtime code, caught at the supervised-strand
     /// boundary. Carries the panic payload.
     RuntimeDefect(&'a str),
-    /// The `OneShot` backstop expired; carries the backstop diagnostic.
+    /// The opt-in reactor backstop expired; carries the backstop diagnostic.
     BackstopExpired(&'a str),
     /// The runtime's configuration was supplied wrongly, at `site`.
     Configuration { site: &'a str, detail: &'a str },

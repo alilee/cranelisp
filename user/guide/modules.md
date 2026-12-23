@@ -52,6 +52,10 @@ create both the parent file and its declared child:
 ```
 ```
 
+Child names and import/export aliases introduce names, so avoid reserved words
+such as `trace`; the compiler refuses them. See the
+[reserved-word diagnostic](../errors/trait-impl-diagnostics.md#reserved-word-in-a-binder).
+
 Each dotted step needs its parent's `mod` or `mod-` declaration; merely creating
 `a/b.cl` is not enough.
 Loading the child also compiles its parent, so an error in `a.cl` can prevent
@@ -77,8 +81,11 @@ create these two files:
 ```
 
 `cranelisp --run app` exits `7`. The child is `app.helpers`, and its canonical
-qualified function name is `app.helpers/answer`. Within the parent, the short
-child alias also permits `helpers/answer`.
+qualified function name is `app.helpers/answer`. The declaration creates no
+short alias: `helpers/answer` refers to a top-level `helpers` module. To shorten
+the child path, explicitly declare `(import [(app.helpers h) []])` and use
+`h/answer`. An alias can lead a dotted path too: `h.detail/f` reaches
+`app.helpers.detail/f` when that child is declared.
 
 You can also load that project from a REPL:
 
@@ -100,12 +107,32 @@ parent came from a library directory, a same-path project file or a file in an
 earlier library directory does not replace that child. See
 [declared-child lookup](../../spec/08-modules.md#825-file-resolution).
 
-**Avoid a root/child name collision across REPL turns.** After importing root
-`q` through bare `q`, do not enter a later `(mod q)` for child `user.q`. The
-specified ambiguous-import refusal, including keeping the proposed child out of
-the session, is not implemented yet (ACT-0995). Remove the naming collision;
-there is no root-addressing form that bypasses a same-named child. See
-[bare-name precedence and the pending refusal](../../spec/08-modules.md#81121-bare-name-precedence-current-module-relative-submodule-wins).
+For example, create this separate project to keep a top-level `helpers` and
+`app.helpers` distinct:
+
+- `app.cl`: `(mod helpers)` and `(defn seed [] 7)`.
+- `app/helpers.cl`: `(mod detail)` and `(defn answer [] (super/seed))`.
+- `app/helpers/detail.cl`: `(defn answer [] 9)`.
+- `helpers.cl`: `(defn answer [] 99)`.
+
+An explicit alias can then reach the child's subtree:
+
+<!-- sample: {"kind":"repl","files":{"app.cl":"(mod helpers)\n(defn seed [] 7)\n","app/helpers.cl":"(mod detail)\n(defn answer [] (super/seed))\n","app/helpers/detail.cl":"(defn answer [] 9)\n","helpers.cl":"(defn answer [] 99)\n"}} -->
+```
+user> (helpers/answer)
+:primitives/Int 99
+user> (app.helpers/answer)
+:primitives/Int 7
+user> (import [(app.helpers h) []])
+user> (h.detail/answer)
+:primitives/Int 9
+```
+
+Written module paths start at the top level unless they begin with an explicit
+alias or `super`. A top-level `helpers.cl` can coexist with `app.helpers`;
+`(mod helpers)` does not change what a path to the top-level module means.
+This applies to imports, exports, qualified references and module-name REPL
+commands. See [module paths](../../spec/08-modules.md#81121-module-path-ambiguity).
 
 `(mod- internal)` declares a private child, accessible within the declaring
 module's subtree. The inline form `(mod child ...forms...)` creates a child file
@@ -114,8 +141,9 @@ extract a new module for you, rather than as a permanent in-file namespace.
 See [spec §8.2](../../spec/08-modules.md#82-module-declaration).
 
 A child can import its parent's definitions through `super`, including private
-ones. It does not inherit the parent's imports: import dependencies explicitly
-in each module that uses them. A parent that imports from its child while that
+ones. It can also call `super/f` directly; `super.child/f` reaches a declared
+child of the parent. It does not inherit the parent's imports: import
+dependencies explicitly in each module that uses them. A parent that imports from its child while that
 child imports `super` creates a dependency cycle and is refused. Test submodules
 do not need a reverse import for discovery. See the [testing guide](testing.md),
 [`super` imports](../../spec/08-modules.md#838-super-import), and
@@ -185,8 +213,16 @@ only public names, and qualification does not bypass privacy. In the original
 project, `(mathx/secret)` from an unrelated module reports that `secret` is
 private to `mathx`. A child can reach its ancestors' own private definitions;
 it still cannot use another module's imports as if they were definitions. The corresponding private definition forms
-include `deftype-`,
-`deftrait-`, and `defmacro-`; see [spec §8.7](../../spec/08-modules.md#87-visibility).
+include `deftrait-` and `defmacro-`; see [spec §8.7](../../spec/08-modules.md#87-visibility).
+
+`deftype-` hides construction and inspection. Public functions can return such
+a value and accept it again, so callers can use an opaque handle without
+knowing its fields. Its ordinary value display is retained. **Current compiler
+limit:** callers outside the defining module cannot yet write the type's name
+in an annotation, even fully qualified. Let inference carry it between public
+functions; keep constructors, field readers and pattern matching inside the
+module or its subtree. The specified name visibility is not yet delivered;
+see [opaque types](../../spec/05-definitions.md#52-type-definition-deftype--deftype-).
 
 Add `api.cl` to the original project, then open a fresh REPL there:
 
@@ -228,6 +264,22 @@ The mount exposes the target module's public surface through `api.math`;
 the name list also re-exports `square` directly from `api`. Renamed re-exports
 use the same `(original local)` entry shape as imports. See
 [spec §8.4](../../spec/08-modules.md#84-export).
+
+When one route uses another, put import aliases in dependency order and export
+mounts in dependency order. Targets resolve through earlier import aliases
+first, then earlier export mounts, even if imports and exports are interleaved
+in the file. An import target cannot use an export mount. For example,
+`(import [(mathx mx) []])` lets a later `(export [(mx math) []])` mount `mathx`
+as `api.math`. See [route-target order](../../spec/08-modules.md#81121-module-path-ambiguity).
+
+Even with the export written first, `api.cl` can contain
+`(export [(mx math) []])` followed by `(import [(mathx mx) []])`:
+
+<!-- sample: {"kind":"repl","files":{"mathx.cl":"(defn square [:Int x] (primitives/mul-i64 x x))\n","api.cl":"(export [(mx math) []])\n(import [(mathx mx) []])\n"}} -->
+```
+user> (api.math/square 8)
+:primitives/Int 64
+```
 
 Chained mounts also load their owners on demand. See
 [qualified-name loading](../../spec/08-modules.md#854-auto-loading).

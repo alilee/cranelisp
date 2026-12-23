@@ -18,14 +18,15 @@ use cranelisp_types::{
 };
 
 use crate::cache::dependency_record::{
-    DependencyRecord, ModuleSources, PreludeEdge, is_compiler_owned, reference_edges,
+    DependencyRecord, ModuleSources, PreludeEdge, is_compiler_owned, recorded_edges,
+    reference_edges,
 };
 use crate::cache::{ObjectLoad, RestorableMeta};
 use crate::scheduler::{LoadClaimAnswer, LoadRoute, ModuleLoadClaim, PublishedRestore};
 use crate::session_setup::CacheValidity;
 use crate::worker::{ModuleCompiler, ensure_typecheck_product};
 
-use super::dependency::dependency_table_is_ready;
+use super::dependency::fq_module_is_loaded;
 use super::load_fresh;
 
 /// What [`try_cache_hit_load`] did with a dependency.
@@ -60,7 +61,7 @@ pub(super) fn try_cache_hit_load<'a>(
     // declaration gate reads (`design/int/int.md` §7.1, *Satisfied means
     // published*).
     if ctx.symbol_tables.contains_key(dep) {
-        return Ok(if dependency_table_is_ready(ctx, dep) {
+        return Ok(if fq_module_is_loaded(ctx, dep) {
             CacheRestore::Satisfied
         } else {
             CacheRestore::InFlight
@@ -79,7 +80,7 @@ pub(super) fn try_cache_hit_load<'a>(
 
     // Phase 4: extract all data BEFORE moving the symbol table (avoids clone /
     // honours the extract-before-move ordering invariant).
-    let mut specs = extract_cached_specs(dep, &cached, ctx.symbol_tables);
+    let mut specs = extract_cached_specs(dep, &cached);
 
     // A table that records a platform declaration restores only for the
     // entry; for any other module the fresh build refuses the form, so the
@@ -145,8 +146,12 @@ pub(super) fn try_cache_hit_load<'a>(
             .map(|decl| crate::imports::declared_child_path(dep, decl.name.as_ref()))
             .collect(),
     };
+    let text = std::sync::Arc::clone(&restored.source.text);
     let restore = publish_restored_module(ctx, claim, dep, dep_file, restored)?;
-    let walked = walk_restored_module(ctx, dep, &specs, &restore);
+    // The walk's refusals count from `dep`'s text, not from the text of the
+    // loader they are returned to.
+    let walked =
+        walk_restored_module(ctx, dep, &specs, &restore).map_err(|refusal| text.located(refusal));
     // The restore ends with its walk: `dep` turns terminal through the wait
     // on its declared children that the walk enrolled, or fails with a walk
     // that did not enrol them (`design/int/int.md` §6.11, A restored parent).
@@ -154,13 +159,20 @@ pub(super) fn try_cache_hit_load<'a>(
     let load_hold = restore.end(&walked);
     #[cfg(test)]
     if load_hold.is_some() {
-        hooks::load_released(ctx, dep, &specs.reference_edges);
+        hooks::load_released(ctx, dep, &specs.walked_edges);
     }
     drop(load_hold);
     if let Some(shared) = ctx.shared_state {
         crate::session_v4::index_worker::on_restorations_settled(shared);
     }
-    walked?;
+    // The asker is told what it would read from `dep`'s recorded failure.
+    walked.map_err(|refusal| {
+        CranelispError::from(crate::scheduler::SchedulerError::ModuleFailed {
+            module: dep.clone(),
+            message: crate::scheduler::wrapped_message(&refusal),
+            location: refusal.location().clone(),
+        })
+    })?;
 
     Ok(CacheRestore::Satisfied)
 }
@@ -176,7 +188,7 @@ fn walk_restored_module(
 ) -> Result<(), CranelispError> {
     // The walk installs no names in `dep`; the session-installed edges are
     // already present (`design/int/int.md` §7.6.4).
-    for edge in &specs.reference_edges {
+    for edge in &specs.walked_edges {
         register_cached_dependency(ctx, dep, edge)?;
     }
     enrol_cached_written_impls(ctx, dep, &specs.written_trait_impls)?;
@@ -208,6 +220,7 @@ struct RestoredModule {
 /// The source version a restore installs, recorded for the importers'
 /// dependency records (`design/int/int.md` §7.6).
 struct RestoredSource {
+    text: std::sync::Arc<crate::source_text::SourceText>,
     source_hash: String,
     record: DependencyRecord,
 }
@@ -236,6 +249,7 @@ fn cache_validity_check(
         ctx.lib_dirs,
         ctx.symbol_tables,
         &shared.cache,
+        &shared.platform_interfaces,
     );
     let CacheValidity::Valid { record } = shared.cache.restore_verdict(dep, &source_hash, &sources)
     else {
@@ -269,6 +283,7 @@ fn cache_validity_check(
     Some(ValidCacheEntry {
         cached,
         source: RestoredSource {
+            text: crate::source_text::SourceText::of_file(dep_file, dep_source),
             source_hash,
             record,
         },
@@ -290,9 +305,10 @@ struct CachedSpecs {
     /// Canonical writer-side trait implementation records. Cache restore
     /// re-enrols each one into its trait-home table.
     written_trait_impls: Vec<WrittenTraitImpl>,
-    /// The modules the restored object makes an image load — recursed as
-    /// transitive deps.
-    reference_edges: BTreeSet<ModuleFullPath>,
+    /// Every module the restored table or object reads: its reference edges,
+    /// the prelude whenever the module receives it, and the modules its
+    /// recorded look-ups name. Recursed as transitive deps.
+    walked_edges: BTreeSet<ModuleFullPath>,
 }
 
 /// Phase 4: extract every spec the install + register + recurse phases need out
@@ -300,7 +316,6 @@ struct CachedSpecs {
 fn extract_cached_specs(
     dep: &ModuleFullPath,
     cached: &cranelisp_backend::cache::CachedModule,
-    tables: &dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
 ) -> CachedSpecs {
     use std::collections::HashSet as StdHashSet;
 
@@ -340,7 +355,17 @@ fn extract_cached_specs(
     // fallback bit is the one `install_module_session_env` gives the table.
     let table = &cached.symbol_table;
     let fallback = crate::imports::gets_prelude_fallback(dep, &table.imports, &table.exports);
-    let reference_edges = reference_edges(dep, table, PreludeEdge::of(fallback, tables));
+    // The prelude edge does not ask whether the session holds a prelude: when
+    // the entry opts out, this walk is what loads it. A looked-up module is
+    // walked because a constructor is compiled in place, so its type's home is
+    // recorded as a look-up alone (`design/int/s130-src-defects.md` §39).
+    let prelude = if fallback {
+        PreludeEdge::Present
+    } else {
+        PreludeEdge::Absent
+    };
+    let mut walked_edges = reference_edges(dep, table, prelude);
+    walked_edges.extend(recorded_edges(dep, table));
     let submodules = cached.symbol_table.submodules.clone();
     let written_trait_impls = cached.symbol_table.written_trait_impls.clone();
 
@@ -349,7 +374,7 @@ fn extract_cached_specs(
         platforms,
         submodules,
         written_trait_impls,
-        reference_edges,
+        walked_edges,
     }
 }
 
@@ -377,7 +402,7 @@ fn prepare_cached_trait_homes(
         // A home satisfies only once published, the rule a restore's own
         // answer follows; an unpublished home is in flight, so the writer
         // misses (`design/int/int.md` §7.1, *Satisfied means published*).
-        if home == writer || dependency_table_is_ready(ctx, home) {
+        if home == writer || fq_module_is_loaded(ctx, home) {
             continue;
         }
         if ctx.symbol_tables.contains_key(home) {
@@ -551,6 +576,7 @@ fn publish_restored_module<'a>(
         ctx.module_aliases,
         ctx.prelude_fallback,
     ) {
+        let refusal = source.text.located(refusal);
         claim.fail(CranelispError::ModuleError {
             message: format!(
                 "restoring module '{dep}' from cache failed: {}",
@@ -564,7 +590,7 @@ fn publish_restored_module<'a>(
     // 5. Publish: ready for declaration, and not terminal until the caller
     //    ends the restore after the walk. The returned restore owns that end
     //    and, for a restore with an object, the load's hold.
-    let restore = claim.publish_restored(symbols, declared_children);
+    let restore = claim.publish_restored(symbols, declared_children, Some(source.text));
 
     // 6. Create typecheck product with GOT table for cached module, and make
     //    `file_path` authoritative (S102 CS-D3a, §6.2.1): the restore is keyed
@@ -596,12 +622,13 @@ fn publish_restored_module<'a>(
 }
 
 /// Ensure one dependency of a cache-restored module is installed, by cache
-/// hit or fresh-build registration (Decision 37 §3.2). Every reference edge
-/// takes this step.
+/// hit or fresh-build registration (Decision 37 §3.2). Every walked edge
+/// takes this step, the prelude's as any other.
 ///
-/// - Session-installed modules (`primitives`, `macros`, `platform.*`,
-///   `prelude`) and already-installed modules are satisfied.
-/// - An unresolvable file is left for the regular handler to report.
+/// - Session-installed modules (`primitives`, `macros`, `platform.*`) and
+///   already-installed modules are satisfied.
+/// - A module without a file, such as an absent prelude, is skipped; the
+///   regular handler reports a missing one.
 /// - A dotted dependency establishes its ancestors first, as the load drive
 ///   does (`design/int/s127-module-load-drive.md` §2.2).
 /// - A cache miss registers the module with the scheduler without blocking:
@@ -618,10 +645,7 @@ fn register_cached_dependency(
     restored: &ModuleFullPath,
     dependency: &ModuleFullPath,
 ) -> Result<(), CranelispError> {
-    if is_compiler_owned(dependency)
-        || dependency.as_ref() == "prelude"
-        || ctx.symbol_tables.contains_key(dependency)
-    {
+    if is_compiler_owned(dependency) || ctx.symbol_tables.contains_key(dependency) {
         return Ok(());
     }
     let Some(dep_file) =
@@ -1449,7 +1473,7 @@ mod tests {
                     let restore =
                         outcome(try_cache_hit_load(&mut probe_ctx, &b, b_file).unwrap());
                     let spec = cranelisp_types::ImportSpec {
-                        module_path: b.clone(),
+                        module: cranelisp_types::ModuleReference::Path(b.clone()),
                         alias: None,
                         names: cranelisp_types::ImportNames::Specific(vec![
                             cranelisp_types::ImportEntry::Name {
@@ -1459,7 +1483,7 @@ mod tests {
                         ]),
                         span: cranelisp_types::Span::SYNTHETIC,
                     };
-                    let declared = crate::imports::DeclaredChildren::of(&d, std::iter::empty());
+                    let declared = crate::imports::SpecResolver::of(std::iter::empty(), &[], &[]);
                     let action = super::super::dependency::handle_import(
                         &mut probe_ctx,
                         &d,
@@ -1692,8 +1716,7 @@ mod tests {
                 .spawn(move || {
                     let entry = super::cache_validity_check(&probe_ctx, &w, w_file)
                         .expect("precondition: `w`'s cache entry is valid");
-                    let specs =
-                        super::extract_cached_specs(&w, &entry.cached, probe_ctx.symbol_tables);
+                    let specs = super::extract_cached_specs(&w, &entry.cached);
                     assert!(
                         specs
                             .written_trait_impls
@@ -1806,7 +1829,7 @@ mod tests {
             s.with_eval_compiler(&ModuleFullPath::from("user"), |ctx| {
                 let entry = super::cache_validity_check(ctx, &w, &w_file)
                     .expect("precondition: `w`'s cache entry is valid");
-                let specs = super::extract_cached_specs(&w, &entry.cached, ctx.symbol_tables);
+                let specs = super::extract_cached_specs(&w, &entry.cached);
                 let _ = super::prepare_cached_trait_homes(ctx, &w, &specs.written_trait_impls);
             });
             let _ = s.shared.scheduler.wait_no_load_in_flight();

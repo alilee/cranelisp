@@ -177,7 +177,7 @@ fn mode_equiv_adt_option_match() {
 #[test]
 fn mode_equiv_pattern_match_nested() {
     run_through_all_modes(
-        "(defn main [] (primitives/pure (let [r :(Result Int String) (Ok 42)] (match r [(Ok x) x (Err _) -1]))))",
+        "(deftype (Result a e) (Ok [:a val]) (Err [:e err]))\n(defn main [] (primitives/pure (let [r :(Result Int String) (Ok 42)] (match r [(Ok x) x (Err _) -1]))))",
         PreludeVariant::TestStandard,
     )
     .assert_all_equal(42);
@@ -335,4 +335,38 @@ fn repl_large_vec_output_bounded_under_64kb() {
         "repl/spec.md §7.4: REPL SHOULD bound large-output size; got {} bytes",
         out.stdout.len()
     );
+}
+
+// spec: design/int/s130-src-defects.md §26 — detection proof through the ordinary builder, both streams and a nonmatching internal diagnostic.
+#[test]
+fn s130_concrete_instance_output_check_detection_proof() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    for stream in ["stdout", "stderr"] {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            Cranelisp::new()
+                .with_prelude(PreludeVariant::None)
+                .stdin(&format!(
+                    "/sh printf 'internal: the demand for instance'{}\n/quit\n",
+                    if stream == "stderr" { " >&2" } else { "" }
+                ))
+                .output();
+        }));
+        let panic = result.expect_err("planted refusal must trip the builder");
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(
+            message.contains("source program reached the concrete-instance refusal"),
+            "wrong failure for {stream}: {message}"
+        );
+        eprintln!("GREEN detection proof {stream}: {message}");
+    }
+    Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .stdin("/sh printf 'internal: another state'\n777\n/quit\n")
+        .output()
+        .assert_ok()
+        .assert_stdout_contains(":primitives/Int 777");
 }

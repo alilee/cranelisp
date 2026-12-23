@@ -2,7 +2,8 @@
 
 **Status:** current design. §1–§4 verified against source on 2026-09-22 and re-read at
 `4b58ab93` on 2026-11-16: every route in §1 is in source. §5 re-read at `951622cf`
-(after S124 W3). §5 is the S124 design for
+(after S124 W3). §2.7 and §5.1's synthesised-body claim read against source on
+2026-12-16. §5 is the S124 design for
 typecheck's part of [the S124 close](../arch/concrete-boundary-type.md#312-the-s124-close--no-rc-operation-on-a-word-without-a-category).
 **Owner:** `design`, narrow-deployed to `cranelisp-typecheck`.
 **Reader:** anyone changing how this crate settles callables, mints generic
@@ -32,7 +33,7 @@ Principle 25 applied to the type channel. Callables meet it by representation (�
 Values meet it by a narrowly licensed defaulting step that carries its own check (§3).
 
 - §1 The producer populations
-- §2 Callables: the funnel, one identity, and accessor instances
+- §2 Callables: the funnel, one identity, accessor instances and synthesised bodies
 - §3 Values: residual-parameter defaulting
 - §4 The product/sum accessor boundary
 - §5 The S124 close: what typecheck owns
@@ -157,8 +158,7 @@ recogniser read the entry, not its state; they are
 1. No new `cranelisp-types` item and no second lifecycle vocabulary. A need the lifecycle
    lacks is a filing to `arch`.
 2. No second key grammar, and in particular no widened `mangle_trait_method`.
-3. No accessor body recheck. A checked body is never routed through the synthetic view
-   builder, whose always-on synthetic-span assertion exists to catch that.
+3. No accessor body recheck. A synthesised body is stamped, never inferred (§2.7).
 4. A concrete product's constructor and accessor, and a concrete implementation method,
    keep their slot, body and view. A golden CLIF difference outside generic frames is a
    finding.
@@ -166,6 +166,47 @@ recogniser read the entry, not its state; they are
    name-level rule and no registration-time check on a bare spelling. The impl-time
    accessor-collision gate still in source is not part of this design: the required
    design has none, and its removal is tracked in the accessor design's §2.1.
+
+### 2.7 Synthesised bodies carry their types (row R18-1)
+
+A compiler-written constructor or accessor body is stamped with its real node types, and
+its codegen view comes from the one strict builder, `MonoExpr::from_expr`. No view fills a
+missing type with a placeholder (R-2; safety register R18). The cross-crate row is
+[arch review §3.5](../../sprints/s130-architecture-review.md#row-r18-1-the-fabricated-default-measured-built-on-decision-d4).
+
+- **Constructor bodies** of a declaration are stamped by `cranelisp-types`'
+  `build_adt_entries`. An instance is stamped at the instance site,
+  `traits/monomorphise.rs::monomorphise_synth`, from the demand's concrete types.
+- **Accessor bodies have one stamping rule**,
+  `crates/cranelisp-typecheck/src/adt.rs::stamp_accessor_body`, shared by the declaration
+  site (`synthesise_one_accessor`) and the instance site, so the two cannot drift. The
+  scrutinee, which is the parameter reference, carries the product type. The `match` and
+  the arm's body, the reference to the bound field, carry the field type. The pattern
+  carries no type.
+- **One view step**, `crates/cranelisp-typecheck/src/adt.rs::synthesised_view`, calls the
+  strict builder with the pattern-constructor map and empty reference maps. The synthetic
+  span makes each reference local, so empty maps suffice.
+- **A refusal is a located `CodegenError`**, at the demanding call for an instance. It is
+  never a fallback to a lenient walk. A valid program refused here returns to `arch`
+  (register row R18).
+- **Ownership.** Stamping makes a declaration's synthesised body strictly concrete, so the
+  ownership universe excludes it by origin
+  ([ownership inference §1.2](ownership-inference.md#12-placement-and-universe)).
+
+**Evidence**, on the fixture of the
+[S130 evidence delta §7.2](../../tests/plan/s130-evidence-delta.md#72-synthesised-bodies-carry-their-types-row-r18-1),
+a two-constructor type whose fielded constructor holds an `Int` and a `String`, with an
+accessor for the second field:
+
+| Row | Home | Observes |
+|---|---|---|
+| Y2 | `adt/tests.rs` | The concrete accessor's view, read where it is installed, carries the stamps |
+| Y3 | `adt/tests.rs`, `traits/monomorphise/tests.rs` | The declaration and instance views carry their stamps, with the constructor identity on the accessor's arm |
+| Y4 | `traits/monomorphise/tests.rs` | A node left absent, or left residual by a parameter type holding a variable, is a located error and installs nothing; the fully stamped recipe is accepted |
+
+The instance site is where a gap can reach the strict builder: the declaration sites build
+a view only under a concrete scheme. Y1 and the types side of Y3 and Y4 are
+`cranelisp-types`'; Y5 is the binary's.
 
 ---
 
@@ -284,13 +325,8 @@ against source at `4b58ab93`, unchanged at `951622cf`:
   concreteness check (§2.1), so the parameter channel is concrete too.
 - **A template is never compiled.** A use of a template with no instance is the backend's
   located refusal, before emission. It contributes no census traffic.
-- **Synthetic views are the one exception, and it is invisible to the census.**
-  `MonoExpr::synthetic_local_from_expr` fills a non-concrete node type with the `Int`
-  placeholder ([concrete boundary §3.1.1](../arch/concrete-boundary-type.md#311-signature-driven-targets)).
-  That is a wrong concrete type (rule R-2, safety register R18 instance 3), not a residual,
-  so no census arm records it. Its typecheck call sites are the constructor and accessor
-  syntheses in `adt.rs` and `monomorphise_synth`. Its retirement is FIXME 0931's, not
-  S124's.
+- **Synthesised views are no exception.** Their nodes are stamped and their views come from
+  the same strict builder (§2.7), so no wrong concrete type stands in for a missing one.
 
 The predicted census contribution of this crate is therefore **zero records in every
 partition and arm**. *Falsifier:* a census record whose classified type was read from a
@@ -400,15 +436,14 @@ Coverage status is the spec-side annotation band, which `qa` maintains.
 | Item | Owner and trigger |
 |---|---|
 | The backend fallback arms that faces 2 and 3 once relied on are still in source | `design`/`dev` (backend), release contract §7.4, gated on its §7.3 zero read; built in S124 |
-| `MonoExpr::lenient_from_expr` has no production caller. Its callers are test support: backend `crates/cranelisp-backend/src/test_support.rs` and Binary/int test modules | `arch` (a `cranelisp-types` public item). Its narrowing to `pub(crate)` (S123 packet row K11-d) lands in S124; this crate is not a consumer and needs no change. Deletion needs its own complete consumer case |
-| The synthetic builder's `Int` placeholder (§5.1) | FIXME 0931 and safety register R18 instance 3. Census-invisible; closed when synthesised bodies carry real node types and `from_expr` is the sole builder |
+| The lenient walk, `MonoExpr::lenient_from_expr`, fabricates `Int` for a node with no concrete type. It is compiled only under `cfg(test)` or the `test-support` feature, so no production build can call it. This crate calls it nowhere; its callers are the backend's and the binary's test support | `arch` ([concrete boundary §3.1.1](../arch/concrete-boundary-type.md#311-signature-driven-targets)). Deletion waits on those tests building typed bodies |
 | Distinct-instantiation code size | A performance characteristic, not a correctness gate. The expected multiplier for accessors is near one |
 
 ## Former section numbers
 
 - §0, §1 (site verification) → §1
 - §2.1–§2.3 → unchanged
-- §2.4, §2.5, §2.7 → §2.4, §2.5, §2.6
+- §2.4, §2.5, former §2.7 → §2.4, §2.5, §2.6 (the current §2.7 is new in S130)
 - §2.6 (census cost) → §6 residuals
 - §3.1–§3.5 → §3.1–§3.4
 - §3.6 (`lenient_from_expr`) → §6 residuals

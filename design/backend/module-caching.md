@@ -423,10 +423,9 @@ persisted object. Pinned by
 
 ### 13.4 GOT data-symbol naming
 
-- The types crate's `got_data_symbol_name` is the single mint for
-  `__cranelisp_got_{module}`. It is an injective escape of the full module
-  path, with carve-outs for the entry module and platform modules. The
-  backend's `compiler::got_data_symbol_name` delegates to it.
+- The types crate owns the one mint for `__cranelisp_got_{module}`.
+  [Per-module GOT §5](per-module-got.md#5-where-the-symbols-name-comes-from-row-gs-1)
+  states where the backend reads the name, and row GS-1's cache step.
 - The symbol is exported from the owning module's object and imported by every
   object that calls into that module.
 - **Changing the mint renames every cached object's relocations**, so it lands

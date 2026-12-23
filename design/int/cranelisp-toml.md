@@ -65,7 +65,7 @@ success the REPL prints `[created Cranelisp.toml]`.
     directory or link at the path.
   - **Only the project root.** It writes a single file at
     `project_root.join("Cranelisp.toml")`.
-  - **Atomic.** The write goes through `save::atomic_write`.
+  - **Atomic.** The write goes through `source_file::write`.
   - **Never fatal.** A write failure returns `Ok(false)`, and the REPL launches
     normally.
   - **No effect on this session.** The scaffold runs after the session is

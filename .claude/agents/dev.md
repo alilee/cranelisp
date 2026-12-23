@@ -2,7 +2,7 @@
 name: dev
 description: Implement one crate-shaped surface, with its module tests
 provider: claude
-model: claude-opus-5-5
+model: claude-opus-5-6
 effort: medium
 ---
 

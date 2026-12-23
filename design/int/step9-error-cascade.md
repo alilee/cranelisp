@@ -18,9 +18,11 @@ formatting is [int.md §9](int.md#9-error-formatting-decisions-39--42).
 ## 2. Surfacing a scheduler failure
 
 - `SchedulerError::ModuleFailed` carries the failed module, the failing
-  error's text and its span. That text, and the cascade text of §4.1, is
+  error's text, its span and its file. That text, and the cascade text of §4.1, is
   the wrapped text of [int §6.11](int.md#611-module-cycles-at-publication),
   Diagnostic. It carries no span, so the wrap adds only one located prefix.
+  [S130 band §17.3](s130-src-defects.md#173-where-a-position-is-fixed)
+  replaces the span and file with the recorded location whole; not built.
 - `impl From<SchedulerError> for CranelispError` wraps it as a `ModuleError`
   whose text is `module '<m>' failed: <text>`, located at the inner error's
   span.
@@ -95,10 +97,10 @@ wrappers.
 ## 5. REPL recovery
 
 After a failed dependency wait, the eval thread calls
-`CompilerSession::reset_failed_modules`.
+`CompilerSession::reset_failed`.
 
 - It removes from the scheduler each module that the failed wait left
-  `Failed` (`reset_all_failed_modules`), so a later reference re-registers
+  `Failed`, after dropping its table if it never compiled, so a later reference re-registers
   and recompiles it from source. A module that already stood `Failed`,
   standing failed or waiting under the session lock, keeps its record, so a
   later load that reaches it is still refused.

@@ -123,11 +123,23 @@ The quoted form is the written origin, truncated to a short flat rendering.
 The stale line/column context is cleared, so the formatter recomputes it from
 the origin span.
 
+[S130 band §17.3](s130-src-defects.md#173-where-a-position-is-fixed) revises
+this with its build: the re-anchored error takes a fresh location at the
+origin span, and an error whose position is already fixed is about another
+text and passes through unchanged.
+
 ## 5. Scope
 
 The re-anchor covers errors surfaced from the two sites above. Diagnostics
 raised during expansion itself already carry the call's real span through
 `origin_span` (`src/expander.rs`).
+
+A module-capacity refusal does not enter it. It is not produced from
+expanded syntax: its own locator places it by the key whose slot could not
+be minted, or reports it against the module
+([S130 band §5.3](s130-src-defects.md#53-the-location)). Routing it there
+reads its typed variant, not its message, so §3's rule against sniffing the
+class is kept.
 
 ## 6. Evidence
 

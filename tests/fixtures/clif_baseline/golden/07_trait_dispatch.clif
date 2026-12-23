@@ -15,10 +15,10 @@ block1(v1: i64):
     return v3
 }
 ; === end CLIF user::Box.MkBox ===
-; === CLIF user::Sizeable.size$user/Box ===
-function %Sizeable.size$user/Box(i64) -> i64 system_v {
+; === CLIF user::Sizeable.size$user/Box$user ===
+function %Sizeable.size$user/Box$user(i64) -> i64 system_v {
     sig0 = (i64) system_v
-    fn0 = colocated u0:51 sig0
+    fn0 = colocated u0:52 sig0
 
 block0(v0: i64):
     jump block1(v0)
@@ -46,13 +46,13 @@ block3:
 block2(v2: i64):
     return v2
 }
-; === end CLIF user::Sizeable.size$user/Box ===
-; === CLIF user::Sizeable.size$user/Tag ===
-function %Sizeable.size$user/Tag(i64) -> i64 system_v {
+; === end CLIF user::Sizeable.size$user/Box$user ===
+; === CLIF user::Sizeable.size$user/Tag$user ===
+function %Sizeable.size$user/Tag$user(i64) -> i64 system_v {
     gv0 = symbol userextname1
     sig0 = (i64) system_v
     sig1 = (i64) -> i64 system_v
-    fn0 = colocated u0:52 sig0
+    fn0 = colocated u0:53 sig0
 
 block0(v0: i64):
     jump block1(v0)
@@ -87,7 +87,7 @@ block3:
 block2(v2: i64):
     return v2
 }
-; === end CLIF user::Sizeable.size$user/Tag ===
+; === end CLIF user::Sizeable.size$user/Tag$user ===
 ; === CLIF user::Tag.MkTag ===
 function %Tag.MkTag(i64) -> i64 system_v {
     sig0 = (i64) -> i64 system_v

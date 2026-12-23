@@ -4,10 +4,13 @@
 //! 0497 de-pool), now a sibling of the code it exercises so attribution is
 //! structural, per METHOD §2.2 / Principle 23.
 
+use cranelisp_types::ReferenceScope;
 use cranelisp_types::{Binding, Decl, FQSymbol, Symbol, TraitName, TypeName};
 
 use super::*;
+use crate::checker::TestFixture;
 use crate::traits::test_helpers::*;
+use cranelisp_types::TraitHead;
 
 fn parsed_trait(source: &str) -> TraitDecl {
     let sexps = cranelisp_frontend::parse(source).expect("trait source parses");
@@ -166,7 +169,7 @@ fn type_tail_probe_does_not_mint_shared_ids() {
         &decl.methods[0].params,
         &tail,
         &tc.state.current_module,
-        &decl.type_params,
+        &decl.head,
         decl.methods[0].span,
     ));
     assert_eq!(tc.next_id.load(Ordering::Relaxed), before);
@@ -184,7 +187,7 @@ fn hkt_type_tail_probe_ignores_unrelated_parameter_resolution_error() {
         &decl.methods[0].params,
         &tail,
         &tc.state.current_module,
-        &decl.type_params,
+        &decl.head,
         decl.methods[0].span,
     ));
 }
@@ -200,7 +203,7 @@ fn conventional_type_tail_probe_ignores_unrelated_parameter_resolution_error() {
         &decl.methods[0].params,
         &tail,
         &tc.state.current_module,
-        &decl.type_params,
+        &decl.head,
         decl.methods[0].span,
     ));
 }
@@ -224,47 +227,52 @@ fn test_no_impls_at_startup() {
     assert!(!tc.has_impl(&TraitName::from("Num"), &TypeName::from("Int")));
 }
 
+fn bound(name: &str) -> cranelisp_types::TraitBound {
+    cranelisp_types::TraitBound {
+        trait_name: test_fqtn_trait(name),
+        binding: None,
+    }
+}
+
 // spec: 03-types §3.6.1 — constraint detection: add and get trait constraints
 #[test]
 fn test_active_constraints_add_and_get() {
     let mut ac = ActiveConstraints::default();
-    ac.add(0, test_fqtn_trait("Num"));
+    ac.add(0, bound("Num"), Span::SYNTHETIC);
     assert_eq!(ac.get(0).map(|v| v.len()), Some(1));
     assert!(ac.get(1).is_none());
 }
 
-// spec: 03-types §3.6.2 — constraint propagation: duplicate adds are idempotent
+// spec: 03-types §3.6.2 — constraint propagation: duplicate adds are
+// idempotent; traits §1.5: re-adding a present bound keeps its first span.
 #[test]
 fn test_active_constraints_add_is_idempotent() {
+    let at = |start| Span {
+        start,
+        end: start + 1,
+    };
     let mut ac = ActiveConstraints::default();
-    ac.add(0, test_fqtn_trait("Num"));
-    ac.add(0, test_fqtn_trait("Num"));
-    ac.add(0, test_fqtn_trait("Eq"));
-    ac.add(0, test_fqtn_trait("Eq"));
+    ac.add(0, bound("Num"), at(1));
+    ac.add(0, bound("Num"), at(2));
+    ac.add(0, bound("Eq"), at(3));
+    ac.add(0, bound("Eq"), at(4));
     let traits = ac.get(0).unwrap();
     assert_eq!(traits.len(), 2, "duplicate adds should be ignored");
-    assert_eq!(traits[0].name.as_ref(), "Num");
-    assert_eq!(traits[1].name.as_ref(), "Eq");
-}
-
-// spec: 03-types §3.6.2 — collect constraints for specific type variable set
-#[test]
-fn test_active_constraints_collect_for_vars() {
-    let mut ac = ActiveConstraints::default();
-    ac.add(0, test_fqtn_trait("Num"));
-    ac.add(1, test_fqtn_trait("Eq"));
-
-    let collected = ac.collect_for_vars(&[0, 2]);
-    assert!(collected.contains_key(&0));
-    assert!(!collected.contains_key(&1));
-    assert!(!collected.contains_key(&2));
+    assert_eq!(traits[0].trait_name.name.as_ref(), "Num");
+    assert_eq!(traits[1].trait_name.name.as_ref(), "Eq");
+    let mut spans: Vec<_> = ac
+        .all_with_spans()
+        .map(|(_, bound, span)| (bound.trait_name.name.to_string(), span.start))
+        .collect();
+    spans.sort();
+    assert_eq!(spans, vec![("Eq".to_string(), 3), ("Num".to_string(), 1)]);
 }
 
 // spec: 03-types §3.6.2 — constraint state can be cleared
 #[test]
 fn test_active_constraints_clear() {
     let mut ac = ActiveConstraints::default();
-    ac.add(0, test_fqtn_trait("Num"));
+    ac.add(0, bound("Num"), Span::SYNTHETIC);
     ac.clear();
     assert!(ac.constraints.is_empty());
 }
@@ -355,7 +363,7 @@ fn occurrence_decl(
     cranelisp_types::TraitDecl {
         name: TraitName::from(trait_name),
         docstring: None,
-        type_params: vec![],
+        head: TraitHead::Plain,
         methods: vec![cranelisp_types::UnresolvedTraitMethodSig {
             name: Symbol::from(method),
             docstring: None,
@@ -370,7 +378,11 @@ fn occurrence_decl(
 }
 
 fn named_ty(n: &str) -> cranelisp_types::TypeExpr {
-    cranelisp_types::TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from(n)))
+    cranelisp_types::TypeExpr::Named(cranelisp_types::TypeRef::new(
+        None,
+        TypeName::from(n),
+        ReferenceScope::Enclosing,
+    ))
 }
 
 /// Lower a predicate-only required-method fixture to the classified carrier.
@@ -570,12 +582,16 @@ fn occurrence_rule_accepts_self_nested_in_applied_or_fn_type() {
         "mk",
         vec![],
         cranelisp_types::TypeExpr::Applied(
-            cranelisp_types::TypeRef::new(None, TypeName::from("Option")),
+            cranelisp_types::TypeRef::new(
+                None,
+                TypeName::from("Option"),
+                ReferenceScope::Enclosing,
+            ),
             vec![cranelisp_types::TypeExpr::SelfType],
         ),
     );
     assert!(
-        method_mentions_self(&required_method(&applied)),
+        method_mentions_self(&required_method(&applied), |_| false),
         "`(Option self)` in return position is an occurrence"
     );
     let fn_ty = occurrence_decl(
@@ -591,13 +607,13 @@ fn occurrence_rule_accepts_self_nested_in_applied_or_fn_type() {
         named_ty("Int"),
     );
     assert!(
-        method_mentions_self(&required_method(&fn_ty)),
+        method_mentions_self(&required_method(&fn_ty), |_| false),
         "`:(Fn [self] Int)` in parameter position is an occurrence"
     );
     // NEGATIVE: nothing anywhere in the tree.
     let none = occurrence_decl("Nope", "n", vec![], named_ty("Int"));
     assert!(
-        !method_mentions_self(&required_method(&none)),
+        !method_mentions_self(&required_method(&none), |_| false),
         "a signature with no `self` anywhere has no occurrence"
     );
 }
@@ -638,7 +654,7 @@ fn test_trait_method_has_constrained_scheme() {
         let var_id = scheme.type_vars[0];
         let traits = scheme.constraints.get(&var_id).unwrap();
         assert_eq!(traits.len(), 1);
-        assert_eq!(traits[0].name.as_ref(), "TestTrait");
+        assert_eq!(traits[0].trait_name.name.as_ref(), "TestTrait");
     } else {
         panic!("test-op should be registered");
     }
@@ -686,7 +702,7 @@ fn functor_decl() -> TraitDecl {
     TraitDecl {
         name: TraitName::from("Functor"),
         docstring: None,
-        type_params: vec![Symbol::from("f")],
+        head: TraitHead::Constructor(Symbol::from("f")),
         methods: vec![cranelisp_types::UnresolvedTraitMethodSig {
             name: Symbol::from("fmap"),
             docstring: None,
@@ -701,19 +717,19 @@ fn functor_decl() -> TraitDecl {
                 (
                     Symbol::from("x"),
                     TypeExpr::Applied(
-                        TypeRef::new(None, TypeName::from("f")),
+                        TypeRef::new(None, TypeName::from("f"), ReferenceScope::Enclosing),
                         vec![TypeExpr::TypeVar(Symbol::from("a"))],
                     ),
                 ),
             ],
             tail: type_expr_sexp(TypeExpr::Applied(
-                TypeRef::new(None, TypeName::from("f")),
+                TypeRef::new(None, TypeName::from("f"), ReferenceScope::Enclosing),
                 vec![TypeExpr::TypeVar(Symbol::from("b"))],
             )),
             span: Span::SYNTHETIC,
             hkt_param_index: None,
         }],
-        visibility: Visibility::Public,
+        visibility: cranelisp_types::Visibility::Public,
         span: Span::SYNTHETIC,
     }
 }
@@ -729,7 +745,7 @@ fn deftrait_never_applied_head_var_rejected_at_declaration() {
     let decl = TraitDecl {
         name: TraitName::from("Zeroable"),
         docstring: None,
-        type_params: vec![Symbol::from("a")],
+        head: TraitHead::Constructor(Symbol::from("a")),
         methods: vec![cranelisp_types::UnresolvedTraitMethodSig {
             name: Symbol::from("zed"),
             docstring: None,
@@ -738,7 +754,7 @@ fn deftrait_never_applied_head_var_rejected_at_declaration() {
             span: Span::SYNTHETIC,
             hkt_param_index: None,
         }],
-        visibility: Visibility::Public,
+        visibility: cranelisp_types::Visibility::Public,
         span: Span::SYNTHETIC,
     };
     let err = tc
@@ -770,10 +786,9 @@ fn deftrait_applied_con_var_registers_as_hkt() {
     let info = tc
         .lookup_trait_decl(&TraitName::from("Functor"))
         .expect("Functor registered");
-    assert_eq!(
-        info.type_params,
-        vec![Symbol::from("f")],
-        "HKT: non-empty type_params"
+    assert!(
+        matches!(&info.head, TraitHead::Constructor(con) if con.as_ref() == "f"),
+        "HKT: a constructor head"
     );
     assert_eq!(
         info.methods[0].hkt_param_index,
@@ -794,8 +809,8 @@ fn deftrait_bare_head_registers_conventional_not_hkt() {
         .lookup_trait_decl(&TraitName::from("NullaryRP"))
         .expect("NullaryRP registered");
     assert!(
-        info.type_params.is_empty(),
-        "conventional: empty type_params"
+        matches!(info.head, TraitHead::Plain),
+        "conventional: a plain head"
     );
     assert_eq!(
         info.methods[0].hkt_param_index, None,
@@ -827,3 +842,572 @@ fn hkt_method_with_result_only_constructor_variable_is_refused_at_the_method() {
         .register_trait_decl_self(&functor)
         .expect("fmap applies `f` in its second parameter");
 }
+
+// --- ACT-0985 ruling "A": a bound on a caller-chosen method variable
+// (traits §3.3.5; the §3.3.7 cells for `qa`, here at module grain) ---
+
+fn check_source(source: &str) -> Result<(), String> {
+    let mut tc = tc_with_prims();
+    let forms = cranelisp_frontend::build_forms(&cranelisp_frontend::parse(source).expect("parse"))
+        .expect("build");
+    tc.check_program_self(&forms)
+        .map(|_| ())
+        .map_err(|error| error.message().to_string())
+}
+
+const DISP_WORLD: &str = "(deftrait Disp (disp [x] primitives/Int))\n\
+     (deftype IB (Ib [:primitives/Int v]))\n\
+     (deftype SB (Sb [:primitives/String v]))\n\
+     (deftype ND Nd)\n\
+     (impl Disp IB (defn disp [x] 1))\n\
+     (impl Disp SB (defn disp [x] 2))\n";
+
+// spec: spec/03-types.md §3.9.2, spec/07-traits.md §7.3.6 — cells A1, A2, A6:
+// a trait method parameter's bound, bare or qualified, is part of the
+// method's contract: calls at two `Disp` types are accepted and a call at a
+// type with no `Disp` impl is refused at the call.
+#[test]
+fn a_method_variable_bound_is_part_of_the_methods_contract() {
+    for spelling in ["Disp", "test/Disp"] {
+        let world = format!(
+            "{DISP_WORLD}(deftrait ShowW (show-with [:{spelling} y x] primitives/Int))\n\
+             (impl ShowW IB (defn show-with [y x] (disp y)))\n"
+        );
+        check_source(&format!(
+            "{world}(defn f [] (primitives/add-i64 (show-with (Ib 0) (Ib 0)) (show-with (Sb \"a\") (Ib 0))))"
+        ))
+        .unwrap_or_else(|message| panic!("{spelling}: {message}"));
+        let message = check_source(&format!("{world}(defn g [] (show-with Nd (Ib 0)))"))
+            .expect_err("no Disp impl for ND");
+        assert!(
+            message.contains("Disp") && message.contains("ND"),
+            "{message}"
+        );
+    }
+}
+
+// spec: spec/07-traits.md §7.4.1 — cell A3: with two variables bounded by
+// the method's own trait, the call dispatches on the receiver `x`, not on
+// `y`.
+#[test]
+fn a_method_bounded_by_its_own_trait_dispatches_on_the_receiver() {
+    check_source(&format!(
+        "{DISP_WORLD}(deftrait Eq2 (eq-with [:Eq2 y x] primitives/Int))\n\
+         (impl Eq2 IB (defn eq-with [y x] 10))\n\
+         (impl Eq2 SB (defn eq-with [y x] 20))\n\
+         (defn f [] (primitives/add-i64 (eq-with (Ib 0) (Sb \"x\")) (eq-with (Sb \"x\") (Ib 0))))"
+    ))
+    .unwrap_or_else(|message| panic!("{message}"));
+}
+
+// spec: spec/03-types.md §3.9.2 — cell A7: an argument on a plain trait's
+// bound is a located refusal naming the trait, through the one bound
+// resolver, not the retired `<trait-bounds>` or empty-module diagnostics.
+#[test]
+fn an_applied_bound_on_a_plain_trait_method_variable_is_refused() {
+    let message = check_source(&format!(
+        "{DISP_WORLD}(deftrait ShowA (show-a [:(Disp a) y x] primitives/Int))"
+    ))
+    .expect_err("Disp takes no argument");
+    assert!(
+        message.contains("Disp")
+            && !message.contains("<trait-bounds>")
+            && !message.contains("from module ``"),
+        "{message}"
+    );
+}
+
+// spec: spec/07-traits.md §7.1, spec/08-modules.md §8.2 — cell A3's
+// registration order: a trait whose method fails to resolve leaves no trait
+// behind, so the trait's name stays free and a re-submission meets the same
+// error rather than "already defined"; the corrected declaration registers.
+#[test]
+fn a_trait_whose_method_fails_to_resolve_is_not_left_registered() {
+    let mut tc = tf_prims();
+    let bad = parsed_trait("(deftrait Two (one [x] x) (two [:Nope y x] x))");
+    let first = tc
+        .register_trait_decl_self(&bad)
+        .expect_err("Nope is unknown");
+    assert!(first.message().contains("Nope"), "{}", first.message());
+    assert!(
+        tc.lookup_trait_decl(&TraitName::from("Two")).is_none(),
+        "no half-registered trait"
+    );
+    let retry = tc
+        .register_trait_decl_self(&bad)
+        .expect_err("still unknown");
+    assert_eq!(retry.message(), first.message());
+
+    tc.register_trait_decl_self(&parsed_trait(
+        "(deftrait Two (one [x] x) (two [:Two y x] x))",
+    ))
+    .expect("the trait's own name bounds a method variable");
+    assert!(tc.lookup_trait_decl(&TraitName::from("Two")).is_some());
+}
+
+// ---- Row IV-1 at registration (traits §3.3.1, §3.3.7 "For traits/registry") ----
+
+/// `source` checked, then each of `later` checked as a later cluster of the
+/// same module.
+fn check_in_turns(source: &str, later: &[&str]) -> (TestFixture, Vec<Result<(), String>>) {
+    let mut tc = tc_with_prims();
+    let check = |tc: &mut TestFixture, source: &str| {
+        let forms =
+            cranelisp_frontend::build_forms(&cranelisp_frontend::parse(source).expect("parse"))
+                .expect("build");
+        tc.check_program_self(&forms)
+            .map(|_| ())
+            .map_err(|error| error.message().to_string())
+    };
+    check(&mut tc, source).unwrap_or_else(|message| panic!("{source}: {message}"));
+    let results = later.iter().map(|source| check(&mut tc, source)).collect();
+    (tc, results)
+}
+
+fn method_record(tc: &TestFixture, name: &str) -> cranelisp_types::TraitMethodRecord {
+    tc.symbol_table()
+        .get(name)
+        .and_then(Binding::trait_method)
+        .cloned()
+        .unwrap_or_else(|| panic!("{name} is a method record"))
+}
+
+/// The binding of `record`'s bound by its own trait on its receiver.
+fn receiver_binding(record: &cranelisp_types::TraitMethodRecord) -> Option<Type> {
+    record
+        .scheme
+        .constraints
+        .get(&record.receiver())
+        .into_iter()
+        .flatten()
+        .find(|bound| bound.trait_name == record.trait_name)
+        .and_then(|bound| bound.binding.clone())
+}
+
+const LOOKUP_TWO: &str = "(deftrait (Lookup [a]) (contains? [:a needle stack] primitives/Bool) \
+     (first [stack] a))";
+
+// spec: spec/07-traits.md §7.1, §7.3.6 — traits §3.3.7: an `ImplFixed` head
+// registers with one binder shared across its method records: `contains?`'s
+// needle and `first`'s result are the receiver's binding, one variable.
+// The never-applied rejection, which is the `Constructor` head's, does not
+// fire although `a` is never applied.
+#[test]
+fn an_impl_fixed_head_registers_with_its_binder_shared_across_records() {
+    let (tc, _) = check_in_turns(LOOKUP_TWO, &[]);
+    let contains = method_record(&tc, "Lookup.contains?");
+    let first = method_record(&tc, "Lookup.first");
+    let Some(Type::Var(beta)) = receiver_binding(&contains) else {
+        panic!("contains? binds its receiver: {contains:?}");
+    };
+    assert_eq!(receiver_binding(&first), Some(Type::Var(beta)), "{first:?}");
+    assert!(
+        matches!(&contains.scheme.ty, Type::Fn(params, _)
+            if params == &vec![Type::Var(beta), Type::Var(contains.receiver())]),
+        "{contains:?}"
+    );
+    assert!(
+        matches!(&first.scheme.ty, Type::Fn(params, ret)
+            if params == &vec![Type::Var(first.receiver())] && **ret == Type::Var(beta)),
+        "{first:?}"
+    );
+}
+
+// spec: spec/07-traits.md §7.1.6; repl/spec.md §18.6 — traits §3.3.7 and
+// "Interface identity": a redeclaration with the binder renamed is the same
+// interface; one that moves the binder, so `first` returns a method-local
+// variable rather than the binder, is refused and the first trait stays live.
+#[test]
+fn a_renamed_binder_is_the_same_interface_and_a_moved_one_is_not() {
+    let (_, results) = check_in_turns(
+        LOOKUP_TWO,
+        &[
+            "(deftrait (Lookup [b]) (contains? [:b needle stack] primitives/Bool) (first [stack] b))",
+        ],
+    );
+    results[0].clone().expect("renamed binder accepted");
+
+    let (tc, results) = check_in_turns(
+        LOOKUP_TWO,
+        &[
+            "(deftrait (Lookup [a]) (contains? [:a needle stack] primitives/Bool) (first [stack] c))",
+        ],
+    );
+    let message = results[0].clone().expect_err("moved binder refused");
+    assert!(message.contains("Lookup"), "{message}");
+    let first = method_record(&tc, "Lookup.first");
+    assert!(
+        matches!(&first.scheme.ty, Type::Fn(_, ret) if Some((**ret).clone()) == receiver_binding(&first)),
+        "the first trait stays live: {first:?}"
+    );
+}
+
+// spec: spec/07-traits.md §7.1.6 — traits §3.3.7 cell R7: moving the receiver
+// between two parameters bounded by the trait itself is a changed interface,
+// although the two schemes are equal under plain renaming; the first trait
+// stays live. Its control renames `y`.
+#[test]
+fn a_redeclaration_that_moves_the_receiver_is_refused() {
+    let first = "(deftrait Eq2 (eq-with [:Eq2 y x] primitives/Int))";
+    let (tc, results) = check_in_turns(
+        first,
+        &["(deftrait Eq2 (eq-with [x :Eq2 y] primitives/Int))"],
+    );
+    let message = results[0].clone().expect_err("moved receiver refused");
+    assert!(message.contains("Eq2"), "{message}");
+    let record = method_record(&tc, "Eq2.eq-with");
+    assert!(
+        matches!(&record.scheme.ty, Type::Fn(params, _)
+            if params.get(1) == Some(&Type::Var(record.receiver()))),
+        "the first trait stays live: {record:?}"
+    );
+
+    let (_, results) = check_in_turns(
+        first,
+        &["(deftrait Eq2 (eq-with [:Eq2 z x] primitives/Int))"],
+    );
+    results[0].clone().expect("renamed control accepted");
+}
+
+// spec: spec/07-traits.md §7.4.1 — traits §3.3.7: each head kind's records
+// name their receiver through `receiver()`: the implementing-type variable
+// for `Plain` and `ImplFixed`, the constructor variable for `Constructor`.
+#[test]
+fn each_head_kind_names_its_receiver() {
+    let (tc, _) = check_in_turns(
+        &format!(
+            "(deftrait Disp (disp [x] primitives/Int))\n{LOOKUP_TWO}\n\
+             (deftrait (Fun f) (fmap [:(Fn [a] b) g :(f a) x] (f b)))"
+        ),
+        &[],
+    );
+    let disp = method_record(&tc, "Disp.disp");
+    assert!(
+        matches!(&disp.scheme.ty, Type::Fn(params, _) if params == &vec![Type::Var(disp.receiver())]),
+        "{disp:?}"
+    );
+    let contains = method_record(&tc, "Lookup.contains?");
+    assert!(
+        matches!(&contains.scheme.ty, Type::Fn(params, _)
+            if params.get(1) == Some(&Type::Var(contains.receiver()))),
+        "{contains:?}"
+    );
+    let fmap = method_record(&tc, "Fun.fmap");
+    assert!(
+        matches!(&fmap.scheme.ty, Type::Fn(params, _)
+            if matches!(params.get(1), Some(Type::TyConApp(head, _)) if *head == fmap.receiver())),
+        "{fmap:?}"
+    );
+}
+
+// spec: spec/07-traits.md §7.1.1 — traits §3.3.1: `self` written as a
+// bound's argument types no value, so `:(Lookup self) b` is not an occurrence
+// of the implementing type; the method is refused for the occurrence reason.
+#[test]
+fn a_bound_argument_self_is_not_an_occurrence() {
+    let message = check_source(
+        "(deftrait (Lookup [a]) (contains? [:a needle stack] primitives/Bool) \
+         (bad [:(Lookup self) b] primitives/Bool))",
+    )
+    .expect_err("no occurrence");
+    assert!(
+        message.contains("no occurrence of the implementing"),
+        "{message}"
+    );
+}
+
+// spec: spec/03-types.md §3.9.4 — traits §3.3.7 bound resolver: a bound type
+// variable in a trait method's result tail joins the record's scheme on its
+// subject, beside the receiver's own bound.
+#[test]
+fn a_bound_type_variable_in_a_result_tail_joins_the_records_scheme() {
+    let (tc, _) = check_in_turns(
+        "(deftrait Disp (disp [x] primitives/Int))\n\
+         (deftrait Mk (mk [x] (Fn [:Disp a] a)))",
+        &[],
+    );
+    let mk = method_record(&tc, "Mk.mk");
+    let Type::Fn(_, ret) = &mk.scheme.ty else {
+        panic!("{mk:?}");
+    };
+    let Type::Fn(inner, _) = &**ret else {
+        panic!("{mk:?}");
+    };
+    let [Type::Var(a)] = inner.as_slice() else {
+        panic!("{mk:?}");
+    };
+    let on_a: Vec<_> = mk
+        .scheme
+        .constraints
+        .get(a)
+        .into_iter()
+        .flatten()
+        .map(|bound| bound.trait_name.name.to_string())
+        .collect();
+    assert_eq!(on_a, vec!["Disp".to_string()], "{mk:?}");
+    assert!(mk.scheme.type_vars.contains(a), "{mk:?}");
+}
+
+// spec: spec/07-traits.md §7.1.6; repl/spec.md §18.6 — traits §2 "Interface
+// identity": a `Constructor` head is compared by its resolved schemes, not
+// by method names and arities. A changed result type of the same arity is
+// refused and the first trait stays live; a renamed constructor variable
+// and a renamed method-local variable are the same interface.
+#[test]
+fn a_constructor_head_redeclaration_is_compared_by_its_schemes() {
+    let first = "(deftrait (Fun f) (fmap [:(Fn [a] b) g :(f a) x] (f b)))";
+    let (tc, results) = check_in_turns(
+        first,
+        &["(deftrait (Fun f) (fmap [:(Fn [a] b) g :(f a) x] (f a)))"],
+    );
+    let message = results[0].clone().expect_err("a changed result is refused");
+    assert!(message.contains("Fun"), "{message}");
+    let fmap = method_record(&tc, "Fun.fmap");
+    assert!(
+        matches!(&fmap.scheme.ty, Type::Fn(params, ret)
+            if matches!((&params[0], &**ret),
+                (Type::Fn(_, b), Type::TyConApp(_, args)) if args.first() == Some(&**b))),
+        "the first trait stays live: {fmap:?}"
+    );
+
+    let (_, results) = check_in_turns(
+        first,
+        &["(deftrait (Fun h) (fmap [:(Fn [c] d) g :(h c) x] (h d)))"],
+    );
+    results[0].clone().expect("renamed variables accepted");
+}
+
+// spec: spec/07-traits.md §7.1.6 — traits §2 "Interface identity": visibility
+// is part of the interface, so a redeclaration that changes it is refused and
+// the first trait keeps its visibility. The control repeats the visibility.
+#[test]
+fn a_redeclaration_that_changes_visibility_is_refused() {
+    for (first, changed) in [
+        (
+            "(deftrait Disp (disp [x] primitives/Int))",
+            "(deftrait- Disp (disp [x] primitives/Int))",
+        ),
+        (
+            "(deftrait- Disp (disp [x] primitives/Int))",
+            "(deftrait Disp (disp [x] primitives/Int))",
+        ),
+        (
+            "(deftrait (Fun f) (fmap [:(Fn [a] b) g :(f a) x] (f b)))",
+            "(deftrait- (Fun f) (fmap [:(Fn [a] b) g :(f a) x] (f b)))",
+        ),
+    ] {
+        let (tc, results) = check_in_turns(first, &[changed, first]);
+        let message = results[0].clone().expect_err(changed);
+        assert!(message.contains("already defined"), "{changed}: {message}");
+        results[1]
+            .clone()
+            .expect("the control repeats the visibility");
+        let name = if first.contains("Fun") { "Fun" } else { "Disp" };
+        let live = tc
+            .symbol_table()
+            .get(name)
+            .expect("trait stays live")
+            .visibility;
+        let expected = if first.contains("deftrait-") {
+            cranelisp_types::Visibility::Private
+        } else {
+            cranelisp_types::Visibility::Public
+        };
+        assert_eq!(live, expected, "{first}");
+    }
+}
+
+// ---- Row RT-1: an equivalent redeclaration is staged (traits §2) ----
+
+/// `first`, then each of `later`, checked as clusters of module `test` into a
+/// fresh staging table that is published on success, as the binary commits a
+/// turn. Each later result carries the staging table the cluster wrote.
+type ClusterOutcome = Result<cranelisp_types::SymbolTable<(), ()>, String>;
+
+fn retrait_clusters(first: &str, later: &[&str]) -> (TestFixture, Vec<ClusterOutcome>) {
+    let tc = crate::program::test_support::tc_with_prims();
+    let module = tc.state.current_module.clone();
+    let cluster = |source: &str| {
+        let entries: Vec<_> = cranelisp_frontend::parse(source)
+            .expect("parse")
+            .iter()
+            .flat_map(|sexp| cranelisp_frontend::build_form(sexp).expect("build"))
+            .collect();
+        let mut staging = cranelisp_types::SymbolTable::<(), ()>::new_with_params(module.clone());
+        let result = {
+            let mut ctx = crate::cluster::SymbolTableAccess::cluster(
+                &tc.modules,
+                &mut staging,
+                module.clone(),
+            );
+            crate::form::check_forms(
+                entries,
+                &mut ctx,
+                &tc.modules,
+                &tc.module_aliases,
+                &tc.prelude_fallback,
+            )
+        };
+        match result {
+            Ok(_) => {
+                crate::checker::test_support::publish_held_impl_shells(&mut staging);
+                let published = staging.clone();
+                tc.modules
+                    .get_mut(&module)
+                    .expect("live module")
+                    .publish_staged(staging, &[])
+                    .unwrap_or_else(|error| panic!("{source}: publication refused: {error:?}"));
+                Ok(published)
+            }
+            Err(error) => Err(format!("{error:?}")),
+        }
+    };
+    cluster(first).unwrap_or_else(|message| panic!("{first}: {message}"));
+    let results = later.iter().map(|source| cluster(source)).collect();
+    (tc, results)
+}
+
+fn live_trait(tc: &TestFixture, name: &str) -> cranelisp_types::TraitRecord {
+    match tc
+        .symbol_table()
+        .get(name)
+        .map(|binding| &binding.declaration)
+    {
+        Some(Decl::Trait(record)) => record.clone(),
+        other => panic!("{name} is a trait: {other:?}"),
+    }
+}
+
+// spec: spec/07-traits.md §7.1.6; repl/spec.md §18.6 — traits §2, row RT-1:
+// a redeclaration of the same interface found in the live table is staged
+// with the trait record and every method record, so its publication replaces
+// the live ones. Renamed binder, renamed constructor and method-local
+// variables, and a respelled scalar are each the same interface.
+#[test]
+fn an_equivalent_redeclaration_of_a_live_trait_stages_its_records() {
+    for (first, again, methods) in [
+        (
+            LOOKUP_TWO,
+            "(deftrait (Lookup [b]) (contains? [:b needle stack] primitives/Bool) (first [stack] b))",
+            &["Lookup.contains?", "Lookup.first"][..],
+        ),
+        (
+            "(deftrait (Fun f) (fmap [:(Fn [a] b) g :(f a) x] (f b)))",
+            "(deftrait (Fun h) (fmap [:(Fn [c] d) g :(h c) x] (h d)))",
+            &["Fun.fmap"][..],
+        ),
+        (
+            "(deftrait Sz (sz [x :Int n] Int))",
+            "(deftrait Sz (sz [x :primitives/Int n] primitives/Int))",
+            &["Sz.sz"][..],
+        ),
+    ] {
+        let (_, results) = retrait_clusters(first, &[again]);
+        let staging = results[0]
+            .as_ref()
+            .unwrap_or_else(|message| panic!("{again}: {message}"));
+        let trait_name = methods[0].split('.').next().expect("trait");
+        assert!(
+            matches!(
+                staging.get(trait_name).map(|binding| &binding.declaration),
+                Some(Decl::Trait(_))
+            ),
+            "{again}: the trait record is staged"
+        );
+        for method in methods {
+            assert!(
+                staging
+                    .get(method)
+                    .and_then(Binding::trait_method)
+                    .is_some(),
+                "{again}: {method} is staged"
+            );
+        }
+    }
+}
+
+// spec: repl/spec.md §18.6 — row RT-1: the re-established trait's documentation
+// and default template are the second declaration's once published.
+#[test]
+fn a_republished_trait_carries_the_second_documentation_and_default_body() {
+    let (tc, results) = retrait_clusters(
+        r#"(deftrait Dc "first doc" (dm "m one" [x] 1))"#,
+        &[r#"(deftrait Dc "second doc" (dm "m two" [x] 2))"#],
+    );
+    results[0]
+        .clone()
+        .expect("equivalent redeclaration accepted");
+    let record = live_trait(&tc, "Dc");
+    assert_eq!(record.docstring.as_deref(), Some("second doc"));
+    let method = &record.info.methods[0];
+    assert_eq!(method.docstring.as_deref(), Some("m two"));
+    let body = format!("{:?}", method_default_body(method).expect("a default"));
+    assert!(body.contains("value: 2"), "{body}");
+    assert_eq!(
+        method_record(&tc, "Dc.dm").docstring.as_deref(),
+        Some("m two")
+    );
+}
+
+// spec: spec/07-traits.md §7.1.6 — row RT-1: a second equivalent declaration
+// in one unpublished cluster finds the first in staging and writes nothing.
+#[test]
+fn a_second_equivalent_declaration_in_one_cluster_writes_nothing() {
+    let (_, results) = retrait_clusters(
+        "(deftrait Disp (disp [x] primitives/Int))",
+        &["(deftrait Two (two [x] 1)) (deftrait Two (two [y] 1))"],
+    );
+    let staging = results[0].as_ref().expect("both declarations accepted");
+    assert!(
+        staging
+            .get("Two.two")
+            .and_then(Binding::trait_method)
+            .is_some()
+    );
+}
+
+// spec: spec/07-traits.md §7.1.6, §7.12.1; repl/spec.md §18.6 — traits §2,
+// "A default keeps its inferred type", row TD7: whether each method is
+// required or has a default is compared before the head is read, so a
+// default added or removed, with and without a written result, is refused as
+// a changed interface, and one added to a higher-kinded trait is refused
+// without a panic. The first trait stays live; the control repeats it.
+#[test]
+fn td7_a_changed_classification_is_refused_before_the_head() {
+    let disp = "(deftrait Disp (disp [x] primitives/Int))";
+    let defaulted = "(deftrait Disp (disp [x] 7))";
+    let annotated = "(deftrait Disp (disp [x] :primitives/Int 7))";
+    let fun = "(deftrait (Fun f) (fmap [:(Fn [a] b) g :(f a) x] (f b)))";
+    let fun_default = "(deftrait (Fun f) (fmap [:(Fn [a] b) g :(f a) x] x))";
+    for (first, changed, first_has_default) in [
+        (disp, defaulted, false),
+        (disp, annotated, false),
+        (defaulted, disp, true),
+        (annotated, disp, true),
+        (fun, fun_default, false),
+    ] {
+        let (tc, results) = check_in_turns(first, &[changed, first]);
+        let message = results[0].clone().expect_err(changed);
+        assert!(message.contains("already defined"), "{changed}: {message}");
+        results[1]
+            .clone()
+            .expect("the control repeats the first trait");
+        let name = if first == fun { "Fun" } else { "Disp" };
+        let method = if first == fun {
+            "Fun.fmap"
+        } else {
+            "Disp.disp"
+        };
+        let live = tc
+            .lookup_trait_decl(&TraitName::from(name))
+            .expect("the trait stays live");
+        assert_eq!(
+            method_default_body(&live.methods[0]).is_some(),
+            first_has_default,
+            "{first}: the first classification stays live"
+        );
+        method_record(&tc, method);
+    }
+}
+
+mod default_keeps_type_tests;

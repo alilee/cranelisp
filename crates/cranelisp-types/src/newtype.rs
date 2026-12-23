@@ -150,6 +150,37 @@ impl std::fmt::Display for FQTraitName {
     }
 }
 
+/// Where a symbol's reference is read.
+///
+/// The reader writes [`Enclosing`](Self::Enclosing) on every symbol. A macro
+/// expansion's result carries [`Module`](Self::Module) on the symbols its
+/// template wrote, so a name the macro's author wrote binds where the macro
+/// is defined (spec §9.8). The frontend writes `Module` on the references that
+/// are the compiler's own, in a lowered template and a synthesised macro
+/// clause, so no import alias of the program redirects them.
+///
+/// A scope is read only where a symbol is a reference. A binder, a
+/// declaration name, a syntax head, a type variable and quoted data ignore
+/// it. [`Sexp`](crate::Sexp) cannot say which positions those are, so every
+/// symbol carries one; in the syntax tree only the reference nodes do
+/// ([`Expr::Var`](crate::Expr::Var), [`SymbolRef`], [`TypeRef`],
+/// [`TraitRef`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ReferenceScope {
+    /// The enclosing form's lexical scope, then the module the form is
+    /// compiled in. Every symbol the reader produces.
+    #[default]
+    Enclosing,
+    /// That module's top-level scope: its definitions, imports, aliases,
+    /// parent and prelude fallback. No local binding binds the reference.
+    ///
+    /// The name is resolved as written at the module's top level: a bare
+    /// name, an alias-led path and `super` are read with it as the referring
+    /// module. Access is still judged from the module being compiled
+    /// (spec §9.3.4).
+    Module(ModuleFullPath),
+}
+
 /// Syntactic-stage trait reference — captures **as-written** qualification.
 ///
 /// At the AST stage:
@@ -172,11 +203,21 @@ impl std::fmt::Display for FQTraitName {
 pub struct TraitRef {
     pub module: Option<ModuleFullPath>,
     pub name: TraitName,
+    /// Where the reference is read; copied from the source symbol it was
+    /// built from.
+    pub scope: ReferenceScope,
 }
 
 impl TraitRef {
-    pub fn new(module: Option<ModuleFullPath>, name: TraitName) -> Self {
-        TraitRef { module, name }
+    /// A reference as written. `scope` is the scope of the source symbol the
+    /// reference is built from; the compiler's own synthesis names
+    /// [`ReferenceScope::Enclosing`].
+    pub fn new(module: Option<ModuleFullPath>, name: TraitName, scope: ReferenceScope) -> Self {
+        TraitRef {
+            module,
+            name,
+            scope,
+        }
     }
 }
 
@@ -216,11 +257,21 @@ impl std::fmt::Display for TraitRef {
 pub struct SymbolRef {
     pub module: Option<ModuleFullPath>,
     pub name: Symbol,
+    /// Where the reference is read; copied from the source symbol it was
+    /// built from.
+    pub scope: ReferenceScope,
 }
 
 impl SymbolRef {
-    pub fn new(module: Option<ModuleFullPath>, name: Symbol) -> Self {
-        SymbolRef { module, name }
+    /// A reference as written. `scope` is the scope of the source symbol the
+    /// reference is built from; the compiler's own synthesis names
+    /// [`ReferenceScope::Enclosing`].
+    pub fn new(module: Option<ModuleFullPath>, name: Symbol, scope: ReferenceScope) -> Self {
+        SymbolRef {
+            module,
+            name,
+            scope,
+        }
     }
 }
 
@@ -254,11 +305,21 @@ impl std::fmt::Display for SymbolRef {
 pub struct TypeRef {
     pub module: Option<ModuleFullPath>,
     pub name: TypeName,
+    /// Where the reference is read; copied from the source symbol it was
+    /// built from.
+    pub scope: ReferenceScope,
 }
 
 impl TypeRef {
-    pub fn new(module: Option<ModuleFullPath>, name: TypeName) -> Self {
-        TypeRef { module, name }
+    /// A reference as written. `scope` is the scope of the source symbol the
+    /// reference is built from; the compiler's own synthesis names
+    /// [`ReferenceScope::Enclosing`].
+    pub fn new(module: Option<ModuleFullPath>, name: TypeName, scope: ReferenceScope) -> Self {
+        TypeRef {
+            module,
+            name,
+            scope,
+        }
     }
 }
 

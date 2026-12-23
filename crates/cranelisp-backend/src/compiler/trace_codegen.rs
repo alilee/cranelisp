@@ -62,7 +62,7 @@
 //! addresses and how each is now sourced:
 //!
 //! 1. **GOT base** (per traced group). Referenced via the module's GOT **data
-//!    symbol** (`got_data_symbol_name`), declared `Linkage::Import` +
+//!    symbol** (`CompileContext::import_module_got`), declared `Linkage::Import` +
 //!    `global_value` — never the stale `got_base` i64. Grouping is by
 //!    `ModuleFullPath` (each module has its own GOT data symbol) rather than the
 //!    raw base. Object-mode existence: every user/stdlib module compiled in
@@ -112,7 +112,7 @@
 //!    JIT-only / object-only branch in this file.
 
 use cranelift::prelude::*;
-use cranelift_module::{FuncId, Linkage, Module};
+use cranelift_module::{FuncId, Module};
 
 use cranelisp_intrinsics::trace::DescriptorKind;
 use cranelisp_types::{
@@ -760,14 +760,7 @@ where
             // (NOT the stale compiling-process `got_base` iconst). Declared
             // `Linkage::Import`; emitted (object) / registered (JIT) elsewhere.
             // This is the same pattern `apply.rs::compile_direct_call` uses.
-            let got_sym = crate::compiler::got_data_symbol_name(module_path);
-            let got_data_id = self
-                .module
-                .declare_data(&got_sym, Linkage::Import, false, false)
-                .map_err(|e| CranelispError::CodegenError {
-                    message: format!("failed to declare GOT data '{got_sym}': {e}"),
-                    location: ErrorLocation::from_span(span),
-                })?;
+            let got_data_id = self.ctx.import_module_got(self.module, module_path, span)?;
 
             // The site's three buffers (trace-codegen.md §5.1). `slots` and
             // `wrappers` are read-only; `originals` is written only by a

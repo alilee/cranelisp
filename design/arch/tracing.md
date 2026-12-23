@@ -99,7 +99,7 @@ table states where source differs.
 ### 2.3 Why a value
 
 **The form exists to hand its data to library functions that format and
-present it** (user ruling, 2026-11-30). `stdlib/core/trace.cl` is such a
+present it** (user ruling, 2026-11-30). `stdlib/core/tracing.cl` is such a
 library: it re-exports the ADT names and adds `trace-show-tree`, `trace-show`
 and `trace-call-string`, ordinary functions over `Trace`. None of it is in the
 prelude.
@@ -352,7 +352,7 @@ and the scalar renderers; it publishes no entry.
 
 The binary contributes no trace body, registration, formatter or discovery
 ([BC §6](bounded-contexts.md#6-binary-int-src-cratescranelisp-exe-bundle)).
-It computes the covered set (§5.1.1) and loads `core.trace` as ordinary
+It computes the covered set (§5.1.1) and loads `core.tracing` as ordinary
 library code. `discover-tests` is not part of this family
 ([test discovery](test-discovery.md)).
 

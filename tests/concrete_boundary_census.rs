@@ -1,19 +1,5 @@
 use std::{fs, path::Path, process::Command};
 
-const ALLOWED_SITES: [(&str, &str, &str); 1] = [(
-    "crates/cranelisp-types/src/mono_expr.rs",
-    "fn lenient_from_expr() { let x = t.unwrap_or(ConcreteType::Int); }",
-    "fn lenient_from_expr() {}",
-)];
-
-fn allowed_sites(root: &Path) {
-    for (relative, source, _) in ALLOWED_SITES {
-        let path = root.join(relative);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, source).unwrap();
-    }
-}
-
 fn census(root: &Path) -> (bool, String) {
     // read-only on project_root: checker input and executable, no production writes.
     let checker =
@@ -42,37 +28,10 @@ fn s125_nc2_production_concrete_boundary_census() {
     assert!(ok, "{report}");
 }
 
-// spec: AGENTS.md — Assurance: an allowance must expire when its fabrication site is removed.
-#[test]
-fn s125_nc2_stale_allow_list_detection_proof() {
-    let root = tempfile::tempdir().unwrap();
-    allowed_sites(root.path());
-    assert!(census(root.path()).0, "all allowances match actual sites");
-    for (relative, source, without_fallback) in ALLOWED_SITES {
-        let path = root.path().join(relative);
-        for replacement in [Some(without_fallback), None] {
-            match replacement {
-                Some(text) => fs::write(&path, text).unwrap(),
-                None => fs::remove_file(&path).unwrap(),
-            }
-            let (ok, report) = census(root.path());
-            assert!(
-                !ok && report.contains(&format!("{relative}: stale-allow-list"))
-                    && report.lines().count() == 1,
-                "removed fallback or file must expire only its allowance: {report}"
-            );
-            fs::write(&path, source).unwrap();
-            let (ok, report) = census(root.path());
-            assert!(ok, "restoring the allowed site clears the gate: {report}");
-        }
-    }
-}
-
 // spec: AGENTS.md — Assurance: each instrument must detect a planted fault and accept its absence.
 #[test]
 fn s125_nc2_detection_proof() {
     let root = tempfile::tempdir().unwrap();
-    allowed_sites(root.path());
     let src = root.path().join("src");
     fs::create_dir(&src).unwrap();
     let path = src.join("main.rs");
@@ -85,7 +44,11 @@ fn s125_nc2_detection_proof() {
         #[cfg(test)] mod external;
     "#;
     fs::write(&path, sound).unwrap();
-    fs::write(src.join("external.rs"), "fn unit() { Type::default(); }").unwrap();
+    fs::write(
+        src.join("external.rs"),
+        "fn unit() { Type::default(); test_support::lenient_from_expr(); }",
+    )
+    .unwrap();
     assert!(
         census(root.path()).0,
         "clean code, comments, literals and test modules excluded"
@@ -120,22 +83,78 @@ fn s125_nc2_detection_proof() {
         fs::write(&path, sound).unwrap();
         assert!(census(root.path()).0, "negative leg after removing {fault}");
     }
-    for (relative, source, _) in ALLOWED_SITES {
-        let path = root.path().join(relative);
+    for gate in [
+        "test",
+        "all(test, debug_assertions)",
+        r#"any(test, feature = "test-support")"#,
+    ] {
+        for item in [
+            "fn walk() { test_support::lenient_from_expr(); let x = t.unwrap_or(ConcreteType::Int); }",
+            "impl X { GATE fn walk() { test_support::lenient_from_expr(); let x = t.unwrap_or(ConcreteType::Int); } }",
+            "mod external;",
+        ] {
+            let gated = if item.contains("GATE") {
+                item.replace("GATE", &format!("#[cfg({gate})]"))
+            } else {
+                format!("#[cfg({gate})] {item}")
+            };
+            fs::write(
+                &path,
+                if item == "mod external;" {
+                    gated
+                } else {
+                    format!("{sound}\n{gated}")
+                },
+            )
+            .unwrap();
+            let (ok, report) = census(root.path());
+            assert!(ok, "gated {gate}: {report}");
+            let ungated = item.replace("GATE", "");
+            fs::write(
+                &path,
+                if item == "mod external;" {
+                    ungated
+                } else {
+                    format!("{sound}\n{ungated}")
+                },
+            )
+            .unwrap();
+            let (ok, report) = census(root.path());
+            assert!(!ok, "ungated item must be reported: {report}");
+            fs::write(&path, sound).unwrap();
+            assert!(census(root.path()).0);
+        }
+    }
+    for gate in [
+        r#"feature = "test-support""#,
+        r#"feature = "other""#,
+        "not(test)",
+        r#"any(test, feature = "other")"#,
+    ] {
         fs::write(
             &path,
-            format!("{source}\nfn elsewhere() {{ let x = t.unwrap_or(ConcreteType::Int); }}"),
+            format!("{sound}\n#[cfg({gate})] fn walk() {{ test_support::lenient_from_expr(); }}"),
         )
         .unwrap();
         let (ok, report) = census(root.path());
         assert!(
-            !ok && report.contains("fallback-type") && !report.contains("stale-allow-list"),
-            "allow-list cannot cover a neighboring site in {relative}: {report}"
+            !ok && report.contains("production-lenient-walk"),
+            "production cfg {gate}: {report}"
         );
-        fs::write(&path, source).unwrap();
-        assert!(
-            census(root.path()).0,
-            "removing the neighboring plant clears the gate"
-        );
+        fs::write(&path, sound).unwrap();
+        assert!(census(root.path()).0);
+    }
+    for (source, expected) in [
+        ("fn caller() { test_support::lenient_from_expr(); }", false),
+        (
+            "#[cfg(test)] mod unit { fn caller() { test_support::lenient_from_expr(); } }",
+            true,
+        ),
+    ] {
+        fs::write(&path, format!("{sound}\n{source}")).unwrap();
+        let (ok, report) = census(root.path());
+        assert_eq!(ok, expected, "{report}");
+        fs::write(&path, sound).unwrap();
+        assert!(census(root.path()).0);
     }
 }

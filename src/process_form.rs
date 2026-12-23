@@ -47,7 +47,10 @@ mod cache_restore;
 mod dependency;
 #[cfg(test)]
 pub(crate) use dependency::admit_declared_child;
+#[cfg(test)]
+pub(crate) use dependency::{Drive, drive_reference_for_eval};
 mod entry;
+pub(crate) use entry::is_reentry_refusal;
 pub(crate) mod form_dispatch;
 mod form_walk;
 mod macro_clause;
@@ -55,16 +58,23 @@ mod macro_resolution;
 mod platform;
 mod type_query;
 
-pub(crate) use self::begin_split::{RefusalKind, WalkStop, partition_expanded, walk_begin};
+pub(crate) use self::begin_split::PendingCheckpoint;
+pub(crate) use self::begin_split::{
+    BeginPartition, BeginStop, FormEntries, RecordedCheckpoint, RefusalKind, WalkStop,
+    definition_positions, locate_cluster_refusal, partition_expanded, walk_begin, withdrawal_plan,
+};
+#[cfg(test)]
+pub(crate) use self::begin_split::{BoundMacro, PriorMacro};
 pub(crate) use self::dependency::{
     Asker, ancestor_steps, drive_module_dep, establish_ancestors, mod_declarations,
-    publish_module_head, record_declared_children,
+    publish_module_head,
 };
 use self::dependency::{
     BlockAction, GapVerdict, drive_submodules, ensure_prelude_bit, fq_module_is_loaded,
-    gap_verdict, handle_export, handle_import, handle_mod, inject_prelude_if_needed,
+    gap_verdict, handle_export, handle_import, inject_prelude_if_needed,
 };
 pub(crate) use self::macro_clause::cached_clauses_keep_the_abi;
+pub(crate) use self::macro_clause::withdraw_checkpoints;
 use self::platform::handle_platform;
 // `load_fresh` (the fresh dependency load) lives in `dependency`; `cache_restore`
 // reaches it via `super::load_fresh`, so it must be in the parent's scope.
@@ -80,13 +90,8 @@ use self::macro_resolution::compile_macro_if_needed;
 use self::dependency::gap_member;
 pub(crate) use self::dependency::{gap_target_module, unresolved_reference_message};
 pub(crate) use self::form_dispatch::{
-    record_imports_on_symbol_table, record_submodule_on_symbol_table,
+    record_imports_on_symbol_table, record_submodule_on_symbol_table, withdraw_refused_children,
 };
-// `splice_inline_mod_to_bare`/`write_inline_mod_to_disk` are `pub(crate)` in
-// `dependency`; their only callers are the sibling/worker test modules — re-export
-// on the parent path (test-only, gated to avoid a lib-build unused-import warning).
-#[cfg(test)]
-pub(crate) use self::dependency::{splice_inline_mod_to_bare, write_inline_mod_to_disk};
 // `LayoutHashGate`/`layout_hash_gate` are `pub(crate)` in `platform`; their only
 // caller is the sibling `tests` module via `use super::*` — re-export on the
 // parent path (test-only, gated to avoid a lib-build unused-import warning).
@@ -147,9 +152,10 @@ use std::path::Path;
 /// Every stage of an attempt fails through this one exit. A failed
 /// whole-source attempt (the `Replace` strategy: a fresh load or a rebuild)
 /// records its dependencies as the module's failure dependencies before the
-/// error leaves, and reports a cycle through the implicit prelude in place of
-/// its own error (`design/int/repl-lifecycle.md` §1.2.1,
-/// `design/int/int.md` §6.12). An increment's failure records nothing.
+/// error leaves, and the first module the prelude reaches that receives it
+/// reports that cycle in place of its own error
+/// (`design/int/repl-lifecycle.md` §1.2.1,
+/// `design/int/s130-src-defects.md` §38). An increment's failure records nothing.
 pub fn process_cluster_once(
     ctx: &mut ModuleCompiler,
     module: &ModuleFullPath,
@@ -165,7 +171,7 @@ pub fn process_cluster_once(
         ctx,
         module,
         continuation,
-        strategy,
+        (strategy, ClusterIntent::Publish),
         generation_started,
         turn_definitions,
         &mut prefix,
@@ -183,8 +189,10 @@ pub fn process_cluster_once(
 }
 
 /// The attempt failure exit of a whole-source attempt of `module`: record the
-/// attempt's dependencies, then give a cycle through the implicit prelude
-/// precedence over `error`, at its location.
+/// attempt's dependencies, then give the prelude cycle that `module` is the
+/// first offender of precedence over `error`, with its own place. It is asked
+/// here too because the module met a usable prelude, as a module rebuilt after
+/// the prelude does.
 fn fail_whole_source_attempt(
     ctx: &ModuleCompiler,
     module: &ModuleFullPath,
@@ -199,24 +207,78 @@ fn fail_whole_source_attempt(
         &prefix.expanded_forms(),
         &prefix.attempt.macro_lookup_dependencies,
     );
-    let cycle = ctx
-        .prelude_fallback
-        .get(module)
-        .is_some_and(|bit| *bit)
-        .then(|| dependency::prelude_reach_cycle(ctx, module))
-        .flatten();
+    let offence = dependency::prelude_offence(ctx, module);
     // The attempt's dependencies and its cycle are recorded as one, and only
     // for its own registration (`design/int/int.md` §7.1, rule 2).
-    ctx.scheduler
-        .record_attempt_failure(ctx.registration, module, dependencies, cycle.is_some());
-    match cycle {
-        Some(cycle) => CranelispError::ModuleError {
-            message: format!("circular dependency detected: {}", cycle.render()),
-            location: error.location().clone(),
-        },
-        None => error,
-    }
+    ctx.scheduler.record_attempt_failure(
+        ctx.registration,
+        module,
+        dependencies,
+        offence.as_ref().map(|_| Vec::new()),
+    );
+    offence.map_or(error, |offence| offence.refusal())
 }
+
+/// Whether a cluster attempt publishes what it prepares, or only prepares it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClusterIntent {
+    Publish,
+    /// Run to the prepared commit and drop it: the discard arm, which leaves
+    /// the live tables unchanged (`design/int/s130-src-defects.md` §11.2).
+    Prepare,
+}
+
+/// Prepare `continuation` as one additive cluster of a REPL turn in
+/// `module` without publishing it (`design/int/s130-src-defects.md` §11.2):
+/// answers its refusal, if any. Nothing loads while preparing, so a gap
+/// refuses the unit.
+#[allow(clippy::result_large_err)] // CranelispError is the crate-wide error carrier
+pub(crate) fn prepare_cluster(
+    ctx: &mut ModuleCompiler,
+    module: &ModuleFullPath,
+    continuation: &SourceContinuation,
+) -> Result<(), CranelispError> {
+    let mut prefix = ExpandedPrefix::resuming(continuation, ctx.scheduler.readiness_observation());
+    let mut scratch = crate::session_v4::TurnDefinitions::default();
+    let outcome = attempt_cluster(
+        ctx,
+        module,
+        continuation,
+        (ModuleStrategy::Additive, ClusterIntent::Prepare),
+        false,
+        Some(&mut scratch),
+        &mut prefix,
+    )?;
+    // A test can hold a table only while the prepared generation drops.
+    #[cfg(test)]
+    let hold = PREPARED_DROP_HOLD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+        .map(|hold| hold());
+    let answer = match &outcome {
+        ClusterOnce::Done { .. } => Ok(()),
+        ClusterOnce::Gap { dep, .. } => Err(CranelispError::ModuleError {
+            message: format!(
+                "internal: module '{dep}' was not loaded before its member was checked"
+            ),
+            location: ErrorLocation::from_span(Span::SYNTHETIC),
+        }),
+    };
+    // The prepared generation drops here, discarding its staging.
+    drop(outcome);
+    #[cfg(test)]
+    drop(hold);
+    answer
+}
+
+/// A test action taken once, on the compile thread, as a prepared generation
+/// is about to drop; what it returns is dropped once it has.
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+pub(crate) static PREPARED_DROP_HOLD: std::sync::Mutex<
+    Option<Box<dyn FnOnce() -> Box<dyn std::any::Any> + Send>>,
+> = std::sync::Mutex::new(None);
 
 /// One attempt of `process_cluster_once`, accumulating what it expands into
 /// `prefix`.
@@ -225,7 +287,7 @@ fn attempt_cluster(
     ctx: &mut ModuleCompiler,
     module: &ModuleFullPath,
     continuation: &SourceContinuation,
-    strategy: ModuleStrategy,
+    (strategy, intent): (ModuleStrategy, ClusterIntent),
     generation_started: bool,
     mut turn_definitions: Option<&mut crate::session_v4::TurnDefinitions>,
     prefix: &mut ExpandedPrefix,
@@ -248,7 +310,15 @@ fn attempt_cluster(
     // Pass-0 structural peel + the signature barrier. Any of these can surface a
     // dependency gap; the in-progress frame is dropped (atomic discard, live
     // unchanged) and the caller drives the wait + retry-from-top.
-    if !generation_started && let Some(dep) = run_cluster_prologue(ctx, module, sexps, strategy)? {
+    if !generation_started
+        && let Some(dep) = run_cluster_prologue(
+            ctx,
+            module,
+            (sexps, Some(continuation)),
+            (strategy, prefix.attempt.later_members()),
+            turn_definitions.as_deref_mut(),
+        )?
+    {
         return Ok(ClusterOnce::Gap {
             dep,
             continuation: continuation.clone(),
@@ -270,16 +340,23 @@ fn attempt_cluster(
         ModuleStrategy::Replace => continuation.provenance().clone(),
         ModuleStrategy::Additive => SourceProvenance::Increment,
     };
-    finish_pass2(
+    let finished = finish_pass2(
         ctx,
         module,
         sexps,
         expanded_program,
         prefix,
         pass2_result,
-        program,
+        (program, intent),
         &mut turn_definitions,
-    )
+    );
+    // The walk completed and the unit's check refused: the turn locates it
+    // among the kept forms, and withdraws each checkpoint after it
+    // (`design/int/s130-src-defects.md` §11.4).
+    if let (Err(error), Some(turn)) = (&finished, &mut turn_definitions) {
+        turn.refuse_check_at(begin_split::locate_unit_refusal(&prefix.forms, error));
+    }
+    finished
 }
 
 /// The ordinary definitions one cluster attempt has built, each with its
@@ -305,6 +382,17 @@ struct BuiltProgram {
         crate::session_v4::MacroCall,
         Vec<crate::session_v4::EntryKey>,
     )>,
+    /// Every built form's authored span, with its identity where it has one.
+    authored: Vec<AuthoredForm>,
+}
+
+/// One built form of an attempt and the authored form it came from: the
+/// written form in a file (the macro call, for a definition a macro produced)
+/// or the entered form at the REPL.
+#[derive(Debug, Clone)]
+struct AuthoredForm {
+    identity: Option<BuiltIdentity>,
+    span: Span,
 }
 
 impl BuiltProgram {
@@ -358,6 +446,12 @@ impl BuiltProgram {
     /// Append `built`, staging one record per definition when the session
     /// keeps introspection. Every definition takes its authored entry's form.
     fn extend(&mut self, ctx: &ModuleCompiler, module: &ModuleFullPath, built: Built<'_>) {
+        let authored_span = built.authored_origin.span();
+        self.authored
+            .extend(built.forms.iter().map(|top| AuthoredForm {
+                identity: definition_identity(module, top),
+                span: authored_span,
+            }));
         if let Some(origin) = written_origin(ctx, built.authored_origin) {
             self.origins.extend(
                 built
@@ -458,6 +552,7 @@ fn record_written_origins(
 struct StagedRecords {
     records: Vec<(BuiltIdentity, crate::session_v4::Introspection)>,
     origins: Vec<(BuiltIdentity, Span)>,
+    authored: Vec<AuthoredForm>,
     owned: Vec<(
         crate::session_v4::MacroCall,
         Vec<crate::session_v4::EntryKey>,
@@ -537,15 +632,19 @@ impl ExpandedPrefix {
             .collect()
     }
 
-    /// The continuation of a gap: this prefix, built as it stands, then
-    /// `rest`, still to walk, with the entry the walk left open.
+    /// The continuation of a gap: this prefix, built as it stands, then the
+    /// open entry's `held` forms, expanded and not yet built, then `rest`,
+    /// still to walk, with the entry the walk left open.
     fn continuation_with(
         &self,
+        held: Vec<OriginatedForm>,
         rest: Vec<(OriginatedForm, usize)>,
         open_entry: Option<(usize, std::sync::Arc<crate::scheduler::OpenEntry>)>,
     ) -> SourceContinuation {
+        let mut expanded = self.forms.clone();
+        expanded.extend(held);
         SourceContinuation::resumed(
-            self.forms.clone(),
+            expanded,
             rest,
             open_entry,
             self.attempt.macro_lookup_dependencies.clone(),
@@ -562,8 +661,9 @@ impl ExpandedPrefix {
 fn run_cluster_prologue(
     ctx: &mut ModuleCompiler,
     module: &ModuleFullPath,
-    sexps: &[Sexp],
-    strategy: ModuleStrategy,
+    (sexps, origins): (&[Sexp], Option<&SourceContinuation>),
+    (strategy, later_members): (ModuleStrategy, Option<&BTreeSet<ModuleFullPath>>),
+    mut turn: Option<&mut crate::session_v4::TurnDefinitions>,
 ) -> Result<Option<ModuleFullPath>, CranelispError> {
     // S93 signature/body pre-pass — the cluster's STATIC import closure
     // (`signature-body-prepass.md` §3.1/§4). Computed ONCE from this cluster's
@@ -575,11 +675,18 @@ fn run_cluster_prologue(
     let closure;
     // The children this cluster's bare `import`/`export` names may reach,
     // settled once for the closure and Pass 0 (`design/int/int.md` §6.9).
-    let declared = dependency::cluster_declared_children(ctx, module, sexps);
+    let declared = dependency::cluster_spec_resolver(ctx, module, sexps);
     // Complete on sight (row SM-1 item 1): the cluster's own `mod` forms are on
     // the table before any of its forms can block, so a child the cluster
     // reaches before its `(mod …)` form finds its parent declaring it.
     for decl in dependency::mod_declarations(sexps, module) {
+        if let Some(turn) = turn.as_deref_mut() {
+            let before = ctx.symbol_tables.get(module).and_then(|table| {
+                let held = table.submodules.iter().find(|held| held.name == decl.name);
+                held.cloned()
+            });
+            turn.declare_child(&decl, before);
+        }
         record_submodule_on_symbol_table(ctx, module, &decl);
     }
 
@@ -593,10 +700,11 @@ fn run_cluster_prologue(
         ensure_prelude_bit(ctx, module, sexps, true);
 
         // Static cycle gate — fast-exits when the cluster has no dependency.
-        closure = dependency::static_import_closure(ctx, module, sexps, &declared)?;
+        closure =
+            dependency::static_import_closure(ctx, module, (sexps, origins), &declared, strategy)?;
 
-        // Ensure prelude is LOADED so the fallback has a table to consult.
-        if let Some(dep) = inject_prelude_if_needed(ctx, module, sexps)? {
+        // A module that receives the prelude is checked against a usable one.
+        if let Some(dep) = inject_prelude_if_needed(ctx, module, sexps, later_members)? {
             return Ok(Some(dep));
         }
     } else {
@@ -619,11 +727,12 @@ fn run_cluster_prologue(
         // closure is cyclic, through an `(import …)` or the implicit prelude,
         // is rejected up front, and the closure is reused by the body-boundary
         // barrier below.
-        closure = dependency::static_import_closure(ctx, module, sexps, &declared)?;
+        closure =
+            dependency::static_import_closure(ctx, module, (sexps, origins), &declared, strategy)?;
     }
 
     // --- Pass 0: structural-form peel (import/export/mod/platform) ---
-    if let Some(dep) = pass0_peel_structural(ctx, module, sexps, &declared)? {
+    if let Some(dep) = pass0_peel_structural(ctx, module, sexps, &declared, turn)? {
         return Ok(Some(dep));
     }
 
@@ -653,47 +762,93 @@ fn run_cluster_prologue(
 /// Imported symbols must be in scope before Pass-1 checks trait-impl bodies. An
 /// unloaded dep is registered + blocked on inside `handle_*` and returned here
 /// as `Some(dep)` so the cluster retries from the top once it is live.
+///
+/// A pass that blocks records nothing (`design/int/s130-src-defects.md` §16):
+/// the `import`, `export` and `platform` specs it recorded are removed again,
+/// so the retry records each once. A completed pass keeps them all, and a
+/// refused one its resolved prefix, so a failed turn still records what it
+/// installed. Each spec is recorded as it resolves, because a later form's
+/// route check reads the routes the table records. A resolution failure
+/// records nothing for its own form, so a failed declaration is never
+/// regenerated into the backing file. A `mod` is recorded on sight by a
+/// writer that skips a held name.
 fn pass0_peel_structural(
     ctx: &mut ModuleCompiler,
     module: &ModuleFullPath,
     sexps: &[Sexp],
-    declared: &crate::imports::DeclaredChildren,
+    declared: &crate::imports::SpecResolver,
+    turn: Option<&mut crate::session_v4::TurnDefinitions>,
+) -> Result<Option<ModuleFullPath>, CranelispError> {
+    let recorded_before = ctx.symbol_tables.get(module).map(|table| {
+        (
+            table.imports.len(),
+            table.exports.len(),
+            table.platforms.len(),
+        )
+    });
+    let mut installed = crate::session_v4::Declarations::new();
+    let peeled = peel_structural_forms(ctx, module, sexps, declared, &mut installed);
+    if let Ok(Some(_)) = peeled {
+        if let Some((imports, exports, platforms)) = recorded_before
+            && let Some(mut table) = ctx.symbol_tables.get_mut(module)
+        {
+            table.imports.truncate(imports);
+            table.exports.truncate(exports);
+            table.platforms.truncate(platforms);
+        }
+    } else if let Some(turn) = turn {
+        turn.declare(installed);
+    }
+    peeled
+}
+
+/// Pass 0's walk: resolve and record each structural form in source order;
+/// `installed` gains each one recorded. The table holds a `mod` from its sight.
+fn peel_structural_forms(
+    ctx: &mut ModuleCompiler,
+    module: &ModuleFullPath,
+    sexps: &[Sexp],
+    declared: &crate::imports::SpecResolver,
+    installed: &mut crate::session_v4::Declarations,
 ) -> Result<Option<ModuleFullPath>, CranelispError> {
     for sexp in sexps.iter() {
-        match classify_form(sexp, module)? {
-            // FIXME 0548 — record the persistence entry only AFTER `handle_*`
-            // resolves successfully (`BlockAction::Continue`). A structural form
-            // that FAILS resolution errors via `?` before we reach the record,
-            // so it leaves no trace on the persistence list `save.rs` re-emits —
-            // a failed import/export/mod/platform is never written into the
-            // regenerated backing `.cl`. (`Block` is not a failure: the dep must
-            // load and the cluster retries from the top, where the successful
-            // resume records it.) Applied uniformly across all four forms.
-            FormKind::Import(specs) => match handle_import(ctx, module, specs.clone(), declared)? {
-                BlockAction::Continue => {
+        let action = match classify_form(sexp, module)? {
+            FormKind::Import(specs) => {
+                let action = handle_import(ctx, module, specs.clone(), declared)?;
+                if let BlockAction::Continue = action {
                     record_imports_on_symbol_table(ctx, module, &specs);
                 }
-                BlockAction::Block { dep_module } => return Ok(Some(dep_module)),
-            },
-            FormKind::Export(specs) => match handle_export(ctx, module, &specs, declared)? {
-                BlockAction::Continue => {
+                action
+            }
+            FormKind::Export(specs) => {
+                let action = handle_export(ctx, module, &specs, declared)?;
+                if let BlockAction::Continue = action {
                     record_exports_on_symbol_table(ctx, module, &specs);
                 }
-                BlockAction::Block { dep_module } => return Ok(Some(dep_module)),
-            },
-            FormKind::Mod(decl) => match handle_mod(ctx, module, &decl)? {
-                BlockAction::Continue => {
-                    record_submodule_on_symbol_table(ctx, module, &decl);
-                }
-                BlockAction::Block { dep_module } => return Ok(Some(dep_module)),
-            },
-            FormKind::Platform(spec) => match handle_platform(ctx, module, &spec)? {
-                BlockAction::Continue => {
+                action
+            }
+            FormKind::Mod(decl) => {
+                // Its child is driven after the cluster commits
+                // (`drive_submodules`); an inline body was moved to the child's
+                // file before the source was compiled (§35).
+                record_submodule_on_symbol_table(ctx, module, &decl);
+                continue;
+            }
+            FormKind::Platform(spec) => {
+                let action = handle_platform(ctx, module, &spec)?;
+                if let BlockAction::Continue = action {
                     record_platform_on_symbol_table(ctx, module, &spec);
                 }
-                BlockAction::Block { dep_module } => return Ok(Some(dep_module)),
-            },
-            _ => {} // Regular, Defmacro — handled in Pass 1 / Pass 2.
+                action
+            }
+            _ => continue, // Regular, Defmacro — handled in Pass 1 / Pass 2.
+        };
+        match action {
+            BlockAction::Continue => {
+                let span = sexp.span();
+                installed.insert((span.start, span.end, sexp.format_flat()));
+            }
+            BlockAction::Block { dep_module } => return Ok(Some(dep_module)),
         }
     }
     Ok(None)
@@ -710,7 +865,7 @@ fn finish_pass2(
     built: BuiltProgram,
     prefix: &ExpandedPrefix,
     pass2_result: Pass2Result,
-    program: SourceProvenance,
+    (program, intent): (SourceProvenance, ClusterIntent),
     turn_definitions: &mut Option<&mut crate::session_v4::TurnDefinitions>,
 ) -> Result<ClusterOnce, CranelispError> {
     let BuiltProgram {
@@ -719,6 +874,7 @@ fn finish_pass2(
         origins,
         positions: _,
         owned,
+        authored,
     } = built;
     let expanded_program = expanded_program.as_slice();
     match pass2_result {
@@ -738,10 +894,14 @@ fn finish_pass2(
                 StagedRecords {
                     records,
                     origins,
+                    authored,
                     owned,
                 },
                 &program,
             )?;
+            if intent == ClusterIntent::Prepare {
+                return Ok(outcome);
+            }
             if let ClusterOnce::Done { processed, .. } = &mut outcome
                 && let Some(shared) = ctx.shared_state
             {
@@ -783,7 +943,7 @@ fn finish_pass2(
                 store_pool_continuation(ctx, module, &published, true);
                 ctx.scheduler
                     .mark_generation_published_as(ctx.registration, module);
-                if let Some(dep) = drive_submodules(ctx, module)? {
+                if let Some(dep) = drive_submodules(ctx, module, turn_definitions.as_deref_mut())? {
                     return Ok(ClusterOnce::Gap {
                         dep,
                         continuation: published,
@@ -805,6 +965,13 @@ fn finish_pass2(
             // missing-module failure to the REFERENCE SITE (`dep_module/...` in
             // the cluster's forms), not the bogus module-head `0..0` span.
             let ref_span = blocked_reference_span(expanded_program, &dep_module, checkpoint_span);
+            if intent == ClusterIntent::Prepare {
+                return Ok(ClusterOnce::Gap {
+                    dep: dep_module,
+                    continuation,
+                    generation_started: true,
+                });
+            }
             store_pool_continuation(ctx, module, &continuation, true);
             let driven = drive_module_dep(ctx, module, &dep_module, ref_span)?;
             Ok(ClusterOnce::Gap {
@@ -850,7 +1017,7 @@ fn await_unpublished_member(
     let head = origin_sexps
         .first()
         .map_or(Span::SYNTHETIC, |sexp| sexp.span());
-    let continuation = prefix.continuation_with(Vec::new(), None);
+    let continuation = prefix.continuation_with(Vec::new(), Vec::new(), None);
     store_pool_continuation(ctx, module, &continuation, true);
     let driven = drive_module_dep(ctx, module, &member, head)?;
     Ok(Finalized::unpublished(ClusterOnce::Gap {
@@ -919,6 +1086,7 @@ fn finalize_cluster(
     // NEVER on error class — a native finalize error (its span within an origin
     // form) passes through unchanged.
     let mut prepared = None;
+    let mut undecided_value = None;
     let (maybe_gap, cluster_warnings, unresolved_dispatch) = if let Some(shared) = ctx.shared_state
     {
         match crate::worker::prepare_cluster_commit_with_demands(
@@ -945,10 +1113,18 @@ fn finalize_cluster(
             }
             Ok(Some(Ok((mut turn, check)))) => {
                 turn.unresolved_dispatch = check.unresolved_dispatch.clone();
+                undecided_value = check.undecided_value;
                 prepared = Some(turn);
                 (None, check.warnings, check.unresolved_dispatch)
             }
-            Err(error) => return Err(reanchor_finalize_error(error, &prefix.forms)),
+            Err(error) => {
+                return Err(place_finalize_error(
+                    error,
+                    module,
+                    &staged.authored,
+                    &prefix.forms,
+                ));
+            }
         }
     } else {
         match check_program_compat(
@@ -960,7 +1136,14 @@ fn finalize_cluster(
             None,
         ) {
             Ok(result) => result,
-            Err(error) => return Err(reanchor_finalize_error(error, &prefix.forms)),
+            Err(error) => {
+                return Err(place_finalize_error(
+                    error,
+                    module,
+                    &staged.authored,
+                    &prefix.forms,
+                ));
+            }
         }
     };
     if let Some(gap) = maybe_gap {
@@ -1015,7 +1198,7 @@ fn finalize_cluster(
             // converts a genuine FQ cycle into the honest circular-dependency
             // error (B4/B5). A missing-module file surfaces `drive_module_dep`'s
             // "module not found" at the reference span (AL-3).
-            let continuation = prefix.continuation_with(Vec::new(), None);
+            let continuation = prefix.continuation_with(Vec::new(), Vec::new(), None);
             store_pool_continuation(ctx, module, &continuation, true);
             let driven = drive_module_dep(ctx, module, &dep, ref_span)?;
             return Ok(Finalized::unpublished(ClusterOnce::Gap {
@@ -1077,10 +1260,11 @@ fn finalize_cluster(
         crate::cluster::ProcessedCluster::from_parts(cluster_warnings, Vec::new(), records);
     // 0611 carrier — the return-poly dispatch sites still unresolved at
     // finalize (EMPTY for every valid program). The eval driver consults these
-    // at the `__expr` eval-result boundary (class (b), Principle 19): a bare
+    // at the `(expression)` eval-result boundary (class (b), Principle 19): a bare
     // `(zed)` reaching the eval path dies with the §3.11 ambiguity instead of
-    // leaking the backend `__expr`-has-no-GOT-slot error.
+    // leaking the backend `(expression)`-has-no-GOT-slot error.
     processed.set_unresolved_dispatch(unresolved_dispatch);
+    processed.undecided_value = undecided_value;
     processed.set_entry_ownership(module, staged.owned);
     if let Some(prepared) = prepared {
         processed.set_prepared(prepared);
@@ -1186,15 +1370,20 @@ impl GapReference<'_> {
     /// present module) or its alias substitution (an absent module, spec
     /// §8.6.6), and the gap does not say which, so either form matches.
     fn is_written_as(&self, written: WrittenRef<'_>) -> bool {
+        // A template's reference is read at its scope's module
+        // (`design/int/expansion-qualification-scope.md` §5.3).
+        let referring = crate::expander::reading_module(written.scope(), self.referring_module);
         written.qualified().is_some_and(|(qualifier, member)| {
             let qualifier = ModuleFullPath::from(qualifier);
             member == self.member
                 && (qualifier == *self.module
                     || cranelisp_types::substitute_module_alias(
                         self.module_aliases,
-                        self.referring_module,
+                        referring,
                         &qualifier,
-                    ) == *self.module)
+                    )
+                    .as_ref()
+                        == Some(self.module))
         })
     }
 }
@@ -1202,8 +1391,9 @@ impl GapReference<'_> {
 /// A reference as the program wrote it, offered to a reference-site predicate.
 #[derive(Clone, Copy)]
 enum WrittenRef<'a> {
-    /// A symbol spelling: an `Expr::Var` name or a trait-signature tail symbol.
-    Spelled(&'a str),
+    /// A symbol spelling, with its scope: an `Expr::Var` name or a
+    /// trait-signature tail symbol.
+    Spelled(&'a str, &'a cranelisp_types::ReferenceScope),
     /// A type-position head with its as-written qualification.
     Type(&'a TypeRef),
 }
@@ -1214,13 +1404,21 @@ impl<'a> WrittenRef<'a> {
     /// (`cranelisp_types` `resolve::split_qualified`, Principle 16).
     fn qualified(self) -> Option<(&'a str, &'a str)> {
         match self {
-            WrittenRef::Spelled(name) => name
+            WrittenRef::Spelled(name, _) => name
                 .split_once('/')
                 .filter(|(qualifier, member)| !qualifier.is_empty() && !member.is_empty()),
             WrittenRef::Type(type_ref) => type_ref
                 .module
                 .as_ref()
                 .map(|qualifier| (qualifier.as_ref(), type_ref.name.as_ref())),
+        }
+    }
+
+    /// Where the reference is read.
+    fn scope(self) -> &'a cranelisp_types::ReferenceScope {
+        match self {
+            WrittenRef::Spelled(_, scope) => scope,
+            WrittenRef::Type(type_ref) => &type_ref.scope,
         }
     }
 }
@@ -1262,7 +1460,13 @@ fn find_reference_span_in_toplevel(
             }
         }),
         TopLevel::TraitImpl(impl_) => {
-            if type_expr_mentions(&impl_.target, pred) {
+            let constraint_mentions = || {
+                impl_
+                    .type_constraints
+                    .iter()
+                    .any(|(_, bound)| bounds_mention(std::slice::from_ref(bound), pred))
+            };
+            if type_expr_mentions(&impl_.target, pred) || constraint_mentions() {
                 Some(impl_.span)
             } else {
                 impl_
@@ -1307,15 +1511,27 @@ fn type_expr_mentions(ty: &TypeExpr, pred: &impl Fn(WrittenRef<'_>) -> bool) -> 
             params.iter().any(|param| type_expr_mentions(param, pred))
                 || type_expr_mentions(ret, pred)
         }
-        TypeExpr::SelfType | TypeExpr::TypeVar(_) | TypeExpr::Bounds(_) => false,
+        // A bound's trait raises no gap; its arguments are written types.
+        TypeExpr::Bounds(bounds) | TypeExpr::BoundedVar(bounds, _) => bounds_mention(bounds, pred),
+        TypeExpr::SelfType | TypeExpr::TypeVar(_) => false,
     }
+}
+
+fn bounds_mention(
+    bounds: &[cranelisp_types::BoundRef],
+    pred: &impl Fn(WrittenRef<'_>) -> bool,
+) -> bool {
+    bounds
+        .iter()
+        .flat_map(|bound| &bound.args)
+        .any(|arg| type_expr_mentions(arg, pred))
 }
 
 /// A trait method's still-unclassified tail: a matching symbol reports its own
 /// span.
 fn find_symbol_span(sexp: &Sexp, pred: &impl Fn(WrittenRef<'_>) -> bool) -> Option<Span> {
     match sexp {
-        Sexp::Symbol(name, span) => pred(WrittenRef::Spelled(name)).then_some(*span),
+        Sexp::Symbol(name, span, scope) => pred(WrittenRef::Spelled(name, scope)).then_some(*span),
         Sexp::List(items, _) | Sexp::Bracket(items, _) => {
             items.iter().find_map(|item| find_symbol_span(item, pred))
         }
@@ -1338,7 +1554,7 @@ fn find_module_qualified_ref_span(expr: &Expr, module: &str) -> Option<Span> {
     let prefix = format!("{module}/");
     find_reference_span(
         expr,
-        &|written| matches!(written, WrittenRef::Spelled(name) if name.starts_with(&prefix)),
+        &|written| matches!(written, WrittenRef::Spelled(name, _) if name.starts_with(&prefix)),
     )
 }
 
@@ -1349,7 +1565,9 @@ fn find_module_qualified_ref_span(expr: &Expr, module: &str) -> Option<Span> {
 fn find_reference_span(expr: &Expr, pred: &impl Fn(WrittenRef<'_>) -> bool) -> Option<Span> {
     let arm = |e: &Expr| find_reference_span(e, pred);
     match expr {
-        Expr::Var { name, span, .. } => pred(WrittenRef::Spelled(name.as_ref())).then_some(*span),
+        Expr::Var {
+            name, span, scope, ..
+        } => pred(WrittenRef::Spelled(name.as_ref(), scope)).then_some(*span),
         Expr::IntLit { .. }
         | Expr::FloatLit { .. }
         | Expr::BoolLit { .. }
@@ -1479,10 +1697,10 @@ fn pass2_check_bodies_with_expansion(
         Ok(()) => Ok(Pass2Result::Complete),
         Err(form_walk::Halt::Refused(_, error)) => Err(error),
         Err(form_walk::Halt::Yield { dep, span }) => {
-            let (rest, open_entry) = walk.remaining();
+            let (held, rest, open_entry) = walk.remaining();
             Ok(Pass2Result::BlockedOnFqModule {
                 dep_module: dep,
-                continuation: prefix.continuation_with(rest, open_entry),
+                continuation: prefix.continuation_with(held, rest, open_entry),
                 ref_span: span,
             })
         }
@@ -1581,7 +1799,8 @@ fn location_outside_extent(loc: Span, origin: Span) -> bool {
 /// origin form's real span, appending expansion provenance (FIXME 0650,
 /// `macro-diagnostic-reanchoring.md`). A diagnostic already located WITHIN the
 /// origin extent (a native-form error) passes through UNCHANGED — the predicate
-/// must not touch already-located diagnostics. int enriches the LOCATION and
+/// must not touch already-located diagnostics — and so does one whose position is
+/// fixed, whose span counts from another text. int enriches the LOCATION and
 /// APPENDS context; it never re-phrases the frontend message (Principle 7/19).
 ///
 /// Pure `(error, origin_span, origin_form) → error` transform (Principle 5,
@@ -1591,8 +1810,9 @@ fn reanchor_expansion_diagnostic(
     origin: Span,
     origin_form: &Sexp,
 ) -> CranelispError {
-    if !location_outside_extent(err.span(), origin) {
-        return err; // already located within the origin form — leave verbatim
+    // A fixed position is in another text, such as a failed dependency's.
+    if err.location().line_col().is_some() || !location_outside_extent(err.span(), origin) {
+        return err;
     }
     // Name the written form (the origin int holds), truncated so a large form
     // does not flood the diagnostic. Never the synthesized head — the origin.
@@ -1602,13 +1822,45 @@ fn reanchor_expansion_diagnostic(
     }
     let context = format!("\n  in expansion of `{head}`");
     let message = format!("{}{}", err.message(), context);
-    // Re-anchor the location to the origin span; clear the stale synthetic
-    // `line_col`/`context` so the formatter recomputes from the origin span.
-    let mut location = err.location().clone();
-    location.span = origin;
-    location.line_col = None;
-    location.context = None;
+    let mut location = ErrorLocation::from_span(origin);
+    location.set_fq(err.location().fq().cloned());
     rebuild_error_with(err, message, location)
+}
+
+/// Re-anchor an error placed at `place`, a span of the expanded forms of
+/// `continuation`, to the written form whose expansion holds a node at
+/// exactly that span, when `place` lies outside that form's extent; an error
+/// at a span of no expanded node, or within its written form, is unchanged.
+pub(super) fn reanchor_expansion_place(
+    err: CranelispError,
+    place: Span,
+    continuation: &SourceContinuation,
+) -> CranelispError {
+    let written = (0..continuation.forms().len())
+        .find(|index| has_node_at(&continuation.forms()[*index], place))
+        .map(|index| continuation.authored_origin(index));
+    match written {
+        Some(authored) => reanchor_expansion_diagnostic(err, authored.span(), authored),
+        None => err,
+    }
+}
+
+/// Whether `sexp` holds a node whose span is `span`.
+fn has_node_at(sexp: &Sexp, span: Span) -> bool {
+    if sexp.span() == span {
+        return true;
+    }
+    match sexp {
+        Sexp::List(children, _) | Sexp::Bracket(children, _) => {
+            children.iter().any(|child| has_node_at(child, span))
+        }
+        Sexp::Annotated {
+            annotation,
+            subject,
+            ..
+        } => has_node_at(annotation, span) || has_node_at(subject, span),
+        _ => false,
+    }
 }
 
 /// Re-anchor a SYNTHETIC-located FINALIZE-path (typecheck) diagnostic to the
@@ -1637,6 +1889,63 @@ fn reanchor_finalize_error(err: CranelispError, forms: &[OriginatedForm]) -> Cra
     match anchor {
         Some(pair) => reanchor_expansion_diagnostic(err, pair.authored.span(), &pair.authored),
         None => err,
+    }
+}
+
+/// Place a finalize error: a capacity refusal by the locator, never by
+/// expansion re-anchoring (`design/int/s130-src-defects.md` §5.3); every other
+/// error as before.
+fn place_finalize_error(
+    error: CranelispError,
+    module: &ModuleFullPath,
+    authored: &[AuthoredForm],
+    forms: &[OriginatedForm],
+) -> CranelispError {
+    match error {
+        CranelispError::ModuleCapacity { .. } => locate_capacity_refusal(error, module, authored),
+        error => reanchor_finalize_error(error, forms),
+    }
+}
+
+/// Locate an unlocated capacity refusal from the attempt that raised it
+/// (`design/int/s130-src-defects.md` §5.3): at the built definition whose key
+/// the exhaustion names; else at the one authored form every built form came
+/// from; else nowhere, so it is reported against its module.
+fn locate_capacity_refusal(
+    error: CranelispError,
+    module: &ModuleFullPath,
+    authored: &[AuthoredForm],
+) -> CranelispError {
+    let CranelispError::ModuleCapacity {
+        exhausted,
+        location,
+    } = error
+    else {
+        return error;
+    };
+    if location.span != Span::SYNTHETIC {
+        return CranelispError::ModuleCapacity {
+            exhausted,
+            location,
+        };
+    }
+    let by_key = (exhausted.module == *module)
+        .then(|| {
+            authored.iter().find(|form| {
+                matches!(&form.identity, Some(BuiltIdentity::Keyed(key))
+                    if key.module == *module && key.symbol == exhausted.definition)
+            })
+        })
+        .flatten()
+        .map(|form| form.span);
+    let one_form = authored
+        .first()
+        .map(|first| first.span)
+        .filter(|span| authored.iter().all(|form| form.span == *span));
+    let span = by_key.or(one_form).unwrap_or(Span::SYNTHETIC);
+    CranelispError::ModuleCapacity {
+        exhausted,
+        location: ErrorLocation::from_span(span),
     }
 }
 
@@ -1680,6 +1989,12 @@ fn rebuild_error_with(
         CranelispError::ModuleError { .. } => CranelispError::ModuleError { message, location },
         CranelispError::MacroError { .. } => CranelispError::MacroError { message, location },
         CranelispError::Platform(p) => CranelispError::Platform(p),
+        // Relocating a capacity refusal keeps its exhaustion and appends no
+        // provenance (`design/int/s130-src-defects.md` §5.4).
+        CranelispError::ModuleCapacity { exhausted, .. } => CranelispError::ModuleCapacity {
+            exhausted,
+            location,
+        },
         _ => {
             debug_assert!(
                 false,
@@ -1696,20 +2011,12 @@ fn rebuild_error_with(
 /// `begin` holds no module-phase declaration. Checked over every member
 /// before any is processed, so a member that blocks on a load cannot carry a
 /// later declaration past the check as a resumed top-level form.
-pub(crate) fn begin_members(
-    module: &ModuleFullPath,
-    sexp: &Sexp,
-) -> Result<Vec<Sexp>, CranelispError> {
+pub(crate) fn begin_members(sexp: &Sexp) -> Result<Vec<Sexp>, CranelispError> {
     let members = cranelisp_frontend::flatten_begin(sexp.clone());
-    if let Some(declaration) = members.iter().find(|member| {
-        matches!(
-            classify_form(member, module),
-            Ok(FormKind::Import(_)
-                | FormKind::Export(_)
-                | FormKind::Mod(_)
-                | FormKind::Platform(_))
-        )
-    }) {
+    if let Some(declaration) = members
+        .iter()
+        .find(|member| form_dispatch::module_phase_head(member).is_some())
+    {
         return Err(CranelispError::ModuleError {
             message: "a module-phase declaration (`import`, `export`, `mod` or `platform`) \
                       may not appear inside `begin` (spec §5.13.2)"
@@ -1766,10 +2073,50 @@ fn is_binder_rich_declaration(sexp: &Sexp) -> bool {
     };
     matches!(
         items.first(),
-        Some(Sexp::Symbol(head, _))
+        Some(Sexp::Symbol(head, _, _))
             if matches!(head.as_str(), "deftype" | "deftype-" | "deftrait" | "deftrait-")
     )
 }
 
+/// A copy of an unexpanded declaration with each body the literal `0`: every
+/// child after a parameter list, in the form itself or in a list directly
+/// inside it. A macro call's argument is data until the call expands, so a
+/// reader that builds a form before its macros are expanded builds this copy
+/// (`design/int/expansion-qualification-scope.md` §6.6). The copy keeps the
+/// form's count of children and every span.
+pub(crate) fn without_bodies(form: &Sexp) -> Sexp {
+    let Sexp::List(items, span) = blank_after_parameters(form) else {
+        return form.clone();
+    };
+    Sexp::List(items.iter().map(blank_after_parameters).collect(), span)
+}
+
+/// `form` with each child after its first bracket the literal `0`.
+fn blank_after_parameters(form: &Sexp) -> Sexp {
+    let Sexp::List(items, span) = form else {
+        return form.clone();
+    };
+    let bodies = items
+        .iter()
+        .position(|item| matches!(item, Sexp::Bracket(..)))
+        .map_or(items.len(), |parameters| parameters + 1);
+    let (declared, bodies) = items.split_at(bodies);
+    let blanks = bodies.iter().map(|body| Sexp::Int(0, body.span()));
+    Sexp::List(declared.iter().cloned().chain(blanks).collect(), *span)
+}
+
+#[cfg(test)]
+mod platform_member_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod compiler_names_tests;
+#[cfg(test)]
+mod method_key_tests;
+#[cfg(all(test, unix))]
+mod prelude_wait_tests;
+#[cfg(test)]
+mod private_instance_tests;
+#[cfg(test)]
+mod refused_import_tests;

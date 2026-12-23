@@ -19,7 +19,7 @@ block1(v2: i64, v3: i64):
 ; === CLIF user::Point.x ===
 function %Point.x(i64) -> i64 system_v {
     sig0 = (i64) system_v
-    fn0 = colocated u0:50 sig0
+    fn0 = colocated u0:51 sig0
 
 block0(v0: i64):
     jump block1(v0)
@@ -52,7 +52,7 @@ block2(v2: i64):
 ; === CLIF user::Point.y ===
 function %Point.y(i64) -> i64 system_v {
     sig0 = (i64) system_v
-    fn0 = colocated u0:50 sig0
+    fn0 = colocated u0:51 sig0
 
 block0(v0: i64):
     jump block1(v0)

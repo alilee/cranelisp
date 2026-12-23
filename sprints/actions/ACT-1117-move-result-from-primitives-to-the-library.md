@@ -8,7 +8,7 @@ to: spec
 filed_at: 2026-11-29
 refers_to:
   - spec/appendix-a-builtins.md
-  - src/bootstrap.rs::register_result_type
+  - src/bootstrap.rs
   - stdlib/fn/result.cl
 ---
 
@@ -37,7 +37,7 @@ Route:
 
 ## Current state (verified 2026-11-29)
 
-- `src/bootstrap.rs::register_result_type` seeds `primitives/Result` with
+- The bootstrap's `register_result_type` (removed in S130 Wave 5) seeded `primitives/Result` with
   `Ok` (tag 0) and `Err` (tag 1).
 - `stdlib/fn/result.cl` re-exports `primitives` `Result`/`Ok`/`Err`.
   `compare/eq.cl`, `compare/ord.cl` and `text/display.cl` implement traits <!-- doc-check: literal reason="Untracked working path recorded as history" -->

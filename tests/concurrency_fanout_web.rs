@@ -339,37 +339,9 @@ fn e3_token0_discarded_subtree_not_launched_stays_source_ordered() {
     );
 }
 
-// =============================================================================
-// Sprint 97 — 0479: idle-but-armed server `accept` survives (no wall-clock 30s cap).
-//
-// The wall-clock `MAX_TOTAL_BLOCK` 30s cap is replaced by a structural armed-ness
-// deadlock detector (`design/intrinsics/reactor.md §8`): an idle-but-armed `accept` (listener
-// fd in `fd_waiters`) waits FOREVER (production-shaped); a genuinely-unarmed suspend
-// trips immediately. A host-side `drive_mode` knob keeps a `OneShot` (`--run`/REPL)
-// wall-clock backstop, DISABLED in `Server` mode.
-//
-// ## Gap G-D (the knob is /dev-owed)
-//
-// `reactor.md §8.2`: "How `src/` picks the mode is a small int policy decision deferred
-// to Phase-5 /dev"; the backstop value is "configurable, 30s default" with no named
-// env/CLI knob yet. This row is written against the INTENDED knobs `CRANELISP_DRIVE_MODE`
-// (`server` disables the wall-clock backstop; `oneshot` keeps it) + a scaled
-// `CRANELISP_REACTOR_BACKSTOP_MS` — so the witness fits the suite budget (NO real 30s
-// wait). FIXME(/sprint S97 W3): /dev (int) Wave 3 must NAME + wire these knobs (the
-// §8.3 `drive_mode` on `block_on_reactor` + a scaled `OneShot` backstop); reconcile the
-// two consts below when that wave lands. On HEAD the knobs are ignored (the 30s cap is
-// always on) ⇒ the OneShot-backstop discriminator (case B) is RED.
-// =============================================================================
-
-/// The intended `drive_mode` selector knob (G-D, /dev-owed). `server` ⇒ no wall-clock
-/// backstop (idle-armed `accept` survives); `oneshot` ⇒ the scaled backstop is kept.
-const DRIVE_MODE_ENV: &str = "CRANELISP_DRIVE_MODE";
-/// The intended scaled-`OneShot`-backstop knob (G-D, /dev-owed) — set low so the
-/// witness fits the suite budget instead of waiting the real 30s default.
+// The explicit backstop bounds an armed wait; without it an idle listener survives.
 const BACKSTOP_ENV: &str = "CRANELISP_REACTOR_BACKSTOP_MS";
 
-/// Like `spawn_server`, but with an extra env overlay (the G-D drive-mode / backstop
-/// knobs). Polls until the child is listening; panics (loudly, fast) on early exit.
 fn spawn_server_env(fixture_rel: &str, port: u16, env: &[(&str, &str)]) -> ServerGuard {
     let root = workspace_root();
     let binary = root.join("target").join("debug").join("cranelisp");
@@ -379,12 +351,19 @@ fn spawn_server_env(fixture_rel: &str, port: u16, env: &[(&str, &str)]) -> Serve
         binary.display()
     );
 
-    let empty_lib = tempfile::tempdir().expect("empty library directory");
+    let empty_lib = tempfile::tempdir().expect("private server directory");
+    let fixture_dir = root.join(fixture_rel).parent().unwrap().to_owned();
+    for name in ["main.cl", "serve.cl", "web.cl"] {
+        std::fs::copy(fixture_dir.join(name), empty_lib.path().join(name)).unwrap();
+    }
+    std::fs::write(empty_lib.path().join("prelude.cl"), "").unwrap();
     let mut cmd = Command::new(&binary);
-    cmd.current_dir(&root)
+    cmd.current_dir(empty_lib.path())
         .arg("--no-cache")
         .arg("--run")
-        .arg(fixture_rel)
+        .arg("main.cl")
+        .env_remove("CRANELISP_DRIVE_MODE")
+        .env_remove(BACKSTOP_ENV)
         .env("CRANELISP_PORT", port.to_string())
         .env("CRANELISP_PLATFORM_PATH", root.join("target").join("debug"))
         .env("CRANELISP_LIB", empty_lib.path())
@@ -426,48 +405,34 @@ fn spawn_server_env(fixture_rel: &str, port: u16, env: &[(&str, &str)]) -> Serve
     guard
 }
 
-// spec: design/intrinsics/reactor.md §8 — Server mode survives an idle accept;
-// OneShot mode terminates cleanly on backstop expiry (C-BACKSTOP-END).
+// spec: design/intrinsics/reactor.md §8 — no default limit; an explicit backstop exits once.
 #[test]
 fn idle_armed_server_survives_then_serves() {
-    // S98 band-C (FIXME 0489 timing-margin): backstop 1000ms with a 3000ms idle gives a
-    // 2s margin between the OneShot backstop fire (≈1s after the reactor idles — startup
-    // is already excluded, spawn_server_env returns only once listening) and the case-B
-    // exit check (at 3s). Widened from the S97 2000ms/3000ms (1s margin) for determinism
-    // without lengthening the run (the wall-time is the fixed `idle` sleep, not backstop).
     const BACKSTOP_MS: &str = "1000";
     let idle = Duration::from_millis(3000); // > backstop, ≪ the old 30s cap.
 
-    // Case A — Server mode: the idle-armed accept survives the idle, then serves.
+    // Case A controls the same idle with the switch absent.
     let port_a = free_port();
-    let server_a = spawn_server_env(
-        FANOUT_FIXTURE,
-        port_a,
-        &[(DRIVE_MODE_ENV, "server"), (BACKSTOP_ENV, BACKSTOP_MS)],
-    );
+    let server_a = spawn_server_env(FANOUT_FIXTURE, port_a, &[]);
     std::thread::sleep(idle);
     let resp = http_request(port_a, "GET", OK_ROUTE);
     assert!(
         !resp.is_empty() && !resp.contains("500"),
-        "a Server-mode idle-armed accept must SURVIVE a {idle:?} idle (> the {BACKSTOP_MS}ms \
+        "an idle-armed accept with no backstop must SURVIVE a {idle:?} idle (> the {BACKSTOP_MS}ms \
          backstop) and then serve — the armed accept must NOT be killed (reactor.md §8); the \
          subsequent GET got:\n{resp}"
     );
     drop(server_a);
 
-    // Case B — OneShot mode ends the idle drive through the terminator.
+    // Case B sets only the explicit backstop.
     let port_b = free_port();
-    let mut server_b = spawn_server_env(
-        FANOUT_FIXTURE,
-        port_b,
-        &[(DRIVE_MODE_ENV, "oneshot"), (BACKSTOP_ENV, BACKSTOP_MS)],
-    );
+    let mut server_b = spawn_server_env(FANOUT_FIXTURE, port_b, &[(BACKSTOP_ENV, BACKSTOP_MS)]);
     std::thread::sleep(idle);
     let status = server_b
         .child
         .try_wait()
-        .expect("read OneShot server status")
-        .expect("OneShot server must exit after the scaled backstop");
+        .expect("read server status")
+        .expect("server must exit after the scaled backstop");
     let mut stderr = String::new();
     server_b
         .child
@@ -476,6 +441,15 @@ fn idle_armed_server_survives_then_serves() {
         .expect("piped stderr")
         .read_to_string(&mut stderr)
         .expect("read backstop report");
+    let mut stdout = String::new();
+    server_b
+        .child
+        .stdout
+        .take()
+        .expect("piped stdout")
+        .read_to_string(&mut stdout)
+        .expect("read server output");
+    helpers::e2e::assert_no_concrete_instance_demand(&stdout, &stderr);
     assert_eq!(
         status.code(),
         Some(70),
@@ -484,10 +458,16 @@ fn idle_armed_server_survives_then_serves() {
     assert_eq!(
         stderr
             .lines()
-            .filter(|line| line.contains("OneShot backstop exceeded"))
+            .filter(|line| line.contains("backstop exceeded"))
             .count(),
         1,
         "missing or duplicate backstop report: {stderr}"
+    );
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.contains("backstop exceeded") && line.contains(BACKSTOP_ENV)),
+        "backstop report must name its switch: {stderr}"
     );
     assert!(
         !stderr.contains("runtime defect"),

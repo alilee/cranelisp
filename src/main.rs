@@ -279,61 +279,24 @@ fn display_file(file: &Path) -> String {
     }
 }
 
-/// Format a `CranelispError` with a `file:line:col` prefix derived from the
-/// error's `ErrorLocation`. Per Decision 39 + 42 (FIXME 0104), the
-/// integration-layer formatter is the consumer-side surface that turns
-/// coordinates-as-data into user-visible source coordinates.
-///
-/// Strategy:
-/// 1. If `location.file` is set, use it. Otherwise fall back to the entry
-///    module's source file (the most common case for batch errors where
-///    location.file gets dropped along error-construction chains).
-/// 2. If `location.line_col` is set, use it. Otherwise compute line:col from
-///    `location.span.start` by reading the source file (best-effort; if the
-///    file can't be read, omit the line:col and emit just the file path).
-/// 3. Fall back to the default `Display` impl when no file is available
-///    (preserves the pre-Wave-3b error shape for non-file errors).
+/// Format a compiler error as `file:line:col: error: …`. The position is the
+/// one the error carries (`design/int/s130-src-defects.md` §17.3); no file is
+/// read. An error about no text stands at `1:1` of the file it names, or of
+/// the entry file.
 fn format_error(err: &CranelispError, entry_file: &Path) -> String {
-    // `location()` now returns `&ErrorLocation` directly (every error carries
-    // a location). The prior `Option` fallback is no longer reachable.
     let loc = err.location();
-    // Prefer the location's own file; fall back to the entry file.
-    let file: PathBuf = match &loc.file {
-        Some(p) => p.clone(),
-        None => entry_file.to_path_buf(),
-    };
-    // Line:col — prefer the location's own line_col; otherwise derive from
-    // span by reading the file.
-    let (line, col) = if let Some(lc) = &loc.line_col {
-        (lc.start.line, lc.start.col)
-    } else {
-        derive_line_col(&file, loc.span.start as usize)
-    };
-    format!("{}:{line}:{col}: error: {err}", display_file(&file))
-}
-
-/// Convert a byte offset within a source file into 1-based (line, column).
-/// Returns `(1, 1)` when the file can't be read or the offset is past EOF
-/// (best-effort fallback so the error surface always has coordinates).
-fn derive_line_col(file: &Path, byte_offset: usize) -> (u32, u32) {
-    let Ok(src) = std::fs::read_to_string(file) else {
-        return (1, 1);
-    };
-    let mut line: u32 = 1;
-    let mut col: u32 = 1;
-    for (i, ch) in src.char_indices() {
-        if i >= byte_offset {
-            return (line, col);
+    let file = loc.file().unwrap_or(entry_file);
+    let (line, col) = match loc.line_col() {
+        Some(range) => (range.start.line, range.start.col),
+        None => {
+            debug_assert!(
+                loc.span == cranelisp_types::Span::SYNTHETIC,
+                "an error reached the batch formatter with its position unfixed: {err}"
+            );
+            (1, 1)
         }
-        if ch == '\n' {
-            line += 1;
-            col = 1;
-        } else {
-            col += 1;
-        }
-    }
-    // Offset past EOF — return last position.
-    (line, col)
+    };
+    format!("{}:{line}:{col}: error: {err}", display_file(file))
 }
 
 /// Drain all observability traces to stderr. Safe to call when the traces
@@ -555,7 +518,7 @@ fn run_repl(
             // somehow parses, surface any result for symmetry with the
             // in-loop path.
             Ok(Some(mut result)) => {
-                let text = s.format_eval_result(&result);
+                let text = s.format_turn_answer(&result);
                 // The turn's display is complete — release the owning result
                 // exactly once (`design/int/result-owner.md` §4.2).
                 result.release_program_result();
@@ -563,7 +526,11 @@ fn run_repl(
             }
             Ok(None) => {}
         }
+        show_save_error(s, &mut stdout);
     }
+
+    s.settle_turn_files();
+    show_save_error(s, &mut stdout);
 
     let _ = writeln!(stdout);
     // S101 R18: pin the final `.o`/`.meta` persist to the session's
@@ -574,6 +541,15 @@ fn run_repl(
     // session compiles those modules from source.
     s.flush_final_persist();
     let _ = s.wait_object_complete();
+}
+
+/// After a turn's answer, show the save it lost
+/// (`repl/spec/15-session-persistence.md` §15.1).
+fn show_save_error(s: &mut CompilerSession, stdout: &mut std::io::StdoutLock<'_>) {
+    use std::io::Write;
+    if let Some(error) = s.take_save_error() {
+        let _ = writeln!(stdout, "{}", cranelisp::style::error_line(&error));
+    }
 }
 
 /// The REPL read-eval loop: prompt, read a line (accumulating unbalanced forms),
@@ -590,6 +566,17 @@ fn repl_read_eval_loop(
     let mut eval_ms: u64 = 0;
 
     loop {
+        // The state the startup or the last line left, whichever path took it.
+        #[cfg(debug_assertions)]
+        {
+            let untracked = s.untracked_tables();
+            assert!(
+                untracked.is_empty(),
+                "internal error: the session holds a table for a module that nothing \
+                 loads: {untracked:?}"
+            );
+        }
+
         poll_search_index_notice(s, input, stdout);
 
         // Fresh-form prompt when the buffer is empty, continuation prompt
@@ -651,6 +638,11 @@ fn repl_read_eval_loop(
             }
         }
 
+        // What is owed to a file is written after every turn, and its error
+        // shown (`design/int/s130-src-defects.md` §32).
+        s.settle_turn_files();
+        show_save_error(s, stdout);
+
         // A save made during the turn is reported at the prompt boundary.
         poll_watcher(s, stdout);
 
@@ -665,7 +657,10 @@ fn repl_read_eval_loop(
 /// §10.3 R6; `design/int/repl-lifecycle.md` §1.2, Poll points).
 fn poll_watcher(s: &mut CompilerSession, stdout: &mut std::io::StdoutLock<'_>) {
     use std::io::Write;
-    for msg in s.poll_watcher() {
+    let notices = s.poll_watcher();
+    // The write tried before a reload's plan is reported before it.
+    show_save_error(s, stdout);
+    for msg in notices {
         let _ = writeln!(stdout, "{}", cranelisp::style::repl_metadata_line(&msg));
     }
 }
@@ -853,7 +848,7 @@ fn handle_compile_result(
     match s.eval(src) {
         Ok(Some(mut result)) => {
             let t1 = Instant::now();
-            let text = s.format_eval_result(&result);
+            let text = s.format_turn_answer(&result);
             // The turn's value feedback is complete (the §1.3 confirmation).
             // Release the owning result
             // exactly once, before control returns to the prompt
@@ -875,19 +870,10 @@ fn handle_compile_result(
                 input_str,
                 cranelisp::agent::types::ReplTurnOutcome::Ok(text.clone()),
             );
-            // Persist definitions to backing file (repl/spec.md §15).
-            // Genuine definitions only (F6): a display-only
-            // bare-lookup Def must not rewrite the file.
-            if result.is_defining() {
-                s.regenerate_backing_file();
-            }
         }
         Ok(None) => {
             *compile_ms = t0.elapsed().as_millis() as u64;
             *eval_ms = 0;
-            // Structural changes (import, mod, platform) also
-            // need persistence. Regenerate if the module has content.
-            s.regenerate_backing_file();
         }
         Err(e) => {
             *compile_ms = t0.elapsed().as_millis() as u64;
@@ -907,6 +893,7 @@ fn handle_compile_result(
             );
         }
     }
+    show_save_error(s, stdout);
 }
 
 // ---------------------------------------------------------------------------
@@ -1304,16 +1291,15 @@ mod tests {
             "{missing}"
         );
 
-        let located = format_batch_error(
-            &BatchError::Compiler(CranelispError::CodegenError {
-                message: "main must return `IO _`".to_string(),
-                location: cranelisp_types::ErrorLocation::from_span(cranelisp_types::Span {
-                    start: 0,
-                    end: 1,
-                }),
+        let mut refusal = CranelispError::CodegenError {
+            message: "main must return `IO _`".to_string(),
+            location: cranelisp_types::ErrorLocation::from_span(cranelisp_types::Span {
+                start: 0,
+                end: 1,
             }),
-            &file,
-        );
+        };
+        refusal.locate_in(Some(&file), "(defn main [] 1)");
+        let located = format_batch_error(&BatchError::Compiler(refusal), &file);
         assert!(
             located.starts_with("p.cl:1:1: error: codegen error"),
             "{located}"
@@ -1390,6 +1376,30 @@ mod tests {
         };
         let line = format_error(&error, &file);
         assert!(line.starts_with(&format!("{}:", file.display())), "{line}");
+    }
+
+    // spec: repl/spec/05-error-presentation.md §5.1 — the batch line shows one
+    // line, column and span, all in scalars of the text the error was fixed
+    // in, whatever its file holds when it is printed
+    // (design/int/s130-src-defects.md §17.3, Presentation).
+    #[test]
+    fn a_batch_error_shows_the_position_it_carries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("user.cl");
+        let text = ";é\n\"é\" missing\n";
+        std::fs::write(&file, text).unwrap();
+        let mut error = CranelispError::TypeError {
+            message: "undefined variable: missing".to_string(),
+            location: cranelisp_types::ErrorLocation::from_span(cranelisp_types::Span::new(9, 16)),
+        };
+        error.locate_in(Some(&file), text);
+        let expected = format!(
+            "{}:2:5: error: type error at 7..14: undefined variable: missing",
+            file.display()
+        );
+        assert_eq!(format_error(&error, Path::new("elsewhere.cl")), expected);
+        std::fs::write(&file, "\n\n\n").unwrap();
+        assert_eq!(format_error(&error, Path::new("elsewhere.cl")), expected);
     }
 
     /// Rule 3 still fires for a genuine directory target with no same-named

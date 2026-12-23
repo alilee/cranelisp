@@ -13,7 +13,7 @@ pub fn cranelisp_frontend::defmacro::flatten_begin(cranelisp_types::sexp::Sexp) 
 pub fn cranelisp_frontend::defmacro::is_begin(&cranelisp_types::sexp::Sexp) -> bool
 pub fn cranelisp_frontend::defmacro::is_defmacro(&cranelisp_types::sexp::Sexp) -> bool
 pub fn cranelisp_frontend::defmacro::parse_defmacro(&cranelisp_types::sexp::Sexp) -> core::result::Result<cranelisp_types::parsed::DefmacroInfo, cranelisp_types::error::CranelispError>
-pub fn cranelisp_frontend::defmacro::synthesize_macro_clause_defn(&str, usize, &cranelisp_types::parsed::MacroClause, cranelisp_types::span::Span) -> cranelisp_types::sexp::Sexp
+pub fn cranelisp_frontend::defmacro::synthesize_macro_clause_defn(cranelisp_types::newtype::Symbol, &cranelisp_types::parsed::MacroClause, cranelisp_types::span::Span) -> core::result::Result<cranelisp_types::ast::Defn, cranelisp_types::error::CranelispError>
 pub mod cranelisp_frontend::module_extract
 #[non_exhaustive] pub struct cranelisp_frontend::module_extract::ExtractedDeclarations
 pub cranelisp_frontend::module_extract::ExtractedDeclarations::export_specs: alloc::vec::Vec<cranelisp_types::module::ExportSpec>
@@ -25,7 +25,6 @@ pub fn cranelisp_frontend::module_extract::extract_module_declarations(&cranelis
 pub mod cranelisp_frontend::preamble
 pub fn cranelisp_frontend::preamble::capture_module_preamble(&str) -> core::option::Option<alloc::string::String>
 pub mod cranelisp_frontend::quasiquote
-pub fn cranelisp_frontend::quasiquote::expand_quasiquotes(&cranelisp_types::sexp::Sexp) -> core::result::Result<cranelisp_types::sexp::Sexp, cranelisp_types::error::CranelispError>
 pub fn cranelisp_frontend::quasiquote::next_synthetic_span() -> cranelisp_types::span::Span
 pub mod cranelisp_frontend::reader
 pub fn cranelisp_frontend::reader::parse(&str) -> core::result::Result<alloc::vec::Vec<cranelisp_types::sexp::Sexp>, cranelisp_types::error::CranelispError>
@@ -41,7 +40,6 @@ pub fn cranelisp_frontend::build_expr(&cranelisp_types::sexp::Sexp) -> core::res
 pub fn cranelisp_frontend::build_form(&cranelisp_types::sexp::Sexp) -> core::result::Result<alloc::vec::Vec<cranelisp_types::parsed::ParsedEntry>, cranelisp_types::error::CranelispError>
 pub fn cranelisp_frontend::build_forms(&[cranelisp_types::sexp::Sexp]) -> core::result::Result<alloc::vec::Vec<cranelisp_types::ast::TopLevel>, cranelisp_types::error::CranelispError>
 pub fn cranelisp_frontend::capture_module_preamble(&str) -> core::option::Option<alloc::string::String>
-pub fn cranelisp_frontend::expand_quasiquotes(&cranelisp_types::sexp::Sexp) -> core::result::Result<cranelisp_types::sexp::Sexp, cranelisp_types::error::CranelispError>
 pub fn cranelisp_frontend::extract_module_declarations(&cranelisp_types::newtype::ModuleFullPath, &[cranelisp_types::sexp::Sexp]) -> core::result::Result<(cranelisp_frontend::module_extract::ExtractedDeclarations, alloc::vec::Vec<cranelisp_types::sexp::Sexp>), cranelisp_types::error::CranelispError>
 pub fn cranelisp_frontend::flatten_begin(cranelisp_types::sexp::Sexp) -> alloc::vec::Vec<cranelisp_types::sexp::Sexp>
 pub fn cranelisp_frontend::is_begin(&cranelisp_types::sexp::Sexp) -> bool
@@ -51,4 +49,4 @@ pub fn cranelisp_frontend::parse(&str) -> core::result::Result<alloc::vec::Vec<c
 pub fn cranelisp_frontend::parse_defmacro(&cranelisp_types::sexp::Sexp) -> core::result::Result<cranelisp_types::parsed::DefmacroInfo, cranelisp_types::error::CranelispError>
 pub fn cranelisp_frontend::parse_preserving_comments(&str) -> core::result::Result<alloc::vec::Vec<cranelisp_types::sexp::Sexp>, cranelisp_types::error::CranelispError>
 pub fn cranelisp_frontend::parse_type_expr(&str) -> core::result::Result<cranelisp_types::ast::TypeExpr, cranelisp_types::error::CranelispError>
-pub fn cranelisp_frontend::synthesize_macro_clause_defn(&str, usize, &cranelisp_types::parsed::MacroClause, cranelisp_types::span::Span) -> cranelisp_types::sexp::Sexp
+pub fn cranelisp_frontend::synthesize_macro_clause_defn(cranelisp_types::newtype::Symbol, &cranelisp_types::parsed::MacroClause, cranelisp_types::span::Span) -> core::result::Result<cranelisp_types::ast::Defn, cranelisp_types::error::CranelispError>

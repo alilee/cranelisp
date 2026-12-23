@@ -6,7 +6,7 @@ mod tests;
 
 use crate::{
     ApplyRef, CallableTarget, Defn, FQSymbol, FQTraitName, FQTypeName, JitSymbol, ModuleFullPath,
-    Scheme, Span, Symbol, TraitMethodSig, TraitName, Type, VarRef,
+    Scheme, Span, Symbol, TraitHead, TraitMethodSig, TraitName, Type, VarRef,
 };
 
 /// Per-Span resolved-stage data produced by typecheck, consumed by backend.
@@ -130,7 +130,6 @@ pub struct DisplayInfo {
     pub scheme: Option<Scheme>,
 }
 
-
 /// Information about a user-defined type.
 ///
 /// `constructors: Vec<Symbol>` carries only the constructor NAMES. The
@@ -165,7 +164,9 @@ pub struct TypeDefInfo {
 pub struct TraitDeclInfo {
     // FQTypeName exception 2 (receiver-pinned: payload of TraitRecord, keyed local-to-home-module; FQ = FQTraitName::new(home, name))
     pub name: TraitName,
-    pub type_params: Vec<Symbol>,
+    /// The head as the declaration wrote it. A reader matches the variant for
+    /// the head's role; the binder's spelling is not part of the interface.
+    pub head: TraitHead,
     pub methods: Vec<TraitMethodSig>,
 }
 
@@ -176,4 +177,3 @@ pub struct FieldInfo {
     pub name: Symbol,
     pub ty: Type,
 }
-

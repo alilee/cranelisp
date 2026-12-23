@@ -75,6 +75,7 @@ fn add_primitives(tables: &SymbolTables, user: &mut SymbolTable) {
 
 fn make_var(name: &str) -> Expr {
     Expr::Var {
+        scope: cranelisp_types::ReferenceScope::Enclosing,
         name: Symbol::from(name),
         span: Span::SYNTHETIC,
         resolved_call: None,
@@ -250,6 +251,7 @@ fn test_classify_qualified_name_fallback() {
     let (tables, m) = commutative_tables();
     let expr = Expr::Apply {
         callee: Box::new(Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("platform.test/get-time"),
             span: Span::SYNTHETIC,
             resolved_call: None,

@@ -16,7 +16,7 @@ use std::sync::Mutex;
 
 use cranelisp_types::{
     Binding, CallableArmId, CallableOrigin, CallableTarget, CranelispError, Decl, ErrorLocation,
-    FQSymbol, Life, ModuleFullPath, Realization, Scheme, Span, Symbol, Type, TypeId,
+    FQSymbol, Life, ModuleFullPath, Realization, Scheme, Span, Symbol, TraitBound, Type, TypeId,
 };
 
 use crate::code::{Code, SessionSymbolTable};
@@ -34,12 +34,18 @@ type SymbolTables = dashmap::DashMap<ModuleFullPath, SessionSymbolTable>;
 /// This is deliberately structural: the user-facing renderer omits constraints
 /// in positions where they are not printed and is therefore not an equality
 /// key. Documentation, names, modes, slots and bodies are excluded.
+///
+/// Two schemes compare equal exactly when one renaming of variables makes
+/// them equal, bindings included (`design/int/session-transaction.md` §2.2;
+/// `design/int/s130-src-defects.md` §9.4). Variables are numbered by first
+/// occurrence in the type, then in the bindings of the numbered variables'
+/// bounds, in number order.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct LanguageType {
     ty: CanonicalType,
     quantified: Vec<bool>,
-    constraints: Vec<Vec<String>>,
-    unused_quantified_constraints: Vec<Vec<String>>,
+    constraints: Vec<Vec<CanonicalBound>>,
+    unused_quantified_constraints: Vec<Vec<CanonicalBound>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -52,6 +58,16 @@ enum CanonicalType {
     Adt(String, Vec<CanonicalType>),
     Var(usize),
     TyConApp(usize, Vec<CanonicalType>),
+    /// A variable the numbering walk did not reach, inside the bound of a
+    /// quantified variable that is itself unreached.
+    Unreached,
+}
+
+/// One bound compared as the pair (trait, canonical binding).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct CanonicalBound {
+    trait_name: String,
+    binding: Option<CanonicalType>,
 }
 
 impl LanguageType {
@@ -65,17 +81,34 @@ impl LanguageType {
 
     fn of_scheme(scheme: &Scheme) -> Self {
         let mut ids = Vec::new();
-        let ty = canonical_type(&scheme.ty, &mut ids);
+        let ty = canonical_type(&scheme.ty, &mut |id| {
+            CanonicalVar::Numbered(canonical_var(id, &mut ids))
+        });
+        // A binding may number a new variable, visited in its turn.
+        let mut constraints = Vec::new();
+        let mut next = 0;
+        while let Some(&id) = ids.get(next) {
+            let bounds = sorted_bounds(scheme.constraints.get(&id));
+            constraints.push(canonical_bounds(&bounds, &mut |var| {
+                CanonicalVar::Numbered(canonical_var(var, &mut ids))
+            }));
+            next += 1;
+        }
         let quantified_ids: HashSet<TypeId> = scheme.type_vars.iter().copied().collect();
         let quantified = ids.iter().map(|id| quantified_ids.contains(id)).collect();
-        let constraints = ids
-            .iter()
-            .map(|id| canonical_constraints(scheme.constraints.get(id)))
-            .collect();
         let mut unused_quantified_constraints = quantified_ids
             .iter()
             .filter(|id| !ids.contains(id))
-            .map(|id| canonical_constraints(scheme.constraints.get(id)))
+            .map(|id| {
+                let bounds = sorted_bounds(scheme.constraints.get(id));
+                canonical_bounds(
+                    &bounds,
+                    &mut |var| match ids.iter().position(|v| *v == var) {
+                        Some(index) => CanonicalVar::Numbered(index),
+                        None => CanonicalVar::Unreached,
+                    },
+                )
+            })
             .collect::<Vec<_>>();
         unused_quantified_constraints.sort();
         Self {
@@ -87,15 +120,34 @@ impl LanguageType {
     }
 }
 
-fn canonical_constraints(constraints: Option<&Vec<cranelisp_types::FQTraitName>>) -> Vec<String> {
-    let mut names = constraints
-        .into_iter()
-        .flatten()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
-    names.sort();
-    names.dedup();
-    names
+/// How the walk names one type variable.
+enum CanonicalVar {
+    Numbered(usize),
+    Unreached,
+}
+
+/// A variable's bounds ordered by trait name, the order their bindings are
+/// walked in.
+fn sorted_bounds(bounds: Option<&Vec<TraitBound>>) -> Vec<&TraitBound> {
+    let mut bounds: Vec<&TraitBound> = bounds.into_iter().flatten().collect();
+    bounds.sort_by_key(|bound| bound.trait_name.to_string());
+    bounds
+}
+
+fn canonical_bounds(
+    bounds: &[&TraitBound],
+    var: &mut impl FnMut(TypeId) -> CanonicalVar,
+) -> Vec<CanonicalBound> {
+    let mut canonical: Vec<CanonicalBound> = bounds
+        .iter()
+        .map(|bound| CanonicalBound {
+            trait_name: bound.trait_name.to_string(),
+            binding: bound.binding.as_ref().map(|ty| canonical_type(ty, var)),
+        })
+        .collect();
+    canonical.sort();
+    canonical.dedup();
+    canonical
 }
 
 fn canonical_var(id: TypeId, ids: &mut Vec<TypeId>) -> usize {
@@ -108,7 +160,7 @@ fn canonical_var(id: TypeId, ids: &mut Vec<TypeId>) -> usize {
     }
 }
 
-fn canonical_type(ty: &Type, ids: &mut Vec<TypeId>) -> CanonicalType {
+fn canonical_type(ty: &Type, var: &mut impl FnMut(TypeId) -> CanonicalVar) -> CanonicalType {
     match ty {
         Type::Int => CanonicalType::Int,
         Type::Bool => CanonicalType::Bool,
@@ -117,19 +169,26 @@ fn canonical_type(ty: &Type, ids: &mut Vec<TypeId>) -> CanonicalType {
         Type::Fn(params, result) => CanonicalType::Fn(
             params
                 .iter()
-                .map(|param| canonical_type(param, ids))
+                .map(|param| canonical_type(param, var))
                 .collect(),
-            Box::new(canonical_type(result, ids)),
+            Box::new(canonical_type(result, var)),
         ),
         Type::ADT(name, args) => CanonicalType::Adt(
             name.to_string(),
-            args.iter().map(|arg| canonical_type(arg, ids)).collect(),
+            args.iter().map(|arg| canonical_type(arg, var)).collect(),
         ),
-        Type::Var(id) => CanonicalType::Var(canonical_var(*id, ids)),
-        Type::TyConApp(id, args) => CanonicalType::TyConApp(
-            canonical_var(*id, ids),
-            args.iter().map(|arg| canonical_type(arg, ids)).collect(),
-        ),
+        Type::Var(id) => match var(*id) {
+            CanonicalVar::Numbered(index) => CanonicalType::Var(index),
+            CanonicalVar::Unreached => CanonicalType::Unreached,
+        },
+        Type::TyConApp(id, args) => {
+            let head = var(*id);
+            let args = args.iter().map(|arg| canonical_type(arg, var)).collect();
+            match head {
+                CanonicalVar::Numbered(index) => CanonicalType::TyConApp(index, args),
+                CanonicalVar::Unreached => CanonicalType::Unreached,
+            }
+        }
     }
 }
 
@@ -167,12 +226,12 @@ pub(crate) fn is_concrete_userfn(binding: &Binding<Code>) -> bool {
 }
 
 /// True for internal compiler artifacts the gate must never classify as
-/// ABI-changing: the synthetic `__expr` wrapper (a fresh scheme every
+/// ABI-changing: the synthetic `(expression)` wrapper (a fresh scheme every
 /// expression turn — fresh-slot churn would exhaust the GOT) and macro clause
-/// defns (`__macro_{name}_clause_{idx}` — internal dispatch, never a user
+/// defns (`cranelisp_types::macro_clause_name` — internal dispatch, never a user
 /// redefinition target).
 pub(crate) fn is_gate_exempt_internal(name: &str) -> bool {
-    name == crate::worker::SYNTHETIC_EXPR_WRAPPER || name.starts_with("__macro_")
+    name == cranelisp_types::EXPRESSION_WRAPPER || cranelisp_types::is_macro_clause_name(name)
 }
 
 /// Classify a prior live entry against its staged replacement. Ordinary
@@ -191,9 +250,9 @@ pub(crate) fn classify_redefinition(
     if is_gate_exempt_internal(name) {
         return RedefKind::AbiPreserving;
     }
-    // A prior slot-less Def (template promoted/replaced) has no frozen slot
-    // to version — fresh allocation.
-    if prior.callable_got_slot().is_none() {
+    // A prior of templates alone has no slot to keep or to retire, whatever its
+    // number of signatures — fresh allocation.
+    if crate::worker::binding_first_slot(prior).is_none() {
         return RedefKind::New;
     }
     if matches!(
@@ -319,6 +378,9 @@ pub(crate) enum InstanceRematerializationPolicy {
 /// Classify an authored replacement whose historical concrete instances must
 /// be rematerialized in the same prepared turn. The ordinary guard runs first;
 /// this projection preserves its same-type and caller-free type-change cases.
+/// An implementation's method has only the first: no type is compared here, and
+/// an instance whose key the new type would move refuses the turn
+/// (`design/int/s130-src-defects.md` §23.2).
 pub(crate) fn instance_rematerialization_policy(
     symbol_tables: &SymbolTables,
     module: &ModuleFullPath,
@@ -326,10 +388,12 @@ pub(crate) fn instance_rematerialization_policy(
     prior: &Binding<Code>,
     staged: &Binding<Code>,
 ) -> Option<InstanceRematerializationPolicy> {
-    if declaration_class(prior) != Some(DeclarationClass::Callable)
-        || declaration_class(staged) != Some(DeclarationClass::Callable)
-    {
-        return None;
+    match (declaration_class(prior), declaration_class(staged)) {
+        (Some(DeclarationClass::ImplMethod), Some(DeclarationClass::ImplMethod)) => {
+            return Some(InstanceRematerializationPolicy::SameLanguageType);
+        }
+        (Some(DeclarationClass::Callable), Some(DeclarationClass::Callable)) => {}
+        _ => return None,
     }
     let Some(prior_type) = callable_language_type(prior) else {
         return None;
@@ -427,6 +491,10 @@ fn type_change_rejection(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeclarationClass {
     Callable,
+    /// The method of an implementation. A re-entered `impl` keeps its type
+    /// (`repl/spec/18-redefinition.md` §18.7), so it never takes the
+    /// `Callable` class's caller-free type change.
+    ImplMethod,
     Macro,
     Type,
     Trait,
@@ -437,6 +505,11 @@ fn declaration_class(binding: &Binding<Code>) -> Option<DeclarationClass> {
     match &binding.declaration {
         Decl::Callable(callable) if matches!(callable.origin, CallableOrigin::Plain) => {
             Some(DeclarationClass::Callable)
+        }
+        Decl::Callable(callable)
+            if matches!(callable.origin, CallableOrigin::TraitMethod { .. }) =>
+        {
+            Some(DeclarationClass::ImplMethod)
         }
         Decl::Overloaded(_) => Some(DeclarationClass::Callable),
         Decl::Macro(_) => Some(DeclarationClass::Macro),
@@ -508,7 +581,7 @@ fn blocking_dependents(symbol_tables: &SymbolTables, target: &FQSymbol) -> Vec<F
     let target = normalize_callable_owner(target, &immediate_owners);
     let mut blockers = HashSet::new();
     for (caller, callees) in edges {
-        if caller.symbol.as_ref() == crate::worker::SYNTHETIC_EXPR_WRAPPER {
+        if caller.symbol.as_ref() == cranelisp_types::EXPRESSION_WRAPPER {
             continue;
         }
         let caller = normalize_callable_owner(&caller, &immediate_owners);
@@ -663,11 +736,11 @@ impl ReverseIndex {
         for shard in tables.iter() {
             let module = shard.key().clone();
             for (name, entry) in shard.value().all_symbols() {
-                // The synthetic `__expr` eval wrapper is never a caller
+                // The synthetic `(expression)` eval wrapper is never a caller
                 // (FIXME 0491): each expression turn redefines it, so a stale
                 // wrapper is never re-invoked. A compiled macro clause persists
                 // and is re-invoked at the next expansion, so it stays.
-                if name.as_ref() == crate::worker::SYNTHETIC_EXPR_WRAPPER {
+                if name.as_ref() == cranelisp_types::EXPRESSION_WRAPPER {
                     continue;
                 }
                 let callees = entry.callees();
@@ -916,7 +989,6 @@ mod tests {
                 Realization::Body { view, code: None },
                 Some(ast),
                 callees,
-                Visibility::Public,
             )
             .expect("instance fixture installs through lifecycle funnel");
     }
@@ -975,6 +1047,47 @@ mod tests {
         Type::Fn(params, Box::new(ret))
     }
 
+    fn lookup_scheme(var_ids: [TypeId; 2], binding: Option<Type>) -> Scheme {
+        let [sigma, alpha] = var_ids;
+        Scheme {
+            type_vars: vec![sigma, alpha],
+            constraints: StdHashMap::from([(
+                sigma,
+                vec![TraitBound {
+                    trait_name: FQTraitName::new(
+                        ModuleFullPath::from("user"),
+                        TraitName::from("Lookup"),
+                    ),
+                    binding,
+                }],
+            )]),
+            ty: fn_ty(vec![Type::Var(sigma)], Type::Bool),
+        }
+    }
+
+    // spec: repl/spec/18-redefinition.md §18.1 — bindings are part of the
+    // language type, compared under one renaming (s130-src-defects.md §9.4).
+    #[test]
+    fn language_type_compares_bindings_under_one_renaming() {
+        // A variable reached only through a binding, with different ids.
+        let a = lookup_scheme([10, 11], Some(Type::Var(11)));
+        let b = lookup_scheme([70, 3], Some(Type::Var(3)));
+        assert_eq!(LanguageType::of_scheme(&a), LanguageType::of_scheme(&b));
+        let int = lookup_scheme([10, 11], Some(Type::Int));
+        let string = lookup_scheme([10, 11], Some(Type::String));
+        assert_ne!(
+            LanguageType::of_scheme(&int),
+            LanguageType::of_scheme(&string),
+            "bindings Int and String differ"
+        );
+        let bare = lookup_scheme([10, 11], None);
+        assert_ne!(
+            LanguageType::of_scheme(&bare),
+            LanguageType::of_scheme(&a),
+            "a bare bound and a bound with a binding variable differ"
+        );
+    }
+
     // spec: repl/spec/18-redefinition.md §18.1 — language types compare
     // modulo alpha-renaming of bound type variables.
     #[test]
@@ -1011,7 +1124,16 @@ mod tests {
             |name| FQTraitName::new(ModuleFullPath::from("traits"), TraitName::from(name));
         let make = |id, traits: Vec<FQTraitName>| Scheme {
             type_vars: vec![id],
-            constraints: StdHashMap::from([(id, traits)]),
+            constraints: StdHashMap::from([(
+                id,
+                traits
+                    .into_iter()
+                    .map(|trait_name| TraitBound {
+                        trait_name,
+                        binding: None,
+                    })
+                    .collect(),
+            )]),
             ty: fn_ty(vec![Type::Var(id)], Type::Var(id)),
         };
         let a = make(3, vec![trait_name("Ord"), trait_name("Eq")]);
@@ -1133,18 +1255,22 @@ mod tests {
     }
 
     // spec: repl/spec/18-redefinition.md §§18.1, 18.3 — internal artifacts
-    // (`__expr`, macro clauses) never classify AbiChanging, while single- and
+    // (`(expression)`, macro clauses) never classify AbiChanging, while single- and
     // multi-signature declarations compare as one callable class.
     #[test]
     fn classify_internal_names_and_callable_family_boundaries() {
         let prior = concrete_def(fn_ty(vec![Type::Int], Type::Int), 0);
         let changed = concrete_def(fn_ty(vec![Type::String], Type::String), 0);
         assert_eq!(
-            classify_redefinition("__expr", Some(&prior), &changed),
+            classify_redefinition(cranelisp_types::EXPRESSION_WRAPPER, Some(&prior), &changed),
             RedefKind::AbiPreserving
         );
         assert_eq!(
-            classify_redefinition("__macro_m_clause_0", Some(&prior), &changed),
+            classify_redefinition(
+                cranelisp_types::macro_clause_name("m", 0).as_ref(),
+                Some(&prior),
+                &changed
+            ),
             RedefKind::AbiPreserving
         );
         // Prior slot-less (template) → New (no frozen slot to version).
@@ -1204,7 +1330,7 @@ mod tests {
     }
 
     // spec: repl/spec/03-slash-commands.md (`/refs`); FIXME 0491 — the
-    // synthetic `__expr` eval wrapper never joins the reverse index as a
+    // synthetic `(expression)` eval wrapper never joins the reverse index as a
     // caller; a macro clause with a real callee edge does.
     #[test]
     fn reverse_index_neg_excludes_only_expr_keeps_macro_clause() {
@@ -1212,12 +1338,18 @@ mod tests {
         let user = ModuleFullPath::from("user");
         let mut ut = SessionSymbolTable::new_with_params(user.clone());
         install_concrete_fixture(&mut ut, "f", Type::Int, vec![], 0);
-        // The eval wrapper — EXCLUDED (the 0491 rule, `__expr`-only).
-        install_concrete_fixture(&mut ut, "__expr", Type::Int, vec![fq("user", "f")], 1);
+        // The eval wrapper — EXCLUDED (the 0491 rule, `(expression)`-only).
+        install_concrete_fixture(
+            &mut ut,
+            cranelisp_types::EXPRESSION_WRAPPER,
+            Type::Int,
+            vec![fq("user", "f")],
+            1,
+        );
         // A macro clause carrying a REAL callee edge to f — KEPT (F3).
         install_concrete_fixture(
             &mut ut,
-            "__macro_m_clause_0",
+            cranelisp_types::macro_clause_name("m", 0).as_ref(),
             Type::Int,
             vec![fq("user", "f")],
             2,
@@ -1227,11 +1359,14 @@ mod tests {
         tables.insert(user.clone(), ut);
 
         let reverse = ReverseIndex::build(&tables);
-        // `__expr` excluded; `__macro_m_clause_0` and `g` both indexed (sorted
-        // by symbol — `_` < `g`).
+        // `(expression)` excluded; `(macro m 0)` and `g` both indexed (sorted
+        // by symbol — `(` < `g`).
         assert_eq!(
             reverse.callers_of_with_variants(&fq("user", "f")),
-            vec![fq("user", "__macro_m_clause_0"), fq("user", "g")],
+            vec![
+                fq("user", cranelisp_types::macro_clause_name("m", 0).as_ref()),
+                fq("user", "g")
+            ],
             "the eval wrapper is excluded; the macro clause is kept"
         );
     }
@@ -1352,10 +1487,10 @@ mod tests {
                 Visibility::Public,
             )
             .expect_err("slot GOT_TABLE_SIZE must be refused");
-        assert!(
-            err.to_string().contains("GOT slot table exhausted"),
-            "got: {err}"
-        );
+        assert!(err.to_string().contains("has no free slot"), "got: {err}");
         assert_eq!(st.all_symbols().count(), GOT_TABLE_SIZE);
     }
 }
+
+#[cfg(test)]
+mod family_change_tests;

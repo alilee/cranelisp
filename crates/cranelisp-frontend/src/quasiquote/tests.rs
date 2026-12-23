@@ -10,13 +10,13 @@ fn parse_one(src: &str) -> Sexp {
 /// Helper: check if a Sexp is a list whose head symbol matches `name`.
 fn is_list_headed_by(sexp: &Sexp, name: &str) -> bool {
     matches!(sexp, Sexp::List(ch, _) if !ch.is_empty()
-            && matches!(&ch[0], Sexp::Symbol(s, _) if s == name))
+            && matches!(&ch[0], Sexp::Symbol(s, _, _) if s == name))
 }
 
 /// Helper: recursively check if a symbol appears anywhere in a Sexp tree.
 fn contains_symbol(sexp: &Sexp, name: &str) -> bool {
     match sexp {
-        Sexp::Symbol(s, _) => s == name,
+        Sexp::Symbol(s, _, _) => s == name,
         Sexp::List(children, _) | Sexp::Bracket(children, _) => {
             children.iter().any(|c| contains_symbol(c, name))
         }
@@ -71,7 +71,7 @@ fn expand_qq_unquote() {
     let sexp = parse_one("`~x");
     let result = expand_quasiquotes(&sexp).unwrap();
     // ~x should pass through as a bare symbol reference
-    assert!(matches!(&result, Sexp::Symbol(s, _) if s == "x"));
+    assert!(matches!(&result, Sexp::Symbol(s, _, _) if s == "x"));
 }
 
 // -- List expansion (nested SCons/SNil) --
@@ -117,43 +117,16 @@ fn expand_qq_bool() {
     assert!(is_list_headed_by(&result, "macros/SexpBool"));
 }
 
-// -- Auto-gensym consistency within one expansion --
+// -- Generated names --
 
-// spec: 09-macros.md section 9.8.1 -- auto-gensym consistency
+// spec: 09-macros.md §9.8.1 (AG1) — `x#` under a nested quasiquote or a plain
+// quote stays as written
 #[test]
-fn expand_qq_auto_gensym_consistent() {
-    // `(let [x# 1] x#) should produce the same generated name for both x#
-    let sexp = parse_one("`(let [x# 1] x#)");
-    let result = expand_quasiquotes(&sexp).unwrap();
-    // Find all SexpSym nodes with auto-generated names
-    let mut auto_names = Vec::new();
-    collect_auto_gensyms(&result, &mut auto_names);
-    // Should have exactly 2 occurrences of the same auto name
-    let x_autos: Vec<&str> = auto_names
-        .iter()
-        .filter(|n| n.starts_with("x__auto_"))
-        .map(|s| s.as_str())
-        .collect();
-    assert_eq!(x_autos.len(), 2, "expected two x# auto-gensyms");
-    assert_eq!(x_autos[0], x_autos[1], "both x# should produce same name");
-}
-
-// -- Auto-gensym uniqueness across expansions --
-
-// spec: 09-macros.md section 9.8.1 -- auto-gensym uniqueness
-#[test]
-fn expand_qq_auto_gensym_unique_across() {
-    let sexp1 = parse_one("`x#");
-    let result1 = expand_quasiquotes(&sexp1).unwrap();
-    let sexp2 = parse_one("`x#");
-    let result2 = expand_quasiquotes(&sexp2).unwrap();
-    // The two expansions should produce different names
-    let name1 = extract_sexp_sym_value(&result1);
-    let name2 = extract_sexp_sym_value(&result2);
-    assert_ne!(
-        name1, name2,
-        "different expansions should produce different names"
-    );
+fn x_hash_outside_the_outer_template_stays_as_written() {
+    for src in ["``x#", "'x#"] {
+        let lowered = expand_quasiquotes(&parse_one(src)).unwrap();
+        assert!(contains_string(&lowered, "x#"), "{src}: {lowered:?}");
+    }
 }
 
 // -- Nested quasiquote (depth > 0) --
@@ -190,7 +163,7 @@ fn shared_quote_head_classifier_preserves_all_frontend_branches() {
     assert!(is_list_headed_by(&quote, "macros/SexpSym"));
 
     let quasiquote = expand_quasiquotes(&parse_one("`~x")).unwrap();
-    assert!(matches!(quasiquote, Sexp::Symbol(ref name, _) if name == "x"));
+    assert!(matches!(quasiquote, Sexp::Symbol(ref name, _, _) if name == "x"));
 
     for source in ["~x", "~@xs"] {
         let input = parse_one(source);
@@ -297,31 +270,6 @@ fn unquote_is_processed_in_both_annotated_halves() {
 
 // -- Helpers for tests --
 
-fn collect_auto_gensyms(sexp: &Sexp, out: &mut Vec<String>) {
-    match sexp {
-        Sexp::List(ch, _) => {
-            // Check for (macros/SexpSym "x__auto_...")
-            if ch.len() == 2
-                && let Sexp::Symbol(head, _) = &ch[0]
-                && head == "macros/SexpSym"
-                && let Sexp::Str(name, _) = &ch[1]
-                && name.contains("__auto_")
-            {
-                out.push(name.clone());
-            }
-            for c in ch {
-                collect_auto_gensyms(c, out);
-            }
-        }
-        Sexp::Bracket(ch, _) => {
-            for c in ch {
-                collect_auto_gensyms(c, out);
-            }
-        }
-        _ => {}
-    }
-}
-
 fn contains_string(sexp: &Sexp, expected: &str) -> bool {
     match sexp {
         Sexp::Str(value, _) => value == expected,
@@ -335,18 +283,6 @@ fn contains_string(sexp: &Sexp, expected: &str) -> bool {
         } => contains_string(annotation, expected) || contains_string(subject, expected),
         _ => false,
     }
-}
-
-fn extract_sexp_sym_value(sexp: &Sexp) -> String {
-    if let Sexp::List(ch, _) = sexp
-        && ch.len() == 2
-        && let Sexp::Symbol(head, _) = &ch[0]
-        && head == "macros/SexpSym"
-        && let Sexp::Str(name, _) = &ch[1]
-    {
-        return name.clone();
-    }
-    panic!("expected (macros/SexpSym \"...\"), got {:?}", sexp);
 }
 
 /// The quote fold's two bounds (spec appendix C §C.7; row NL-1;
@@ -474,6 +410,20 @@ mod nesting {
             );
             let past = chain(LIMIT - 1);
             let err = expand_quasiquotes(&past).expect_err("one element too many");
+            assert_refused_at(&err, past.span());
+        });
+    }
+
+    // spec: appendix-c-nfr §C.7 — a generated name lowers one level deeper than
+    // any other atom, and is counted so.
+    #[test]
+    fn a_generated_name_costs_two_levels() {
+        on_compile_stack(|| {
+            let list = |atoms: usize| parse_one(&format!("`({} x#)", vec!["a"; atoms].join(" ")));
+            let at_limit = expand_clause(&list(LIMIT - 4), "call").unwrap();
+            assert_eq!(depth(&at_limit), LIMIT);
+            let past = list(LIMIT - 3);
+            let err = expand_clause(&past, "call").expect_err("one element too many");
             assert_refused_at(&err, past.span());
         });
     }
@@ -618,5 +568,143 @@ mod active_expression_quotes {
     #[test]
     fn unquoted_quasiquote_is_lowered() {
         assert_lowered_once("`(a ~`(b ~c))");
+    }
+}
+
+/// Where an `x#` may stand (row AG2 of
+/// `design/frontend/quasiquote-fold.md` §9.6).
+mod generated_name_scope {
+    use super::*;
+    use crate::{build_form, build_forms, parse_defmacro, synthesize_macro_clause_defn};
+
+    type Verdict = (&'static str, Result<(), CranelispError>);
+
+    /// The two public entries, each asked of `form`.
+    fn built(form: &Sexp) -> Vec<Verdict> {
+        vec![
+            ("build_form", build_form(form).map(drop)),
+            (
+                "build_forms",
+                build_forms(std::slice::from_ref(form)).map(drop),
+            ),
+        ]
+    }
+
+    /// The two entries, and the synthesis of each clause of a `defmacro`.
+    fn judged(form: &Sexp) -> Vec<Verdict> {
+        let mut verdicts = built(form);
+        let info = parse_defmacro(form).unwrap();
+        let clauses = info
+            .clauses
+            .iter()
+            .map(|clause| synthesize_macro_clause_defn("m".into(), clause, info.span))
+            .try_for_each(|defn| defn.map(drop));
+        verdicts.push(("clause", clauses));
+        verdicts
+    }
+
+    /// `verdict` refuses `source` at its first `x#`, by name.
+    fn assert_refused(source: &str, (entry, verdict): Verdict) {
+        let Err(err) = verdict else {
+            panic!("{entry}: {source}: accepted");
+        };
+        let start = source.find("x#").unwrap() as u32;
+        assert_eq!(err.span(), Span::new(start, start + 2), "{entry}: {source}");
+        assert!(
+            err.message().contains("`x#`") && err.message().contains("defmacro"),
+            "{entry}: {source}: {}",
+            err.message()
+        );
+    }
+
+    fn assert_accepted(source: &str, (entry, verdict): Verdict) {
+        verdict.unwrap_or_else(|e| panic!("{entry}: {source}: {e}"));
+    }
+
+    // spec: 09-macros.md §9.8.1 (AG2) — outside a macro's body `x#` is refused
+    // at the first one
+    #[test]
+    fn a_form_that_is_no_macro_refuses_a_generated_name() {
+        for source in [
+            "(defn f [] `(a x# y#))",
+            "(defn f ([] 1) ([v] `x#))",
+            "(impl T Int (defn m [self] `x#))",
+            "(defn f [] `(a ~(g `x#)))",
+            "(defn f [] `(a ~@(g `x#)))",
+            "(defn f [] ``(a ~x#))",
+        ] {
+            for verdict in built(&parse_one(source)) {
+                assert_refused(source, verdict);
+            }
+        }
+        for source in ["`x#", "(g `[b x#])", ":T `(fn [x#] x#)"] {
+            let verdict = build_forms(&[parse_one(source)]).map(drop);
+            assert_refused(source, ("build_forms", verdict));
+        }
+    }
+
+    // spec: 09-macros.md §9.8.1 (AG2) — a function in a macro's body may run
+    // more than once in a call, so a template there refuses `x#`
+    #[test]
+    fn a_function_in_a_macros_body_refuses_a_generated_name() {
+        for source in [
+            "(defmacro m [] (let [k (fn [u] `x#)] (k 0)))",
+            "(defmacro m [] (let [k (lambda [u] `x#)] (k 0)))",
+            "(defmacro m [] (fn [u] (g `x#)))",
+            "(defmacro m [] `(a ~(g (fn [u] `x#))))",
+            "(defmacro m [] `(a ~@(g (fn [u] `x#))))",
+            "(defmacro m [] (fn [u] `(a ~(g `x#))))",
+            "(defmacro m ([] 1) ([v] (fn [u] `x#)))",
+        ] {
+            for verdict in judged(&parse_one(source)) {
+                assert_refused(source, verdict);
+            }
+        }
+    }
+
+    // spec: 09-macros.md §9.8.1 (AG2) — accepted directly in a clause, where
+    // the only `fn` around it is template text, and wherever `x#` is data
+    #[test]
+    fn a_generated_name_is_accepted_where_it_is_legal() {
+        for body in [
+            "`x#",
+            "(g `(let [x# 1] x#) `x#)",
+            "`(a ~(g `x#))",
+            "`((fn [x#] x#) 7)",
+            "`((lambda [x#] x#) 7)",
+            "`(fn [a] ~(g `x#))",
+            "(g (fn [u] u) `x#)",
+            "(fn [u] ``x#)",
+            "(fn [u] '(a x#))",
+        ] {
+            for source in [
+                format!("(defmacro m [] {body})"),
+                format!("(defmacro m ([] 1) ([v] {body}))"),
+            ] {
+                for verdict in judged(&parse_one(&source)) {
+                    assert_accepted(&source, verdict);
+                }
+            }
+        }
+        for source in ["(defn f [] ``x#)", "(defn f [] '(a x#))"] {
+            for verdict in built(&parse_one(source)) {
+                assert_accepted(source, verdict);
+            }
+        }
+    }
+
+    // spec: 09-macros.md §9.4.4 (AG2b) — a built `defmacro` keeps each clause
+    // as written; clause synthesis is what lowers it
+    #[test]
+    fn a_built_macro_holds_its_clauses_as_written() {
+        let form = parse_one("(defmacro m ([] `(let [x# 1] x#)) ([v] '(a v)))");
+        let entries = build_form(&form).unwrap();
+        let [cranelisp_types::ParsedEntry::Macro { info }] = &entries[..] else {
+            panic!("expected one macro, got {entries:?}");
+        };
+        assert_eq!(
+            format!("{:?}", info.clauses),
+            format!("{:?}", parse_defmacro(&form).unwrap().clauses)
+        );
     }
 }

@@ -246,11 +246,14 @@
 mod adt;
 #[cfg(test)]
 mod builtins;
+#[cfg(test)]
+mod callee_invariants;
 mod candidate_selection;
 mod checker;
 mod cluster;
 mod form;
 mod infer;
+mod message_types;
 mod overlap;
 mod ownership;
 mod program;

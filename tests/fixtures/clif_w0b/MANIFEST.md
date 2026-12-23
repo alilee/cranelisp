@@ -60,3 +60,26 @@ free-standing program that reaches codegen, so it has no e2e golden here.
   frame to the change's seam in its commit message. Wholesale re-capture
   without attribution is forbidden. The Git history of `golden/` holds each
   attributed re-baseline.
+
+## S130 DG-1 re-baseline attribution
+
+Checkpoint: `cacc2f7a` plus the reviewed DG-1 intrinsics/backend working tree.
+Re-captured entries: 01, 02 and 05. The new `runtime/drain_discharge` catalog
+entry shifts JIT function references by one in `user::main` (01),
+`user::Point.x` and `user::Point.y` (02), and `user::twice$macro-clause$0` (05).
+These are the only changed frames; masking only `u0:<id>` makes each complete
+entry byte-identical. No instruction or signature changes occur.
+
+Capture uses the harness's existing `capture_frames` and double-capture check,
+including the manifest exit pins. Checked-in CLIF remains byte-verbatim.
+Carry this attribution into the committing change-set's body.
+
+## S130 macro-call string re-baseline attribution
+
+Re-captured entry: 05, after the DG-1 re-baseline above. Every macro clause
+takes a second `String` parameter that identifies the macro call
+([quasiquote fold §9.3](../../../design/frontend/quasiquote-fold.md#93-one-substitution)).
+`user::twice$macro-clause$0` does not use it, so it releases it at entry. That
+is the only changed frame: with the parameter and its release removed, and the
+signature, function, external-name and value numbers shifted back, the entry is
+byte-identical to the earlier golden.

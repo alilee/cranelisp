@@ -136,23 +136,46 @@ pub(crate) struct PreparedCheck {
     shells: impl_shells::ImplShells,
 }
 
-fn binding_first_slot(binding: &Binding<crate::code::Code>) -> Option<usize> {
-    let life_slot = |life: &Life<crate::code::Code>| match life {
+/// The lives of a binding: of its one signature, or of every clause of a family
+/// or a macro. Empty for a binding that is not called.
+fn binding_lives(
+    binding: &Binding<crate::code::Code>,
+) -> impl Iterator<Item = &Life<crate::code::Code>> {
+    let (one, family, clauses) = match &binding.declaration {
+        Decl::Callable(callable) => (Some(&callable.arm.life), None, None),
+        Decl::Overloaded(declaration) => (None, Some(&declaration.arms), None),
+        Decl::Macro(declaration) => (None, None, Some(&declaration.clauses)),
+        _ => (None, None, None),
+    };
+    one.into_iter()
+        .chain(family.into_iter().flatten().map(|arm| &arm.callable.life))
+        .chain(
+            clauses
+                .into_iter()
+                .flatten()
+                .map(|clause| &clause.callable.life),
+        )
+}
+
+/// The first compiled slot of a binding. `None` when every life is a template.
+pub(crate) fn binding_first_slot(binding: &Binding<crate::code::Code>) -> Option<usize> {
+    binding_lives(binding).find_map(|life| match life {
         Life::Concrete { slot, .. } => Some(slot.index()),
         _ => None,
-    };
-    match &binding.declaration {
-        Decl::Callable(callable) => life_slot(&callable.arm.life),
-        Decl::Overloaded(declaration) => declaration
-            .arms
-            .iter()
-            .find_map(|arm| life_slot(&arm.callable.life)),
-        Decl::Macro(declaration) => declaration
-            .clauses
-            .iter()
-            .find_map(|clause| life_slot(&clause.callable.life)),
-        _ => None,
-    }
+    })
+}
+
+/// Whether a body this session compiles stands in `binding` with no code.
+pub(crate) fn binding_has_body_without_code(binding: &Binding<crate::code::Code>) -> bool {
+    binding_lives(binding).any(|life| {
+        matches!(
+            life,
+            Life::Concrete {
+                realization: Realization::Body { code: None, .. },
+                ..
+            }
+        )
+    })
 }
 
 pub(crate) fn callable_target_owner(target: &CallableTarget) -> Option<&cranelisp_types::FQSymbol> {
@@ -517,6 +540,7 @@ pub(crate) fn prepare_cluster_commit_with_demands(
                 warnings: Vec::new(),
                 display: None,
                 unresolved_dispatch: Vec::new(),
+                undecided_value: None,
             },
             shells: impl_shells::ImplShells::none(),
         }),
@@ -580,7 +604,7 @@ pub(crate) struct PublicationCheck<'a> {
 /// failed table keeps its attempt's declarations. Exempt are an increment,
 /// whose earlier generations were checked when they published; a member the
 /// pass rebuilds later, whose standing is pre-plan; and the prelude reached
-/// only through the fallback bit, on which a fresh load does not wait.
+/// only through the fallback bit, which the start of the pass answered for.
 fn refuse_failed_dependency_target(
     shared: &crate::session_v4::SharedState,
     module: &ModuleFullPath,
@@ -669,9 +693,12 @@ fn refuse_publication_cycle(
         return Ok(());
     };
     let reached = &cycle.cycle[1];
-    shared
-        .scheduler
-        .record_attempt_failure(check.registration, module, [reached.clone()], true);
+    shared.scheduler.record_attempt_failure(
+        check.registration,
+        module,
+        [reached.clone()],
+        Some(cycle.cycle.clone()),
+    );
     let span = first_reference_span(shared, module, staging, check.working, reached);
     Err(CranelispError::ModuleError {
         message: format!("circular dependency detected: {}", cycle.render()),
@@ -809,7 +836,7 @@ fn instantiate_captured_demands(
     checked: &mut PreparedCheck,
     demands: &[CapturedMonoDemand],
 ) -> Result<Result<(), cranelisp_types::ResolutionGap>, CranelispError> {
-    let already_materialized = materialize_settled_overload_demands(&mut checked.staging, demands)?;
+    let already_staged = demands_already_staged(&checked.staging, demands)?;
     let target_clean_tables = dashmap::DashMap::new();
     for row in symbol_tables.iter() {
         if row.key() == module {
@@ -840,7 +867,7 @@ fn instantiate_captured_demands(
                     captured
                         .staged_key
                         .as_ref()
-                        .is_none_or(|key| !already_materialized.contains(key))
+                        .is_none_or(|key| !already_staged.contains(key))
                 })
                 .filter_map(|captured| captured.demand.clone())
                 .collect(),
@@ -879,17 +906,20 @@ fn instantiate_captured_demands(
     Ok(Ok(()))
 }
 
-/// Materialize an exact demand directly from a replacement overload arm that
-/// typecheck has already settled concrete in-place. This is the back-flow case:
-/// there is no template left for `instantiate_demands` to replay, but the
-/// checked arm carries the scheme, body and metadata needed for the generated
-/// instance entry. Ordinary demand processing completes ownership before
-/// publication planning.
-fn materialize_settled_overload_demands(
-    staging: &mut crate::code::SessionSymbolTable,
+/// The demands whose instance the check has already staged, by key: typecheck's
+/// `instantiate_demands` is not asked for them again.
+///
+/// A demand that names a concrete clause of a family is refused: such a clause
+/// is called through its own slot, so no program makes an instance of it
+/// (`design/int/s130-src-defects.md` §26). The refusal stands here because
+/// `instantiate_demands` only warns when it finds no template, and a change of
+/// type with no caller would then retire the instance unseen. Nothing is
+/// published yet, so a refusal leaves the session as it was.
+fn demands_already_staged(
+    staging: &crate::code::SessionSymbolTable,
     demands: &[CapturedMonoDemand],
 ) -> Result<std::collections::HashSet<Symbol>, CranelispError> {
-    let mut materialized = std::collections::HashSet::new();
+    let mut staged = std::collections::HashSet::new();
     for captured in demands {
         let (Some(demand), Some(staged_key)) = (&captured.demand, &captured.staged_key) else {
             continue;
@@ -904,101 +934,39 @@ fn materialize_settled_overload_demands(
                 }) if link == &expected_link
             )
         }) {
-            materialized.insert(staged_key.clone());
+            staged.insert(staged_key.clone());
             continue;
         }
         let CallableTarget::OverloadArm { owner, arm } = &demand.template else {
             continue;
         };
-        let Some(family) = staging.get(owner.symbol.as_ref()).cloned() else {
-            continue;
-        };
-        let Decl::Overloaded(declaration) = &family.declaration else {
-            continue;
-        };
-        let Some(selected) = declaration
-            .arms
-            .iter()
-            .find(|candidate| candidate.id == *arm)
+        let Some(Decl::Overloaded(declaration)) = staging
+            .get(owner.symbol.as_ref())
+            .map(|family| &family.declaration)
         else {
             continue;
         };
-        let Life::Concrete {
-            realization: Realization::Body { view, code: None },
-            minted_from: None,
-            ast,
-            callees,
-            value_use,
-            mode_summary,
-            ..
-        } = &selected.callable.life
-        else {
-            continue;
-        };
-        if demand.instance_key(&selected.callable.scheme).ok().as_ref() != Some(staged_key) {
-            continue;
-        }
-
-        let mut instance_view = view.clone();
-        instance_view.name = staged_key.clone();
-        instance_view.mode_summary = mode_summary.clone();
-        let (installed_key, _) = staging
-            .install_instance(
-                expected_link,
-                selected.callable.scheme.clone(),
-                selected.callable.param_names.clone(),
-                declaration.docstring.clone(),
-                declaration.seq,
-                CallableOrigin::Plain,
-                Realization::Body {
-                    view: instance_view.clone(),
-                    code: None,
-                },
-                ast.clone(),
-                callees.clone(),
-                family.visibility,
-            )
-            .map_err(|error| CranelispError::ModuleError {
-                message: format!(
-                    "cannot stage settled overload realization '{staged_key}': {error}"
-                ),
-                location: ErrorLocation::from_span(Span::SYNTHETIC),
-            })?;
-        if &installed_key != staged_key {
+        if declaration.arms.iter().any(|candidate| {
+            candidate.id == *arm
+                && matches!(
+                    candidate.callable.life,
+                    Life::Concrete {
+                        minted_from: None,
+                        ..
+                    }
+                )
+        }) {
             return Err(CranelispError::ModuleError {
                 message: format!(
-                    "settled overload realization key mismatch: expected '{staged_key}', installed '{installed_key}'"
+                    "internal: the demand for instance `{staged_key}` names clause {} of \
+                     `{owner}`, which is concrete and has no instances",
+                    arm.ordinal()
                 ),
                 location: ErrorLocation::from_span(Span::SYNTHETIC),
             });
         }
-        let target = CallableTarget::Binding(cranelisp_types::FQSymbol {
-            module: staging.path.clone(),
-            symbol: installed_key.clone(),
-        });
-        if let Some(summary) = mode_summary.clone() {
-            staging
-                .publish_body_ownership(&target, summary, instance_view)
-                .map_err(|error| CranelispError::ModuleError {
-                    message: format!(
-                        "cannot publish ownership for settled overload realization '{staged_key}': {error}"
-                    ),
-                    location: ErrorLocation::from_span(Span::SYNTHETIC),
-                })?;
-        }
-        if *value_use {
-            staging
-                .set_value_use(&installed_key, true)
-                .map_err(|error| CranelispError::ModuleError {
-                    message: format!(
-                        "cannot preserve value use for settled overload realization '{staged_key}': {error}"
-                    ),
-                    location: ErrorLocation::from_span(Span::SYNTHETIC),
-                })?;
-        }
-        materialized.insert(installed_key);
     }
-    Ok(materialized)
+    Ok(staged)
 }
 
 struct CapturedMonoDemand {
@@ -1354,6 +1322,33 @@ pub(crate) fn plan_staging_commit(
     )
 }
 
+/// Plan the retirement of `symbol`, a macro a withdrawn checkpoint published
+/// (`design/int/s130-src-defects.md` §11.3): an empty staging generation with
+/// an absent-key `ChangeAbi` for its name, so its slots become tombstones and
+/// its owners are displaced to the retention pool at publication.
+pub(crate) fn plan_retirement(
+    symbol_tables: &dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
+    module: &ModuleFullPath,
+    symbol: Symbol,
+    shared: &crate::session_v4::SharedState,
+) -> Result<Result<PreparedCommit, UnpublishedMember>, CranelispError> {
+    let staging = crate::code::SessionSymbolTable::new_with_params(module.clone());
+    plan_staging_commit_inner(
+        symbol_tables,
+        module,
+        staging,
+        shared,
+        &[StagedPublicationDecision::ChangeAbi { symbol }],
+        &[],
+        &PublicationCheck {
+            lookup_dependencies: &std::collections::BTreeSet::new(),
+            later_members: None,
+            working: &[],
+            registration: None,
+        },
+    )
+}
+
 #[allow(clippy::too_many_arguments)] // within the src/ eight-parameter budget
 fn plan_staging_commit_inner(
     symbol_tables: &dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
@@ -1429,10 +1424,7 @@ fn plan_staging_commit_inner(
     }
     candidate
         .publish_staged(staging.clone(), &decisions)
-        .map_err(|error| CranelispError::ModuleError {
-            message: error.to_string(),
-            location: ErrorLocation::from_span(Span::SYNTHETIC),
-        })?;
+        .map_err(publication_error)?;
     drop(candidate);
     let targets = derive_codegen_batch(&staging);
     let batch = match covered_batch(&tables, module, targets, &unpublished, shared) {
@@ -1662,12 +1654,9 @@ fn commit_staging_to_live(
     };
     refuse_staged_definitions_beside_exports(module, &live, &staging)?;
     let decisions = publication_decisions(&live, &staging);
-    let records =
-        live.publish_staged(staging, &decisions)
-            .map_err(|error| CranelispError::ModuleError {
-                message: error.to_string(),
-                location: ErrorLocation::from_span(Span::SYNTHETIC),
-            })?;
+    let records = live
+        .publish_staged(staging, &decisions)
+        .map_err(publication_error)?;
     for record in records {
         if let Some(shared) = shared {
             let mut retained = shared
@@ -1794,12 +1783,69 @@ pub(crate) fn check_error_to_cranelisp_error(
             message: crate::process_form::unresolved_reference_message(&gap),
             location: ErrorLocation::from_span(Span::SYNTHETIC),
         },
+        CheckError::ModuleCapacity(exhausted) => module_capacity_error(exhausted),
         // `CheckError` is `#[non_exhaustive]` per the typecheck facade —
         // future variants surface uniformly as a generic type error.
         _ => CranelispError::TypeError {
             message: "unknown CheckError variant".into(),
             location: ErrorLocation::from_span(Span::SYNTHETIC),
         },
+    }
+}
+
+/// The capacity refusal of a failed slot mint, unlocated: the attempt that
+/// raised it places it (`design/int/s130-src-defects.md` §5.2, §5.3). The one
+/// constructor of [`CranelispError::ModuleCapacity`] in the binary.
+pub(crate) fn module_capacity_error(exhausted: cranelisp_types::GotExhausted) -> CranelispError {
+    CranelispError::ModuleCapacity {
+        exhausted,
+        location: ErrorLocation::from_span(Span::SYNTHETIC),
+    }
+}
+
+/// A refused staging publication: a failed slot mint keeps its exhaustion;
+/// every other refusal is the module's own error, as before.
+pub(crate) fn publication_error(error: cranelisp_types::LifecycleError) -> CranelispError {
+    match error {
+        cranelisp_types::LifecycleError::SlotMint(cranelisp_types::SlotMintError::Exhausted(
+            exhausted,
+        )) => module_capacity_error(exhausted),
+        other => CranelispError::ModuleError {
+            message: other.to_string(),
+            location: ErrorLocation::from_span(Span::SYNTHETIC),
+        },
+    }
+}
+
+/// A real exhaustion of `module`'s table at `definition`, for module tests:
+/// `GotExhausted` is minted only by a failed slot mint.
+#[cfg(test)]
+pub(crate) fn exhaustion_for_test(module: &str, definition: &str) -> cranelisp_types::GotExhausted {
+    let scheme = cranelisp_types::Scheme {
+        type_vars: vec![],
+        constraints: std::collections::HashMap::new(),
+        ty: cranelisp_types::Type::Int,
+    };
+    let mut table = crate::code::SessionSymbolTable::new_with_params(ModuleFullPath::from(module));
+    let mut install = |name: String| {
+        table.install_extern(
+            Symbol::from(name),
+            scheme.clone(),
+            vec![],
+            None,
+            0,
+            None,
+            cranelisp_types::Visibility::Private,
+        )
+    };
+    for index in 0..cranelisp_types::GOT_TABLE_SIZE {
+        install(format!("filler{index}")).expect("within the table");
+    }
+    match install(definition.to_string()) {
+        Err(cranelisp_types::LifecycleError::SlotMint(
+            cranelisp_types::SlotMintError::Exhausted(exhausted),
+        )) => exhausted,
+        other => unreachable!("invariant: a full table refuses a mint, got {other:?}"),
     }
 }
 
@@ -1872,10 +1918,21 @@ pub struct ModuleCompiler<'a> {
     pub registration: Option<crate::scheduler::Registration>,
 }
 
-impl<'a> ModuleCompiler<'a> {
-    // `tc_env` deleted (W-Absorb): the sole former caller (`set_current_module`)
-    // switched to the types-crate `ensure_module_exists` free fn.
+/// Assert that `module`, which is about to be compiled, has a table. Only its
+/// load, its rebuild or the session's construction makes one; a compile that
+/// made one would leave it with no registration, and every later import of the
+/// module would be refused (`design/int/s130-src-defects.md` §20.7).
+pub(crate) fn debug_assert_has_table(
+    symbol_tables: &dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
+    module: &ModuleFullPath,
+) {
+    debug_assert!(
+        symbol_tables.contains_key(module),
+        "module '{module}' is compiled before it has a table"
+    );
+}
 
+impl<'a> ModuleCompiler<'a> {
     /// Set the current module on both the check_state and the mirror field.
     ///
     /// If the caller already holds a CheckState for this module (REPL
@@ -1885,8 +1942,10 @@ impl<'a> ModuleCompiler<'a> {
     /// If the CheckState is for a different module, it is replaced with a
     /// fresh state so per-module state (overloads, pending resolutions)
     /// does not leak across module boundaries.
+    ///
+    /// The module has a table: its load or rebuild made one.
     pub fn set_current_module(&mut self, module: ModuleFullPath) {
-        cranelisp_types::ensure_module_exists(self.symbol_tables, &module);
+        debug_assert_has_table(self.symbol_tables, &module);
         if self.check_state.current_module() != &module {
             self.check_state = CheckState::new(module.clone());
         }
@@ -2047,7 +2106,7 @@ fn refuse_unstaged_codegen_targets(
 ///   `derive_codegen_batch`, notifies after)
 /// - Macro clause compilation (`compile_macro_clause_with_state`,
 ///   `compile_macro_clause_inline`) — passes a single-element `names` for the
-///   synthesised `__macro_{name}_clause_{idx}` defn. Macro-clause callers
+///   synthesised clause. Macro-clause callers
 ///   notify the scheduler themselves in their outer loop.
 #[cfg(test)]
 pub fn inline_jit_codegen_for_names(
@@ -2609,9 +2668,14 @@ fn publish_and_retain(
             if compiled.is_some() {
                 restore_prepared_got(module, tables, live, &[])?;
             }
-            return Err(CranelispError::ModuleError {
-                message: format!("compiled publication refused: {reason}"),
-                location: ErrorLocation::from_span(Span::SYNTHETIC),
+            return Err(match reason {
+                cranelisp_types::LifecycleError::SlotMint(
+                    cranelisp_types::SlotMintError::Exhausted(exhausted),
+                ) => module_capacity_error(exhausted),
+                reason => CranelispError::ModuleError {
+                    message: format!("compiled publication refused: {reason}"),
+                    location: ErrorLocation::from_span(Span::SYNTHETIC),
+                },
             });
         }
     };
@@ -2828,6 +2892,18 @@ pub(crate) fn compile_and_publish_processed_without_notify(
     shared: &crate::session_v4::SharedState,
     registration: Option<crate::scheduler::Registration>,
 ) -> Result<(), CranelispError> {
+    // Traits §7.0.9, design/int/s130-src-defects.md §43: an evaluated call
+    // whose value finalize left undecided is the §3.11 ambiguity, refused at
+    // the call. Every compile of a processed cluster enters here, so an
+    // undecided wrapper is never compiled.
+    if let Some(span) = processed.undecided_value {
+        return Err(CranelispError::TypeError {
+            message: "ambiguous type; add a `:Type` annotation to pin the type of this \
+                      expression (spec §3.11)"
+                .to_string(),
+            location: ErrorLocation::from_span(span),
+        });
+    }
     if let Some(prepared) = processed.prepared.as_mut() {
         prepared.registration = registration;
     }
@@ -2896,27 +2972,20 @@ fn notify_processed_ready(
 /// rejection from one edit.
 pub(crate) const DEV_SESSION_ONLY_EXTERNS: &[&str] = &["discover-tests"];
 
-/// The name of the synthetic zero-arg `Defn` that wraps a bare top-level
-/// `TopLevel::Expr` for typecheck + codegen dispatch (see `wrap_exprs_as_defns`
-/// in `process_form/form_dispatch.rs` and `derive_codegen_batch` above). It is
-/// an internal compiler artifact, NOT a user definition — every user-facing
-/// symbol listing (`/list`, `/exports`, the agent harvest) MUST exclude it, the
-/// same way `$`-mangled internal names and `SpecialForm` entries are excluded
-/// (`repl/spec.md §3.3`). Single source of the literal so the filters cannot
-/// drift from the synthesis site.
-pub(crate) const SYNTHETIC_EXPR_WRAPPER: &str = "__expr";
-
 /// True when `name` is an internal compiler artifact that MUST NOT appear in a
 /// user-facing symbol listing NOR in the persisted backing source — a
 /// `$`-mangled overload/mono/specialisation name (these ride the `.meta`/`.o`
-/// compiled-state channel, never source) or the synthetic top-level-expression
-/// wrapper (`SYNTHETIC_EXPR_WRAPPER`, always EXACTLY `"__expr"` — a user symbol
-/// like `__expr-helper` is a real definition and is NOT matched). Shared by
+/// compiled-state channel, never source), the synthetic top-level-expression
+/// wrapper (`cranelisp_types::EXPRESSION_WRAPPER`), or a macro clause's name
+/// (`cranelisp_types::is_macro_clause_name`), none of which a program can write
+/// as a name. Shared by the `/search` index,
 /// `/list`, `/exports`, the agent harvest, and `save::generate_definitions`
 /// (FIXME 0549) so the exclusion is uniform (one predicate, not four drifting
 /// copies).
 pub(crate) fn is_internal_listing_name(name: &str) -> bool {
-    name.contains('$') || name == SYNTHETIC_EXPR_WRAPPER
+    name.contains('$')
+        || name == cranelisp_types::EXPRESSION_WRAPPER
+        || cranelisp_types::is_macro_clause_name(name)
 }
 
 /// Classify generated callable rows using lifecycle provenance as well as the
@@ -2949,7 +3018,7 @@ pub(crate) fn is_internal_listing_entry<C: cranelisp_types::CodeStore>(
 /// Before FIXME 0440 each of those four sites transcribed this match
 /// independently; a new `DefKind` variant or a "should constructors appear
 /// in listing X" change was an N-site drift waiting to happen — the same
-/// shape that produced the S91 `__expr` filter bug, one level up from the
+/// shape that produced the S91 `(expression)` filter bug, one level up from the
 /// `is_internal_listing_name` filter (Principle 7, single source of truth).
 /// The callers keep ONLY their presentation concerns: `/list` drops the
 /// `Constructor` category, `/exports` folds it into `Type`, and
@@ -3157,10 +3226,7 @@ fn session_linker(
     let mut got_data = Vec::new();
     for table in symbol_tables.iter() {
         let st = table.value();
-        got_data.push((
-            cranelisp_types::got_data_symbol_name(table.key()),
-            st.got.base_ptr(),
-        ));
+        got_data.push((st.got_data_symbol(), st.got.base_ptr()));
         for (name, entry) in st.all_symbols() {
             if !host_externs.contains_key(name)
                 && let Some(address) = host_extern_address(name, entry)
@@ -3205,7 +3271,7 @@ fn session_linker(
         linker.register_symbol(name.as_ref(), ptr);
     }
     for (name, ptr) in got_data {
-        linker.register_symbol(&name, ptr);
+        linker.register_symbol(name.as_ref(), ptr);
     }
     Ok(linker)
 }
@@ -3380,36 +3446,6 @@ pub(crate) fn handle_cached_codegen(
 /// items for the full session lifetime.
 ///
 /// Sprint 57 Wave 4 G9 per `persistent-workers.md` §4.1.
-/// Locate `module`'s own failure in its source file when the error names no
-/// file and points at a real offset: a type error carries no file, and a
-/// dependency's failure must be reported in the dependency's file, not the
-/// entry's (`design/int/repl-lifecycle.md` §1.3.1, PF-1 Batch). A failure that
-/// already names a file, such as a refusal by a failed dependency, keeps it.
-fn locate_in_own_file(
-    shared: &crate::session_v4::SharedState,
-    module: &ModuleFullPath,
-    mut error: CranelispError,
-) -> CranelispError {
-    let file = shared
-        .typecheck_products
-        .get(module)
-        .and_then(|product| product.file_path.clone());
-    if let (
-        Some(file),
-        CranelispError::ParseError { location, .. }
-        | CranelispError::TypeError { location, .. }
-        | CranelispError::CodegenError { location, .. }
-        | CranelispError::ModuleError { location, .. }
-        | CranelispError::MacroError { location, .. },
-    ) = (file, &mut error)
-        && location.file.is_none()
-        && location.span != Span::SYNTHETIC
-    {
-        location.file = Some(file);
-    }
-    error
-}
-
 pub fn priority_worker_loop_shared(shared: &crate::session_v4::SharedState) {
     use std::panic::AssertUnwindSafe;
     loop {
@@ -3443,7 +3479,6 @@ pub fn priority_worker_loop_shared(shared: &crate::session_v4::SharedState) {
                 match result {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
-                        let e = locate_in_own_file(shared, &module, e);
                         shared
                             .scheduler
                             .notify_module_failed_as(Some(registration), &module, e);
@@ -3470,6 +3505,10 @@ pub fn priority_worker_loop_shared(shared: &crate::session_v4::SharedState) {
                         crate::session_v4::index_worker::on_module_failed(shared, &module);
                     }
                 }
+                // However the pass ended, its end report: a superseded pass's
+                // newer version starts only now (`design/int/int.md` §7.1,
+                // rule 6).
+                shared.scheduler.end_pass(&module, registration);
             }
             Some(PriorityWork::JitCodegen(claim)) => {
                 // Cache-hit module: load its whole object. A panic unwinds
@@ -3745,3 +3784,5 @@ mod impl_shells;
 pub(crate) use impl_shells::{drain_at_teardown, drain_pending_rollbacks};
 #[cfg(test)]
 mod impl_shell_tests;
+#[cfg(test)]
+mod method_instances_tests;

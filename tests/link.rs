@@ -139,10 +139,15 @@ fn link_output_long_form_writes_named_path_not_default() {
         !out.tmp_exists("hello"),
         "--output must replace the default artifact path, but `hello` was written"
     );
-    let status = std::process::Command::new(out.tmpdir.join("out/custom"))
+    let captured = std::process::Command::new(out.tmpdir.join("out/custom"))
         .stdin(std::process::Stdio::null())
-        .status()
+        .output()
         .expect("spawn the --output executable");
+    e2e::assert_no_concrete_instance_demand(
+        &String::from_utf8_lossy(&captured.stdout),
+        &String::from_utf8_lossy(&captured.stderr),
+    );
+    let status = captured.status;
     assert_eq!(
         status.code(),
         Some(23),
@@ -1114,4 +1119,162 @@ fn link_output_collision_with_directory_diagnoses_not_raw_ld_error() {
         "a directory collision MUST NOT surface a raw `ld`/`cc` error (§0.2.1.1 \
          floor, FIXME 0550); output:\n{combined}"
     );
+}
+
+// spec: repl/spec/00-cli-invocation.md §0.2.1.1, §0.5.6 — LA1: dotted targets place the executable beside the resolved source.
+// QA: tests/plan/s130-evidence-delta.md §13.29 — file-target twin and a two-level dotted target.
+// defect: class=spelling-keyed-decision locus=src/main.rs found=S130 owner=/dev
+#[test]
+fn s130_la1_dotted_link_artifact_uses_source_stem_and_directory_not_target_text() {
+    let mut failures = Vec::new();
+    for (target, source, expected, wrong) in [
+        ("a.b", "a/b.cl", "a/b", "a.b"),
+        ("a/b.cl", "a/b.cl", "a/b", "b"),
+        ("a.b.c", "a/b/c.cl", "a/b/c", "a.b.c"),
+    ] {
+        let mut cr = Cranelisp::new()
+            .with_prelude(PreludeVariant::None)
+            .file("a.cl", "(mod b)\n");
+        if target == "a.b.c" {
+            cr = cr.file("a/b.cl", "(mod c)\n");
+        }
+        let cr = cr.timeout(std::time::Duration::from_secs(20));
+        #[cfg(target_os = "linux")]
+        let cr = cr.address_space_limit(4 * 1024 * 1024 * 1024);
+        let out = cr
+            .file(source, "(defn main [] (primitives/pure 7))\n")
+            .link(target)
+            .output();
+        let expected = format!("{expected}{}", std::env::consts::EXE_SUFFIX);
+        let wrong = format!("{wrong}{}", std::env::consts::EXE_SUFFIX);
+        if !out.status.success() || !out.tmp_exists(&expected) || out.tmp_exists(&wrong) {
+            failures.push(format!(
+                "LA1 {target}: exit={:?}, expected {expected} exists={}, wrong {wrong} exists={}; stdout={} stderr={}",
+                out.status.code(), out.tmp_exists(&expected), out.tmp_exists(&wrong), out.stdout, out.stderr
+            ));
+        }
+        if out.tmp_exists(&expected) {
+            let linked = out
+                .run_executable(
+                    &expected,
+                    std::time::Duration::from_secs(20),
+                    4 * 1024 * 1024 * 1024,
+                )
+                .expect("run LA1's source-stem artifact within its bounds");
+            if linked.status.code() != Some(7)
+                || !linked.stdout.is_empty()
+                || !linked.stderr.is_empty()
+            {
+                failures.push(format!(
+                    "LA1 {target}: executable at {expected}: exit={:?}, stdout={} stderr={}",
+                    linked.status.code(),
+                    linked.stdout,
+                    linked.stderr
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// spec: repl/spec/00-cli-invocation.md §0.2.1.1 — LA1: an entry found only in a library directory links beside that source.
+// QA: tests/plan/s130-evidence-delta.md §13.31.
+// defect: class=spelling-keyed-decision locus=src/main.rs found=S130 owner=/dev
+#[test]
+fn s130_la1_library_entry_artifact_is_beside_library_source() {
+    let cr = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .lib_dir("lib")
+        .file("lib/entry.cl", "(defn main [] (primitives/pure 7))\n")
+        .timeout(std::time::Duration::from_secs(20));
+    #[cfg(target_os = "linux")]
+    let cr = cr.address_space_limit(4 * 1024 * 1024 * 1024);
+    let out = cr.link("entry").output();
+    let artifact = format!("lib/entry{}", std::env::consts::EXE_SUFFIX);
+    assert!(
+        out.status.success()
+            && out.tmp_exists(&artifact)
+            && !out.tmp_exists(&format!("entry{}", std::env::consts::EXE_SUFFIX))
+            && !out.tmp_exists("entry.cl"),
+        "LA1 library: exit={:?} stdout={} stderr={}",
+        out.status.code(),
+        out.stdout,
+        out.stderr
+    );
+    let linked = out
+        .run_executable(
+            &artifact,
+            std::time::Duration::from_secs(20),
+            4 * 1024 * 1024 * 1024,
+        )
+        .expect("execute LA1's library artifact within its bounds");
+    assert_eq!(linked.status.code(), Some(7), "{}", linked.stderr);
+    assert!(linked.stdout.is_empty() && linked.stderr.is_empty());
+}
+
+// spec: repl/spec/00-cli-invocation.md §0.2.1.1 — LA1: a dotted entry's directory collision is diagnosed before linking; -o resolves it.
+// QA: tests/plan/s130-evidence-delta.md §13.31.
+// defect: class=spelling-keyed-decision locus=src/main.rs found=S130 owner=/dev
+#[test]
+fn s130_la1_dotted_entry_directory_collision_requires_explicit_output() {
+    let mut failures = Vec::new();
+    for explicit in [false, true] {
+        let mut cr = Cranelisp::new()
+            .with_prelude(PreludeVariant::None)
+            .file("a.cl", "(mod b)\n")
+            .file("a/b.cl", "(mod c)\n(defn main [] (primitives/pure 7))\n")
+            .file("a/b/c.cl", "(defn value [] 9)\n")
+            .timeout(std::time::Duration::from_secs(20));
+        if explicit {
+            cr = cr.cli_flag("-o").cli_flag("chosen");
+        }
+        #[cfg(target_os = "linux")]
+        let cr = cr.address_space_limit(4 * 1024 * 1024 * 1024);
+        let out = cr.link("a.b").output();
+        let text = format!("{}{}", out.stdout, out.stderr);
+        let holds = if explicit {
+            out.status.success() && out.tmp_exists("chosen")
+        } else {
+            out.status.code() == Some(1)
+                && text.contains("a/b")
+                && text.contains("-o")
+                && ![
+                    "cannot open output file",
+                    "collect2",
+                    "linker",
+                    "; linking:",
+                ]
+                .iter()
+                .any(|needle| text.to_lowercase().contains(needle))
+                && !out.tmp_exists("chosen")
+        } && !out.tmp_exists(&format!("a.b{}", std::env::consts::EXE_SUFFIX))
+            && out.tmpdir.join("a/b").is_dir();
+        if !holds {
+            failures.push(format!(
+                "LA1 collision explicit={explicit} exit={:?}: {text}",
+                out.status.code()
+            ));
+        }
+        if explicit && out.tmp_exists("chosen") {
+            let linked = out
+                .run_executable(
+                    "chosen",
+                    std::time::Duration::from_secs(20),
+                    4 * 1024 * 1024 * 1024,
+                )
+                .expect("execute LA1's explicit artifact within its bounds");
+            if linked.status.code() != Some(7)
+                || !linked.stdout.is_empty()
+                || !linked.stderr.is_empty()
+            {
+                failures.push(format!(
+                    "LA1 explicit artifact: exit={:?} stdout={} stderr={}",
+                    linked.status.code(),
+                    linked.stdout,
+                    linked.stderr
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }

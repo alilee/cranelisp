@@ -1,5 +1,5 @@
 # 1. Lexical Structure
-<!-- coverage: [S122 — rollup of children: §1.4 and §1.6 are partial] -->
+<!-- coverage: [S130 — rollup of children: §1.4 and §1.6 are partial; §1.4.9 is uncovered] -->
 
 This section defines the lexical grammar of Cranelisp — the rules for converting source text into tokens.
 
@@ -116,7 +116,7 @@ String literals are enclosed in double quotes. The following escape sequences ar
 > **Note (leading-string roles).** A bare string literal is lexically a single token wherever it appears; its *role* is positional. As the leading form of a definition it is a docstring (§5.12); elsewhere it is an ordinary string value. The lexer does not distinguish these — the position does. (The **module preamble** (§8.16) is *not* a leading string literal — it is the contiguous leading `;;` comment block at the head of a file; see the comment note in §1.2.)
 
 ## 1.4 Symbols
-<!-- coverage: [S122 — rollup of children: §1.4.8 is partial; §1.4.1–§1.4.7 are covered as annotated] -->
+<!-- coverage: [S130 — rollup of children: §1.4.8 is partial; §1.4.9 is uncovered; §1.4.1–§1.4.7 are covered as annotated] -->
 
 ### 1.4.1 Simple Symbols
 <!-- coverage: [Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_simple_symbol, Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_symbol_with_interior_arrow, crates/cranelisp-frontend/src/reader/tests.rs::test_parse_symbol_with_interior_arrow_minimal, crates/cranelisp-frontend/src/reader/tests.rs::test_parse_symbol_with_interior_le, tests/spec_05_definitions.rs::defn_name_with_arrow_in_symbol_parses] -->
@@ -295,6 +295,16 @@ The ampersand `&` is a reserved character. It is not a symbol character: no iden
 The rest marker is read the same way wherever it occurs, including inside quoted data and macro arguments; as a `Sexp` value it is `(SexpSym "&rest")` (§9.1.2). This symbol name is the marker's payload, produced by the reader from a reserved `&` and a name; it does not make `&` legal in identifiers written in source.
 
 A `&` with no parameter name after it is an error.
+
+### 1.4.9 Names Introduced by Definitions
+<!-- coverage: [Uncovered S130] -->
+
+Every name introduced by a definition, whether written in source or produced
+by a macro, MUST be one that source can spell under §1.4 in that position.
+This applies to function, type, constructor, field, trait, method, macro and
+module names. If a name does not satisfy this rule, the compiler MUST refuse
+the definition with an error that shows the name and MUST retain nothing of
+that definition. Auto-gensym names (§9.8.1) are unaffected.
 
 ## 1.5 Delimiters
 <!-- coverage: [Tested crates/cranelisp-frontend/src/reader/tests.rs::test_parse_bracket] -->

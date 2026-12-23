@@ -21,11 +21,13 @@
 use std::collections::HashSet;
 
 use cranelisp_types::{
-    ConstructorDef, CranelispError, Defn, DefnVariant, ErrorLocation, Expr, FieldDef, MatchArm,
-    ModuleFullPath, ParsedEntry, Pattern, Sexp, Span, Symbol, SymbolRef, TopLevel, TraitDecl,
-    TraitImpl, TraitName, TraitRef, TypeExpr, TypeName, TypeRef, UnresolvedTraitMethodSig,
-    Visibility,
+    BoundRef, ConstructorDef, CranelispError, Defn, DefnVariant, ErrorLocation, Expr, FieldDef,
+    MatchArm, ModuleFullPath, ParsedEntry, Pattern, ReferenceScope, Sexp, Span, Symbol, SymbolRef,
+    TopLevel, TraitDecl, TraitHead, TraitImpl, TraitName, TraitRef, TypeExpr, TypeName, TypeRef,
+    UnresolvedTraitMethodSig, Visibility,
 };
+
+use crate::reader::SymbolSpelling;
 
 // `(trace ...)` build is mode-agnostic and works in ALL build modes including
 // `--link` — the trace bodies are ordinary intrinsics resolved in every mode
@@ -63,9 +65,8 @@ fn parse_err(message: &str, span: Span) -> CranelispError {
 /// (crate-private there — the frontend keeps its own copy rather than widen the
 /// types-crate surface, no cross-crate need). Every place that used to hand-roll
 /// `name.rsplit_once('/')` with the both-halves-non-empty guard
-/// (`reject_qualified_binder_head`, `type_ref_from_name`, `trait_ref_from_name`,
-/// the `type_expr_to_trait_ref` structural assert, and `module_extract`'s
-/// import/export entry classification) delegates here so the split grammar
+/// (`reject_qualified_binder_head`, `type_ref_from_name`, `trait_ref_from_name`
+/// and `module_extract`'s import/export entry classification) delegates here so the split grammar
 /// cannot drift across sites.
 pub(crate) fn split_qualified_name(name: &str) -> Option<(&str, &str)> {
     name.rsplit_once('/')
@@ -101,29 +102,48 @@ pub(crate) fn split_dotted_name(name: &str) -> Option<(&str, &str)> {
         .filter(|(head, member)| !head.is_empty() && !member.is_empty())
 }
 
-/// Reserved names that root special forms claim. A root special form's name
-/// cannot be defined or bound by user code (spec/02-grammar.md §2.9, Principle
-/// 10's two-category amendment). The set is **only** `trace` — the other root
-/// special forms (`defn`, `let`, `if`, `match`, …) cannot reach a binder
-/// position as a bound *name* because the parser dispatches them in head
-/// position; `trace` is the case that slips through because it can appear as a
-/// plain symbol in a binder slot. Per Principle 6 (complexity has a budget) the
-/// set is not speculatively widened beyond what the ruling requires.
-const RESERVED_BINDER_NAMES: &[&str] = &["trace"];
+/// The reserved words of spec §2.9, in the specification's order: the one
+/// set every binder and definition position refuses. A reserved word is
+/// recognised by the parser and cannot be shadowed, so no program may define
+/// or bind it. `begin` and `lambda` are recognised too but are not in §2.9, so
+/// they stay bindable.
+pub(crate) const RESERVED_BINDER_NAMES: &[&str] = &[
+    "defn",
+    "defn-",
+    "deftype",
+    "deftype-",
+    "deftrait",
+    "deftrait-",
+    "impl",
+    "defmacro",
+    "defmacro-",
+    "mod",
+    "mod-",
+    "import",
+    "export",
+    "platform",
+    "let",
+    "if",
+    "fn",
+    "match",
+    "trace",
+];
 
 /// Reject `name` in a binder or definition position when it is a reserved
-/// root-special-form name. Single-sourced (Principle 7) so every binder site
-/// (defn/defn- names, let binders, fn/lambda + defn + method + macro params,
-/// match pattern variable binders, defmacro names) enforces the identical rule.
+/// word (spec §2.9). Single-sourced (Principle 7) so every binder site — a
+/// definition, method or product-field name, a parameter, a `let`, `fn` or pattern
+/// binder, a type-variable binder, a macro name or parameter, a module or
+/// platform declaration's name, a module alias, a renamed import's local —
+/// enforces the identical rule. A sum payload label is not a binder (spec
+/// §5.2.2) and is not checked.
 ///
-/// Reference/head position is NOT a binder: `(trace expr)` stays the
-/// special-form dispatch and never reaches this check. Constructor and field
-/// names in patterns are not binders either — only the variables a pattern
-/// introduces are.
+/// Reference and head position is NOT a binder: `(trace expr)` stays the
+/// special-form dispatch and never reaches this check. Constructor names in
+/// patterns are references, not binders.
 pub(crate) fn reject_reserved_binder_name(name: &str, span: Span) -> Result<(), CranelispError> {
     if RESERVED_BINDER_NAMES.contains(&name) {
         return Err(parse_err(
-            &format!("'{name}' is a reserved special-form name and cannot be defined or bound"),
+            &format!("'{name}' is a reserved word and cannot be defined or bound (spec §2.9)"),
             span,
         ));
     }
@@ -198,13 +218,92 @@ pub(crate) fn reject_qualified_binder_head(name: &str, span: Span) -> Result<(),
     Ok(())
 }
 
+/// How the reader reads the whole of `name` as a definition's name, or `None`
+/// when source cannot spell it (spec §1.4.9).
+///
+/// The test is the reader itself, less the marked symbols it accepts that are
+/// not names (`$x`, `x#`, `%1`, `&x`). A qualified or dotted spelling is one
+/// symbol to the reader, so each caller refuses that first.
+pub(crate) fn spelled_definition_name(name: &str) -> Option<SymbolSpelling> {
+    reject_non_ring0_symbol(name, Span::SYNTHETIC).ok()?;
+    crate::reader::read_whole_symbol(name)
+}
+
+/// `name` as a diagnostic shows it. A macro can build a name from any text, so
+/// its control characters are escaped.
+pub(crate) fn shown_definition_name(name: &str) -> String {
+    name.chars().fold(String::new(), |mut shown, c| {
+        if c.is_control() {
+            shown.extend(c.escape_debug());
+        } else {
+            shown.push(c);
+        }
+        shown
+    })
+}
+
+/// Reject a name that no definition may have: a qualified or dotted spelling
+/// (by [`reject_qualified_binder_head`]), then any text source cannot spell as
+/// one bare name (spec §1.4.9).
+///
+/// Every definition head calls this, whether its form was written or built by
+/// a macro, so no program can define a key of the compiler's own, such as
+/// `(macro m 0)`. A local binder calls the qualified reject alone: its name is
+/// never a table key and is never saved by itself
+/// (`design/frontend/binder-head-reject.md` §7.2).
+pub(crate) fn reject_invalid_definition_name(name: &str, span: Span) -> Result<(), CranelispError> {
+    reject_qualified_binder_head(name, span)?;
+    if spelled_definition_name(name).is_none() {
+        return Err(parse_err(
+            &format!(
+                "`{}` is not a valid name for a definition: a name starts with a letter or `_` \
+                 and goes on with letters, digits, `_`, `-`, `?` or `!`, or it is an operator \
+                 such as `+` or `->`",
+                shown_definition_name(name)
+            ),
+            span,
+        ));
+    }
+    Ok(())
+}
+
+/// Reject `self` at a type-variable binder: a `deftrait` or `impl` head's
+/// constructor variable, a bracketed impl-fixed variable, and a `deftype`
+/// parameter (`design/frontend/trait-impl-head-parse.md` §3.1).
+///
+/// Every lowercase symbol is a type variable except `self`, which names the
+/// implementing type (spec §2.4.2, §2.4.3), so a binder spelled `self` would
+/// bind a variable no annotation can name. Value binders keep `self`
+/// (`(defn show [self] …)`), so the name is not a reserved binder name. Each
+/// site calls this after its symbol, case and bare checks.
+pub(crate) fn reject_self_type_variable(name: &str, span: Span) -> Result<(), CranelispError> {
+    if name == "self" {
+        return Err(parse_err(
+            "`self` names the implementing type and cannot be a type variable — write another \
+             lowercase name, such as `a`",
+            span,
+        ));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Sexp inspection helpers
 // ---------------------------------------------------------------------------
 
 fn expect_symbol(sexp: &Sexp) -> Result<(&str, Span), CranelispError> {
     match sexp {
-        Sexp::Symbol(s, span) => Ok((s.as_str(), *span)),
+        Sexp::Symbol(s, span, _) => Ok((s.as_str(), *span)),
+        _ => Err(parse_err("expected symbol", sexp.span())),
+    }
+}
+
+/// A symbol at a reference position: its spelling, span and reference scope,
+/// read together so a reference node cannot be built without its scope
+/// (`design/frontend/reference-scope.md` §4).
+fn expect_reference_symbol(sexp: &Sexp) -> Result<(&str, Span, &ReferenceScope), CranelispError> {
+    match sexp {
+        Sexp::Symbol(s, span, scope) => Ok((s.as_str(), *span, scope)),
         _ => Err(parse_err("expected symbol", sexp.span())),
     }
 }
@@ -380,6 +479,10 @@ pub(crate) fn head_is_top_level_form(head: &str) -> bool {
 /// A form nesting past [`crate::COMPILATION_NESTING_LIMIT`], as built, is
 /// refused at its deepest written node.
 ///
+/// An `x#` at the outer level of a template is refused at the symbol, unless
+/// the template is directly in a clause of a `defmacro`, outside any `fn`. A
+/// `defmacro` yields its clause bodies as written, their templates not lowered.
+///
 /// See `design/frontend/ast-builder.md` §2.3 for the detailed
 /// design.
 pub fn build_form(sexp: &Sexp) -> Result<Vec<ParsedEntry>, CranelispError> {
@@ -387,15 +490,37 @@ pub fn build_form(sexp: &Sexp) -> Result<Vec<ParsedEntry>, CranelispError> {
     // `unquote-splicing`) as the FIRST step, before head-shape dispatch, so
     // quote/quasiquote are legal wherever an expression is legal (spec §9.4.4;
     // `design/frontend/quasiquote-fold.md` §1). Idempotent fixpoint (§2): one
-    // pass leaves no quote head, so a caller that already desugared (the
-    // `macro_clause.rs` synthesis path) re-desugars harmlessly.
-    let desugared = crate::quasiquote::expand_quasiquotes(sexp)?;
+    // pass leaves no quote head, so a form that was already desugared is
+    // desugared again harmlessly.
+    let desugared = desugar_form(sexp)?;
     build_form_inner(&desugared)
 }
 
-/// The per-form dispatch core. Assumes its input is already
-/// quasiquote-desugared (the public [`build_form`] folds first; [`build_forms`]
-/// desugars its whole slice up front and calls this directly). A surviving
+/// The tree the builder dispatches on for `sexp`: the fold's output, or a
+/// `defmacro` as written. A `defmacro` is folded as clause synthesis folds its
+/// clauses, for the refusals alone, because synthesis reads the written body
+/// (`design/frontend/quasiquote-fold.md` §1.1).
+fn desugar_form(sexp: &Sexp) -> Result<Sexp, CranelispError> {
+    if crate::defmacro::is_defmacro(sexp) {
+        crate::quasiquote::check_macro(sexp)?;
+        return Ok(sexp.clone());
+    }
+    crate::quasiquote::expand_quasiquotes(sexp)
+}
+
+/// Builds the one function `form` defines, a synthesised `defn-` whose templates
+/// are lowered.
+pub(crate) fn build_lowered_defn(form: &Sexp) -> Result<Defn, CranelispError> {
+    let entry = build_form_inner(form)?.pop();
+    match entry.and_then(parsed_entry_to_top_level) {
+        Some(TopLevel::Defn(defn)) => Ok(defn),
+        other => unreachable!("invariant: a `defn-` builds one function, got {other:?}"),
+    }
+}
+
+/// The per-form dispatch core. Assumes its input came from [`desugar_form`]
+/// (the public [`build_form`] calls it first; [`build_forms`] maps it over the
+/// whole slice up front and calls this directly). A surviving
 /// `quote`/`quasiquote`/`unquote`/`unquote-splicing` head reaching the AST
 /// builder via this core is caught by the [`build_list_expr`] backstop (§3).
 fn build_form_inner(sexp: &Sexp) -> Result<Vec<ParsedEntry>, CranelispError> {
@@ -417,7 +542,7 @@ fn build_form_inner(sexp: &Sexp) -> Result<Vec<ParsedEntry>, CranelispError> {
     };
 
     let (head, head_span) = match &children[0] {
-        Sexp::Symbol(s, sp) => (s.as_str(), *sp),
+        Sexp::Symbol(s, sp, _) => (s.as_str(), *sp),
         _ => {
             return Err(parse_err(
                 "build_form: top-level form head must be a symbol",
@@ -484,20 +609,22 @@ fn build_form_inner(sexp: &Sexp) -> Result<Vec<ParsedEntry>, CranelispError> {
 /// A form nesting past [`crate::COMPILATION_NESTING_LIMIT`], as built, is
 /// refused at its deepest written node.
 ///
+/// An `x#` in a template is refused as [`build_form`] refuses it.
+///
 /// This is the entry the orchestrator (`int`) calls in place of driving a
 /// per-sexp `build_form`/`build_expr` loop itself. Annotation folding remains
 /// single-sourced in the reader (BC §1 invariant 9; Principle 7).
 pub fn build_forms(sexps: &[Sexp]) -> Result<Vec<TopLevel>, CranelispError> {
     // Desugar the reader-quote family over the whole slice ONCE, up front —
     // before per-form dispatch (spec §9.4.4;
-    // `design/frontend/quasiquote-fold.md` §1.1). `expand_quasiquotes`
+    // `design/frontend/quasiquote-fold.md` §1.1). `desugar_form`
     // preserves structure (each slice element maps to exactly one element, and
     // an `Sexp::Annotated` remains one node), so desugar-then-build is
     // order-safe (BC §1 invariant 9). Dispatch below runs on the desugared vec
     // and calls `build_form_inner` (already desugared — no redundant re-walk).
     let desugared: Vec<Sexp> = sexps
         .iter()
-        .map(crate::quasiquote::expand_quasiquotes)
+        .map(desugar_form)
         .collect::<Result<Vec<_>, _>>()?;
     let mut out: Vec<TopLevel> = Vec::with_capacity(desugared.len());
     for sexp in &desugared {
@@ -523,7 +650,7 @@ pub fn build_forms(sexps: &[Sexp]) -> Result<Vec<TopLevel>, CranelispError> {
 /// single-sourced via [`head_is_top_level_form`] → [`classify_head`].
 pub(crate) fn is_top_level_form_sexp(sexp: &Sexp) -> bool {
     if let Sexp::List(children, _) = sexp
-        && let Some(Sexp::Symbol(head, _)) = children.first()
+        && let Some(Sexp::Symbol(head, _, _)) = children.first()
     {
         return head_is_top_level_form(head);
     }
@@ -612,8 +739,10 @@ fn reject_non_ring0_symbol(name: &str, span: Span) -> Result<(), CranelispError>
     }
     if name.ends_with('#') {
         return Err(parse_err(
-            "auto-gensym shorthand (`name#`) is not yet supported — use a \
-             `let`-bound name",
+            &format!(
+                "`{name}` stands for a generated name, and is written only in a template \
+                 directly in the body of a `defmacro`; use an ordinary name here"
+            ),
             span,
         ));
     }
@@ -679,12 +808,12 @@ pub(crate) fn parse_defn(
 
 fn get_defn_name(sexp: &Sexp) -> Result<Symbol, CranelispError> {
     match sexp {
-        Sexp::Symbol(name, span) => {
+        Sexp::Symbol(name, span, _) => {
             reject_reserved_binder_name(name, *span)?;
             // A `defn`/`defn-` head — and, via `build_impl_method`, an impl-body
             // method-defn head — is a binder, so a qualified spelling is a
             // compile-time error (spec §5; S1). One seam covers both callers.
-            reject_qualified_binder_head(name, *span)?;
+            reject_invalid_definition_name(name, *span)?;
             Ok(name.as_str().into())
         }
         _ => Err(parse_err("expected function name", sexp.span())),
@@ -763,7 +892,7 @@ pub(crate) fn parse_deftype(
                     children[next + 1].span(),
                 ));
             }
-            let fields = build_field_list(&children[next])?;
+            let fields = build_field_list(&children[next], FieldKind::ProductField)?;
             let ctor = ParsedConstructorDef {
                 name: Symbol::from(type_name.as_ref()),
                 docstring: None,
@@ -779,7 +908,7 @@ pub(crate) fn parse_deftype(
                 let ctor = build_constructor_def(form)?;
                 if !seen.insert(ctor.name.clone()) {
                     let duplicate_span = match form {
-                        Sexp::Symbol(_, span) => *span,
+                        Sexp::Symbol(_, span, _) => *span,
                         Sexp::List(items, _) => items[0].span(),
                         _ => form.span(),
                     };
@@ -838,16 +967,15 @@ pub(crate) fn parse_deftype(
 }
 
 fn build_type_head(sexp: &Sexp) -> Result<ParsedTypeHead, CranelispError> {
+    // Before the case rule, whose text does not show the name (spec §1.4.9).
+    if let Sexp::Symbol(name, span, _) = sexp {
+        reject_invalid_definition_name(name, *span)?;
+    }
     match sexp {
-        Sexp::Symbol(name, span) if is_uppercase_start(name) => {
-            // A `deftype`/`deftype-` head is a binder (spec §5; S2, bare arm) —
-            // a qualified spelling is a compile-time error.
-            reject_qualified_binder_head(name, *span)?;
-            Ok(ParsedTypeHead {
-                name: TypeName::from(name.as_str()),
-                mode: TypeParamMode::Omitted,
-            })
-        }
+        Sexp::Symbol(name, ..) if is_uppercase_start(name) => Ok(ParsedTypeHead {
+            name: TypeName::from(name.as_str()),
+            mode: TypeParamMode::Omitted,
+        }),
         Sexp::List(children, span) => {
             if children.is_empty() {
                 return Err(parse_err("empty type head", *span));
@@ -856,7 +984,7 @@ fn build_type_head(sexp: &Sexp) -> Result<ParsedTypeHead, CranelispError> {
             // The head NAME of the `(Name params…)` arm is the binder (spec §5;
             // S2, list arm) — reject a qualified spelling before it re-roots
             // under the current module via `TypeName::from`.
-            reject_qualified_binder_head(name, name_span)?;
+            reject_invalid_definition_name(name, name_span)?;
             // The parenthesized head name must start uppercase, the SAME rule the
             // bare `Symbol` arm enforces via its match guard (spec §5.2 — a type
             // name is uppercase). Without this the list arm silently accepted a
@@ -889,6 +1017,7 @@ fn build_type_head(sexp: &Sexp) -> Result<ParsedTypeHead, CranelispError> {
                     // degenerate `0..0` span (0702 §3.2 rider). This is the ONE
                     // binder site that was never routed onto the shared helper; it
                     // is a routing call, not a copy of the predicate (Principle 7).
+                    reject_reserved_binder_name(n, n_span)?;
                     reject_qualified_binder_head(n, n_span)?;
                     // A `deftype` type parameter is a type VARIABLE and MUST be a
                     // lowercase symbol (spec §2.2.2 `type_param = SYMBOL
@@ -909,6 +1038,7 @@ fn build_type_head(sexp: &Sexp) -> Result<ParsedTypeHead, CranelispError> {
                             n_span,
                         ));
                     }
+                    reject_self_type_variable(n, n_span)?;
                     Ok(n.into())
                 })
                 .collect::<Result<Vec<_>, CranelispError>>()?;
@@ -925,22 +1055,18 @@ fn build_type_head(sexp: &Sexp) -> Result<ParsedTypeHead, CranelispError> {
 }
 
 fn build_constructor_def(sexp: &Sexp) -> Result<ParsedConstructorDef, CranelispError> {
+    // Before the case rule, whose text does not show the name (spec §1.4.9).
+    if let Sexp::Symbol(name, span, _) = sexp {
+        reject_invalid_definition_name(name, *span)?;
+    }
     match sexp {
         // Nullary: bare UpperName
-        Sexp::Symbol(name, span) if is_uppercase_start(name) => {
-            // A constructor name is a binder (spec §5.2.2, user ruling 2026-07-19)
-            // — it mints a module-level callable, so a qualified spelling
-            // `(deftype Shape fmt/Circle)` is a compile-time error (span at the
-            // ctor name). `is_uppercase_start` keys on the after-slash segment, so
-            // `fmt/Circle` reaches this arm; reject it here (0660 cell (b)).
-            reject_qualified_binder_head(name, *span)?;
-            Ok(ParsedConstructorDef {
-                name: name.as_str().into(),
-                docstring: None,
-                fields: vec![],
-                span: *span,
-            })
-        }
+        Sexp::Symbol(name, span, _) if is_uppercase_start(name) => Ok(ParsedConstructorDef {
+            name: name.as_str().into(),
+            docstring: None,
+            fields: vec![],
+            span: *span,
+        }),
         // Data or nullary-with-doc: (UpperName "doc"? [fields]?)
         Sexp::List(children, span) => {
             if children.is_empty() {
@@ -951,7 +1077,7 @@ fn build_constructor_def(sexp: &Sexp) -> Result<ParsedConstructorDef, CranelispE
             // `(deftype Shape (fmt/Circle …))` rejects here, span at the ctor name
             // (0660 cell (b)). Checked BEFORE the uppercase rule so a qualified
             // name names the qualified fault regardless of its after-slash case.
-            reject_qualified_binder_head(name, name_span)?;
+            reject_invalid_definition_name(name, name_span)?;
             // A constructor name must start uppercase (spec §5.2), the SAME rule
             // the bare-nullary arm enforces via its match guard. Without this the
             // list arm silently accepted a lowercase parenthesized constructor
@@ -986,7 +1112,7 @@ fn build_constructor_def(sexp: &Sexp) -> Result<ParsedConstructorDef, CranelispE
             let fields = if next < children.len() {
                 match &children[next] {
                     Sexp::Bracket(..) => {
-                        let fields = build_field_list(&children[next])?;
+                        let fields = build_field_list(&children[next], FieldKind::SumLabel)?;
                         if fields.is_empty() {
                             return Err(parse_err(
                                 "fielded constructor requires a non-empty field list; write a bare name for a nullary constructor",
@@ -1044,7 +1170,25 @@ fn build_constructor_def(sexp: &Sexp) -> Result<ParsedConstructorDef, CranelispE
     }
 }
 
-fn build_field_list(sexp: &Sexp) -> Result<Vec<ParsedFieldDef>, CranelispError> {
+/// What a field's name is (spec §5.2.2).
+#[derive(Clone, Copy)]
+enum FieldKind {
+    /// A product field: a binder that mints the accessor `Type.field`.
+    ProductField,
+    /// A sum payload label: match-only metadata that mints no name, so it is
+    /// not a binder and a reserved word is accepted.
+    SumLabel,
+}
+
+fn build_field_list(sexp: &Sexp, kind: FieldKind) -> Result<Vec<ParsedFieldDef>, CranelispError> {
+    // Both kinds are saved, so both take the definition rule; only a product
+    // field binds, so only it refuses a reserved word.
+    let check_name = |name: &str, span: Span| -> Result<(), CranelispError> {
+        if let FieldKind::ProductField = kind {
+            reject_reserved_binder_name(name, span)?;
+        }
+        reject_invalid_definition_name(name, span)
+    };
     let (items, _) = expect_bracket(sexp)?;
     let mut fields = Vec::new();
     for item in items {
@@ -1056,10 +1200,7 @@ fn build_field_list(sexp: &Sexp) -> Result<Vec<ParsedFieldDef>, CranelispError> 
         {
             let te = build_type_expr(annotation)?;
             let (name, name_span) = expect_symbol(subject)?;
-            // A product field later mints `Type.field`; a sum payload label is
-            // match-only metadata. Both declaration spellings require a bare
-            // local name, so qualification rejects at this span.
-            reject_qualified_binder_head(name, name_span)?;
+            check_name(name, name_span)?;
             fields.push(ParsedFieldDef {
                 name: name.into(),
                 written_type: Some(te),
@@ -1069,8 +1210,7 @@ fn build_field_list(sexp: &Sexp) -> Result<Vec<ParsedFieldDef>, CranelispError> 
             // Preserve a missing type only long enough to issue the precise
             // §5.2.4 error below.
             let (name, name_span) = expect_symbol(item)?;
-            // Product field or sum label, either way the name must be bare.
-            reject_qualified_binder_head(name, name_span)?;
+            check_name(name, name_span)?;
             fields.push(ParsedFieldDef {
                 name: name.into(),
                 written_type: None,
@@ -1157,6 +1297,19 @@ fn first_unbound_type_variable<'a>(
         TypeExpr::Applied(_, args) => args
             .iter()
             .find_map(|arg| first_unbound_type_variable(arg, bound)),
+        // A field's bound variable is still an occurrence of a type variable
+        // (`design/frontend/ast-builder.md` §4.3), and so is a variable in a
+        // bound's arguments; typecheck refuses the bound itself in a field.
+        TypeExpr::BoundedVar(bounds, variable) => {
+            if bound.contains(variable) {
+                bounds
+                    .iter()
+                    .flat_map(|b| &b.args)
+                    .find_map(|arg| first_unbound_type_variable(arg, bound))
+            } else {
+                Some(variable)
+            }
+        }
     }
 }
 
@@ -1170,7 +1323,7 @@ pub(crate) fn parse_deftrait(
     visibility: Visibility,
 ) -> Result<ParsedEntry, CranelispError> {
     // (deftrait Head "doc"? method_sig+)
-    // Head = TraitName | (TraitName type_var)
+    // Head = TraitName | (TraitName con_var) | (TraitName [var])
     if children.len() < 3 {
         return Err(parse_err(
             "deftrait requires a trait head and at least one method",
@@ -1178,7 +1331,7 @@ pub(crate) fn parse_deftrait(
         ));
     }
 
-    let (trait_name, type_params, hkt_param_name) = build_trait_head(&children[1])?;
+    let (trait_name, head) = build_trait_head(&children[1])?;
     let (docstring, next) = extract_optional_docstring(children, 2);
 
     if next >= children.len() {
@@ -1190,14 +1343,14 @@ pub(crate) fn parse_deftrait(
 
     let methods = children[next..]
         .iter()
-        .map(|s| build_method_sig(s, &hkt_param_name))
+        .map(|s| build_method_sig(s, &head))
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok(ParsedEntry::TraitDecl {
         decl: TraitDecl {
             name: trait_name,
             docstring,
-            type_params,
+            head,
             methods,
             visibility,
             span,
@@ -1205,51 +1358,65 @@ pub(crate) fn parse_deftrait(
     })
 }
 
-/// Parse the STRUCTURAL shape of a trait head — the `deftrait` head (spec §7.2)
+/// The structural shape of a trait head, as [`parse_trait_head_shape`] reads it.
+struct TraitHeadShape<'a> {
+    /// The head name, unsplit; each caller applies its own name policy.
+    name: &'a str,
+    name_span: Span,
+    name_scope: &'a ReferenceScope,
+    head: TraitHead,
+    /// The bracket's span when `head` is `ImplFixed`, where an `impl` refuses it.
+    bracket_span: Option<Span>,
+}
+
+/// Parse the STRUCTURAL shape of a trait head — the `deftrait` head (spec §7.1)
 /// AND the `impl` slot-1 echoed head (spec §7.3). Single-sourced so
 /// `build_trait_head` and `parse_impl` cannot drift on what a legal head *looks
 /// like* (Principle 7): spec §7.3 states the `impl` slot-1 shape **is** the
-/// `deftrait` head shape, so one grammar governs both.
+/// `deftrait` head shape, so one grammar governs both
+/// (`design/frontend/trait-impl-head-parse.md` §3).
 ///
-/// Accepts exactly two shapes:
-///   - bare `Symbol` (uppercase)         → `(name, None)`            — kind `*`
-///   - 2-element `(UpperSymbol con_var)` → `(name, Some((var,span)))` — HK head
+/// Accepts exactly three shapes:
+///   - bare uppercase `Symbol`           → `TraitHead::Plain`
+///   - `(UpperSymbol con_var)`           → `TraitHead::Constructor(con_var)`
+///   - `(UpperSymbol [var])`             → `TraitHead::ImplFixed(var)`
 ///
 /// Structural ONLY — it enforces the shape, the uppercase-head rule, and the
-/// lowercase-con_var rule (spec §7.2 `con_var = lowercase_symbol`; /qa F2
-/// ruling S112, `tests/plan/s112-0628-ic-wave.md` §7.2 — the ONE seam covering
-/// BOTH head parsers, closing the two-parser drift window). It does NO
-/// name-resolution and NO kind classification: it returns the raw head name
-/// **unsplit**, and each caller applies its own §8.5 policy (`build_trait_head`
-/// keeps the name in its home module; `parse_impl` applies the D-qual splitter).
+/// binder rules for the con_var or bracketed variable: a symbol, lowercase,
+/// bare, and not `self`. It does NO name-resolution and NO kind classification:
+/// it returns the raw head name **unsplit**, and each caller applies its own
+/// §8.5 policy (`build_trait_head` keeps the name in its home module;
+/// `parse_impl` applies the D-qual splitter and refuses `ImplFixed`).
 ///
-/// Diagnostics are phrased **neutrally** ("trait head") rather than
-/// caller-specific ("impl head") so the one message reads correctly for both
-/// callers and stays single-sourced (design/frontend/trait-impl-head-parse.md §4
-/// note — the explicitly-sanctioned option). Every rejection is located and
-/// names the fix.
-type ParsedTraitHeadShape<'a> = (&'a str, Span, Option<(Symbol, Span)>);
-
-fn parse_trait_head_shape(sexp: &Sexp) -> Result<ParsedTraitHeadShape<'_>, CranelispError> {
+/// Diagnostics say "trait head", so one message reads correctly for both
+/// callers. Every rejection is located and names the fix.
+fn parse_trait_head_shape(sexp: &Sexp) -> Result<TraitHeadShape<'_>, CranelispError> {
     match sexp {
-        Sexp::Symbol(name, span) => {
+        Sexp::Symbol(name, span, scope) => {
             if !is_uppercase_start(name) {
                 return Err(parse_err("trait name must start with uppercase", *span));
             }
-            Ok((name.as_str(), *span, None))
+            Ok(TraitHeadShape {
+                name: name.as_str(),
+                name_span: *span,
+                name_scope: scope,
+                head: TraitHead::Plain,
+                bracket_span: None,
+            })
         }
         Sexp::List(children, span) => {
             if children.is_empty() {
                 return Err(parse_err(
-                    "empty trait head — write the bare trait name, or `(Trait con_var)`",
+                    "empty trait head — write the bare trait name, `(Trait con_var)` or \
+                     `(Trait [var])`",
                     *span,
                 ));
             }
             // The head element must be a bare uppercase symbol — checked BEFORE
             // arity so a non-symbol head (`((Functor f))`) names that fault
             // rather than an arity one (design §4 table).
-            let (name, name_span) = match &children[0] {
-                Sexp::Symbol(n, sp) => (n.as_str(), *sp),
+            let (name, name_span, name_scope) = match &children[0] {
+                Sexp::Symbol(n, sp, scope) => (n.as_str(), *sp, scope),
                 _ => {
                     return Err(parse_err(
                         "trait name must be a bare symbol",
@@ -1260,73 +1427,128 @@ fn parse_trait_head_shape(sexp: &Sexp) -> Result<ParsedTraitHeadShape<'_>, Crane
             if !is_uppercase_start(name) {
                 return Err(parse_err("trait name must start with uppercase", name_span));
             }
-            match children.len() {
-                1 => Err(parse_err(
-                    "higher-kinded trait head is missing its constructor variable — write `(Trait con_var)`, e.g. `(Functor f)`",
-                    *span,
-                )),
-                2 => {
-                    // con_var: a lowercase symbol (spec §7.2 `con_var =
-                    // lowercase_symbol`).
-                    let (var, var_span) = match &children[1] {
-                        Sexp::Symbol(v, sp) => (v.as_str(), *sp),
-                        _ => {
-                            return Err(parse_err(
-                                "constructor variable must be a symbol — write a name, e.g. `(Functor f)`",
-                                children[1].span(),
-                            ));
-                        }
-                    };
-                    if is_uppercase_start(var) {
-                        return Err(parse_err(
-                            "constructor variable must start with lowercase — write `(Trait con_var)`, e.g. `(Functor f)`",
-                            var_span,
-                        ));
-                    }
-                    // A con_var is a BARE lowercase binder (spec §7.2 `con_var =
-                    // lowercase_symbol`; BD-M4). The uppercase gate above keys on
-                    // the after-slash segment, so a slash-bearing con_var
-                    // (`prim/x`) slips past it — reject it as a qualified binder.
-                    // This lives in the SHARED shape parser because a con_var is a
-                    // binder in BOTH `deftrait` and the `impl` echoed head.
-                    reject_qualified_binder_head(var, var_span)?;
-                    Ok((name, name_span, Some((Symbol::from(var), var_span))))
+            let (head, bracket_span) = match children.len() {
+                1 => {
+                    return Err(parse_err(
+                        "trait head is missing its constructor variable or bracketed variable — \
+                         write `(Trait con_var)`, e.g. `(Functor f)`, or `(Trait [var])`, e.g. \
+                         `(Lookup [a])`",
+                        *span,
+                    ));
                 }
-                _ => Err(parse_err(
-                    "too many elements in trait head — a higher-kinded head is `(Trait con_var)`",
-                    *span,
-                )),
-            }
+                2 => match &children[1] {
+                    Sexp::Bracket(items, bracket_span) => (
+                        TraitHead::ImplFixed(impl_fixed_variable(items, *bracket_span)?),
+                        Some(*bracket_span),
+                    ),
+                    other => (TraitHead::Constructor(constructor_variable(other)?), None),
+                },
+                _ => {
+                    return Err(parse_err(
+                        "too many elements in trait head — a head is `(Trait con_var)` or \
+                         `(Trait [var])`",
+                        *span,
+                    ));
+                }
+            };
+            Ok(TraitHeadShape {
+                name,
+                name_span,
+                name_scope,
+                head,
+                bracket_span,
+            })
         }
         _ => Err(parse_err(
-            "expected trait name or `(Trait con_var)`",
+            "expected trait name, `(Trait con_var)` or `(Trait [var])`",
             sexp.span(),
         )),
     }
 }
 
-/// Parse a trait head: either `TraitName` or `(TraitName var)`.
-/// Returns (trait_name, type_params, optional_hkt_param_name).
+/// The constructor variable of `(Trait con_var)` (spec §7.1 `con_var =
+/// lowercase_symbol`). It is a binder in both `deftrait` and the `impl` echoed
+/// head, so its rules live in the shared shape parser.
+fn constructor_variable(sexp: &Sexp) -> Result<Symbol, CranelispError> {
+    let Sexp::Symbol(var, var_span, _) = sexp else {
+        return Err(parse_err(
+            "constructor variable must be a symbol — write a name, e.g. `(Functor f)`",
+            sexp.span(),
+        ));
+    };
+    if is_uppercase_start(var) {
+        return Err(parse_err(
+            "constructor variable must start with lowercase — write `(Trait con_var)`, e.g. \
+             `(Functor f)`",
+            *var_span,
+        ));
+    }
+    // The uppercase gate keys on the after-slash segment, so a slash-bearing
+    // con_var (`prim/x`) slips past it — reject it as a qualified binder.
+    reject_reserved_binder_name(var, *var_span)?;
+    reject_qualified_binder_head(var, *var_span)?;
+    reject_self_type_variable(var, *var_span)?;
+    Ok(Symbol::from(var.as_str()))
+}
+
+/// The one impl-fixed variable of `(Trait [var])` (spec §7.1). The bracket
+/// holds exactly one bare lowercase symbol, under the binder rules the
+/// constructor variable takes; several binders are not specified.
+fn impl_fixed_variable(items: &[Sexp], bracket_span: Span) -> Result<Symbol, CranelispError> {
+    let var_sexp = match items {
+        [] => {
+            return Err(parse_err(
+                "empty bracket in trait head — write one variable, e.g. `(Lookup [a])`",
+                bracket_span,
+            ));
+        }
+        [only] => only,
+        [_, second, ..] => {
+            return Err(parse_err(
+                "a trait head takes one impl-fixed variable only — write `(Trait [var])`",
+                second.span(),
+            ));
+        }
+    };
+    let Sexp::Symbol(var, var_span, _) = var_sexp else {
+        return Err(parse_err(
+            "impl-fixed variable must be a symbol — write a name, e.g. `(Lookup [a])`",
+            var_sexp.span(),
+        ));
+    };
+    if is_uppercase_start(var) {
+        return Err(parse_err(
+            "impl-fixed variable must start with lowercase — write `(Trait [var])`, e.g. \
+             `(Lookup [a])`",
+            *var_span,
+        ));
+    }
+    reject_reserved_binder_name(var, *var_span)?;
+    reject_qualified_binder_head(var, *var_span)?;
+    reject_self_type_variable(var, *var_span)?;
+    Ok(Symbol::from(var.as_str()))
+}
+
+/// Parse a `deftrait` head into its home-module name and its [`TraitHead`].
 ///
 /// Shares the head-shape grammar with `parse_impl` via
 /// [`parse_trait_head_shape`] (Principle 7); the deftrait-specific name policy —
-/// keep the name in its home module (`TraitName::from`, no §8.5 split) and fold
-/// the con_var into `type_params` + `hkt_param_name` — stays here.
-fn build_trait_head(
-    sexp: &Sexp,
-) -> Result<(TraitName, Vec<Symbol>, Option<Symbol>), CranelispError> {
-    let (name, name_span, con_var) = parse_trait_head_shape(sexp)?;
-    // A `deftrait`/`deftrait-` head is a binder (spec §5; S3) — reject a
-    // qualified spelling. This is the deftrait-CALLER policy: it lives here, not
-    // in the shared shape parser, because `impl` slot-1 echoes a trait
-    // REFERENCE (a qualified spelling there is legal — the D-qual splitter
-    // handles it — see `parse_impl`), exactly as `TraitName::from` (home-module,
-    // no split) already contrasts with the impl side's `trait_ref_from_name`.
-    reject_qualified_binder_head(name, name_span)?;
-    match con_var {
-        None => Ok((TraitName::from(name), vec![], None)),
-        Some((var, _span)) => Ok((TraitName::from(name), vec![var.clone()], Some(var))),
+/// keep the name in its home module (`TraitName::from`, no §8.5 split) — stays
+/// here.
+fn build_trait_head(sexp: &Sexp) -> Result<(TraitName, TraitHead), CranelispError> {
+    // The definition rule is checked here and not in the shared shape parser,
+    // because `impl` slot 1 is a trait REFERENCE, where a qualified spelling is
+    // legal (see `parse_impl`). It comes before the parser, whose case rule
+    // does not show the name (spec §1.4.9).
+    let name = match sexp {
+        Sexp::List(children, _) => children.first(),
+        bare => Some(bare),
+    };
+    if let Some(Sexp::Symbol(name, span, _)) = name {
+        reject_invalid_definition_name(name, *span)?;
     }
+    let shape = parse_trait_head_shape(sexp)?;
+    Ok((TraitName::from(shape.name), shape.head))
 }
 
 /// Parse a method signature within a deftrait.
@@ -1338,7 +1560,7 @@ fn build_trait_head(
 /// path to drift from that authoritative judgment.
 fn build_method_sig(
     sexp: &Sexp,
-    hkt_param_name: &Option<Symbol>,
+    head: &TraitHead,
 ) -> Result<UnresolvedTraitMethodSig, CranelispError> {
     let (children, span) = expect_list(sexp)?;
     if children.len() < 3 {
@@ -1351,7 +1573,8 @@ fn build_method_sig(
     let (name, name_span) = expect_symbol(&children[0])?;
     // A deftrait method-signature name introduces a method name into scope
     // (spec §5.3.3; S5) — it is a binder, so a qualified spelling is rejected.
-    reject_qualified_binder_head(name, name_span)?;
+    reject_reserved_binder_name(name, name_span)?;
+    reject_invalid_definition_name(name, name_span)?;
     let (docstring, next) = extract_optional_docstring(children, 1);
 
     expect_bracket(&children[next])?;
@@ -1369,28 +1592,23 @@ fn build_method_sig(
     // Both required and default methods carry named params per spec §5.3
     // EBNF (`param = ':' type_expr symbol | symbol`). Bare names default
     // to `TypeExpr::SelfType` per spec §5.3.1; annotated names use the
-    // annotation. Fused `params: Vec<(Symbol, TypeExpr)>` per S69 Sub 26
-    // (Principle 18 — the prior `default_param_names` parallel-vec carried
-    // an unenforced lockstep with `default_body`).
+    // annotation.
     let annotated = build_annotated_params(&children[next])?;
     let params: Vec<(Symbol, TypeExpr)> = annotated
         .into_iter()
         .map(|(name, annotation)| (name, annotation.unwrap_or(TypeExpr::SelfType)))
         .collect();
 
-    // Detect HKT param index: find which **parameter position** uses the
-    // constructor variable (e.g., `(f a)` where f is the HKT var). With the
-    // fused param shape (S69 Sub 26), the index counts parsed params, not
-    // raw bracket items (annotations are not separate items now). The HKT
-    // variable manifests as a `TypeExpr::Applied(TypeRef { name == hkt_var,
-    // module: None }, _)` annotation per spec §5.3.2.
-    let hkt_param_index = if let Some(hkt_var) = hkt_param_name {
-        params.iter().position(|(_, ty)| {
+    // The higher-kinded receiver: the parameter whose annotation applies the
+    // constructor variable, `:(f a) x` (spec §5.3.2). Only a `Constructor` head
+    // has one; under `ImplFixed(a)` an annotation `:(a Int)` is not the
+    // receiver, and typecheck judges it.
+    let hkt_param_index = match head {
+        TraitHead::Constructor(hkt_var) => params.iter().position(|(_, ty)| {
             matches!(ty, TypeExpr::Applied(head, _)
                 if head.module.is_none() && head.name.as_ref() == hkt_var.as_ref())
-        })
-    } else {
-        None
+        }),
+        TraitHead::Plain | TraitHead::ImplFixed(_) => None,
     };
 
     Ok(UnresolvedTraitMethodSig {
@@ -1409,38 +1627,41 @@ fn build_method_sig(
 
 pub(crate) fn parse_impl(children: &[Sexp], span: Span) -> Result<ParsedEntry, CranelispError> {
     // (impl <head> impl_target impl_method*)
-    //   <head>      = TraitName | (TraitName con_var)   -- spec §7.2/§7.3
+    //   <head>      = TraitName | (TraitName con_var)   -- spec §7.3
     //   impl_target = Type | (Type :Constraint var ...) -- slot 2, unchanged
     //
-    // Slot 1 admits BOTH head shapes (S112 b0): the bare conventional head
-    // (kind `*`, `head_con_var: None`) and the higher-kinded echo-the-head form
-    // `(Functor f)` (`head_con_var: Some("f")` — the written con_var recorded
-    // VERBATIM as a shape bit only). The parser does NO kind classification and
-    // NO echo validation against the trait declaration — whether slot 1's shape
-    // matches the trait's declared kind is checked at typecheck's ONE §7.3.5
-    // Case-3 seam, the single site holding the trait declaration (a second
-    // parser-side classifier could only ever agree with it — spec §7.3.5,
-    // Principle 24 "resolve once"). Slot 2 rides the existing `build_impl_target`
-    // path untouched; `(Functor Option)` parses to `Applied` like any type
-    // application and is kind-interpreted only at that same Case-3 seam.
-    // Zero methods is legal: every method is then inherited from the trait's
-    // defaults, and typecheck refuses a method left without one (spec §7.1.5).
+    // Slot 1 admits the bare head and the higher-kinded echo `(Functor f)`,
+    // whose written con_var is recorded verbatim as a shape bit. The parser does
+    // NO kind classification and NO echo validation against the trait
+    // declaration: typecheck's §7.3.5 seam, the one site holding the
+    // declaration, checks both (Principle 24). An impl of an impl-fixed trait
+    // names the trait bare (spec §7.3.6), so the bracketed head is refused here
+    // by grammar, whatever the named trait declares. Zero methods is legal:
+    // every method is then inherited from the trait's defaults, and typecheck
+    // refuses a method left without one (spec §7.1.5).
     if children.len() < 3 {
         return Err(parse_err("impl requires trait name and target type", span));
     }
 
-    // Slot 1: the echoed head shape (single-sourced with `deftrait` via
-    // `parse_trait_head_shape`, Principle 7). The impl-side name policy — apply
-    // the §8.5 D-qual splitter to a qualified echoed head (`(fmt/Functor f)`) —
-    // stays here, mirroring the deftrait side's home-module policy.
     // Slot 1 is a trait REFERENCE, not a binder: a qualified echoed head
     // (`(fmt/Functor f)`) is legal and the §8.5 D-qual splitter re-homes it, so
-    // NO `reject_qualified_binder_head` here (the shared shape parser's name span
-    // is discarded). The con_var reject inside `parse_trait_head_shape` DOES
-    // apply — a con_var is a binder in both forms (BD-M4).
-    let (head_name, _head_name_span, con_var) = parse_trait_head_shape(&children[1])?;
-    let trait_name = trait_ref_from_name(head_name);
-    let head_con_var = con_var.map(|(var, _span)| var);
+    // NO `reject_qualified_binder_head` on the name. The con_var's binder rules
+    // inside `parse_trait_head_shape` DO apply.
+    let shape = parse_trait_head_shape(&children[1])?;
+    let trait_name = trait_ref_from_name(shape.name, shape.name_scope);
+    let head_con_var = match shape.head {
+        TraitHead::Plain => None,
+        TraitHead::Constructor(con_var) => Some(con_var),
+        TraitHead::ImplFixed(_) => {
+            return Err(parse_err(
+                &format!(
+                    "an impl names the trait bare — write `(impl {} …)`",
+                    shape.name
+                ),
+                shape.bracket_span.unwrap_or(shape.name_span),
+            ));
+        }
+    };
 
     let (target, type_constraints) = build_impl_target(&children[2])?;
 
@@ -1463,19 +1684,16 @@ pub(crate) fn parse_impl(children: &[Sexp], span: Span) -> Result<ParsedEntry, C
 
 /// Parsed impl target: (target type expression, trait constraints).
 ///
-/// Per S69 Submission 27 (`TraitImpl.target: TypeExpr` unified). Every name
-/// position routes through the §8.5 splitters (`type_ref_from_name` /
-/// `trait_ref_from_name`) so a qualified `module/Name` is canonicalised into
+/// Every name position routes through the §8.5 splitters (`type_ref_from_name`
+/// / the bound conversion) so a qualified `module/Name` is canonicalised into
 /// `Some(module)` rather than left whole with `module: None` (which would
-/// re-root it under the current module — the D-qual defect class, S91 Thread B):
-/// - `Type` (or `module/Type`) lowers to
-///   `TypeExpr::Named(type_ref_from_name(name))`
+/// re-root it under the current module — the D-qual defect class, S91):
+/// - `Type` (or `module/Type`) lowers to `TypeExpr::Named`
 /// - `(Type :Constraint var ...)` / `(Type var ...)` lowers to
-///   `TypeExpr::Applied(type_ref_from_name(head), args)` where each bare-symbol
-///   arg becomes `TypeExpr::TypeVar(name)` (or, if uppercase,
-///   `TypeExpr::Named(type_ref_from_name(name))`); each constraint trait carries
-///   on the side as `trait_ref_from_name(constraint_name)`.
-type ImplTarget = (TypeExpr, Vec<(Symbol, TraitRef)>);
+///   `TypeExpr::Applied(head, args)` where each bare-symbol arg becomes
+///   `TypeExpr::TypeVar(name)` (or, if it names a type, `TypeExpr::Named`);
+///   each constraint carries on the side as the variable's [`BoundRef`].
+type ImplTarget = (TypeExpr, Vec<(Symbol, BoundRef)>);
 
 /// Parse an impl target. Three forms:
 ///   - `Type` — concrete: bare type name
@@ -1483,18 +1701,15 @@ type ImplTarget = (TypeExpr, Vec<(Symbol, TraitRef)>);
 ///   - `(Type var ...)` — parameterized concrete (e.g., `(Option Int)`)
 fn build_impl_target(sexp: &Sexp) -> Result<ImplTarget, CranelispError> {
     match sexp {
-        Sexp::Symbol(name, _) if is_uppercase_start(name) => {
-            // §8.5: a qualified target (`primitives/Int`) is canonical — split it
-            // through the shared splitter rather than stuffing the whole slash-name
-            // into the bare-name slot (which re-roots it under the current module).
-            let target = TypeExpr::Named(type_ref_from_name(name.as_str()));
+        Sexp::Symbol(name, _, scope) if is_uppercase_start(name) => {
+            let target = TypeExpr::Named(type_ref_from_name(name, scope));
             Ok((target, vec![]))
         }
         Sexp::List(children, span) => {
             if children.is_empty() {
                 return Err(parse_err("empty impl target", *span));
             }
-            let (type_name, _) = expect_symbol(&children[0])?;
+            let (type_name, _, type_scope) = expect_reference_symbol(&children[0])?;
             if !is_uppercase_start(type_name) {
                 return Err(parse_err(
                     "impl target type must start with uppercase",
@@ -1503,11 +1718,10 @@ fn build_impl_target(sexp: &Sexp) -> Result<ImplTarget, CranelispError> {
             }
 
             let mut type_args: Vec<TypeExpr> = Vec::new();
-            let mut type_constraints: Vec<(Symbol, TraitRef)> = Vec::new();
-            let mut i = 1;
+            let mut type_constraints: Vec<(Symbol, BoundRef)> = Vec::new();
 
-            while i < children.len() {
-                match &children[i] {
+            for child in &children[1..] {
+                match child {
                     Sexp::Annotated {
                         annotation,
                         subject,
@@ -1516,41 +1730,26 @@ fn build_impl_target(sexp: &Sexp) -> Result<ImplTarget, CranelispError> {
                         let (var_name, var_span) = expect_symbol(subject)?;
                         // The constrained type variable in `(Type :Constraint var)`
                         // is a type-var BINDER (the constraint binds to it), so a
-                        // qualified spelling (`:Eq mod/a`) is a qualified binder —
-                        // rejected exactly as a slash-bearing con_var is (spec §7.2,
-                        // design §3.1). Routing to `Named` is NOT an option here: the
-                        // constraint pair below must be keyed on a BARE var name, and
-                        // binding a type var into another module is nonsensical.
+                        // qualified spelling (`:Eq mod/a`) is rejected exactly as a
+                        // slash-bearing con_var is. The constraint pair below must
+                        // be keyed on a BARE var name.
+                        reject_reserved_binder_name(var_name, var_span)?;
                         reject_qualified_binder_head(var_name, var_span)?;
                         type_args.push(TypeExpr::TypeVar(Symbol::from(var_name)));
-                        // §8.5: a qualified constraint trait (`:fmt/Eq a`,
-                        // spec/07-traits.md:749) is canonical — split through the
-                        // shared splitter rather than stuffing the slash-name into
-                        // the bare-name slot (which re-roots the trait under the
-                        // current module). Same root-cause class as the impl
-                        // trait-name and target sites.
-                        type_constraints.push((
-                            Symbol::from(var_name),
-                            type_expr_to_trait_ref(build_type_expr(annotation)?),
-                        ));
-                        i += 1;
+                        type_constraints
+                            .push((Symbol::from(var_name), bound_from_annotation(annotation)?));
                     }
-                    Sexp::Symbol(s, _) => {
-                        // Bare type arg — uppercase becomes Named, lowercase TypeVar.
-                        // §8.5: a qualified uppercase arg (`(Option primitives/Int)`)
-                        // is canonical — split through the shared splitter. A
-                        // qualified-LOWERCASE arg (`(Pair mod/x)`) is likewise NOT a
-                        // bare type var (spec §3.3) — route it through the splitter to
-                        // `Named` rather than mint a slash-carrying `TypeVar`
-                        // (Principle 18, FIXME 0589; the same routing the other
-                        // type-var decision points apply).
-                        let arg = if is_uppercase_start(s) || s.contains('/') {
-                            TypeExpr::Named(type_ref_from_name(s.as_str()))
+                    Sexp::Symbol(s, _, scope) => {
+                        // A bare type arg: a type name becomes `Named`, a bare
+                        // lowercase name a `TypeVar`. A qualified-lowercase arg
+                        // (`(Pair mod/x)`) is NOT a bare type var (spec §3.3), so it
+                        // routes to `Named` (Principle 18, FIXME 0589).
+                        let arg = if names_a_type(s) {
+                            TypeExpr::Named(type_ref_from_name(s, scope))
                         } else {
                             TypeExpr::TypeVar(Symbol::from(s.as_str()))
                         };
                         type_args.push(arg);
-                        i += 1;
                     }
                     other => {
                         return Err(parse_err("expected symbol in impl target", other.span()));
@@ -1558,10 +1757,7 @@ fn build_impl_target(sexp: &Sexp) -> Result<ImplTarget, CranelispError> {
                 }
             }
 
-            // §8.5: a qualified applied head (`(primitives/Map K V)`) is canonical —
-            // split through the shared splitter rather than stuffing the slash-name
-            // into the bare-name slot.
-            let target = TypeExpr::Applied(type_ref_from_name(type_name), type_args);
+            let target = TypeExpr::Applied(type_ref_from_name(type_name, type_scope), type_args);
             Ok((target, type_constraints))
         }
         _ => Err(parse_err("expected impl target type", sexp.span())),
@@ -1662,13 +1858,14 @@ pub fn build_expr(sexp: &Sexp) -> Result<Expr, CranelispError> {
             span: *span,
             inferred_type: None,
         }),
-        Sexp::Symbol(name, span) => {
+        Sexp::Symbol(name, span, scope) => {
             // Colon annotations cannot reach this arm: the reader represents
             // them structurally as `Sexp::Annotated`.
             reject_non_ring0_symbol(name, *span)?;
             Ok(Expr::Var {
                 name: name.as_str().into(),
                 span: *span,
+                scope: scope.clone(),
                 inferred_type: None,
                 resolved_call: None,
             })
@@ -1682,17 +1879,23 @@ pub fn build_expr(sexp: &Sexp) -> Result<Expr, CranelispError> {
     }
 }
 
+/// The heads that make a list a function. The quote fold asks the same
+/// question, because an `x#` in a function is refused (spec §9.8.1).
+pub(crate) fn is_function_head(head: &str) -> bool {
+    matches!(head, "fn" | "lambda")
+}
+
 fn build_list_expr(children: &[Sexp], span: Span) -> Result<Expr, CranelispError> {
     if children.is_empty() {
         return Err(parse_err("empty application", span));
     }
 
     // Check if first child is a keyword symbol
-    if let Sexp::Symbol(head, head_span) = &children[0] {
+    if let Sexp::Symbol(head, head_span, _) = &children[0] {
         match head.as_str() {
             "let" => return build_let(children, span),
             "if" => return build_if(children, span),
-            "fn" | "lambda" => return build_fn(children, span),
+            head if is_function_head(head) => return build_fn(children, span),
             "match" => return build_match(children, span),
             // Reader-macro forms — should be handled by the expander before reaching AST builder
             "quote" => {
@@ -1962,13 +2165,13 @@ fn build_match_arms(items: &[Sexp]) -> Result<Vec<MatchArm>, CranelispError> {
 fn build_pattern(sexp: &Sexp) -> Result<Pattern, CranelispError> {
     let _level = GateLevel::enter(sexp)?;
     match sexp {
-        Sexp::Symbol(name, span) => {
+        Sexp::Symbol(name, span, scope) => {
             if name == "_" {
                 Ok(Pattern::Wildcard { span: *span })
             } else if is_uppercase_start(name) {
                 // Nullary constructor
                 Ok(Pattern::Constructor {
-                    name: SymbolRef::new(None, Symbol::from(name.as_str())),
+                    name: SymbolRef::new(None, Symbol::from(name.as_str()), scope.clone()),
                     bindings: vec![],
                     span: *span,
                 })
@@ -1998,7 +2201,7 @@ fn build_pattern(sexp: &Sexp) -> Result<Pattern, CranelispError> {
                     *span,
                 ));
             }
-            let (name, _) = expect_symbol(&children[0])?;
+            let (name, _, scope) = expect_reference_symbol(&children[0])?;
             // children[0] is the constructor name (a REFERENCE, not a binder —
             // qualifier permitted, spec §6.2.1). The remaining symbols are variable
             // binders (spec §6.2.4): a qualified spelling `a/b` is a compile-time
@@ -2014,7 +2217,7 @@ fn build_pattern(sexp: &Sexp) -> Result<Pattern, CranelispError> {
                 })
                 .collect::<Result<Vec<_>, CranelispError>>()?;
             Ok(Pattern::Constructor {
-                name: SymbolRef::new(None, Symbol::from(name)),
+                name: SymbolRef::new(None, Symbol::from(name), scope.clone()),
                 bindings,
                 span: *span,
             })
@@ -2045,9 +2248,9 @@ fn build_vec_lit(children: &[Sexp], span: Span) -> Result<Expr, CranelispError> 
 // ---------------------------------------------------------------------------
 
 /// Split an as-written type name `module/Name` into its `(module, name)`
-/// parts for a `TypeRef`, mirroring the trait-ref split in
-/// [`type_expr_to_trait_ref`] and `split_qualified` in
-/// `cranelisp_types::resolve`.
+/// parts for a `TypeRef`, mirroring [`trait_ref_from_name`] and
+/// `split_qualified` in `cranelisp_types::resolve`. The reference carries
+/// `scope`, the scope of the symbol it is built from.
 ///
 /// A qualified name (`t/Box`, `a.b/Box`) splits at the LAST `/` — module is
 /// everything before, name is everything after — only when BOTH halves are
@@ -2056,10 +2259,14 @@ fn build_vec_lit(children: &[Sexp], span: Span) -> Result<Expr, CranelispError> 
 /// self-qualified type reference `:t/Box` written inside module `t` must
 /// arrive at typecheck as `TypeRef { module: Some("t"), name: "Box" }`, not
 /// as the un-split `TypeRef { module: None, name: "t/Box" }`.
-fn type_ref_from_name(name: &str) -> TypeRef {
+fn type_ref_from_name(name: &str, scope: &ReferenceScope) -> TypeRef {
     match split_qualified_name(name) {
-        Some((m, n)) => TypeRef::new(Some(ModuleFullPath::from(m)), TypeName::from(n)),
-        None => TypeRef::new(None, TypeName::from(name)),
+        Some((m, n)) => TypeRef::new(
+            Some(ModuleFullPath::from(m)),
+            TypeName::from(n),
+            scope.clone(),
+        ),
+        None => TypeRef::new(None, TypeName::from(name), scope.clone()),
     }
 }
 
@@ -2070,10 +2277,14 @@ fn type_ref_from_name(name: &str) -> TypeRef {
 /// `TraitRef { module: Some("primitives"), name: "Num" }`, not as the un-split
 /// `TraitRef { module: None, name: "primitives/Num" }` (which would re-root the
 /// trait under the current module the same way the impl-target defect did).
-fn trait_ref_from_name(name: &str) -> TraitRef {
+fn trait_ref_from_name(name: &str, scope: &ReferenceScope) -> TraitRef {
     match split_qualified_name(name) {
-        Some((m, n)) => TraitRef::new(Some(ModuleFullPath::from(m)), TraitName::from(n)),
-        None => TraitRef::new(None, TraitName::from(name)),
+        Some((m, n)) => TraitRef::new(
+            Some(ModuleFullPath::from(m)),
+            TraitName::from(n),
+            scope.clone(),
+        ),
+        None => TraitRef::new(None, TraitName::from(name), scope.clone()),
     }
 }
 
@@ -2124,7 +2335,7 @@ fn build_annotated_params(sexp: &Sexp) -> Result<Vec<(Symbol, Option<TypeExpr>)>
             // `memory/annotation-reader-macro-binds-following-form.md`), so a run
             // of stacked annotations all attach to the one binder that terminates
             // the run. The single-annotation case is the run-of-length-1.
-            let (run, subject) = peel_annotation_run(item)?;
+            let (run, subject) = peel_annotation_run(item);
             let (name, name_span) = expect_symbol(subject)?;
             reject_reserved_binder_name(name, name_span)?;
             // A `defn`/`fn`/`defmacro` param is a value-level binder (spec §5
@@ -2135,7 +2346,7 @@ fn build_annotated_params(sexp: &Sexp) -> Result<Vec<(Symbol, Option<TypeExpr>)>
             // name — a bare `name` reaches here unmangled; the reject fires only
             // on the user's WRITTEN qualified spelling). Re-landed S114 W-D2.
             reject_qualified_binder_head(name, name_span)?;
-            params.push((name.into(), Some(annotation_run_carrier(run))));
+            params.push((name.into(), Some(annotation_run_carrier(&run)?)));
         } else {
             let (name, name_span) = expect_symbol(item)?;
             reject_reserved_binder_name(name, name_span)?;
@@ -2162,7 +2373,10 @@ fn build_annotated_params(sexp: &Sexp) -> Result<Vec<(Symbol, Option<TypeExpr>)>
     Ok(params)
 }
 
-fn peel_annotation_run(mut sexp: &Sexp) -> Result<(Vec<TypeExpr>, &Sexp), CranelispError> {
+/// Peel a run of stacked annotations, `:Eq :Show a`, into its annotations in
+/// written order and the innermost subject. `:` binds the following form, so
+/// the whole run belongs to that one subject.
+fn peel_annotation_run(mut sexp: &Sexp) -> (Vec<&Sexp>, &Sexp) {
     let mut run = Vec::new();
     while let Sexp::Annotated {
         annotation,
@@ -2170,98 +2384,122 @@ fn peel_annotation_run(mut sexp: &Sexp) -> Result<(Vec<TypeExpr>, &Sexp), Cranel
         ..
     } = sexp
     {
-        run.push(build_type_expr(annotation)?);
+        run.push(annotation.as_ref());
         sexp = subject;
     }
-    Ok((run, sexp))
+    (run, sexp)
 }
 
-/// Choose the carrier `TypeExpr` for an accumulated run of param annotations
-/// (FIXME 0341 / 0346).
+/// Choose the carrier `TypeExpr` for a parameter's run of annotations
+/// (`design/frontend/ast-builder.md` §4.2).
 ///
-/// A run of length 1 is ambiguous between a concrete-type annotation
-/// (`:Int x`) and a single trait bound (`:Eq a`); it is left as the resolved
-/// `TypeExpr` so the existing concrete-type path is unchanged and typecheck's
-/// try-type-then-trait resolution (spec §3.9.3) disambiguates downstream.
-///
-/// A run of length N>1 (`:Eq :Display a`) can ONLY be a set of trait bounds —
-/// you cannot stack concrete types onto one binder — so it is carried as
-/// `TypeExpr::Bounds([..])`, the shape typecheck's `resolve_bound_param`
-/// consumes (FIXME 0346 ruled the `Bounds` variant the carrier).
-fn annotation_run_carrier(mut run: Vec<TypeExpr>) -> TypeExpr {
-    debug_assert!(!run.is_empty(), "annotation run must be non-empty");
-    if run.len() == 1 {
-        run.pop().expect("run of length 1 has one element")
-    } else {
-        TypeExpr::Bounds(run.into_iter().map(type_expr_to_trait_ref).collect())
+/// A run of one is either a concrete-type annotation (`:Int x`) or a single
+/// trait bound (`:Eq a`), so it stays the type expression it builds to and
+/// typecheck tries the type reading first (spec §3.9.3). A run of two or more
+/// can only be bounds and is carried as `TypeExpr::Bounds`.
+fn annotation_run_carrier(run: &[&Sexp]) -> Result<TypeExpr, CranelispError> {
+    match run {
+        [only] => build_type_expr(only),
+        _ => Ok(TypeExpr::Bounds(
+            run.iter()
+                .map(|annotation| bound_from_annotation(annotation))
+                .collect::<Result<_, _>>()?,
+        )),
     }
 }
 
-/// Convert a parsed annotation `TypeExpr` (a stacked-bounds run element) to the
-/// `TraitRef` carried by `TypeExpr::Bounds`. Trait annotations parse as
-/// `Named`/`Applied` (uppercase `:Eq`, qualified `:fmt/Display`) or — defensively
-/// — `TypeVar`. The module is already split off upstream; this only reshapes.
+/// The one conversion from an annotation in a bound's place to a [`BoundRef`]
+/// (`design/frontend/ast-builder.md` §4.1): each element of a parameter's
+/// stacked run, of a bound type variable's run, and an impl target's
+/// constraint.
 ///
-/// **No re-split here (P7).** Every name reaching this function is ALREADY
-/// module-split: `Named`/`Applied` names come from the §8.5 splitter
-/// (`type_ref_from_name`), and `build_type_expr` — the sole producer of a
-/// run element's `TypeVar` — never mints a slash-carrying `TypeVar` since
-/// FIXME 0589 (S113). The prior
-/// hand-rolled `rsplit_once('/')` here was a THIRD splitter copy that existed
-/// only to compensate for 0589's slash-carrying `TypeVar`; that input is now
-/// impossible, so the copy is retired and the invariant is enforced structurally
-/// (P18, `debug_assert`) rather than re-derived downstream.
-fn type_expr_to_trait_ref(te: TypeExpr) -> TraitRef {
-    let (module, name): (Option<&str>, &str) = match &te {
-        TypeExpr::Named(r) | TypeExpr::Applied(r, _) => (r.module.as_deref(), r.name.as_ref()),
-        TypeExpr::TypeVar(s) => (None, s.as_ref()),
-        TypeExpr::SelfType => (None, "Self"),
-        TypeExpr::FnType(..) | TypeExpr::Bounds(_) => (None, ""),
+/// A name gives a bound with no arguments; an application keeps its arguments
+/// as written, for typecheck to judge. A shape that cannot name a trait —
+/// `self`, an `Fn` type, a vector, a list with a non-symbol head, a literal —
+/// is refused at the annotation. A lowercase name is kept: a renamed import
+/// may bind a trait to any bare name, and only resolution can tell.
+fn bound_from_annotation(annotation: &Sexp) -> Result<BoundRef, CranelispError> {
+    let not_a_trait = || {
+        parse_err(
+            &format!(
+                "`{}` cannot be a trait bound — a bound names a trait, `:Trait` or `:(Trait arg)`",
+                annotation.format_flat()
+            ),
+            annotation.span(),
+        )
     };
-    // The invariant is the EXACT dual of the §8.5 splitter guard
-    // (`split_qualified_name`): no *splittable* qualified spelling (two non-empty
-    // halves) survives upstream. Since the S114 RA reader reject (0684,
-    // `enforcement-matrices.md` §3.2), a written `foo/`/`/bar` is rejected at
-    // tokenization, so only a bare `/` (the division operator) can reach the
-    // splitters unsplit — `split_qualified_name` returns `None` for it (Principle
-    // 16), so the assert holds without the stronger `!contains('/')`.
-    debug_assert!(
-        split_qualified_name(name).is_none(),
-        "type_expr_to_trait_ref received a splittable qualified name `{name}` — the \
-         §8.5 split must happen upstream (type_ref_from_name / build_type_expr), \
-         never be re-derived here (P7/FIXME 0589)"
-    );
-    TraitRef::new(module.map(ModuleFullPath::from), TraitName::from(name))
+    match annotation {
+        Sexp::Symbol(name, _, scope) if name != "self" => Ok(BoundRef {
+            trait_ref: trait_ref_from_name(name, scope),
+            args: Vec::new(),
+        }),
+        Sexp::List(children, _) => match children.split_first() {
+            Some((Sexp::Symbol(head, _, scope), args)) if head != "Fn" => Ok(BoundRef {
+                trait_ref: trait_ref_from_name(head, scope),
+                args: args.iter().map(build_type_expr).collect::<Result<_, _>>()?,
+            }),
+            _ => Err(not_a_trait()),
+        },
+        _ => Err(not_a_trait()),
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Type expression builders
 // ---------------------------------------------------------------------------
 
-/// Build one raw type-expression form. Annotation introducers have already
-/// become `Sexp::Annotated`; such a node is deliberately invalid in a
-/// type-expression slot instead of being reinterpreted here.
+/// True when a symbol in a type position names a type rather than a type
+/// variable: uppercase, or qualified (spec §3.3 — a type variable is a bare
+/// lowercase name, so `mod/x` is not one). `self` is neither.
+fn names_a_type(name: &str) -> bool {
+    is_uppercase_start(name) || name.contains('/')
+}
+
+/// Build one raw type-expression form: an annotation, an `Fn` parameter or
+/// result, an applied type's argument, a field type, and `parse_type_expr`'s
+/// one form (`design/frontend/ast-builder.md` §4).
 fn build_type_expr(sexp: &Sexp) -> Result<TypeExpr, CranelispError> {
     let _level = GateLevel::enter(sexp)?;
     match sexp {
-        Sexp::Symbol(name, _) => {
+        Sexp::Symbol(name, _, scope) => {
             if name == "self" {
                 Ok(TypeExpr::SelfType)
-            } else if is_uppercase_start(name) || name.contains('/') {
+            } else if names_a_type(name) {
                 // The type-var decision point (FIXME 0589): a qualified-lowercase
-                // type-arg (`mod/x` in `(Option mod/x)` / `(Fn [mod/x] …)`) is
-                // NOT a bare type var (spec §3.3), so route it through the §8.5
-                // splitter (`Named`) — a `TypeVar` must never carry a `/`
-                // (Principle 18, enforced where type-var-ness is decided, not
-                // merely backstopped downstream). Uppercase `mod/Type` already
-                // took this arm; this adds the qualified-lowercase case.
-                Ok(TypeExpr::Named(type_ref_from_name(name.as_str())))
+                // name routes through the §8.5 splitter to `Named`, so a
+                // `TypeVar` never carries a `/` (Principle 18).
+                Ok(TypeExpr::Named(type_ref_from_name(name, scope)))
             } else {
                 Ok(TypeExpr::TypeVar(name.as_str().into()))
             }
         }
         Sexp::List(children, span) => build_type_expr_from_list(children, *span),
+        Sexp::Annotated { .. } => build_bounded_var(sexp),
         _ => Err(parse_err("invalid type expression", sexp.span())),
+    }
+}
+
+/// A bound type variable in a type position, `:(Lookup a) b` or `:Eq :Show a`
+/// (`design/frontend/ast-builder.md` §4.3). An annotated form has no type
+/// reading here, so a run of one is a bound too. The subject goes through the
+/// type-variable decision of [`build_type_expr`] and must come back a
+/// variable. Which positions admit the form is typecheck's.
+fn build_bounded_var(sexp: &Sexp) -> Result<TypeExpr, CranelispError> {
+    let (run, subject) = peel_annotation_run(sexp);
+    let bounds = run
+        .iter()
+        .map(|annotation| bound_from_annotation(annotation))
+        .collect::<Result<Vec<_>, _>>()?;
+    match build_type_expr(subject)? {
+        TypeExpr::TypeVar(variable) => Ok(TypeExpr::BoundedVar(bounds, variable)),
+        _ => Err(parse_err(
+            &format!(
+                "a bound in a type applies to a type variable, but `{}` is not one — write a \
+                 bare lowercase name, such as `:Eq a`",
+                subject.format_flat()
+            ),
+            subject.span(),
+        )),
     }
 }
 
@@ -2269,7 +2507,7 @@ fn build_type_expr_from_list(children: &[Sexp], span: Span) -> Result<TypeExpr, 
     if children.is_empty() {
         return Err(parse_err("empty type expression", span));
     }
-    if let Sexp::Symbol(head, _) = &children[0] {
+    if let Sexp::Symbol(head, _, scope) = &children[0] {
         if head == "Fn" {
             // (Fn [param_types] ret_type)
             if children.len() != 3 {
@@ -2283,12 +2521,23 @@ fn build_type_expr_from_list(children: &[Sexp], span: Span) -> Result<TypeExpr, 
             let ret = build_type_expr(&children[2])?;
             return Ok(TypeExpr::FnType(params, Box::new(ret)));
         }
-        // (Name arg1 arg2 ...) -> Applied
+        // (Name arg1 arg2 ...) -> Applied. A head that is a type variable by
+        // spelling, the `f` of `(f a)`, is read in its enclosing scope: read at
+        // a module's top level it would miss its own signature's binding
+        // (`design/frontend/reference-scope.md` §3.1).
+        let head_scope = if names_a_type(head) {
+            scope.clone()
+        } else {
+            ReferenceScope::Enclosing
+        };
         let args = children[1..]
             .iter()
             .map(build_type_expr)
             .collect::<Result<Vec<_>, _>>()?;
-        return Ok(TypeExpr::Applied(type_ref_from_name(head.as_str()), args));
+        return Ok(TypeExpr::Applied(
+            type_ref_from_name(head, &head_scope),
+            args,
+        ));
     }
     Err(parse_err("invalid type expression", span))
 }
@@ -2297,9 +2546,11 @@ fn build_type_expr_from_list(children: &[Sexp], span: Span) -> Result<TypeExpr, 
 /// `TypeExpr` AST shape.
 ///
 /// Bounded: **string in, one `TypeExpr` out**. The source must be a single
-/// type-expression form (a bare type name, a `(Fn [..] R)`, or an applied
-/// `(Name arg..)`) — NOT a program form, NOT a sequence. More than one
-/// form, or zero forms, is a `CranelispError`.
+/// type-expression form (a bare type name, a `(Fn [..] R)`, an applied
+/// `(Name arg..)`, or a bound type variable `:Trait a`) — NOT a program form,
+/// NOT a sequence. More than one form, or zero forms, is a `CranelispError`.
+/// A bound type variable builds `TypeExpr::BoundedVar`; typecheck's
+/// `check_type_expr` refuses it, because a resolved `Type` holds no bound.
 ///
 /// Returns `TypeExpr` (syntactic), NOT `Type` (resolution is typecheck's
 /// `check_type_expr`). Reuses the existing `parse` reader + the
@@ -2327,4 +2578,10 @@ pub fn parse_type_expr(source: &str) -> Result<TypeExpr, CranelispError> {
 mod tests;
 
 #[cfg(test)]
+mod definition_name_tests;
+
+#[cfg(test)]
 mod nesting_tests;
+
+#[cfg(test)]
+mod scope_tests;

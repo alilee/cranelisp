@@ -20,10 +20,26 @@ fn var(name: &str) -> MonoExpr {
             binder: Symbol::from(name),
             binding_span: Span::SYNTHETIC,
         },
-        name: Symbol::from(name),
         span: Span::SYNTHETIC,
         resolved_call: None,
         ty: ConcreteType::Int,
+    }
+}
+
+/// A reference to the global `m/{name}`.
+fn global(module: &str, name: &str) -> MonoExpr {
+    MonoExpr::Var {
+        resolution: cranelisp_types::VarRef::Global(fq(module, name)),
+        span: Span::SYNTHETIC,
+        resolved_call: None,
+        ty: ConcreteType::Int,
+    }
+}
+
+fn fq(module: &str, name: &str) -> FQSymbol {
+    FQSymbol {
+        module: ModuleFullPath::from(module),
+        symbol: Symbol::from(name),
     }
 }
 
@@ -61,7 +77,10 @@ fn row_sigdispatch_is_summarised_by_authored_owner() {
         }),
     };
     let got = classify_call(Some(&rc), &var("id"), |_| None);
-    assert_eq!(got, CallClass::Summarised(Symbol::from("id$Int")));
+    assert_eq!(
+        got,
+        CallClass::Summarised(CalleeKey::Resolved(Symbol::from("id$Int")))
+    );
 }
 
 #[test]
@@ -78,7 +97,10 @@ fn row_traitmethod_is_summarised_by_mangled_name() {
         impl_module: ModuleFullPath::from("user"),
     };
     let got = classify_call(Some(&rc), &var("eq"), |_| None);
-    assert_eq!(got, CallClass::Summarised(Symbol::from("Eq.eq$Int")));
+    assert_eq!(
+        got,
+        CallClass::Summarised(CalleeKey::Resolved(Symbol::from("Eq.eq$Int")))
+    );
 }
 
 #[test]
@@ -88,29 +110,42 @@ fn row_builtin_is_summarised_declared_leaf() {
         name: Symbol::from("vec-get"),
     };
     let got = classify_call(Some(&rc), &var("vec-get"), |_| None);
-    assert_eq!(got, CallClass::Summarised(Symbol::from("vec-get")));
+    assert_eq!(
+        got,
+        CallClass::Summarised(CalleeKey::Resolved(Symbol::from("vec-get")))
+    );
 }
 
 #[test]
 fn row_none_var_chain_resolves_userfn_is_summarised() {
     // spec: §2.1 — Var+None→UserFn ⇒ static moded
-    let got = classify_call(None, &var("helper"), |n| {
-        (n.as_ref() == "helper").then_some(TerminalKind::UserFnConcrete)
+    let got = classify_call(None, &global("user", "helper"), |n| {
+        (*n == fq("user", "helper")).then_some(TerminalKind::UserFnConcrete)
     });
-    assert_eq!(got, CallClass::Summarised(Symbol::from("helper")));
+    assert_eq!(
+        got,
+        CallClass::Summarised(CalleeKey::Global(fq("user", "helper")))
+    );
 }
 
 #[test]
 fn row_none_var_chain_resolves_leaf_is_summarised() {
     // spec: §2.1/§9.3 — Var+None→Primitive (declared leaf) ⇒ summarised
-    let got = classify_call(None, &var("vec-len"), |_| Some(TerminalKind::DeclaredLeaf));
-    assert_eq!(got, CallClass::Summarised(Symbol::from("vec-len")));
+    let got = classify_call(None, &global("primitives", "vec-len"), |_| {
+        Some(TerminalKind::DeclaredLeaf)
+    });
+    assert_eq!(
+        got,
+        CallClass::Summarised(CalleeKey::Global(fq("primitives", "vec-len")))
+    );
 }
 
 #[test]
 fn row_none_var_pinned_boundary_is_decision24() {
     // spec: §2.1 — Var+None→Constructor/PlatformEffect ⇒ pinned Decision-24
-    let got = classify_call(None, &var("Some"), |_| Some(TerminalKind::PinnedBoundary));
+    let got = classify_call(None, &global("user", "Some"), |_| {
+        Some(TerminalKind::PinnedBoundary)
+    });
     assert_eq!(got, CallClass::Decision24);
 }
 
@@ -119,6 +154,19 @@ fn row_none_var_closure_binding_is_decision24() {
     // spec: §2.1 — Var resolving to a let/param binding (closure value) ⇒ Decision-24
     let got = classify_call(None, &var("f"), |_| None);
     assert_eq!(got, CallClass::Decision24);
+}
+
+// spec: design/typecheck/typecheck.md §3.10 row W1 — a callee's identity is its
+// verdict: a global `m/f` is summarised by `m/f`, and a local binder `f` of the
+// same spelling is a closure value (Decision 24) whatever a global `f` is.
+#[test]
+fn w1_global_callee_is_summarised_by_identity_and_local_is_decision24() {
+    let kinds = |n: &FQSymbol| (*n == fq("m", "f")).then_some(TerminalKind::UserFnConcrete);
+    assert_eq!(
+        classify_call(None, &global("m", "f"), kinds),
+        CallClass::Summarised(CalleeKey::Global(fq("m", "f")))
+    );
+    assert_eq!(classify_call(None, &var("f"), kinds), CallClass::Decision24);
 }
 
 #[test]
@@ -158,7 +206,10 @@ fn resolved_call_dominates_and_resolver_not_consulted() {
     };
     // Resolver would say Decision-24 (PinnedBoundary) but must be ignored.
     let got = classify_call(Some(&rc), &var("f"), |_| Some(TerminalKind::PinnedBoundary));
-    assert_eq!(got, CallClass::Summarised(Symbol::from("f$Int")));
+    assert_eq!(
+        got,
+        CallClass::Summarised(CalleeKey::Resolved(Symbol::from("f$Int")))
+    );
 }
 
 // --- Copy classifier matrix (CS-II-3: R5 delegation to value_layout) ---

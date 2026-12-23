@@ -16,8 +16,8 @@ use super::dependency::{GapVerdict, gap_member, gap_target_module, gap_verdict};
 use super::form_dispatch::wrap_exprs_as_defns;
 use super::macro_resolution::{ExpandOutcome, try_expand_sexp};
 use super::{
-    GapReference, gap_reference_span, module_has_no_member_error, reanchor_expansion_diagnostic,
-    reanchor_finalize_error,
+    AuthoredForm, GapReference, gap_reference_span, module_has_no_member_error,
+    place_finalize_error, reanchor_expansion_diagnostic,
 };
 use crate::scheduler::ReadinessObservation;
 
@@ -73,11 +73,15 @@ pub(crate) fn type_of_expression(
             authored: sexp.clone(),
             expansion: None,
         };
-        reanchor_finalize_error(error, &[pair])
+        let authored = AuthoredForm {
+            identity: None,
+            span: sexp.span(),
+        };
+        place_finalize_error(error, module, &[authored], &[pair])
     })? {
         Some(Ok(prepared)) => prepared
             .staging
-            .get("__expr")
+            .get(cranelisp_types::EXPRESSION_WRAPPER)
             .and_then(|binding| binding.callable())
             .map(|callable| crate::pipeline::zero_arg_result(&callable.arm.scheme.ty).clone())
             .ok_or_else(|| missing_expr_error(sexp.span())),
@@ -145,7 +149,7 @@ fn refuse_definition_head(sexp: &Sexp) -> Result<(), CranelispError> {
         return Ok(());
     };
     match items.first() {
-        Some(Sexp::Symbol(head, _))
+        Some(Sexp::Symbol(head, _, _))
             if matches!(
                 head.as_str(),
                 "defn"
@@ -177,12 +181,12 @@ fn definition_error(span: Span) -> CranelispError {
     }
 }
 
-/// A clean check of one expression stages its `__expr`; this reports the
+/// A clean check of one expression stages its `(expression)`; this reports the
 /// invariant's violation at the query rather than defaulting a type
 /// (`design/int/result-owner.md` §4.3.1).
 fn missing_expr_error(span: Span) -> CranelispError {
     CranelispError::TypeError {
-        message: "`/type` staged no `__expr` to read a type from".into(),
+        message: "`/type` staged no expression to read a type from".into(),
         location: ErrorLocation::from_span(span),
     }
 }

@@ -47,7 +47,7 @@ S130 chooses the focus module and the scope. Candidates:
    - [ACT-1134](actions/ACT-1134-build-the-impl-fixed-trait-variable.md), the
      impl-fixed trait variable (ten cells);
    - the function result from an overloaded call (two cells, older than S127);
-   - [ACT-1135](actions/ACT-1135-typecheck-large-error-results.md),
+   - ACT-1135 (closed in S130),
      `result_large_err`, scheduled by the user for a sprint with typecheck as
      its focus;
    - [ACT-1138](actions/ACT-1138-typecheck-builtin-docstring-copy.md);
@@ -68,7 +68,6 @@ S130 chooses the focus module and the scope. Candidates:
 3. **Platform carries:**
    - L3, a schema preamble that quotes the hash marker (condition 67, grade
      C), through `arch`'s public-API gate;
-   - [ACT-1139](actions/ACT-1139-platform-rebuild-does-not-invalidate-the-cache.md);
    - [ACT-1140](actions/ACT-1140-link-a-platform-built-outside-the-workspace.md),
      due by Phase H release scoping.
 4. **Release provenance:**

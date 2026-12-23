@@ -137,7 +137,7 @@ Both sites skip admission entirely when any of these hold:
   argument is a value, not an IO sub-tree, but as a one-argument call it never
   meets the ≥2 gate, so the exclusion changes nothing. If single-argument
   sparks are ever admitted, split the value-argument combinators (`pure`,
-  `sleep`) from the IO-sub-tree ones (`bind`, `race`, `select`) first.
+  `sleep`) from the IO-sub-tree ones (`bind`, `select`) first.
 
 ### 2.5 Apply-argument sparkability
 

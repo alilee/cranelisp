@@ -1,0 +1,3 @@
+(import [x [one]])
+(import [prelude [two]])
+(defn main [] (primitives/pure (one)))

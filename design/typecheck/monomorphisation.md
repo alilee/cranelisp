@@ -161,10 +161,12 @@ the selected one.
 `finalize_check_result_inner` settles every input monomorphisation reads before it runs
 the driver:
 
-1. `regeneralize_defn_schemes`, then re-resolution of deferred trait calls;
+1. `regeneralize_defn_schemes`;
 2. multi-signature registration (`resolve_multi_sig_overloads`);
-3. the top-level overload drain (`resolve_pending_overloads`), then the final auto-curry
-   drain, then the settlement of every held implementation method from the drained
+3. the cluster's drain (`drain_and_discharge`): overloaded calls, waiting
+   trait-method uses, partial calls and use obligations, to one fixed point
+   ([traits §7.0.3](traits.md#703-a-dispatch-that-waits-on-the-drain-is-settled-by-it)),
+   then the settlement of every held implementation method from the drained
    substitution ([traits §3](traits.md#registration-pipeline) step 8, defect 1074);
 4. `regeneralize_only_polymorphic`, then the cluster-end overlap comparison
    ([typecheck §5.3](typecheck.md#53-overlap-at-registration-row-ov-1); asker 1), then
@@ -238,6 +240,152 @@ backend compiles it like any other concrete body. Monomorphisation adds no bound
 A successor-discovery datum that would have to cross the crate boundary goes to `arch`
 first.
 
+### 3.6.1 An instance is not a name
+
+**Built and accepted, 2026-12-17** (cell IM1, grade B, older than S130;
+[S130 evidence delta §13.58 and §13.65](../../tests/plan/s130-evidence-delta.md)), by row
+[IN-1](../arch/interfaces.md#an-instance-is-private-row-in-1). The direction is
+`arch`'s: an instance is no module's name, and no import carries one
+([symbol-table lifecycle §5.2](../arch/symbol-table-lifecycle.md#52-templates-and-instances)).
+
+**The fault, before.** `tr.cl` holds `(defn gen [x] 1)`. `a` and `b` import `gen` and use it at
+`Int`. `(import [a [*] b [*]])` is then refused: "`(tr/gen [primitives/Int] primitives/Int)`
+names two declarations whose types overlap". Imported by name, both are accepted. Observed
+2026-12-17 on the binary from before the sprint and on `cranelisp-r6`.
+
+**The cause.** An instance gets the visibility of its template. It is a binding in the table
+of the module that demanded it, so a public one is one of that module's public names, and a
+wildcard takes every public name. Its key names the template and the types and not the
+module, so two such modules export one name for two callables. The overlap check is right
+to refuse what it is given.
+
+**It is wider than the report.** All refused in the same way:
+
+| Program | The instance |
+|---|---|
+| Two modules that each write `(Sm 1)`, for a generic `(deftype (Opt a) Nn (Sm [:a v]))` | the constructor's |
+| A use of one clause of a generic family | the clause's |
+| The template's own module and one user of it, both by wildcard | the function's |
+| `a` uses `gen` and has `(export [b [*]])` | "defines … and also exports …" |
+
+The same instance names also reach the agent's list of a module's exports
+(`src/agent/harvest.rs`), by reading.
+
+**The rule.** Every instance is private, whatever its template is. Types makes it so:
+`SymbolTable::install_instance` loses its `visibility` parameter and installs
+`Visibility::Private`. A public instance then cannot be constructed.
+
+**Nothing relies on a public one.** An instance is reached by its key in a named table
+(`view.lookup`, `table.get`), never through an exposure, and the key cannot be written in
+source. The instance of a *private* template is private today, and works everywhere that was
+tried on `cranelisp-r6`, 2026-12-17: through a public generic of another module, as a call,
+as a value and from a family; on a fresh run, from the cache and with `--link`. The stored
+tables were read to confirm that it was private. The readers of visibility, by reading:
+
+| Reader | With a private instance |
+|---|---|
+| A wildcard import or export, a member wildcard | does not take it: the repair |
+| `/exports`, `/list`, the search index | skip instances already, by `is_internal_listing_entry` |
+| The agent's list of exports | no longer shows it |
+| The redefinition guard, which refuses a changed visibility | both sides are private, once the cache has stepped |
+| `refuse_staged_definitions_beside_exports` | no exposure of that key is left to find |
+
+**A macro's code is found without it.** No clause is generic: every clause has the one type
+`macro_clause_scheme` gives. The instance in question is that of a generic function which a
+clause's body *calls*. `retain_checked_instances` installs it in the macro's module.
+
+- *The expander* reads the macro's declaration by name in its home table, then the clause's
+  own slot (`src/expander.rs::macro_execution_snapshot`,
+  `self.symbol_tables.get(&fq.module)?` and `table.got.load_slot(slot.index())`). It looks up
+  no instance and reads no visibility.
+- *The clause's code* calls the instance through its slot, which the backend finds by key
+  in a named table (`crates/cranelisp-backend/src/compiler/context.rs::entry_at`), again with
+  no visibility.
+- *Observed:* with a macro whose clause calls a public generic that calls a private one, the
+  macro's module stores a **private** instance of the second. A second module's use answers,
+  fresh, from the cache, with the user edited and the macro's module cached, and linked.
+
+**Who changed what.**
+
+- **`cranelisp-types`, through `arch`:** the parameter, −1 argument on one public method. It
+  records no holder and adds no field, so it does not stand against one instance for each
+  template and types.
+- **Typecheck:** `register_mono_entry` drops the argument, and `build_annotated_mono_defn`
+  stops reading its template's visibility.
+- **`src/`:** the two other producers, in `worker.rs` (the settled family) and
+  `process_form/macro_clause.rs`.
+- **Tests:** about nine fixtures pass the argument.
+- **Cache:** a stored table holds public instances, so the schema steps. Step 50 covers it
+  while that is uncommitted ([traits §7.0.8](traits.md#708-one-cache-step-for-the-build));
+  later, it needs its own.
+
+**Size: small,** some twenty lines beside the fixtures. It landed with row DS-1 in one types
+session, before WI-1.
+
+**Considered and not chosen.** *The three producers pass `Private`:* the same effect with no
+API change, and the next producer can be wrong. *The wildcard skips instances:* it leaves
+the other readers, and each would need the test. *The overlap check permits two instances of
+one template:* the importer would still hold names that no one can write.
+
+**Not changed:** an implementation's method is stored under a key such as `Z.zz$main/Box`,
+which is public and which a wildcard carries too. Two of one trait cannot meet, since one
+module writes a pair, and the key names the trait's module
+([traits §3.1](traits.md#the-key-names-the-traits-module)), so two traits with one short name
+have two keys. It goes when instances and methods get their own home.
+
+**Grade.** *No import carries an instance:* **structural,** by the missing parameter.
+*Nothing needs one to be public:* **measured,** by the rows. Falsifier: "not found" or "not
+public" for an instance key, in any mode.
+
+| Row | Place | Observes |
+|---|---|---|
+| IN1 | types | An instance of a public template is private; `public_name_candidates` does not give it, and `get` does |
+| IN2 | typecheck | After a check, every instance in the table is private: of a public and a private function, a constructor, a clause, an implementation method and a default's callee |
+| IN3 | `src/` | The report's program and each of the table's, by wildcard, answer, and the importer holds no name that begins with `(`. Each has a twin that uses a result at a wrong type, refused as a mismatch. The agent's list of a module's exports shows the module's own names and no instance |
+| IN4 | `src/` | Twin: two modules that each **define** a public `g` at overlapping types are still refused by wildcard |
+| IN5 | `src/` | The report's program with `--run` fresh and from the cache, with `--link`, and at the prompt, where the second import is a later turn. `gen` redefined at the prompt, then used |
+| IN6 | `src/` | A public macro whose clause calls a generic function of a third module, used from a second module: answers fresh, from the cache, with only the user changed, and linked. The instance in the macro's module is private |
+| IN7 | end to end, in cell IM1 | The report's program with `--link`, and with it the template's own module beside one user, and the module that exports another's names by wildcard |
+
+*Detection proof:* public installed always fails IN1, IN2 and IN3; the overlap check removed
+fails IN4; the agent's list read from all bindings fails IN3's last leg.
+
+*The step from 49 to 50 undone* fails IN5's stored-table leg. That leg's table:
+
+- is marked **version 49, written as the number 49** and not computed from
+  `CACHE_SCHEMA_VERSION`. A version relative to the constant moves with it, so the leg
+  would pass with the step undone. The number stays 49 when the schema steps again;
+- holds at least one public instance, and the leg requires that before it goes on;
+- is refused as stale and its module compiled again, and the import and the use then answer.
+
+Its control is the same table marked `CACHE_SCHEMA_VERSION`: it is read, and the import is
+refused for the overlap. So the public instance is what the step keeps out.
+**To restate:** the leg in source (`src/process_form/private_instance_tests.rs`) uses
+`CACHE_SCHEMA_VERSION - 1`.
+
+**The family's producer has no program.** `materialize_settled_overload_demands`, in
+`src/worker.rs` until S130 removed it, installed an instance when a replaced clause was already concrete. Its one test
+(`same_type_backflow_concrete_arm_replacement_uses_staged_arm`) builds the prior instance by
+hand, with no type arguments. By reading, no source gives that state:
+
+1. A clause is concrete only if its type has no variable: its slot cannot be made otherwise
+   (`SymbolTable::mint_callable_slot`).
+2. The producer takes a key from the prior instance's type arguments and that type. The
+   counts must match (`InstanceLink::instance_key`), so the prior instance has **none**.
+3. Typecheck demands an instance of a clause in one place, the overload drain
+   (`program/register/multi_sig.rs`), and only for a template. A template's type has a
+   variable and every one is quantified, so such an instance has **at least one**.
+
+A clause that calls fix in place, as in `rp4`, is called by its own slot and gets no instance.
+Tried at the prompt on `cranelisp-src-in1`, 2026-12-17: `rp4` entered twice answers through
+its caller, with no instance to renew; a generic clause with an instance, replaced by a
+settled one, is refused before this, because the family's types change.
+
+So IM1 gains no leg for it, and the producer goes to `arch` as one with no consumer. That is
+its installing half; the half that keeps an instance already staged is not judged here.
+**Asserted.** Falsifier: an instance in a table whose link names a clause and has no type
+argument.
+
 ### 3.7 Cross-module body-recheck scoping
 
 A constrained or parametric function defined in an imported module is instantiated in
@@ -280,12 +428,115 @@ module as `home`. Three facts are load-bearing. Getting one wrong produces a spu
    are stale and can collide with a caller variable.
 3. **Impl lookup for verification roots at the trait's home**
    through the shared satisfaction step
-   (`crates/cranelisp-typecheck/src/traits/dispatch.rs::trait_satisfaction`;
+   (`crates/cranelisp-typecheck/src/traits/target.rs::bound_satisfaction`;
    [typecheck §9.1.1](typecheck.md#911-impl-existence-is-keyed-by-the-receivers-identity)). Every trait
    implementation is recorded in the trait's defining module.
 
 The implementation-level statement, and the unit test that guards these facts, are in
 `crates/cranelisp-typecheck/AGENTS.md` §"Cross-module monomorphisation".
+
+### 3.7.1 An instance's body is checked in its template's written scope (PV1)
+
+**Designed S130; not in source.** Cell PV1, grade B (S130 evidence delta §13.179), and GL1, C, of
+[traits §3.9](traits.md#39-an-instance-does-not-know-its-templates-written-variables), which it
+replaces. Older than S130.
+
+**The fault.** The recheck installs an empty written-variable scope
+(`ExplicitTypesFrame::MonoRecheck`, `BodyFrame::explicit_types()`). A written variable that only a
+lambda never applied names, `(fn [:t z] z)`, then gets a fresh variable that nothing binds, and the
+view refuses it as a residual. Language §3.3.1: the nested `:t` is the enclosing one, fixed in the
+instance.
+
+**The rule.** The recheck starts with the template's written scope, each name standing for its type
+in this instance. Nothing else in the body changes.
+
+**Shape: rebuilt inside the recheck, from one source** (decided 2026-12-19, after `dev`'s plants).
+No stored field, no cache step, no `arch` row. `MonoRecheck` carries the instance's scope in place of an
+empty one. Each body annotation that writes a name reads the type the template's check stored at
+that place (`Expr::inferred_type`, a lambda's parameter type), over the template's variables, under the
+instance's map of them. `dev` confirmed on 2026-12-18 that the stored tree carries these types on every
+route (traits §3.12), and the plants showed it also in the same cluster.
+
+*Not chosen: three sources,* the parameters resolved again and the trait's parameter through
+`impl_binding_at` beside the stored types. Planted alone, neither of the first two reddened a row on
+any route; the stored type carried every row. Two readings of one fact that cannot disagree in any
+program found are a second home for it (Principle 07), and about 55 lines more.
+
+- *Not chosen: the scope stored with the template* (`dev`'s second). A field in `cranelisp-types` and a
+  cache step for what the template's own tree already gives.
+- *Not chosen: the trait's parameter alone.* It leaves the definition's and the target's names refused.
+
+**What enters the scope** (ruled 2026-12-19, S130 evidence delta §13.184). A name enters when its
+stored type is fixed by the instance's map of the template's variables, wherever it was written.
+`instance_scope` needs no filter by place:
+
+- *A name of the signature, trait or target* is fixed by the map, since the instance fixes those
+  variables.
+- *A name written only in the body* enters only where the template's own check tied it to one of
+  them. In `(defn g [:t x] (let [q (fn [:u z] z) y :u x] 11))`, `u` was tied to `t`, so it enters as
+  `t`'s type. The recheck, without it, would tie `u` the same way at `:u x`, and the lambda's `:u`
+  co-refers with that occurrence (language §3.3.1 MUST (g)). The scope gives the type the recheck
+  derives, only earlier.
+- *A body name the template left free,* as `pn`'s `u`, has a stored type outside the map. It stays out,
+  fresh, and keeps the ambiguity refusal of language §3.11.
+
+*Grade:* **asserted.** Falsifier: a program whose instance's verdict or view types differ with a body-only
+name in the scope and without it. Nothing else is kept out.
+
+**A bounded annotation** (PV2). `instance_scope` reads an annotation for its names, and so reads a
+bound type variable, as in `:(Box :V t)`, as its bare variable: `t` takes its stored type there and
+enters as any name does. The bound is not judged by `instance_scope` and is not dropped. Where it is judged depends on where
+it is written, as today:
+
+- *In the scheme:* a bound on a parameter's annotation; a target's bound, which the method's scheme
+  holds; and a lambda parameter's bound on a variable the scheme quantifies, which is lifted into it, as
+  `V` on `t` in `(defn g [:(Box t) x] (let [f (fn [:(Box :V t) z] z)] 11))`. The mint's
+  `verify_mono_constraints` judges these at the instance's types, or the call refuses them first.
+- *Inline at its body site, during the recheck:* a bound inside a value annotation,
+  `(let [q :(Opt :V t) Nn] 11)`, judged by `judge_value_bound` as inference meets it.
+- *At the end of the recheck* (`judge_recorded_bounds`): a value's bound whose type is still a
+  variable where it stands, decided later in the instance's body, as `(fn [w] (let [k :V w] 5))` applied
+  to `z`. Row: `bs6_a_values_bound_is_judged_when_its_type_is_decided`, its legs "in an instance" and
+  "later in an instance".
+- *A lambda's bound on a variable the scheme does not quantify* has no path at the instance, and needs
+  none: the template's own check decides that variable or leaves it free, so the template's
+  end-of-check judgement, or its ambiguity verdict, settles it before any instance.
+
+Both stay. So
+the resolver that `instance_scope` asks uses a policy that admits a bound type variable for its name
+and discards the bound, written for this reader alone, since a policy that refuses it skips the name
+silently. A name written only in the body, `(defn pn [x] (let [f (fn [:u z] z)] 5))`, and any
+name in a concrete definition, are fresh as today and keep the ambiguity refusal of language §3.11.
+Each instance builds its own scope, so two instances never share a binding.
+
+**Size.** About 150 lines in `traits/impl_check.rs` and `traits/monomorphise.rs`, as built less the two
+sources. Public API +0.
+
+**Grade.** *An instance's written name is its template's:* **measured,** by the rows.
+Falsifier: an instance refused as ambiguous for a name its template's signature, trait or target
+introduces, or an instance accepted for a name only its body writes. With one source a third is added:
+a route on which a written name's place has no stored type, which would leave that name fresh again.
+
+| Row | Observes (`dev`, `traits/monomorphise/written_scope_tests.rs`; each at `(Box Int)` and `(Box Bool)` in one program, in the same cluster, a later turn and a later module, each asserting its instance's view types) |
+|---|---|
+| PV-a | The definition: `(defn g [:(Box t) x] (let [f (fn [:t z] z)] 11))`, and the same in a clause, with `(let [k :(Opt t) Nn] 5)`: accepted, 11 and 5 |
+| PV-b | The target: a written method of `(impl P (Box t) …)` whose body is `(let [f (fn [:t z] z)] 11)`: accepted |
+| PV-c | The trait's parameter: PV1's program, the default `(w1 [self] (let [f (fn [:a z] z)] 11))` over `(Box t)`, through `via-bound` and directly: accepted |
+| PV-e | A bound type variable in each source's annotation, `:(Box :V t)` at a parameter, a target `(Box :V t)` and a lambda's `(fn [:(Box :V t) z] z)`: accepted at `(Box (Box Int))` with `V` for `Int`; at a type without `V` refused with today's text: the parameter's by `verify_mono_constraints` or the call, the target's at the call, the lambda's by `verify_mono_constraints`, a value annotation's `(let [q :(Opt :V t) Nn] 11)` inline in the recheck |
+| PV-f | A body-only name tied to a parameter, `(defn g [:t x] (let [q (fn [:u z] z) y :u x] 11))` at `Int` and `Bool`: accepted, each instance's view type its own |
+| PV-d | Negatives: `pn` above, and `(defn h [] (let [f (fn [:t z] z)] 11))`: refused as ambiguous, with today's text, semicolon included. A twin of PV-a whose body writes `(let [k :t "s"] 5)`: refused at the template, as today |
+
+*Detection proof,* each alone: the scope left empty, today's code (PV-a, PV-b, PV-c); the first
+instance's scope kept for the second (the `(Box Bool)` leg of each, by its view types); every body
+name bound, as if written in the signature (PV-d's `pn`); a bound type variable skipped (PV-e); `verify_mono_constraints`
+left out (PV-e's parameter and lambda negatives, and 19 rows beside it); `judge_value_bound` left out
+of the recheck (PV-e's value-annotation negatives); the recheck's recorded bounds left unjudged (bs6's
+instance legs; no PV-e leg depends on it). The plants "source 1 left out" and "source 2
+left out" are retired with their sources.
+
+*Gaps, recorded.* The cache route is held by `test`'s end-to-end cell alone. A clause in a later turn has
+no leg: the module fixture's later turn does not see a multi-signature family, so that leg is the
+end-to-end cell's too, and asserted here until it is.
 
 ### 3.8 "Instantiate this symbol at these types" — `instantiate_demands`
 
@@ -373,6 +624,96 @@ type, cache-schema or ABI effect. Its approval and binding contract are in
   mint must carry equal fresh summaries on the entry and on its view, in live mode and in
   cluster mode. In cluster mode the instance and its summaries appear only in staging, and
   live keeps its keys and payloads.
+
+### 3.8.7 A demanded instance starts from its module's families (DM1)
+
+**Designed S130; not in source.** Cell DM1, grade B provisional, older than S130
+([S130 evidence delta §13.192](../../tests/plan/s130-evidence-delta.md)). Same family as TF1 and PV1:
+a recheck in a state built without what the session knows.
+
+**The fault.** `instantiate_demands` builds `CheckState::new` and nothing else, so the state holds no
+overload family. A template whose body calls a family of the demanding module is refused with
+"undefined variable". The bare spelling's key is the family's own name, and
+`maybe_rehydrate_imported_overload_base` loads only a family of *another* module. `check_forms`, by
+contrast, loads the module's families when it builds its state (`env.rehydrate_live_overloads`).
+
+**The rule.** The recheck of a demanded instance starts from the demanding module's families, as
+that module's cluster reads them: staging over live. No other family is loaded up front.
+
+- *The demanding module is the write module,* where the instance is installed (`CheckState::write_module`).
+  Its families are keyed by their bare names, as in its own cluster.
+- *Staging over live.* In cluster mode the staging table can hold a family new in this cluster, or
+  redefine a live one, as on the path at `src/worker.rs::instantiate_captured_demands` after a change of
+  calling convention. The family loaded for a name is the entry the module's first-hop view resolves
+  it to (`TypeCheckEnv::current_symbol_table`). A live family the staging replaces, by another
+  family or by a plain function, is not loaded.
+- *A family of any other module, the template's home included,* is not loaded up front. When the
+  template is another module's, the recheck enters its home's scope (§3.7 fact 1). A spelling there
+  is resolved once and keyed by its canonical identity (`infer.rs::scoped_overload_key`), and the
+  family is loaded then under `home/symbol`. So the demanding module's family of the same name
+  cannot capture the call. Nothing changes here; the capture row below holds it.
+
+**Shape: one rehydration, read through the first-hop view.** `rehydrate_live_overloads` reads the
+state's module through `current_symbol_table` instead of the live table alone, and `instantiate_demands`
+calls it on its state, as `check_forms` does.
+
+- *For the other two callers nothing changes.* `check_forms` starts with an empty staging table
+  (`src/worker.rs::check_cluster_to_staging`), so its view equals the live table there. The
+  default reading's own-home state (`traits/default_type.rs::default_state`) is for a module other
+  than the cluster's, where the view is live.
+- *Not `CheckState::over_cluster`.* That constructor copies a cluster's state. `instantiate_demands`
+  runs after the cluster's check has returned and has no state of it. What the cluster settled is in
+  the staging table, which is what the rehydration reads. TF1's constructor and this rehydration are the
+  two ways a fresh state gets its families: over a cluster, or over a module's table.
+- *Signature unchanged.* `instantiate_demands` keeps its parameters; no `arch` row. Public API +0.
+  `CheckState::new` stays public, so the survey's question, whether a bare state is still built where
+  families are needed, remains `review`'s, not structural here.
+- *Size:* under 20 lines, less the rename.
+
+**Grade.** *A demanded instance's recheck sees the same families its module's cluster sees:*
+**measured,** by the rows. Falsifier: a demand refused, or dispatched to another clause, where the same
+call written in the demanding module's next cluster answers.
+
+| Row | Observes (`dev`, `form/tests.rs`, through `instantiate_demands`) |
+|---|---|
+| DM-a | The repro: `(defn pick ([x] x) ([x y] y))` and `(defn wrap [x] (pick x x))` live; a demand for `wrap` at `Int` is minted, and its call dispatches to `pick`'s two-parameter clause |
+| DM-b | The control: `pick` a plain two-parameter function; minted. Green today |
+| DM-c | The same cluster: cluster access, `pick` and `wrap` only in staging; minted from the staged family |
+| DM-d | A redefinition: `pick` a family live and a plain two-parameter function returning `String` in staging, `wrap` in staging; the instance calls the staged function, no clause of the live family. A negative: green with no rehydration too, since no family is loaded either way |
+| DM-e | A clause chosen by a known argument: `(defn pk ([:Int x] 1) ([:String x] 2))` and `(defn w2 [x] (pk "s"))`; a demand for `w2` at `Int` dispatches to the `String` clause. A call `(pk x)` on the template's own parameter is refused at its declaration under step 1's rule ("ambiguous call to 'pk'"), so an instance cannot choose a clause by its own type |
+| DM-f | Another module's family: `pick` and `wrap` in `m`, the demand from `d`, which imports `wrap`; minted, dispatching to `m`'s clause. Green today |
+| DM-g | **Capture negative:** as DM-f, and `d` also has a family `pick`, whose two-parameter clause answers otherwise; the instance dispatches to `m`'s clause, never `d`'s. Green today |
+| DM-h | **Capture negative on today's red path:** `pick` and `wrap` in `m`, the demand from `m` itself, with module `d` loaded and holding a family `pick` that answers otherwise. Red today with "undefined variable"; after the repair it dispatches to `m`'s clause, never `d`'s. It is not DM-g: DM-g guards the key under a scope switch, DM-h which module's table the rehydration reads |
+
+*Detection proof,* each alone:
+
+| Plant | Fails |
+|---|---|
+| P1: no rehydration in `instantiate_demands` (today's code) | DM-a, DM-c, DM-e, DM-h; DM-b, DM-d, DM-f and DM-g stay green |
+| P2: the rehydration reads the live table only | DM-c, DM-d |
+| P3b: under a scope switch, a callee keyed by its bare spelling when the write module has a family of that name | DM-g alone: `m`'s call is keyed `pick`, which names `d`'s family, and `d`'s clause numbers land on the wrong clause of `m`'s family ("ambiguous type …") |
+| P4: the rehydration loads `d`'s families in place of the write module's | DM-h alone, with the same failure ("ambiguous type …") |
+
+*Not used:* the scoped branch of `overload_key` removed outright. It reddens DM-f, DM-g, SV1 and seven
+more existing rows, so it does not show DM-g's own detection.
+
+DM-g is green before the repair and after it, so its plant is its only evidence: the bare-name plant
+P3b must redden DM-g and no other row, for the reason the table states.
+
+*The same gap at `check_forms`* (S130 evidence delta §13.195). `check_forms` loads the live families
+before the cluster registers its own definitions, so a cluster that redefines a live family `pick` as a
+plain function and defines `wrap` beside it types `wrap` against the live family. Nothing upstream
+excludes that input: `check_forms`' contract does not, and the binary's redefinition gate
+(`src/redefine.rs::classify_redefinition`) runs after the check and treats a family and a plain function
+as one callable class. It is a D at the seam, held by `dev`'s fixture as a red row. The rule is DM-d's:
+the cluster's own definition of a name replaces the live family of that name, as staging replaces live.
+Whether a session can form such a cluster is `test`'s attempt.
+
+*Session cell.* `test`'s `s130_dm1_demanded_instance_whose_body_calls_a_family`, on `dev`'s turn
+sequence, which reaches the path: `pick` and `wrap` as in DM-a, `wrap` realised at `Int` by a call,
+then a turn that edits `wrap`'s body without changing its type. A redefinition of `pick` that changes a
+clause's type is not a route: REPL §18.3 forbids it while `wrap` depends on it. That the build accepts
+it has gone to `qa` as a possible defect.
 
 ### 3.9 The instance engine's state channels
 
@@ -489,6 +830,10 @@ C3; and at the enclosing implementation, T-1034-d and T-1034-e). `qa`'s observat
   codegen view is built after settlement from the same `resolutions`, so the redirect
   reaches the view by construction (§3.9 channel 2;
   [producer obligations §2.2](non-concrete-producer-obligations.md#22-p-2--one-instance-identity)).
+- **A dispatched template used as a value or partially applied** reaches its
+  instance as [traits §7.0.4](traits.md#704-a-dispatched-template-used-as-a-function)
+  states: a value's collectors read its dispatch verdict first, and a curry's inner
+  resolution is redirected with its target.
 - **Reuse before minting.** Settlement first reads the table for a concrete instance at
   the demand's key and redirects to it (§3.10.3).
 
@@ -608,6 +953,17 @@ and 128 method instances, and it mints.
 
 - Reuse before minting (§3.10.1) is checked first, so an installed instance is
   redirected to without consulting the chain.
+- **A clause call takes the same redirect,** in `resolve_one_overload_call`: to an
+  installed instance, or to a key on `mono_chain`. The call's type is already
+  concrete, so nothing is read from the instance.
+- **Every ring is covered by the two redirects.** A step from an instance is either
+  a successor, which `prepare_successor` redirects, or a clause call. A ring closes at
+  one of them, and both compare the same key, whichever kind of step pushed it. So a
+  ring through an ordinary definition closes at that definition's step if not at the
+  clause's. `prepare_mint` refuses a key on the chain, so a step added without a
+  redirect fails and does not recur.
+  [Traits §7.0.7](traits.md#707-what-the-drain-discharges-and-when-it-mints), rows
+  OD14 and OD15.
 - **Why it terminates.** Each demand has finitely many successors, so a reachable set
   that never settles has an infinite chain (König). A run of free-function demands on a
   chain is finite: a function's recursive call uses the instantiation in force (§3.4)
@@ -674,11 +1030,13 @@ installed or any code is emitted, and identical in the REPL, `--run` and `--link
 - **Location:** the span of the successor site whose demand exceeded the limit (the
   call, the value `Var` or the partial application), with the error location's
   definition identity set to the template whose instance body holds that site. The site
-  can lie in an imported or earlier-cluster body; the identity names its home. The
-  instance AST carries its template's spans, so the span is never synthetic.
+  can lie in an imported or earlier-cluster body; the identity names its home. *Designed,
+  not in source:* from such a body the refusal then moves to the site that this cluster
+  wrote, and keeps its identity and text
+  ([traits §7.0.10](traits.md#7010-a-refusal-in-a-body-from-another-text)).
 - **Text:** the instantiation of the named definition exceeds the instantiation depth
   limit, naming the limit; it renders the template's first instantiation on the chain
-  and the refused one through `render_type` (`typecheck.md` §8.3).
+  and the refused one through the one message renderer ([traits §3.3.10](traits.md#3310-types-in-messages)).
 - It fails the cluster being finalized, which `int` discards whole.
 
 #### 3.10.4 What does not change
@@ -766,11 +1124,11 @@ as an unpinned `let` binding is.
 - **Scheme-quantified variables are allowed.** A value position inside a generic
   template's own body may mention its quantified variables. They are pinned at each
   instantiation.
-- **Resolved dispatch positions are exempt.** At a trait-method dispatch position the
-  scan reads the dispatch outcome: only a genuinely unresolved return-type-polymorphic
-  dispatch is ambiguous. A dispatch resolved by its arguments or its context is exempt
-  even when its recorded surface type is a stale variable
-  ([return-poly dispatch signal](return-poly-dispatch-signal.md)).
+- **A selected call is judged like any value,** by the type recorded for it, and
+  implementation methods are scanned as definitions are
+  ([traits §7.0.9](traits.md#709-an-ambiguous-body-is-refused-in-every-position)). A
+  return-type-polymorphic dispatch that selected nothing is also reported by the
+  [return-poly dispatch signal](return-poly-dispatch-signal.md).
 
 ### 4.4 Where it fires
 
@@ -828,11 +1186,10 @@ used at two types (`07-polymorphism`'s `id` and `first-of`, `14-vecs`'
   with no implementation is refused at the call, by the mint
   ([typecheck §9.2.1](typecheck.md#921-declared-bounds-are-discharged-at-settlement)).
   No settlement window is added (ACT-1098 R4).
-- **The re-settle remains, narrowed.** `resettle_polymorphic_schemes` still re-runs the
-  idempotent generalisation before each body. It is sound: it moves only toward
-  more-tied schemes. It skips members of the open recursive group, which stay
-  monomorphic until the group closes. Its retirement is triggered as `typecheck.md`
-  §5.4 states.
+- **No re-settle.** Nothing generalises an earlier definition again before a later body:
+  it would settle a family's clause while a later clause can still pin it. A scheme
+  that names a withheld variable is generalised again when the drain releases it
+  ([traits §7.0.7](traits.md#707-what-the-drain-discharges-and-when-it-mints)).
 - **Implementations are nodes of the order.** An implementation is checked after the
   helpers its bodies use and before the bodies that name its trait's methods
   (`typecheck.md` §5.4).
@@ -915,6 +1272,9 @@ arguments with that clause's parameters, pinning them. There is no independence 
 
 ### 11.3.1 Two drain passes
 
+Each round of the drain (§3.3 step 3) runs both passes over the calls that still
+wait.
+
 - Pass 1 resolves **self-calls**, calls to the base from inside one of its own clause
   bodies. They **unify**, which is monomorphic recursion within the letrec group.
   Instantiating them freshly would discard the pin.
@@ -952,13 +1312,65 @@ arguments with that clause's parameters, pinning them. There is no independence 
 
 ### 11.3.3 Definition-site overlap on written signatures
 
-- Two same-arity clauses whose *written* parameter signatures unify are a dispatch
-  ambiguity. It is reported at the definition, naming both clauses.
-- The check runs before the drain, by design: the spec makes the judgment on the
-  signatures as written, never on inferred types (spec §5.1.2).
-  `(defn t ([x] x) ([:Int y] y) ([a b] (t "s")))` is rejected, and annotating
-  `([:String x] x)` is the remedy.
-- Call-site ambiguity remains as the backstop.
+Required by spec §5.1.2 (user ruling M1, 2026-07-18): two same-arity clauses
+whose *written* parameter signatures can unify are a dispatch ambiguity,
+reported at the definition and naming both clauses, even if inference would
+later settle them disjoint. `(defn t ([x] x) ([:Int y] y) ([a b] (t "s")))` is
+refused, and annotating `([:String x] x)` is the remedy. Call-site ambiguity
+remains as the backstop.
+
+**The judgment runs at registration.** `check_form_register_multi_sig`
+registers every clause's signature in Pass 1 (`register_defn_signature`), each
+in its own written-variable scope, before any body is checked. A clause's
+written signature is that registration's parameter tuple: an annotated type as
+resolved, a fresh variable for an unannotated parameter, a fresh constrained
+variable for a bound one. Once all clauses are registered, and before the
+family's overload entry is recorded,
+`program/register.rs::refuse_written_overlap` judges each pair of same-arity
+clauses on those tuples. The substitution is never read, so no inferred type
+can reach the judgment.
+
+**Why not after inference.** A judgment on settled types accepts
+`(defn t ([x] (primitives/add-i64 x 1)) ([:primitives/String y] y))`, because
+the body settles `x` at `Int`, and refuses `([x] (primitives/str-len x))` beside
+`[:primitives/String y]` under a type nobody wrote (defect O1,
+[S130 evidence delta §3.18](../../tests/plan/s130-evidence-delta.md#318-clause-overlap-is-judged-after-inference-not-on-the-written-signatures)).
+
+**One comparison.** The pair is judged by the comparison that overlap at
+registration uses ([typecheck §5.3](typecheck.md#53-overlap-at-registration-row-ov-1)):
+both tuples' variables renamed apart into the scratch range, then the whole
+tuples unified on a scratch substitution through the one unifier, with no
+rigid variables, no bound discharged and no side effect. Whole-tuple
+unification keeps co-reference within a clause and the occurs check, which a
+pairwise per-parameter test loses. Bounds are disregarded, as at registration,
+so `([:Num x] x) ([:Num y] y)` and a bounded clause beside a concrete one
+overlap. `overlap.rs::parameter_tuples_unify` is the comparison over
+parameter tuples, and clause selection uses it too (§11.4; Principle 07).
+
+**One refusal, the later clause located.** An overlapping pair is a located
+refusal at the later clause's span that names the family, the arity and both
+clauses by position. It renders no type, settled or written. There is no
+separate duplicate-signature refusal: equal written signatures unify. The
+`user/` sample in `user/errors/trait-impl-diagnostics.md` (`amb`) prints this
+wording.
+
+**No post-inference check backs it up.** Inferred parameter types are
+instances of the written ones, so clauses whose written signatures do not unify
+cannot settle to unifying types. `resolve_variant_types` only resolves each
+clause's settled types. §11.5's selector argument ("a collision implies their
+signatures unify") holds for the same reason.
+
+**Grade.** *No inferred type reaches the overlap judgment:* **structural**, by
+position, since the judgment runs in Pass 1 and reads no substitution.
+*Every same-arity pair whose written signatures unify is refused:*
+**measured** by `program/register/multi_sig/tests.rs`
+(`same_arity_clauses_whose_written_signatures_unify_are_refused`,
+`clauses_whose_written_signatures_do_not_unify_are_admitted`,
+`the_overlap_refusal_precedes_every_body`) and by `qa`'s cell O1
+(`tests/spec_05_definitions.rs::clause_overlap_is_judged_on_written_signatures_neg`).
+
+A generic clause beside a disjoint concrete clause of one arity is admitted,
+and its calls are selected by the same whole-tuple comparison (§11.4).
 
 ### 11.3.4 Recursion inside a monomorphised clause
 
@@ -968,8 +1380,10 @@ arguments with that clause's parameters, pinning them. There is no independence 
 - **Same-instantiation self-call.** A self-call at the same instantiation resolves inline
   to the instance. The callee node is retyped to the instance's concrete signature, which
   is exact at a monomorphic-recursion site and scoped to the recheck.
-- **Cross-arity sibling self-call.** It defers normally, and the recheck's scoped drain
-  resolves it against the settled overload set (§11.8.3).
+- **Sibling self-call,** at another arity or another instantiation. It defers normally,
+  and the recheck's scoped drain resolves it against the settled overload set
+  (§11.8.3), whether or not its arguments are already concrete
+  ([traits §7.0.7](traits.md#707-what-the-drain-discharges-and-when-it-mints)).
 
 ### 11.4 Constrained and polymorphic clauses
 
@@ -980,12 +1394,73 @@ arguments with that clause's parameters, pinning them. There is no independence 
   keep excluding multi-signature definitions because `Defn::body()` asserts a single
   variant.
 - In drain pass 2, an external call that selects a template clause is monomorphised at the
-  call's concrete arguments, and the resolution records the instance.
+  call's concrete arguments, and the resolution records the instance. The mint runs
+  when the drain has closed, and decides nothing for the cluster
+  ([traits §7.0.7](traits.md#707-what-the-drain-discharges-and-when-it-mints)).
 - The entry's own lifecycle state decides template versus concrete, so `OverloadVariant`
   carries no extra field.
-- The same-arity overlap rule (§11.3.3) keeps a polymorphic `[:a x]` clause and a
-  concrete `[:Int x]` clause of the same arity apart. The admissible cell is a template
-  clause at a non-overlapping arity.
+- **A generic clause beside a concrete clause of the same arity.** The overlap
+  rule (§11.3.3) refuses the pair only when their written signatures unify, so
+  `[:a x]` beside `[:Int x]` is refused, but
+  `(defn p ([:a x :a y] 1) ([:primitives/Int x :primitives/String y] 2))` is
+  admitted: no tuple fits both. Such a family dispatches statically, like any
+  other; nothing chooses at run time.
+  - *Selection* is by the comparison §11.3.3 uses, applied to the call:
+    each clause's parameter tuple, with its variables renamed apart from the
+    call's, is unified as a whole with the call's argument tuple on a scratch
+    substitution. A clause matches when that succeeds, and exactly one must
+    match. `select_unique_overload_variant` is the one selection predicate,
+    read by the drain.
+    Whole-tuple unification keeps `a`'s co-reference, so `(p 1 "s")` matches
+    only the concrete clause; a pairwise test would match both.
+  - *The instance.* A call that selects the concrete clause dispatches to its
+    concrete entry. A call that selects the generic clause is monomorphised at
+    the call's arguments in drain pass 2 (above), keyed by the authored family
+    and the settled signature (§3.5): `(p 1 2)` and `(p "s" "t")` mint two
+    instances of clause 1, and `(p 1 "s")` reaches clause 2.
+  - *The call is typed by the selected clause first.* When the drain selects a
+    generic clause for an external call, it instantiates that clause's scheme
+    fresh and unifies the instance with the call: each parameter with its
+    argument and the return type with the call's result variable. Only then
+    does it derive the demand. The fresh instance keeps the clause's own
+    parameters unpinned, so a second call at other types does not conflict
+    (`program/register/multi_sig.rs`, `resolve_one_overload_call`). Without the
+    unification the call's result would stay a free variable:
+    with `pick2`, whose clauses both return `(fn [y] y)`,
+    `(defn r2 [] (pick2 1))` would publish `∀t. (Fn [] t)`, and
+    `(defn z3 [] (primitives/str-len ((pick2 1) 5)))` would be accepted. A demand still not concrete after the
+    unification mints nothing: the caller is a template, or a
+    later use grounds it.
+
+    Rows, in `program/register/multi_sig/tests.rs`, through `check_forms`:
+    - `r2` publishes `∀y. (Fn [] (Fn [y] y))`, and with `(defn z1 [] ((r2) 5))`
+      and `(defn z2 [] ((r2) true))` both accepted in the same cluster
+      (inference §3's copy row);
+    - `z3` is refused with a type mismatch located at `(pick2 1)`; its control
+      `(defn z4 [] (primitives/add-i64 ((pick2 1) 5) 1))` is accepted;
+    - O2's three calls mint and dispatch as above.
+
+    Detection proof: with the instantiation and unification removed, `r2`
+    publishes `∀t. (Fn [] t)` and `z3` is accepted.
+  - *Undecided arguments.* When the call's arguments still hold variables
+    that more than one clause can take, as in `(defn q [u v] (p u v))`, the
+    call is the call-site ambiguity of §11.3.3's backstop, as for any family
+    called with undecided arguments. A partially decided call, `(p 1 v)`, is
+    ambiguous for the same reason.
+  - *Bounds are disregarded by selection*, as by the overlap rule. The
+    selected clause's bounds are verified at the mint, so a call never falls
+    through to another clause because a bound fails.
+  - *A single clause of its arity* is selected the same way. A call that breaks
+    its co-reference is a no-match, and the arity-only fallback reports the
+    mismatch.
+
+  **Evidence.** `crates/cranelisp-typecheck/src/program/support/tests.rs::selection_unifies_the_whole_parameter_tuple`
+  for the predicate; `program/register/multi_sig/tests.rs` for the drain's
+  typing of the call; and `qa`'s cell O2
+  (`tests/spec_05_definitions.rs::clause_with_a_repeated_variable_is_disjoint_from_a_mixed_concrete_clause`):
+  `(p 1 "s")` = 2, `(p 1 2)` = 1 and `(p "s" "t")` = 1, with two instances of
+  the generic clause. The control `[:a x :b y]` beside the same concrete clause
+  stays refused at the definition.
 
 ### 11.5 Determinism of overload selectors
 
@@ -1032,9 +1507,8 @@ arguments with that clause's parameters, pinning them. There is no independence 
 - Every name-scanning mono collector treats the callee name only as a candidate.
   Identity is the per-span resolution carrier.
 - One reader of the callee span's `var_refs` verdict decides: it proceeds only for a
-  `VarRef::Global` and returns that identity (§3.1; in source today the boolean
-  `program::support::callee_has_keyed_carrier`, after which the collectors re-resolve the
-  spelling). The top-level collectors read the state's `var_refs`, and the recheck
+  `VarRef::Global` and returns that identity
+  (`program/support.rs::callee_identity`; §3.1). The top-level collectors read the state's `var_refs`, and the recheck
   consumers read the recheck's harvested `var_refs`.
 - A callee with no carrier resolved to a local, and dispatching it by name would
   wrong-value the shadow (Principle 24).

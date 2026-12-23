@@ -9,7 +9,7 @@
 
 (mod lazy)
 
-(export [lazy [Seq SeqNil SeqCons
+(export [seq.lazy [Seq SeqNil SeqCons
                seq-empty? seq-map seq-filter seq-reduce
                range-from iterate repeat cycle
                seq-take seq-drop seq-nth take-while drop-while

@@ -1,4 +1,7 @@
 /target
+# Temporary files: the only place for them (root AGENTS.md, Temporary files).
+/tmp/*
+!/tmp/.gitkeep
 /worktrees
 .worktrees/
 .cranelisp_history
@@ -48,3 +51,4 @@ __pycache__/
 /text/
 # Local environment (agent provider, keys) — never commit.
 .env
+.claude/settings.local.json

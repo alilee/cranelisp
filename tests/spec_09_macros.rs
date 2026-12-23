@@ -22,6 +22,9 @@ mod helpers;
 
 use helpers::e2e::{Cranelisp, PreludeVariant};
 
+#[path = "helpers/s130.rs"]
+mod s130_clause_evidence;
+
 fn repl_prims(lines: &str) -> helpers::e2e::CrOutput {
     Cranelisp::new()
         .repl()
@@ -2479,7 +2482,7 @@ fn s126_meta_span_after_repl_backing_file_rewrite() {
             "p.cl",
             "(import [m [bad]])\n(defn main [] (primitives/pure 0))\n",
         )
-        .stdin("(import [m [bad]])\n/mod m\n(defn extra [] 1)\n/quit\n")
+        .stdin("(import [m [bad]])\n/mod m\n(defmacro make [] (let [padding 12345] `(defn bad [] (primitives/discover-tests []))))\n(defn extra [] 1)\n/quit\n")
         .output()
         .assert_ok();
     let rewritten = first.read_tmp("m.cl");
@@ -2491,6 +2494,11 @@ fn s126_meta_span_after_repl_backing_file_rewrite() {
         first.stderr
     );
     let start = rewritten.find("(make)").expect("macro call retained");
+    assert_ne!(
+        start,
+        original.find("(make)").unwrap(),
+        "re-entering the longer earlier macro must move the call"
+    );
     let line = rewritten[..start].bytes().filter(|&b| b == b'\n').count() + 1;
     let column = rewritten[..start]
         .rfind('\n')
@@ -2883,4 +2891,1570 @@ fn s127_generated_defmacro_ordinary_expansion_control() {
         3,
         true,
     );
+}
+
+fn s130_capture(forms: &str, expression: &str, mode: &str) -> helpers::e2e::CrOutput {
+    let cr = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .env("CRANELISP_NO_LENIENT", "1");
+    if mode == "repl" {
+        cr.stdin(&format!("{forms}\n{expression}\n/quit\n"))
+            .output()
+    } else {
+        let cr = cr.user(&format!(
+            "{forms}\n(defn main [] (primitives/pure {expression}))\n"
+        ));
+        if mode == "link" {
+            cr.link_then_run("user.cl").output()
+        } else {
+            cr.run("user.cl").output()
+        }
+    }
+}
+fn s130_value(out: &helpers::e2e::CrOutput, mode: &str, n: i32) -> bool {
+    let text = format!("{}{}", out.stdout, out.stderr);
+    !text.to_lowercase().contains("error")
+        && if mode == "repl" {
+            out.status.success() && out.stdout.contains(&format!(":primitives/Int {n}"))
+        } else {
+            out.status.code() == Some(n)
+        }
+}
+fn s130_refusal(out: &helpers::e2e::CrOutput, names: &[&str]) -> bool {
+    let t = format!("{}{}", out.stdout, out.stderr);
+    let diagnostics = t
+        .lines()
+        .filter(|l| l.to_lowercase().contains("error"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    !diagnostics.is_empty()
+        && names.iter().all(|n| {
+            if *n == "error" {
+                diagnostics.to_lowercase().contains(n)
+            } else {
+                diagnostics.contains(n)
+            }
+        })
+        && !t.contains("codegen")
+}
+fn s130_record(errors: &mut Vec<String>, label: &str, ok: bool, out: &helpers::e2e::CrOutput) {
+    eprintln!("{label}: {:?}\n{}\n{}", out.status, out.stdout, out.stderr);
+    if !ok {
+        errors.push(format!(
+            "{label}: {:?}\n{}\n{}",
+            out.status, out.stdout, out.stderr
+        ));
+    }
+}
+
+fn s130_macro_fixture(module: &str) -> Cranelisp {
+    Cranelisp::new()
+        .env("CRANELISP_NO_LENIENT", "1")
+        .file(
+            "h.cl",
+            r#"(defn seven [] 7)
+(defn word [] "template")
+(deftype T [:primitives/Int v])
+(defn get [:T t] (T.v t))
+(deftrait Tr (tr [x] primitives/Int))
+(deftrait Tr2 (tr2 [x] primitives/Int))
+(defn pick [:primitives/Int x] 7)
+(defmacro inner [] (macros/SexpInt 7))
+"#,
+        )
+        .file(
+            "o.cl",
+            r#"(defn seven [] 3)
+(defn pick [:primitives/String x] 3)
+(defmacro inner [] (macros/SexpInt 3))
+"#,
+        )
+        .file("m.cl", module)
+}
+fn s130_macro_case(
+    module: &str,
+    caller: &str,
+    expression: &str,
+    mode: &str,
+) -> helpers::e2e::CrOutput {
+    let cr = s130_macro_fixture(module);
+    if mode == "repl" {
+        cr.stdin(&format!("{caller}\n{expression}\n/quit\n"))
+            .output()
+    } else {
+        let cr = cr.user(&format!(
+            "{caller}\n(defn main [] (primitives/pure {expression}))\n"
+        ));
+        if mode == "link" {
+            cr.link_then_run("user.cl").output()
+        } else {
+            cr.run("user.cl").output()
+        }
+    }
+}
+
+// spec: spec/09-macros.md §9.8, §9.3.4
+// defect: class=wrong-scope-lookup locus=src/ found=S130 owner=/dev
+#[test]
+fn s130_template_bare_name_binds_in_the_defining_module() {
+    let mut errors = Vec::new();
+    for mode in ["run", "link", "repl"] {
+        let o = s130_macro_case(
+            r#"(import [h [seven]])
+(defmacro mk [] `(seven))"#,
+            r#"(import [m [mk]])
+(defn seven [] 5)"#,
+            "(mk)",
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "bare template reference",
+            s130_value(&o, mode, 7),
+            &o,
+        );
+    }
+    for mode in ["run", "link", "repl"] {
+        let o = s130_macro_case(
+            r#"(import [h [seven]])
+(defmacro mk [] `(seven))"#,
+            r#"(import [m [mk]])
+(import [o [seven]])"#,
+            "(mk)",
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "bare template reference",
+            s130_value(&o, mode, 7),
+            &o,
+        );
+    }
+    for mode in ["run", "link", "repl"] {
+        let o = s130_macro_case(
+            r#"(import [h [seven]])
+(defmacro mk [] `(seven))"#,
+            r#"(import [m [mk]])
+(defn rival [] 5)"#,
+            "(mk)",
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "bare template reference",
+            s130_value(&o, mode, 7),
+            &o,
+        );
+    }
+    for mode in ["run", "link", "repl"] {
+        let o = s130_macro_case(
+            "(import [h [inner]])\n(defmacro mk [] `(inner))",
+            "(import [m [mk]])\n(defmacro inner [] (macros/SexpInt 5))",
+            "(mk)",
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "template macro head",
+            s130_value(&o, mode, 7),
+            &o,
+        );
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+// spec: spec/09-macros.md §9.8; spec/08-modules.md §8.3.8, §8.6.6
+// defect: class=wrong-scope-lookup locus=src/ found=S130 owner=/dev
+#[test]
+fn s130_template_path_reads_the_defining_modules_aliases_and_parent() {
+    let mut errors = Vec::new();
+    for (module, caller) in [
+        ("(defmacro mk [] `(h/seven))", "(import [(o h) []])"),
+        ("(import [(h z) []])\n(defmacro mk [] `(z/seven))", ""),
+        (
+            "(import [(h z) []])\n(defmacro mk [] `(z/seven))",
+            "(import [(o z) []])",
+        ),
+        ("(defmacro mk [] `(h/seven))", "(import [(o renamed) []])"),
+    ] {
+        for mode in ["run", "link", "repl"] {
+            let o = s130_macro_case(
+                module,
+                &format!("(import [m [mk]])\n{caller}"),
+                "(mk)",
+                mode,
+            );
+            s130_record(&mut errors, "defining alias", s130_value(&o, mode, 7), &o);
+        }
+    }
+    for argument in [false, true] {
+        for mode in ["run", "link", "repl"] {
+            let template = if argument {
+                "(defmacro mk [x] x)"
+            } else {
+                "(defmacro mk [] `(super/f))"
+            };
+            let expression = if argument { "(mk (super/f))" } else { "(mk)" };
+            let cr = Cranelisp::new()
+                .env("CRANELISP_NO_LENIENT", "1")
+                .file("x.cl", "(mod y)\n(defn f [] 7)\n")
+                .file("x/y.cl", template)
+                .file("u.cl", "(mod v)\n(defn f [] 3)\n")
+                .file(
+                    "u/v.cl",
+                    &format!("(import [x.y [mk]])\n(defn value [] {expression})\n"),
+                );
+            let o = if mode == "repl" {
+                cr.stdin("(u.v/value)\n/quit\n").output()
+            } else {
+                let cr = cr.user("(defn main [] (primitives/pure (u.v/value)))\n");
+                if mode == "run" {
+                    cr.run("user.cl").output()
+                } else {
+                    cr.link_then_run("user.cl").output()
+                }
+            };
+            s130_record(
+                &mut errors,
+                "parent context",
+                s130_value(&o, mode, if argument { 3 } else { 7 }),
+                &o,
+            );
+        }
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+// spec: spec/09-macros.md §9.8, §9.4.2
+// defect: class=wrong-scope-lookup locus=src/ found=S130 owner=/dev
+#[test]
+fn s130_template_type_names_read_the_defining_module() {
+    let mut errors = Vec::new();
+    for rival in [false, true] {
+        for (template, caller, expression) in [
+            (
+                "(defmacro mk [name] `(defn ~name [:T t] (get t)))",
+                "(mk read)",
+                "(read (h/T 7))",
+            ),
+            (
+                "(defmacro mk [name] `(deftype ~name [:T t]))",
+                "(mk Box)",
+                "(h/get (Box.t (Box (h/T 7))))",
+            ),
+            (
+                "(defmacro mk [name] `(defn ~name [:Tr :Tr2 t] (tr t)))",
+                "(mk read)\n(impl h/Tr h/T (defn tr [x] 7))\n(impl h/Tr2 h/T (defn tr2 [x] 7))",
+                "(read (h/T 7))",
+            ),
+            (
+                "(defmacro mk [] `(impl Tr T (defn tr [x] 7)))",
+                "(mk)",
+                "(h/tr (h/T 7))",
+            ),
+        ] {
+            for mode in ["run", "link", "repl"] {
+                let own = if rival {
+                    "(deftype T [:primitives/String v])\n(deftrait Tr (tr [x] primitives/Int))\n(deftrait Tr2 (tr2 [x] primitives/Int))"
+                } else {
+                    ""
+                };
+                let o = s130_macro_case(
+                    &format!("(import [h [T Tr Tr2 tr get]])\n{template}"),
+                    &format!("(import [m [mk]])\n{own}\n{caller}"),
+                    expression,
+                    mode,
+                );
+                s130_record(&mut errors, template, s130_value(&o, mode, 7), &o);
+            }
+        }
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+// spec: spec/09-macros.md §9.8, §9.3.4
+// defect: class=wrong-scope-lookup locus=src/ found=S130 owner=/dev
+#[test]
+fn s130_template_name_with_two_candidates_is_selected_by_type() {
+    let mut errors = Vec::new();
+    for (expr, value) in [("(mk 1)", 7), ("(mk \"s\")", 3), ("(mk true)", -1)] {
+        for mode in ["run", "repl"] {
+            let o = s130_macro_case(
+                "(import [h [pick]])\n(import [o [pick]])\n(defmacro mk [x] `(pick ~x))",
+                "(import [m [mk]])",
+                expr,
+                mode,
+            );
+            s130_record(
+                &mut errors,
+                expr,
+                if value < 0 {
+                    s130_refusal(&o, &["error"])
+                } else {
+                    s130_value(&o, mode, value)
+                },
+                &o,
+            );
+        }
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+// spec: spec/09-macros.md §9.8, §9.3.4
+// defect: class=wrong-scope-lookup locus=src/ found=S130 owner=/dev
+#[test]
+fn s130_template_name_absent_from_its_module_is_refused_neg() {
+    let mut errors = Vec::new();
+    for mode in ["run", "repl"] {
+        let o = s130_macro_case(
+            "(defmacro mk [] `(seven))",
+            "(import [m [mk]])\n(defn seven [] 5)",
+            "(mk)",
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "absent value",
+            s130_refusal(&o, &["seven"]) && !o.stdout.contains(":primitives/Int 5"),
+            &o,
+        );
+        let o = s130_macro_case(
+            "(defmacro mk [] '(defn read [:T t] 7))",
+            "(import [m [mk]])\n(deftype T [:primitives/Int v])\n(mk)",
+            "(read (T 1))",
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "absent type",
+            s130_refusal(&o, &["T"]) && !o.stdout.contains(":primitives/Int 7"),
+            &o,
+        );
+        let o = s130_macro_case(
+            "(import [h [seven]])\n(defmacro mk [] `(seven))",
+            "(import [m [mk]])\n(defn rival [] 5)",
+            "(mk)",
+            mode,
+        );
+        s130_record(&mut errors, "present control", s130_value(&o, mode, 7), &o);
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+// spec: spec/09-macros.md §9.8, §9.3.6
+#[test]
+fn s130_argument_and_introduced_binding_keep_the_callers_context() {
+    let mut errors = Vec::new();
+    for (module, caller, expr, n) in [
+        (
+            "(defmacro pass [x] x)",
+            "(import [m [pass]])\n(defn seven [] 5)",
+            "(pass (seven))",
+            5,
+        ),
+        (
+            "(defmacro pass [x] x)",
+            "(import [m [pass]])\n(import [(o a) []])",
+            "(pass (a/seven))",
+            3,
+        ),
+        (
+            "(defmacro bind [x body] `(let [doubled ~x] ~body))",
+            "(import [m [bind]])",
+            "(bind 2 doubled)",
+            2,
+        ),
+        (
+            "(defmacro bind [body] `(let [doubled 2] ~body))",
+            "(import [m [bind]])",
+            "(bind (let [doubled 5] doubled))",
+            5,
+        ),
+        (
+            "(import [h [seven]])\n(defmacro mk [] `(n/wrap (seven)))",
+            "(import [m [mk]])\n(import [o [seven]])",
+            "(mk)",
+            7,
+        ),
+    ] {
+        for mode in ["run", "link", "repl"] {
+            let cr = s130_macro_fixture(module).file("n.cl", "(defmacro wrap [x] x)\n");
+            let o = if mode == "repl" {
+                cr.stdin(&format!("{caller}\n{expr}\n/quit\n")).output()
+            } else {
+                let cr = cr.user(&format!(
+                    "{caller}\n(defn main [] (primitives/pure {expr}))\n"
+                ));
+                if mode == "run" {
+                    cr.run("user.cl").output()
+                } else {
+                    cr.link_then_run("user.cl").output()
+                }
+            };
+            s130_record(&mut errors, expr, s130_value(&o, mode, n), &o);
+        }
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+// spec: spec/09-macros.md §9.8, §9.3.6
+#[test]
+fn s130_reference_to_a_declaration_a_later_inner_macro_makes() {
+    let mut errors = Vec::new();
+    for shape in ["inner", "yield", "direct"] {
+        let template = match shape {
+            "inner" => {
+                "(defmacro defb [] '(defn b [] 7))\n(defmacro mk [] '(begin (defn a [] (b)) (defb)))"
+            }
+            "yield" => "(defmacro mk [] '(begin (defn a [] (b)) (q/defb)))",
+            _ => "(defmacro mk [] '(begin (defn a [] (b)) (defn b [] 7)))",
+        };
+        for mode in ["run", "repl", "begin"] {
+            let cr =
+                s130_macro_fixture(template).file("q.cl", "(defmacro defb [] '(defn b [] 7))\n");
+            let o = if mode == "run" {
+                cr.user("(import [m [mk]])\n(mk)\n(defn main [] (primitives/pure (a)))\n")
+                    .run("user.cl")
+                    .output()
+            } else {
+                cr.stdin(if mode == "begin" {
+                    "(import [m [mk]])\n(begin (mk) (defn c [] (a)))\n(c)\n/quit\n"
+                } else {
+                    "(import [m [mk]])\n(mk)\n(a)\n/quit\n"
+                })
+                .output()
+            };
+            s130_record(
+                &mut errors,
+                &format!("{shape}: {mode}"),
+                s130_value(&o, if mode == "run" { "run" } else { "repl" }, 7),
+                &o,
+            );
+        }
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+// spec: spec/02-grammar.md §2.1; spec/08-modules.md §8.12.1; spec/05-definitions.md §5.13.2
+// defect: class=wrong-reject locus=src/process_form/form_walk.rs found=S130 owner=/dev
+#[test]
+fn s130_macro_emitted_module_phase_declaration_is_refused_neg() {
+    let mut errors = Vec::new();
+    for (head, declaration) in [
+        ("import", "(import [h [seven]])"),
+        ("export", "(export [h [seven]])"),
+        ("mod", "(mod child)"),
+        ("mod-", "(mod- child)"),
+        ("platform", "(platform stdio)"),
+    ] {
+        for begin in [false, true] {
+            for inner in [false, true] {
+                // §2.9 forbids `(defn import …)`, so a caller or defining-module
+                // function with that name cannot bypass the refusal. Exercise a
+                // foreign macro's emitted declaration without defining the head.
+                for foreign in [false, true] {
+                    for mode in ["run", "repl"] {
+                        let emitted = if begin {
+                            format!("(begin (defn emitted [] 7) {declaration})")
+                        } else {
+                            declaration.to_string()
+                        };
+                        let macros = if inner {
+                            format!("(defmacro inn [] '{emitted})\n(defmacro mm [] '(inn))")
+                        } else {
+                            format!("(defmacro mm [] '{emitted})")
+                        };
+                        let forms = if foreign {
+                            "(import [m [mm]])\n(mm)".to_string()
+                        } else {
+                            format!("{macros}\n(mm)")
+                        };
+                        let cr = Cranelisp::new()
+                            .with_prelude(PreludeVariant::None)
+                            .env("CRANELISP_NO_LENIENT", "1")
+                            .file("m.cl", &macros);
+                        let o = if mode == "repl" {
+                            cr.stdin(&format!("{forms}\n(emitted)\n/quit\n")).output()
+                        } else {
+                            cr.user(&format!("{forms}\n(defn main [] (primitives/pure 0))\n"))
+                                .run("user.cl")
+                                .output()
+                        };
+                        let t = format!("{}{}", o.stdout, o.stderr);
+                        let located = if mode == "run" {
+                            t.contains("user.cl:")
+                        } else {
+                            t.contains("in expansion of") || t.contains("-->")
+                        };
+                        let diagnostic = t
+                            .lines()
+                            .find(|l| l.to_lowercase().contains("error"))
+                            .unwrap_or("");
+                        s130_record(
+                            &mut errors,
+                            &format!(
+                                "{head}, begin={begin}, inner={inner}, foreign={foreign}, {mode}"
+                            ),
+                            s130_refusal(&o, &[head, "mm"])
+                                && diagnostic.to_lowercase().contains("macro")
+                                && diagnostic.contains("module")
+                                && located
+                                && !o.stdout.contains("user/emitted ; defn")
+                                && !o.stdout.contains(":primitives/Int 7")
+                                && (mode != "repl" || (t.contains("undefined variable: emitted"))),
+                            &o,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    for mode in ["run", "repl"] {
+        let o = s130_capture(
+            "(defmacro f [x] (macros/SexpInt 7))\n(defmacro mm [] '(f import))",
+            "(mm)",
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "symbol argument named import",
+            s130_value(&o, mode, 7),
+            &o,
+        );
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+// spec: spec/09-macros.md §9.8, §9.4.2
+#[test]
+fn s130_inner_macro_returning_quoted_binder_keeps_outer_binding() {
+    let mut errors = Vec::new();
+    for mode in ["run", "repl"] {
+        for inner in [false, true] {
+            let template = if inner { "(unwrap (quote x))" } else { "x" };
+            let module = format!(
+                "(defmacro unwrap [q] (match q [(macros/SexpList l) (match l [(macros/SCons hd tl) (match tl [(macros/SCons inner rest) inner _ q]) _ q]) _ q]))\n\
+                 (defmacro mk [] '(let [x 7] {template}))\n"
+            );
+            let out = s130_macro_case(&module, "(import [m [mk]])", "(let [x 3] (mk))", mode);
+            s130_record(
+                &mut errors,
+                &format!("{mode}, inner={inner}"),
+                s130_value(&out, mode, 7),
+                &out,
+            );
+        }
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+// spec: spec/09-macros.md §9.8; spec/07-traits.md §7.1.5
+#[test]
+fn s130_template_trait_default_body_uses_its_own_parameter() {
+    let mut errors = Vec::new();
+    for mode in ["run", "repl"] {
+        for rival in [false, true] {
+            let caller = format!(
+                "(import [m [mk]])\n{}\n(mk)\n(impl Identity primitives/Int)\n",
+                if rival { "(defn x [] 3)" } else { "" }
+            );
+            let out = s130_macro_case(
+                "(defmacro mk [] `(deftrait Identity (identity [x] :self x)))",
+                &caller,
+                "(identity 7)",
+                mode,
+            );
+            s130_record(
+                &mut errors,
+                &format!("{mode}, rival={rival}"),
+                s130_value(&out, mode, 7),
+                &out,
+            );
+        }
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+// spec: spec/05-definitions.md §5.13.2; spec/09-macros.md §9.12.1
+#[test]
+fn s130_failed_held_member_withdraws_macro_across_dependency_yield_neg() {
+    let mut errors = Vec::new();
+    for mode in ["run", "repl"] {
+        for fail in [false, true] {
+            let first = if fail {
+                "(primitives/add-i64 true 1)"
+            } else {
+                "1"
+            };
+            let cr = Cranelisp::new()
+                .with_prelude(PreludeVariant::None)
+                .env("CRANELISP_NO_LENIENT", "1")
+                .file("q.cl", "(defmacro later [] '(defn after [] 1))\n")
+                .file(
+                    "m.cl",
+                    &format!("(defmacro mk [] '(begin (defn before [] {first}) (defmacro kept [] '5) (q/later)))\n"),
+                );
+            let out = if mode == "run" {
+                cr.user("(import [m [mk]])\n(mk)\n(defn main [] (primitives/pure (kept)))\n")
+                    .run("user.cl")
+                    .output()
+            } else {
+                cr.stdin("(import [m [mk]])\n(mk)\n(kept)\n/quit\n")
+                    .output()
+            };
+            let ok = if !fail {
+                s130_value(&out, mode, 5)
+            } else {
+                let text = format!("{}{}", out.stdout, out.stderr);
+                text.contains("type error")
+                    && text.contains("Bool")
+                    && !text.contains("codegen")
+                    && if mode == "repl" {
+                        text.contains("undefined variable: kept")
+                            && !out.stdout.contains(":primitives/Int 5")
+                    } else {
+                        out.status.code() == Some(1)
+                    }
+            };
+            s130_record(&mut errors, &format!("{mode}, fail={fail}"), ok, &out);
+        }
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+fn s130_xn3_answer(
+    ev: &mut s130_clause_evidence::Evidence,
+    label: &str,
+    forms: &str,
+    expression: &str,
+    expected: i32,
+) {
+    for mode in ["run", "link", "repl"] {
+        let out = s130_capture(forms, expression, mode);
+        let first_ok = s130_value(&out, mode, expected);
+        ev.leg(&format!("XN3 {label} {mode}"), first_ok, &out);
+        if !first_ok {
+            eprintln!("NOT RUN XN3 {label} {mode} cached restart: cold leg failed");
+            continue;
+        }
+        let cr = out.run_again().expects_exit_without_reading_stdin();
+        let out = match mode {
+            "run" => cr.run("user.cl").output(),
+            "link" => cr.link_then_run("user.cl").output(),
+            _ => cr.stdin(&format!("{expression}\n/quit\n")).output(),
+        };
+        ev.leg(
+            &format!("XN3 {label} {mode} cached restart"),
+            s130_value(&out, mode, expected),
+            &out,
+        );
+    }
+}
+
+// spec: spec/09-macros.md §9.2, §9.8.2 — legal parameters must remain distinct from the clause's generated locals.
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-frontend/src/defmacro.rs found=S130 owner=/dev
+#[test]
+fn s130_xn3_tail_parameter_in_each_fixed_place() {
+    let mut ev = s130_clause_evidence::Evidence::default();
+    // CL1–CL3 own the place matrix and cached restarts; this is the
+    // end-to-end fixed-parameter role, once in each mode.
+    for mode in ["run", "link", "repl"] {
+        let out = s130_capture(
+            "(defmacro m [clause0-tail-1 y] clause0-tail-1)",
+            "(m 7 3)",
+            mode,
+        );
+        ev.leg(
+            &format!("XN3 fixed parameter {mode}"),
+            s130_value(&out, mode, 7),
+            &out,
+        );
+    }
+    ev.finish();
+}
+
+// spec: spec/09-macros.md §9.2, §9.8.2 — bracket and rest binders retain the program's own values (CL1–CL4 shapes).
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-frontend/src/defmacro.rs found=S130 owner=/dev
+#[test]
+fn s130_xn3_pattern_and_rest_names_keep_their_values() {
+    let mut ev = s130_clause_evidence::Evidence::default();
+    // CL1–CL3 own the places and cached restarts. Keep one leg per
+    // binding role through each public execution mode here.
+    for (role, forms, call) in [
+        (
+            "before-pattern",
+            "(defmacro m [clause0-bracket-1 [a b]] clause0-bracket-1)",
+            "(m 7 [1 2])",
+        ),
+        (
+            "pattern",
+            "(defmacro m [x [clause0-inner-tail-1 b]] clause0-inner-tail-1)",
+            "(m 11 [7 3])",
+        ),
+        (
+            "rest",
+            "(defmacro m [x & clause0-args] (macros/SexpList clause0-args))",
+            "(m 9 primitives/add-i64 3 4)",
+        ),
+        (
+            "pattern-rest",
+            "(defmacro m [[a & clause0-bracket-1-items] y] (macros/SexpList clause0-bracket-1-items))",
+            "(m [9 primitives/add-i64 3 4] 11)",
+        ),
+        (
+            "before-rest",
+            "(defmacro m [__t0__ & q] __t0__)",
+            "(m 7 3 4)",
+        ),
+    ] {
+        for mode in ["run", "link", "repl"] {
+            let out = s130_capture(forms, call, mode);
+            ev.leg(
+                &format!("XN3 {role} {mode}"),
+                s130_value(&out, mode, 7),
+                &out,
+            );
+        }
+    }
+    ev.finish();
+}
+
+// spec: spec/09-macros.md §9.2, §9.8.2 — ordinary-name twins, a zero-argument clause, and __args__ remain valid.
+#[test]
+fn s130_xn3_plain_twins_and_args_control() {
+    let mut ev = s130_clause_evidence::Evidence::default();
+    for (forms, expression) in [
+        ("(defmacro m [] '7)", "(m)"),
+        ("(defmacro m [q y] q)", "(m 7 3)"),
+        ("(defmacro m [x q] q)", "(m 3 7)"),
+        ("(defmacro m [q] q)", "(m 7)"),
+        ("(defmacro m [x y z q] q)", "(m 1 2 3 7)"),
+        ("(defmacro m [q [a b]] q)", "(m 7 [1 2])"),
+        ("(defmacro m [[q b] y] q)", "(m [7 3] 11)"),
+        ("(defmacro m [x [q b]] q)", "(m 11 [7 3])"),
+        ("(defmacro m [[a b] [q d]] q)", "(m [1 2] [7 3])"),
+        (
+            "(defmacro m [x & q] (macros/SexpList q))",
+            "(m 9 primitives/add-i64 3 4)",
+        ),
+        (
+            "(defmacro m [[a & q] y] (macros/SexpList q))",
+            "(m [9 primitives/add-i64 3 4] 11)",
+        ),
+        ("(defmacro m [q & r] q)", "(m 7 3 4)"),
+        ("(defmacro m [__args__ y] __args__)", "(m 7 3)"),
+    ] {
+        s130_xn3_answer(&mut ev, forms, forms, expression, 7);
+    }
+    ev.finish();
+}
+
+// spec: spec/09-macros.md §9.2.3; spec/03-types.md §3.5.2 — a scalar macro parameter cannot become an argument-list tail.
+// defect: class=silent-accept locus=crates/cranelisp-frontend/src/defmacro.rs found=S130 owner=/dev
+#[test]
+fn s130_xn3_wrongly_typed_tail_twin_is_refused() {
+    let mut ev = s130_clause_evidence::Evidence::default();
+    for name in [
+        "a",
+        "__t0__",
+        "__t1__",
+        "__t2__",
+        "__t3__",
+        "clause0-tail-0",
+        "clause0-tail-1",
+        "clause0-tail-2",
+        "clause0-tail-3",
+    ] {
+        for mode in ["run", "link", "repl"] {
+            let forms = format!("(defmacro m [{name} f x y] (macros/SexpList {name}))");
+            let out = s130_capture(&forms, "(m 9 primitives/add-i64 3 4)", mode);
+            let ok = out.status.code() == Some(if mode == "repl" { 0 } else { 1 })
+                && s130_refusal(&out, &["type mismatch", "macros/Sexp", "macros/SList"])
+                && !s130_clause_evidence::value(&out.stdout, 7);
+            ev.leg(&format!("XN3 wrongly typed {name} {mode}"), ok, &out);
+        }
+    }
+    ev.finish();
+}
+
+// spec: spec/09-macros.md §9.3.4, §9.8.2 — a dependency's __args__ function is callable in a macro body (CL5).
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-frontend/src/defmacro.rs found=S130 owner=/dev
+#[test]
+fn s130_xn3_args_function_is_not_the_clause_argument() {
+    let mut ev = s130_clause_evidence::Evidence::default();
+    for name in ["plain", "__args__", "clause0-args"] {
+        for mode in ["run", "link", "repl"] {
+            let cr = Cranelisp::new().with_prelude(PreludeVariant::None)
+                .file("lib.cl", &format!("(defn {name} [] (macros/SexpInt 7))\n"))
+                .user(&format!("(import [lib [{name}]])\n(defmacro m [] ({name}))\n(defn main [] (primitives/pure (m)))\n"));
+            let out = match mode {
+                "run" => cr.run("user.cl").output(),
+                "link" => cr.link_then_run("user.cl").output(),
+                _ => cr.stdin("(m)\n/quit\n").output(),
+            };
+            let ok = s130_value(&out, mode, 7);
+            ev.leg(&format!("XN3 function {name} {mode}"), ok, &out);
+            if ok {
+                let out = out.run_again().stdin("(m)\n/quit\n").output();
+                ev.leg(
+                    &format!("XN3 function {name} {mode} restart"),
+                    s130_value(&out, "repl", 7),
+                    &out,
+                );
+            }
+        }
+    }
+    ev.finish();
+}
+
+// spec: spec/09-macros.md §9.3.4 — compiler locals cannot supply an undefined program reference (CL5).
+// defect: class=silent-accept locus=crates/cranelisp-frontend/src/defmacro.rs found=S130 owner=/dev
+#[test]
+fn s130_xn3_undefined_bracket_name_is_refused() {
+    let mut ev = s130_clause_evidence::Evidence::default();
+    for name in ["__bracket_1__", "clause0-bracket-1"] {
+        for mode in ["run", "link", "repl"] {
+            let out = s130_capture(
+                &format!("(defmacro m [x [a b]] {name})"),
+                "(m 9 [1 2])",
+                mode,
+            );
+            ev.leg(
+                &format!("XN3 undefined bracket {mode}"),
+                out.status.code() == Some(if mode == "repl" { 0 } else { 1 })
+                    && s130_refusal(&out, &[&format!("undefined variable: {name}")]),
+                &out,
+            );
+        }
+    }
+    ev.finish();
+}
+
+const S130_HY1_MA: &str = "(defmacro ma [e] `(let [x# 1] (primitives/add-i64 x# ~e)))\n";
+
+fn s130_hy1_cached(
+    mode: &str,
+    template: &str,
+    priming: usize,
+    cached: bool,
+) -> helpers::e2e::CrOutput {
+    let seed = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .file("a.cl", S130_HY1_MA)
+        .file(
+            "seed.cl",
+            "(import [a [ma]])\n(defn main [] (primitives/pure (ma 5)))\n",
+        )
+        .run("seed.cl")
+        .output()
+        .assert_exit(6);
+    assert!(
+        seed.tmp_exists(".cranelisp-cache/a.meta.json") && seed.tmp_exists(".cranelisp-cache/a.o"),
+        "HY1 requires a stored macro"
+    );
+    std::fs::remove_file(seed.tmpdir.join("seed.cl"))
+        .expect("retire the case-owned seed entry before background indexing");
+    if !cached {
+        std::fs::remove_dir_all(seed.tmpdir.join(".cranelisp-cache"))
+            .expect("remove this case's generated seed cache");
+    }
+    let mut prefix = String::new();
+    for i in 0..priming {
+        prefix.push_str(&format!("(defmacro z{i} [] `(let [x# 1] x#))\n"));
+    }
+    let source = format!(
+        "{prefix}(import [a [ma]])\n(defmacro lit [e] `{template})\n(defn main [] (primitives/pure (lit 5)))\n"
+    );
+    let cr = seed
+        .run_again()
+        .user(&source)
+        .env("CRANELISP_MODULE_TRACE", "1");
+    let cr = if !cached && mode != "link" {
+        cr.cli_flag("--no-cache")
+    } else {
+        cr
+    };
+    match mode {
+        "run" => cr.run("user.cl").output(),
+        "link" => cr.link_then_run("user.cl").output(),
+        "repl" => cr.stdin("(lit 5)\n/quit\n").output(),
+        _ => unreachable!(),
+    }
+}
+
+// spec: spec/09-macros.md §9.8.1; spec/08-modules.md §8.3.8 — cached templates cannot capture a new template's generated name (AG5).
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-frontend/src/quasiquote.rs found=S130 owner=/dev
+#[test]
+fn s130_hy1_cached_macro_names_match_uncached_in_all_shapes() {
+    let mut ev = s130_clause_evidence::Evidence::default();
+    for (template, expected, control) in [
+        ("(let [x# 100] (ma (primitives/add-i64 x# ~e)))", 106, false),
+        ("(let [x# 100] (ma x#))", 101, false),
+        ("(let [x# 100] (ma (ma x#)))", 102, false),
+        ("(let [x# 100] (primitives/add-i64 x# (ma ~e)))", 106, true),
+        ("(let [x# 100] (primitives/add-i64 (ma ~e) x#))", 106, true),
+        (
+            "(let [x# 100] (let [v (ma ~e)] (primitives/add-i64 x# v)))",
+            106,
+            true,
+        ),
+        (
+            "(let [x# 100] (let [v x#] (primitives/add-i64 v (ma ~e))))",
+            106,
+            true,
+        ),
+    ] {
+        for mode in ["run", "link", "repl"] {
+            let cold = s130_hy1_cached(mode, template, 0, false);
+            ev.leg(
+                &format!("HY1 uncached {mode} {template}"),
+                s130_value(&cold, mode, expected),
+                &cold,
+            );
+            let cached = s130_hy1_cached(mode, template, 0, true);
+            let cache_used = cached.stderr.contains("cache hit (.meta valid) for a");
+            ev.leg(
+                &format!("HY1 cache consumed {mode} {template}"),
+                cache_used,
+                &cached,
+            );
+            ev.leg(
+                &format!("HY1 cached equals uncached control={control} {mode} {template}"),
+                s130_value(&cached, mode, expected) && s130_value(&cold, mode, expected),
+                &cached,
+            );
+        }
+    }
+    for priming in [1, 2] {
+        for mode in ["run", "link", "repl"] {
+            let cold = s130_hy1_cached(
+                mode,
+                "(let [x# 100] (ma (primitives/add-i64 x# ~e)))",
+                priming,
+                false,
+            );
+            let out = s130_hy1_cached(
+                mode,
+                "(let [x# 100] (ma (primitives/add-i64 x# ~e)))",
+                priming,
+                true,
+            );
+            ev.leg(
+                &format!("HY1 primed control {priming} {mode}"),
+                s130_value(&out, mode, 106) && s130_value(&cold, mode, 106),
+                &out,
+            );
+        }
+    }
+    ev.finish();
+}
+
+// spec: spec/09-macros.md §9.8.1 — separate recursive invocations have separate generated locals (AG6).
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-frontend/src/quasiquote.rs found=S130 owner=/dev
+#[test]
+fn s130_hy1_recursive_macro_keeps_each_accumulator() {
+    let mut ev = s130_clause_evidence::Evidence::default();
+    for (control, forms) in [
+        (
+            false,
+            "(defmacro w ([k] k) ([k a & r] `(let [x# ~a] (w (primitives/add-i64 ~k x#) ~@r))))",
+        ),
+        (
+            true,
+            "(defmacro w ([k] k) ([k a & r] `(let [x# (primitives/add-i64 ~k ~a)] (w x# ~@r))))",
+        ),
+    ] {
+        for mode in ["run", "link", "repl"] {
+            let out = s130_capture(forms, "(w 0 1 20 300)", mode);
+            let ok = if mode == "repl" {
+                s130_value(&out, mode, 321)
+            } else {
+                s130_value(&out, mode, 65)
+            };
+            ev.leg(&format!("HY1 recursive control={control} {mode}"), ok, &out);
+        }
+    }
+    ev.finish();
+}
+
+fn s130_hy1_names(text: &str, stem: &str) -> std::collections::BTreeSet<String> {
+    ::regex::Regex::new(&format!(r"{stem}__auto_[0-9a-z_]+"))
+        .unwrap()
+        .find_iter(text)
+        .map(|m| m.as_str().to_owned())
+        .collect()
+}
+
+// spec: spec/09-macros.md §9.6.1, §9.8.1; repl/spec/15-session-persistence.md §15.1 — two written calls define two names and save the calls (AG7).
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-frontend/src/quasiquote.rs found=S130 owner=/dev
+#[test]
+fn s130_hy1_generated_definitions_survive_both_restarts() {
+    let mut ev = s130_clause_evidence::Evidence::default();
+    let out = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .stdin("(defmacro d [v] `(defn foo# [] ~v))\n(d 1)\n(d 2)\n/list\n/quit\n")
+        .output();
+    let names = s130_hy1_names(&out.stdout, "foo");
+    ev.leg(
+        "HY1 two distinct definitions",
+        names.len() == 2 && !s130_refusal(&out, &["redefin"]),
+        &out,
+    );
+    let saved = out.read_tmp("user.cl");
+    ev.leg(
+        "HY1 written calls saved",
+        saved.contains("(d 1)") && saved.contains("(d 2)") && !saved.contains("__auto_"),
+        &out,
+    );
+    let calls = names.iter().map(|n| format!("({n})\n")).collect::<String>();
+    let out = out
+        .run_again()
+        .stdin(&format!("/list\n{calls}/quit\n"))
+        .output();
+    ev.leg(
+        "HY1 cached restart definitions and values",
+        names.len() == 2
+            && s130_hy1_names(&out.stdout, "foo") == names
+            && s130_value(&out, "repl", 1)
+            && s130_value(&out, "repl", 2),
+        &out,
+    );
+    let cache = out.tmpdir.join(".cranelisp-cache");
+    if cache.exists() {
+        std::fs::remove_dir_all(cache).expect("remove this case's generated cache");
+    }
+    let out = out
+        .run_again()
+        .cli_flag("--no-cache")
+        .stdin(&format!("/list\n{calls}/quit\n"))
+        .output();
+    ev.leg(
+        "HY1 uncached restart definitions and values",
+        names.len() == 2
+            && s130_hy1_names(&out.stdout, "foo") == names
+            && s130_value(&out, "repl", 1)
+            && s130_value(&out, "repl", 2),
+        &out,
+    );
+    ev.finish();
+}
+
+// spec: spec/09-macros.md §9.6.1 — identical calls in one file may not define the same function twice (AG7 control).
+#[test]
+fn s130_hy1_identical_calls_in_one_file_refused() {
+    let mut ev = s130_clause_evidence::Evidence::default();
+    for mode in ["run", "link", "repl"] {
+        let cr = Cranelisp::new().with_prelude(PreludeVariant::None).expects_exit_without_reading_stdin()
+            .user("(defmacro d [v] `(defn foo# [] ~v))\n(d 1)\n(d 1)\n(defn main [] (primitives/pure 0))\n");
+        let out = match mode {
+            "run" => cr.run("user.cl").output(),
+            "link" => cr.link("user.cl").output(),
+            _ => cr.stdin("/quit\n").output(),
+        };
+        ev.leg(&format!("HY1 identical file calls {mode}"), out.status.code() == Some(if mode == "repl" {0} else {1})
+            && s130_refusal(&out, &["illegal redefinition of `foo__auto_", "in one compilation cluster; use one multi-signature definition for multiple bodies"]), &out);
+    }
+    ev.finish();
+}
+
+/// The refusal names the symbol, says where it belongs, and is located at the
+/// first `g#` of `source`, which starts `file`. The wording is otherwise free.
+fn s130_hy1_refused_at_name(
+    out: &helpers::e2e::CrOutput,
+    mode: &str,
+    file: &str,
+    source: &str,
+) -> bool {
+    let start = source.find("g#").expect("the subject holds g#");
+    assert!(
+        !source[..start].contains('\n'),
+        "the subject's g# is on line 1"
+    );
+    let place = if mode == "repl" {
+        format!(" at {start}..{}", start + 2)
+    } else {
+        format!("{file}:1:{}: error:", start + 1)
+    };
+    out.status.code() == Some(if mode == "repl" { 0 } else { 1 })
+        && s130_refusal(out, &["g#", "defmacro", &place])
+}
+
+// spec: spec/09-macros.md §9.8.1 — HY1 (Q-0091 D): `x#` outside a macro's body, or in a `fn` inside one, is refused where it is written.
+// defect: class=silent-accept locus=crates/cranelisp-frontend/src/quasiquote.rs found=S130 owner=/dev
+// QA: tests/plan/s130-evidence-delta.md §13.215 item 1.
+#[test]
+fn s130_hy1_generated_name_outside_a_macro_body_is_refused() {
+    let mut ev = s130_clause_evidence::Evidence::default();
+    let lib = "(defn mk [] `g#)\n(defn mk2 [] `g#)\n";
+    let in_fn = "(defmacro ff [] (let [k (fn [u] `g#) a (k 0) b (k 0)] `(let [~a 1 ~b 2] (primitives/add-i64 ~a ~b))))";
+    let with_lib = |lib: &str, user: &str, mode: &str| {
+        let cr = Cranelisp::new()
+            .with_prelude(PreludeVariant::None)
+            .file("lib.cl", lib)
+            .user(&format!("{user}\n(defn main [] (primitives/pure (two)))\n"));
+        match mode {
+            "run" => cr.run("user.cl").output(),
+            "link" => cr.link_then_run("user.cl").output(),
+            _ => cr.stdin("(two)\n/quit\n").output(),
+        }
+    };
+    for mode in ["run", "link", "repl"] {
+        let out = with_lib(
+            lib,
+            "(import [lib [mk mk2]])\n(defmacro two [] (let [a (mk) b (mk2)] `(let [~a 1 ~b 2] (primitives/add-i64 ~a ~b))))",
+            mode,
+        );
+        ev.leg(
+            &format!("HY1 helper functions {mode}"),
+            s130_hy1_refused_at_name(&out, mode, "lib.cl", lib)
+                && s130_clause_evidence::text(&out).contains("lib.cl")
+                && !s130_clause_evidence::value(&out.stdout, 3),
+            &out,
+        );
+        let out = s130_capture(in_fn, "(ff)", mode);
+        ev.leg(
+            &format!("HY1 fn in a macro body {mode}"),
+            s130_hy1_refused_at_name(&out, mode, "user.cl", in_fn)
+                && !s130_clause_evidence::value(&out.stdout, 3)
+                && !s130_clause_evidence::value(&out.stdout, 4),
+            &out,
+        );
+
+        let out = with_lib(
+            "(defn build [a b] `(let [~a 1 ~b 2] (primitives/add-i64 ~a ~b)))\n",
+            "(import [lib [build]])\n(defmacro two [] (build `a# `b#))",
+            mode,
+        );
+        ev.leg(
+            &format!("HY1 names passed to a function control {mode}"),
+            s130_value(&out, mode, 3),
+            &out,
+        );
+        for (label, forms, call, value) in [
+            (
+                "template's own function",
+                "(defmacro own [] `((fn [x#] x#) 7))",
+                "(own)",
+                7,
+            ),
+            (
+                "produced macro",
+                "(defmacro forge [] `(defmacro pp [v] `(let [x# ~v] x#)))\n(forge)",
+                "(pp 7)",
+                7,
+            ),
+            // A template in a macro call's argument is that macro's data.
+            (
+                "macro argument",
+                "(defmacro keep [e] `(quote ~e))\n(deftrait T (m [self] (keep `(a x#))))\n(impl T primitives/Int)\n(defn f [] (keep `(a x#)))\n(defn n [e] (match e [(macros/SexpList _) 3 _ 0]))",
+                "(primitives/add-i64 (n (f)) (primitives/mul-i64 2 (n (m 1))))",
+                9,
+            ),
+        ] {
+            let out = s130_capture(forms, call, mode);
+            ev.leg(
+                &format!("HY1 {label} control {mode}"),
+                s130_value(&out, mode, value),
+                &out,
+            );
+        }
+    }
+    let refused = "(defn h [] `g#)";
+    let out = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .stdin(&format!(
+            "{refused}\nh\n(defn after [] 5)\n(after)\n/quit\n"
+        ))
+        .output();
+    let saved = out.read_tmp("user.cl");
+    ev.leg(
+        "HY1 refused definition leaves no name and is not saved",
+        s130_hy1_refused_at_name(&out, "repl", "user.cl", refused)
+            && s130_clause_evidence::turn(&out, 1).contains("undefined variable: h")
+            && s130_clause_evidence::value(&out.stdout, 5)
+            && saved.contains("(defn after [] 5)")
+            && !saved.contains("g#"),
+        &out,
+    );
+    ev.finish();
+}
+
+// spec: spec/09-macros.md §9.4.2, §9.8.1 — HY2 (Q-0096 D): a symbol a macro builds from a string keeps its text, and a macro reads a generated name's final text.
+// defect: class=unanchored-marker-match locus=src/expander/template_scope.rs found=S130 owner=/dev
+// QA: tests/plan/s130-evidence-delta.md §13.215 item 1.
+#[test]
+fn s130_hy2_built_symbols_keep_their_text() {
+    let mut ev = s130_clause_evidence::Evidence::default();
+    let out = s130_capture(
+        "(defmacro f [] `(quote ~(macros/SexpSym \"x#0123456789abcdef-0#\")))",
+        "(f)",
+        "repl",
+    );
+    ev.leg(
+        "HY2 built symbol",
+        out.status.success()
+            && s130_clause_evidence::turn(&out, 1).contains("SexpSym \"x#0123456789abcdef-0#\"")
+            && s130_clause_evidence::clean(&s130_clause_evidence::text(&out)),
+        &out,
+    );
+    let out = s130_capture(
+        "(defmacro g [] (let [n `x#] (match n [(macros/SexpSym s) `(let [~n 1] ~(macros/SexpStr s)) _ n])))",
+        "/expand (g)",
+        "repl",
+    );
+    let expansion = ::regex::Regex::new(r#"\(let \[(\S+) 1\] "([^"]*)"\)"#).unwrap();
+    let parts = expansion.captures(s130_clause_evidence::turn(&out, 1));
+    ev.leg(
+        "HY2 text read by the macro is the bound name",
+        out.status.success() && parts.is_some_and(|p| p[1] == p[2] && &p[1] != "x#"),
+        &out,
+    );
+    ev.finish();
+}
+
+// spec: spec/09-macros.md §9.6.1, §9.8.1 — two calls emitted by one written call define two names, and the same written call entered again gives the same two (AG4b).
+// defect: class=wrong-scope-lookup locus=src/expander/template_scope.rs found=S130 owner=/dev
+#[test]
+fn s130_hy1_two_emitted_calls_have_distinct_names() {
+    let out = Cranelisp::new().with_prelude(PreludeVariant::None)
+        .stdin("(defmacro d [v] `(defn foo# [] ~v))\n(defmacro both [] '(begin (d 1) (d 2)))\n(both)\n(both)\n/list\n/quit\n").output();
+    let first = s130_hy1_names(s130_clause_evidence::turn(&out, 2), "foo");
+    let again = s130_hy1_names(s130_clause_evidence::turn(&out, 3), "foo");
+    let listed = s130_hy1_names(s130_clause_evidence::turn(&out, 4), "foo");
+    assert!(
+        out.status.success()
+            && s130_clause_evidence::clean(&s130_clause_evidence::text(&out))
+            && first.len() == 2
+            && again == first
+            && listed == first,
+        "AG4b: one written call, two names, the same two when entered again: {}{}",
+        out.stdout,
+        out.stderr
+    );
+}
+
+fn s130_hy1_expand_checks(
+    out: &helpers::e2e::CrOutput,
+    ev: &mut s130_clause_evidence::Evidence,
+    label: &str,
+) {
+    let expanded: Vec<_> = out
+        .stdout
+        .lines()
+        .filter(|l| l.contains("> (defn ") || l.contains("> (begin "))
+        .collect();
+    let ast: Vec<_> = out.stdout.split("; ast for ").skip(1).collect();
+    assert_eq!(
+        expanded.len(),
+        3,
+        "expand setup: {}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert_eq!(ast.len(), 3, "ast setup: {}{}", out.stdout, out.stderr);
+    let call = s130_hy1_names(expanded[0], "foo");
+    let compiled_call = s130_hy1_names(
+        &out.stdout
+            .split("Fns:")
+            .nth(1)
+            .unwrap_or("")
+            .split("/expand")
+            .next()
+            .unwrap_or(""),
+        "foo",
+    );
+    ev.leg(
+        &format!("AG8 {label} call matches compiled definition"),
+        call.len() == 1 && call == compiled_call,
+        out,
+    );
+    let defn = s130_hy1_names(expanded[1], "x");
+    let compiled_defn = s130_hy1_names(ast[0], "x");
+    ev.leg(
+        &format!("AG8 {label} defn matches AST"),
+        defn.len() == 1 && defn == compiled_defn,
+        out,
+    );
+    let begin = s130_hy1_names(expanded[2], "x");
+    let left = s130_hy1_names(ast[1], "x");
+    let right = s130_hy1_names(ast[2], "x");
+    let union = left
+        .union(&right)
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
+    ev.leg(
+        &format!("AG8 {label} begin members match AST and differ"),
+        begin.len() == 2 && left.len() == 1 && right.len() == 1 && left != right && begin == union,
+        out,
+    );
+}
+
+// spec: repl/spec/11-macro-introspection.md §11.1; spec/09-macros.md §9.8.1 — /expand agrees with compilation, fresh and cached, including each begin member (AG8).
+// defect: class=wrong-scope-lookup locus=src/expander/template_scope.rs found=S130 owner=/dev
+#[test]
+fn s130_hy1_expand_names_match_compilation_fresh_and_cached() {
+    let commands = "/expand (d 1)\n(d 1)\n/list\n/expand (defn f [] (m 7))\n(defn f [] (m 7))\n/expand (begin (defn g [] (m 8)) (defn h [] (m 9)))\n(begin (defn g [] (m 8)) (defn h [] (m 9)))\n/ast f\n/ast g\n/ast h\n/quit\n";
+    let mut ev = s130_clause_evidence::Evidence::default();
+    let out = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .file(
+            "lib.cl",
+            "(defmacro m [v] `(let [x# ~v] x#))\n(defmacro d [v] `(defn foo# [] ~v))\n",
+        )
+        .stdin(&format!("(import [lib [m d]])\n{commands}"))
+        .output();
+    s130_hy1_expand_checks(&out, &mut ev, "fresh");
+    let before: Vec<_> = out
+        .stdout
+        .lines()
+        .filter(|l| l.contains("> (defn ") || l.contains("> (begin "))
+        .map(|l| l.rsplit_once("> ").unwrap().1.to_owned())
+        .collect();
+    let out = out
+        .run_again()
+        .env("CRANELISP_MODULE_TRACE", "1")
+        .stdin(commands)
+        .output();
+    ev.leg(
+        "AG8 cached macro restored",
+        out.stderr.contains("cache hit (.meta valid) for lib"),
+        &out,
+    );
+    s130_hy1_expand_checks(&out, &mut ev, "cached");
+    let after: Vec<_> = out
+        .stdout
+        .lines()
+        .filter(|l| l.contains("> (defn ") || l.contains("> (begin "))
+        .map(|l| l.rsplit_once("> ").unwrap().1.to_owned())
+        .collect();
+    ev.leg("AG8 cached expansion equals fresh", before == after, &out);
+    ev.finish();
+}
+
+// spec: spec/09-macros.md §9.2, §9.8.2 — XN4: a generated parameter owns its argument even when its text met a compiler local.
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-frontend/src/defmacro.rs found=S130 owner=/dev
+#[test]
+fn s130_xn4_forged_parameter_and_plain_and_written_twins() {
+    let mut ev = s130_clause_evidence::Evidence::default();
+    for name in ["(clause bracket 1)", "zz", "clause0-bracket-1"] {
+        let forms = format!(
+            "(defmacro forge [] (let [n (macros/SexpSym \"{name}\")] `(defmacro pp [~n [a b]] ~n)))\n(forge)\n"
+        );
+        s130_xn3_answer(
+            &mut ev,
+            &format!("XN4 forged {name}"),
+            &forms,
+            "(pp 7 [1 2])",
+            7,
+        );
+    }
+    s130_xn3_answer(
+        &mut ev,
+        "XN4 written parameter",
+        "(defmacro pp [clause0-bracket-1 [a b]] clause0-bracket-1)",
+        "(pp 7 [1 2])",
+        7,
+    );
+    ev.finish();
+}
+
+// spec: spec/09-macros.md §9.2, §9.8.2 — XN4: program let and match binders and reader-short-form references keep their own meanings.
+#[test]
+fn s130_xn4_body_names_and_reader_short_form_keep_values() {
+    let mut ev = s130_clause_evidence::Evidence::default();
+    for (label, forms) in [
+        (
+            "let",
+            "(defmacro pp [x [a b]] (let [clause0-bracket-1 x] clause0-bracket-1))",
+        ),
+        (
+            "pattern",
+            "(defmacro pp [x [a b]] (match x [clause0-bracket-1 clause0-bracket-1]))",
+        ),
+        (
+            "reader-short-form",
+            "(defn clause0-args [] 7)\n(defmacro pp [x [a b]] `(clause0-args))",
+        ),
+        ("gensym", "(defmacro pp [x [a b]] `(let [x# ~x] x#))"),
+    ] {
+        s130_xn3_answer(&mut ev, &format!("XN4 {label}"), forms, "(pp 7 [1 2])", 7);
+    }
+    ev.finish();
+}
+
+// spec: spec/09-macros.md §9.3.4; spec/03-types.md §3.5.2 — XN4: a wrongly typed binder has its plain twin's refusal, without compiler-local names.
+// Wrongly typed twin of s130_xn4_body_names_and_reader_short_form_keep_values:
+// this rejects an invalid body, but cannot detect a captured name because a
+// body binder shadows the clause's already-open locals.
+#[test]
+fn s130_xn4_wrongly_typed_body_name_is_refused() {
+    let mut ev = s130_clause_evidence::Evidence::default();
+    let compiler_local = ::regex::Regex::new(r"\bclause[0-9]").unwrap();
+    for mode in ["run", "link", "repl"] {
+        let mut messages = Vec::new();
+        for name in ["clause0-bracket-1", "zz"] {
+            let o = s130_capture(
+                &format!("(defmacro pp [x [a b]] (let [{name} x] (primitives/add-i64 {name} 1)))"),
+                "(pp 7 [1 2])",
+                mode,
+            );
+            let text = s130_clause_evidence::text(&o);
+            let message = text.lines().find_map(|line| {
+                line.split_once("type mismatch: ")
+                    .map(|(_, rest)| format!("type mismatch: {rest}"))
+            });
+            ev.leg(
+                &format!("XN4 wrongly typed body {name} {mode}"),
+                message.is_some()
+                    && !compiler_local.is_match(message.as_deref().unwrap_or(""))
+                    && s130_refusal(&o, &["type mismatch"])
+                    && o.status.code() == Some(if mode == "repl" { 0 } else { 1 })
+                    && !s130_clause_evidence::value(&o.stdout, 7),
+                &o,
+            );
+            if let Some(message) = message {
+                messages.push(message);
+            }
+            let fitting = s130_capture(
+                &format!("(defmacro pp [x [a b]] (let [{name} x] {name}))"),
+                "(pp 7 [1 2])",
+                mode,
+            );
+            ev.leg(
+                &format!("XN4 fitting body {name} {mode}"),
+                s130_value(&fitting, mode, 7),
+                &fitting,
+            );
+        }
+        if messages.len() != 2 || messages[0] != messages[1] {
+            ev.problem(
+                &format!("XN4 {mode} plain twin refusal after place"),
+                &format!("{messages:?}"),
+            );
+        }
+    }
+    ev.finish();
+}
+
+// spec: spec/09-macros.md §9.4.4, §9.8; spec/08-modules.md §8.6.6 — RS2: an alias named `primitives` or `macros` changes the program's own qualified names and not the names the compiler writes for a macro or a quote (CN1, CN2).
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-frontend/src/quasiquote.rs found=S130 owner=/dev
+// defect: class=wrong-scope-lookup locus=crates/cranelisp-frontend/src/defmacro.rs found=S130 owner=/dev
+// QA: tests/plan/s130-evidence-delta.md §13.215 item 9.
+#[test]
+fn s130_rs2_compiler_names_ignore_the_programs_aliases() {
+    let mut ev = s130_clause_evidence::Evidence::default();
+    let project = |lib: &str| {
+        s130_clause_evidence::bare().file("lib.cl", lib).file(
+            "h.cl",
+            "(defn io [x] (primitives/pure x))
+(defn add [a b] (primitives/add-i64 a b))
+(defn len [e] (match e [(macros/SexpList _) 3 _ 0]))
+(defn val [e] (match e [(macros/SexpInt n) n _ 1]))
+(defmacro mkm [n] `(defmacro ~n [e] `(add ~e 1)))
+",
+        )
+    };
+
+    for alias in ["primitives", "macros", "other"] {
+        let forms = format!(
+            "(import [(lib {alias}) [v] h [add len mkm]])
+(defmacro one [e] `(add ~e 1))
+(defmacro gen [e] `(let [x# ~e] x#))
+(defmacro rst [[a b] & r] `(add ~a (add ~b ~@r)))
+(mkm foo)
+(defn q [] (quote (a 1)))
+(defn via [] ({alias}/v))
+"
+        );
+        let all = "(defn all [] (add (one 0) (add (gen 2) (add (rst [1 1] 2) (add (len (q)) (foo 0))))))\n";
+        let files = || {
+            project("(defn v [] 5)\n")
+                .file("m.cl", &format!("{forms}{all}"))
+                .user(
+                    "(import [h [io add] m [one gen rst via all]])
+(defn main [] (io (add (all) (add (one 0) (add (gen 2) (add (rst [1 1] 2) (via)))))))
+",
+                )
+        };
+        let out = files().run("user.cl").output();
+        ev.leg(
+            &format!("RS2 alias {alias} run"),
+            s130_value(&out, "run", 23),
+            &out,
+        );
+        let out = out
+            .run_again()
+            .env("CRANELISP_MODULE_TRACE", "1")
+            .run("user.cl")
+            .output();
+        ev.leg(
+            &format!("RS2 alias {alias} cached run"),
+            out.stderr.contains("cache hit (.meta valid) for m") && s130_value(&out, "run", 23),
+            &out,
+        );
+        let out = files().link_then_run("user.cl").output();
+        ev.leg(
+            &format!("RS2 alias {alias} link"),
+            s130_value(&out, "link", 23),
+            &out,
+        );
+
+        let calls = [
+            ("(one 0)", 1),
+            ("(gen 2)", 2),
+            ("(rst [1 1] 2)", 4),
+            ("(foo 0)", 1),
+            ("(len (q))", 3),
+            ("(via)", 5),
+        ];
+        let typed = calls.map(|(call, _)| call).join("\n");
+        let out = project("(defn v [] 5)\n")
+            .stdin(&format!("{forms}{typed}\n/quit\n"))
+            .output();
+        for (i, (call, value)) in calls.into_iter().enumerate() {
+            let turn = s130_clause_evidence::turn(&out, forms.lines().count() + i);
+            ev.leg(
+                &format!("RS2 alias {alias} typed {call}"),
+                out.status.success() && s130_clause_evidence::value(turn, value),
+                &out,
+            );
+        }
+    }
+
+    // `lib` has the very name the compiler writes, so a wrong reading is a
+    // wrong value and not a refusal.
+    for (label, lib, forms, call) in [
+        (
+            "primitives",
+            "(export [primitives [String]])\n(defn v [] 5)\n(defn str-concat [a b] \"same\")\n",
+            "(import [(lib primitives) [v] h [io add]])\n(defmacro two [a b] `(let [x# ~a y# ~b] (add x# (add x# y#))))\n",
+            "(two 1 5)",
+        ),
+        (
+            "macros",
+            "(defn v [] 5)\n(defn SexpInt [n] (macros/SexpInt 9))\n",
+            "(import [(lib macros) [v] h [io val]])\n(defn q [] (quote 7))\n",
+            "(val (q))",
+        ),
+    ] {
+        for mode in ["run", "link", "repl"] {
+            let cr = project(lib);
+            let out = if mode == "repl" {
+                cr.stdin(&format!("{forms}{call}\n/quit\n")).output()
+            } else {
+                let cr = cr.user(&format!("{forms}(defn main [] (io {call}))\n"));
+                if mode == "run" {
+                    cr.run("user.cl").output()
+                } else {
+                    cr.link_then_run("user.cl").output()
+                }
+            };
+            ev.leg(
+                &format!("RS2 own name through alias {label} {mode}"),
+                s130_value(&out, mode, 7),
+                &out,
+            );
+        }
+    }
+    ev.finish();
 }

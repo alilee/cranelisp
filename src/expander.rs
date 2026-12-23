@@ -6,12 +6,11 @@
 //! (`cranelisp_types::ResolutionScope::resolve_macro_head` over a caller-chosen [`View`]) and
 //! macro **execution** is int's capability. This module provides:
 //!
-//! - [`JitMacroExpander`] — the int implementation of
-//!   [`cranelisp_types::MacroExpander`] over the surviving invocation core
+//! - [`JitMacroExpander`] — execution over the invocation core
 //!   (JIT call + `Sexp`↔heap marshal). This is the only crate that may touch
 //!   the JIT + runtime.
-//! - The invocation core (`find_matching_clause`, `invoke_clause`) that the
-//!   impl wraps.
+//! - The invocation core (`find_matching_clause`, `invoke_clause`) that it
+//!   wraps.
 //!
 //! The binary's `process_form::process_cluster_once` drives
 //! [`expand_sexp_recursive`] before typechecking. Workers enter through
@@ -22,19 +21,23 @@
 //! [`View`]: cranelisp_types::View
 
 use cranelisp_types::{
-    CranelispError, Decl, ErrorLocation, FQSymbol, Life, MacroExpander, MacroInvokeError,
-    MacroParam, ModuleAliases, ModuleFullPath, QuoteHead, Realization, ResolutionScope, Sexp, Span,
-    Symbol, View, quote_head,
+    CranelispError, Decl, ErrorLocation, FQSymbol, Life, MacroParam, ModuleAliases, ModuleFullPath,
+    QuoteHead, Realization, ReferenceScope, ResolutionScope, Sexp, Span, Symbol, View, quote_head,
 };
-
-use std::collections::HashSet;
 
 use crate::code::Code;
 use crate::marshal;
+use template_scope::Scope;
 
 #[cfg(test)]
+mod binding_tests;
+#[cfg(test)]
 mod caller_text_tests;
-mod qualify;
+#[cfg(test)]
+mod module_phase_tests;
+#[cfg(test)]
+mod scoped_head_tests;
+pub(crate) mod template_scope;
 #[cfg(test)]
 mod trap_dispositions_tests;
 
@@ -56,7 +59,9 @@ pub(crate) struct MacroClauseDescriptor {
 
 #[derive(Clone, Copy)]
 enum MacroClauseAbi {
-    SexpListToSexpI64V1,
+    /// `extern "C" fn(i64, i64) -> i64`: the argument list and the call's
+    /// identity, both owned, to an owned `Sexp`.
+    SexpListAndIdentityToSexpI64V2,
 }
 
 /// Published, invocable clause state. A live owner and non-null entry point
@@ -68,55 +73,91 @@ pub(crate) struct ExecutableMacroClause {
 }
 
 // ---------------------------------------------------------------------------
-// JitMacroExpander — int's cranelisp_types::MacroExpander implementation
+// JitMacroExpander
 // ---------------------------------------------------------------------------
 
-/// int's implementation of [`cranelisp_types::MacroExpander`] — the
-/// **execution** half of the macro two-jobs split.
+/// Why a macro invocation produced no output form. `Display` renders the
+/// macro and the message and no span: the caller locates its own error, and
+/// that error states the position.
+#[derive(Debug)]
+pub(crate) enum MacroInvokeError {
+    /// The invocation could not run to completion: the macro has no executable
+    /// clause, or running the clause or reading its result failed.
+    Aborted {
+        fq: FQSymbol,
+        message: String,
+        span: Span,
+    },
+    /// No clause of the macro matches the arguments.
+    Malformed {
+        fq: FQSymbol,
+        message: String,
+        span: Span,
+    },
+}
+
+impl std::fmt::Display for MacroInvokeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MacroInvokeError::Aborted { fq, message, .. } => {
+                write!(f, "macro `{fq}` aborted: {message}")
+            }
+            MacroInvokeError::Malformed { fq, message, .. } => {
+                write!(f, "macro `{fq}` returned malformed sexp: {message}")
+            }
+        }
+    }
+}
+
+impl From<MacroInvokeError> for CranelispError {
+    fn from(error: MacroInvokeError) -> Self {
+        let message = error.to_string();
+        let (MacroInvokeError::Aborted { span, .. } | MacroInvokeError::Malformed { span, .. }) =
+            error;
+        CranelispError::MacroError {
+            message,
+            location: ErrorLocation::from_span(span),
+        }
+    }
+}
+
+/// The **execution** half of the macro two-jobs split.
 ///
 /// Recognition (is this head a macro? which `FQSymbol`?) is done by the
 /// orchestrator via `cranelisp_types::ResolutionScope::resolve_macro_head` over a committed
-/// [`View`]; the orchestrator then calls [`MacroExpander::invoke`] with the
+/// [`View`]; the orchestrator then calls [`Self::invoke_expansion`] with the
 /// recognized macro's `fq`, the call's argument `Sexp`s, and the call span.
-/// This impl:
+/// It:
 ///
 /// 1. reads the macro's `clauses_meta` from `symbol_tables[fq.module][fq.symbol]`
 ///    (the `DefKind::Macro` entry),
 /// 2. selects the matching clause by arity/bracket-shape,
 /// 3. loads the matched clause's JIT'd code pointer from its GOT slot
 ///    (clause functions are normal per-module GOT fns named
-///    `__macro_{name}_clause_{idx}`),
+///    after `cranelisp_types::macro_clause_name`),
 /// 4. marshals the args, invokes the clause, unmarshals the
 ///    result, and rewrites every node's span to a fresh synthetic span.
 ///
-/// It holds only `cranelisp-types` collections (`&SymbolTables` is the
-/// committed code+GOT store); `Send + Sync` is satisfied because the borrows
-/// are shared-read.
+/// It holds only a shared borrow of the committed code+GOT store.
 pub(crate) struct JitMacroExpander<'a> {
     /// Committed per-module symbol tables — clause `clauses_meta` + GOT-stored
     /// clause code pointers are read from here.
     pub(crate) symbol_tables: &'a dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
 }
 
-impl MacroExpander for JitMacroExpander<'_> {
-    fn invoke(
-        &self,
-        fq: &FQSymbol,
-        args: &[Sexp],
-        call_span: Span,
-    ) -> Result<Sexp, MacroInvokeError> {
-        self.invoke_expansion(fq, args, call_span)
-            .map(|expansion| expansion.sexp)
-    }
-}
-
 impl JitMacroExpander<'_> {
-    /// [`MacroExpander::invoke`], keeping which output symbols are the caller's
-    /// text (`design/int/expansion-qualification-scope.md` §2.7).
+    /// Run the clause of macro `fq` that matches `args` and return its output,
+    /// every node carrying a fresh synthetic span, with which output symbols
+    /// are the caller's text (`design/int/expansion-qualification-scope.md`
+    /// §2.7). `args` are passed unexpanded, `fq` is a recognised macro's
+    /// canonical identity, and `identity` is this invocation's
+    /// ([`template_scope::ExpansionIds::next_identity`]). A macro with no
+    /// executable clause is refused; no absent code is called.
     pub(crate) fn invoke_expansion(
         &self,
         fq: &FQSymbol,
         args: &[Sexp],
+        identity: &str,
         call_span: Span,
     ) -> Result<marshal::Expansion, MacroInvokeError> {
         // Read parent metadata, select the exact clause, and lease its pointer
@@ -148,7 +189,7 @@ impl JitMacroExpander<'_> {
         })?;
 
         // 4. Marshal + invoke + unmarshal.
-        invoke_clause(&executable, args, call_span)
+        invoke_clause(&executable, args, identity, &fq.module, call_span)
             .map_err(|e| macro_error_to_invoke_error(fq, call_span, e))
     }
 }
@@ -160,7 +201,7 @@ impl JitMacroExpander<'_> {
 /// `call_span` is the span threaded down the expansion recursion — the ORIGINAL
 /// top-level user call, not the synthetic recursive-expansion offset, so the
 /// inner [`MacroInvokeError`] `Display` renders a real source position. The
-/// arity hint is derived from the actual [`MacroClauseEntry`] shapes (see
+/// arity hint is derived from the actual [`MacroClauseDescriptor`] shapes (see
 /// [`describe_clause_arities`]), so it is correct for ANY multi-clause macro,
 /// not just `cond`.
 fn no_matching_clause_error(
@@ -184,10 +225,10 @@ fn no_matching_clause_error(
 }
 
 /// Describe the argument arities a macro's clause set accepts, derived from the
-/// actual [`MacroClauseEntry`] shapes: each clause's fixed parameter count, with
-/// a trailing `+` when a `rest_param` makes the clause variadic ("N or more").
-/// Duplicate arities are collapsed and the distinct descriptions joined for
-/// display (e.g. `"1 or 2+"`, `"0, 1 or 3+"`, `"2"`).
+/// actual [`MacroClauseDescriptor`] shapes: each clause's fixed parameter
+/// count, with a trailing `+` when a `rest_param` makes the clause variadic ("N
+/// or more"). Duplicate arities are collapsed and the distinct descriptions
+/// joined for display (e.g. `"1 or 2+"`, `"0, 1 or 3+"`, `"2"`).
 ///
 /// General over any multi-clause macro — nothing here is `cond`-specific.
 fn describe_clause_arities(clauses: &[MacroClauseDescriptor]) -> String {
@@ -266,7 +307,7 @@ impl JitMacroExpander<'_> {
                     Some(ExecutableMacroClause {
                         entry,
                         owner: code.clone(),
-                        abi: MacroClauseAbi::SexpListToSexpI64V1,
+                        abi: MacroClauseAbi::SexpListAndIdentityToSexpI64V2,
                     }),
                 )),
             ))
@@ -274,8 +315,8 @@ impl JitMacroExpander<'_> {
     }
 }
 
-/// Project the int-internal `CranelispError` an invocation can produce onto the
-/// `cranelisp-types` boundary `MacroInvokeError`. A `MacroError` (the variant
+/// Project the `CranelispError` an invocation can produce onto
+/// [`MacroInvokeError`]. A `MacroError` (the variant
 /// `invoke_clause` raises for runtime traps / malformed results) maps to
 /// `Aborted`; anything else is also surfaced as `Aborted` with its display.
 fn macro_error_to_invoke_error(fq: &FQSymbol, span: Span, e: CranelispError) -> MacroInvokeError {
@@ -367,8 +408,7 @@ pub(crate) fn recognize_macro_head(
     // would treat `:primitives` as a module qualifier, surfacing a spurious
     // `QualifiedModuleUnknown` hard error (`module ':primitives' referenced by
     // ':primitives/Int' is not loaded`) that aborts the cluster before the
-    // field type is ever resolved. The sibling `qualify_expanded_sexp` guards
-    // this same case; mirror it here at the recognition seam (FIXME 0322).
+    // field type is ever resolved (FIXME 0322).
     if name.starts_with(':') {
         return Ok(None);
     }
@@ -393,6 +433,62 @@ pub(crate) fn recognize_macro_head(
     .map_err(CranelispError::from)
 }
 
+/// Recognize a head symbol by its scope
+/// (`design/int/expansion-qualification-scope.md` §5.3): `Enclosing` is
+/// [`recognize_macro_head`] from `current_module`; `Module(m)` asks it over
+/// `m`'s committed scope, with `m`'s prelude bit and aliases, and judges the
+/// answer's access from `current_module` (spec §9.3.4), so a private macro
+/// outside its subtree is refused.
+pub(crate) fn recognize_scoped_macro_head(
+    symbol_tables: &dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
+    module_aliases: &ModuleAliases,
+    prelude_fallback: &cranelisp_typecheck::PreludeFallback,
+    current_module: &ModuleFullPath,
+    (name, scope): (&str, &ReferenceScope),
+    span: Span,
+) -> Result<Option<FQSymbol>, CranelispError> {
+    let referring = reading_module(scope, current_module);
+    let found = recognize_macro_head(
+        symbol_tables,
+        module_aliases,
+        prelude_fallback,
+        referring,
+        name,
+        span,
+    )?;
+    let Some(fq) = found else {
+        return Ok(None);
+    };
+    if referring == current_module || fq.module == *current_module {
+        return Ok(Some(fq));
+    }
+    match cranelisp_types::exposed_terminals(
+        symbol_tables,
+        &fq.module,
+        &fq.symbol,
+        current_module,
+        span,
+    ) {
+        Err(
+            error @ (cranelisp_types::ResolveError::PrivateInaccessible { .. }
+            | cranelisp_types::ResolveError::PrivateSubmodule { .. }),
+        ) => Err(CranelispError::from(error)),
+        _ => Ok(Some(fq)),
+    }
+}
+
+/// The module a symbol of `scope` is read at: its scope's module, or the
+/// module being compiled.
+pub(crate) fn reading_module<'a>(
+    scope: &'a ReferenceScope,
+    current_module: &'a ModuleFullPath,
+) -> &'a ModuleFullPath {
+    match scope {
+        ReferenceScope::Module(module) => module,
+        ReferenceScope::Enclosing => current_module,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // MacroResolver trait
 // ---------------------------------------------------------------------------
@@ -409,8 +505,7 @@ pub(crate) fn recognize_macro_head(
 /// the `/expand` resolver has no side effect (`design/int/int.md` §6.8).
 ///
 /// **Execution** is uniform: once `recognize` returns the macro's `FQSymbol`,
-/// the walk executes through the single [`JitMacroExpander`] (the locked
-/// `cranelisp_types::MacroExpander` boundary impl) — there is no per-resolver
+/// the walk executes through the single [`JitMacroExpander`] — there is no per-resolver
 /// executor. `expander()` hands the walk the `&SymbolTables` to build it over.
 pub(crate) trait MacroResolver {
     /// Recognize `name` as a macro head; return its `FQSymbol` if so.
@@ -420,14 +515,24 @@ pub(crate) trait MacroResolver {
     ///   are normally in memory; execution aborts on any that is not.
     /// - `Ok(None)` — not a macro, or a forward / not-yet-visible reference.
     /// - `Err(...)` — hard resolution failure.
-    fn recognize(&mut self, name: &str, span: Span) -> Result<Option<FQSymbol>, CranelispError>;
+    ///
+    /// `scope` is the head symbol's: `Enclosing` reads `name` at the module
+    /// being compiled, `Module(m)` at `m`'s top level, with access judged
+    /// from the module being compiled
+    /// (`design/int/expansion-qualification-scope.md` §5.3).
+    fn recognize(
+        &mut self,
+        name: &str,
+        scope: &ReferenceScope,
+        span: Span,
+    ) -> Result<Option<FQSymbol>, CranelispError>;
+
+    /// The expansion ids of the walk's template symbols (§5.2), which each
+    /// invocation extends.
+    fn expansion_ids(&mut self) -> &mut template_scope::ExpansionIds;
 
     /// The committed symbol tables to execute recognized macros over.
     fn symbol_tables(&self) -> &dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable>;
-
-    /// The module whose forms are being expanded: the scope an expansion's
-    /// qualified output is resolved from.
-    fn current_module(&self) -> &ModuleFullPath;
 }
 
 // ---------------------------------------------------------------------------
@@ -488,34 +593,42 @@ pub(crate) fn find_matching_clause<'a>(
 /// The one clause executor: marshal arguments, transfer them to a clause, and
 /// copy and release its result.
 ///
-/// The argument owner crosses the ABI at the call. The result is observed
-/// through a borrow and consumed exactly once while the clause's `Code` lease
-/// remains live. The argument names stay held until the result is copied, so
-/// the copy can tell the caller's symbols from the macro's.
+/// The owners of the arguments and of the call's identity cross the ABI at the
+/// call. The result is observed through a borrow and consumed exactly once
+/// while the clause's `Code` lease remains live. The argument names stay held
+/// until the result is copied, so the copy can tell the caller's symbols from
+/// the macro's.
 pub(crate) fn invoke_clause(
     clause: &ExecutableMacroClause,
     args: &[Sexp],
+    identity: &str,
+    defining_module: &ModuleFullPath,
     span: Span,
 ) -> Result<marshal::Expansion, CranelispError> {
     let _code_lease = &clause.owner;
     let call = marshal::marshal_clause_call(args);
+    let identity = marshal::alloc_runtime_string(identity);
 
     // SAFETY: `ExecutableMacroClause` is constructed only from a finalized,
     // non-null GOT entry while retaining its `Code` owner, borrowed above for
-    // the whole call. `SexpListToSexpI64V1` witnesses the exact
-    // `extern "C" fn(i64) -> i64` ABI. `into_raw` transfers the argument tree
-    // to the clause. A trap in clause code is not recovered here: it ends the
-    // process (`design/int/s125-binary-clean.md` §8.1).
+    // the whole call. `SexpListAndIdentityToSexpI64V2` witnesses the exact
+    // `extern "C" fn(i64, i64) -> i64` ABI. `into_raw` transfers the argument
+    // tree and the identity to the clause. A trap in clause code is not
+    // recovered here: it ends the process (`design/int/s125-binary-clean.md`
+    // §8.1).
     let result_i64 = unsafe {
-        let func: extern "C" fn(i64) -> i64 = match clause.abi {
-            MacroClauseAbi::SexpListToSexpI64V1 => {
-                std::mem::transmute::<*mut u8, extern "C" fn(i64) -> i64>(clause.entry.as_ptr())
-            }
+        let func: extern "C" fn(i64, i64) -> i64 = match clause.abi {
+            MacroClauseAbi::SexpListAndIdentityToSexpI64V2 => std::mem::transmute::<
+                *mut u8,
+                extern "C" fn(i64, i64) -> i64,
+            >(clause.entry.as_ptr()),
         };
-        func(call.args.into_raw())
+        func(call.args.into_raw(), identity.into_raw())
     };
-    marshal::take_clause_result(result_i64, call.held).map_err(|invalid| match invalid {
-        marshal::InvalidClauseResult::TooDeep => nesting_refusal("macro result", span),
+    marshal::take_clause_result(result_i64, call.held, defining_module).map_err(|invalid| {
+        match invalid {
+            marshal::InvalidClauseResult::TooDeep => nesting_refusal("macro result", span),
+        }
     })
 }
 
@@ -634,14 +747,13 @@ pub(crate) fn expand_sexp_recursive(
     origin_span: Option<Span>,
 ) -> Result<Sexp, CranelispError> {
     // Public entry: no lexical scope yet, so no shadowed names.
-    expand_scoped(sexp, resolver, depth, origin_span, &HashSet::new())
+    expand_scoped(sexp, resolver, depth, origin_span, &Scope::new())
 }
 
-/// Is `head` a `defmacro`/`defmacro-` head? The CS-D1 shield's structural test,
-/// shared with the qualify walk's §2.6 shield (FIXME 0718) so the two stay in
-/// lockstep. Deliberately NOT folded into [`is_binding_form`]: that predicate
-/// gates `expand_binding_form`/`qualify_binding_form`, whose arms do not cover
-/// `defmacro`, and the expander's shield over it is narrower (head + name).
+/// Is `head` a `defmacro`/`defmacro-` head? The CS-D1 shield's structural test.
+/// Deliberately NOT folded into [`is_binding_form`]: that predicate gates
+/// `expand_binding_form`, whose arms do not cover `defmacro`, and the
+/// expander's shield over it is narrower (head + name).
 pub(crate) fn is_defmacro_head(head: &str) -> bool {
     matches!(head, "defmacro" | "defmacro-")
 }
@@ -669,7 +781,7 @@ fn shield_qq(
     resolver: &mut dyn MacroResolver,
     depth: usize,
     origin_span: Option<Span>,
-    shadows: &HashSet<String>,
+    shadows: &Scope,
     qq_depth: usize,
 ) -> Result<Sexp, CranelispError> {
     let _level = NestingLevel::enter_node(&node, origin_span)?;
@@ -727,6 +839,31 @@ fn shield_qq(
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(Sexp::Bracket(mapped, span))
         }
+        // Either half of an annotated form may hold a live unquote (§9.4.2):
+        // both are walked at the same depth.
+        Sexp::Annotated {
+            annotation,
+            subject,
+            span,
+        } => Ok(Sexp::Annotated {
+            annotation: Box::new(shield_qq(
+                *annotation,
+                resolver,
+                depth,
+                origin_span,
+                shadows,
+                qq_depth,
+            )?),
+            subject: Box::new(shield_qq(
+                *subject,
+                resolver,
+                depth,
+                origin_span,
+                shadows,
+                qq_depth,
+            )?),
+            span,
+        }),
         // Atoms, the empty list, and comments are held verbatim.
         other => Ok(other),
     }
@@ -747,7 +884,7 @@ fn expand_scoped(
     resolver: &mut dyn MacroResolver,
     depth: usize,
     origin_span: Option<Span>,
-    shadows: &HashSet<String>,
+    shadows: &Scope,
 ) -> Result<Sexp, CranelispError> {
     if depth > EXPANSION_DEPTH_LIMIT {
         return Err(CranelispError::MacroError {
@@ -772,8 +909,7 @@ fn expand_scoped(
                 match quote_head(&children) {
                     // Rule Q — quoted data is pure structural quotation; never
                     // expanded, no descent; the quasiquote fold lowers the whole
-                    // form to data after expansion
-                    // (`cranelisp_frontend::expand_quasiquotes`).
+                    // form to data as the form is built.
                     Some(QuoteHead::Quote) => return Ok(Sexp::List(children, span)),
                     // Rule QQ — the body is walked at qq_depth 0; only the body of
                     // a LIVE unquote/unquote-splicing is re-entered for expansion.
@@ -792,25 +928,24 @@ fn expand_scoped(
             // 1. Binding special forms establish a lexical scope (§8.6.3). Handle
             //    them BEFORE macro-head recognition so binder positions are held
             //    verbatim and body reads of a bound name resolve to the local.
-            if let Sexp::Symbol(head, _) = &children[0]
-                && is_binding_form(head)
-            {
-                let head = head.clone();
+            if let Some(steps) = binding_steps(&children) {
                 return expand_binding_form(
-                    &head,
-                    &children,
+                    children,
+                    &steps,
                     span,
                     resolver,
-                    depth,
-                    origin_span,
+                    (depth, origin_span),
                     shadows,
                 );
             }
             // 2. Check if head is a macro name — unless it is lexically shadowed.
-            if let Sexp::Symbol(name, sym_span) = &children[0] {
+            if let Sexp::Symbol(name, sym_span, scope) = &children[0] {
                 let sym_span = *sym_span;
-                if !shadows.contains(name.as_str())
-                    && let Some(fq) = resolver.recognize(name, sym_span)?
+                if !template_scope::shields(
+                    shadows,
+                    (name, scope, sym_span),
+                    resolver.expansion_ids(),
+                ) && let Some(fq) = resolver.recognize(name, scope, sym_span)?
                 {
                     let args = &children[1..];
                     // Anchor errors at the original user call when we are inside
@@ -838,12 +973,11 @@ fn expand_scoped(
             // fails `parse_defmacro` with "defmacro name must be a symbol".
             // The shape arises whenever a macro-defining macro's expansion
             // output redefines a name that is ALREADY a registered macro
-            // (poisoned-regen co-load, or a cache-preloaded table during the
-            // restart recompile). Hold the head + name verbatim; the clauses
+            // (poisoned-regen co-load). Hold the head + name verbatim; the clauses
             // are recursed normally.
             let is_defmacro_form = matches!(
                 children.first(),
-                Some(Sexp::Symbol(head, _)) if is_defmacro_head(head)
+                Some(Sexp::Symbol(head, _, _)) if is_defmacro_head(head)
             );
             let hold_verbatim = if is_defmacro_form { 2 } else { 0 };
             let expanded: Vec<Sexp> = children
@@ -859,11 +993,11 @@ fn expand_scoped(
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(Sexp::List(expanded, span))
         }
-        Sexp::Symbol(ref name, span) => {
+        Sexp::Symbol(ref name, span, ref scope) => {
             // Bare symbol: check for zero-arg macro — unless lexically shadowed
             // (a `let`/`fn`/`match`-bound local of the same name, §8.6.3).
-            if !shadows.contains(name.as_str())
-                && let Some(fq) = resolver.recognize(name, span)?
+            if !template_scope::shields(shadows, (name, scope, span), resolver.expansion_ids())
+                && let Some(fq) = resolver.recognize(name, scope, span)?
             {
                 let call_span = origin_span.unwrap_or(span);
                 return expand_recognized_macro(
@@ -912,12 +1046,11 @@ fn expand_scoped(
 ///
 /// **Shared binder-slot enumeration (FIXME 0670).** This predicate and its
 /// siblings (`is_annotation_symbol`/`starts_uppercase`/`params_scope`/
-/// `pattern_binders`) are the ONE value-level binder-slot enumeration, consumed
-/// by BOTH scope-aware walks over expansion output: `expand_scoped` (this file)
-/// and `qualify_expanded_sexp` (`process_form/macro_resolution.rs`). A second
-/// private copy in the qualify pass would be the P7 mirror the 0670 fix removes
-/// — a future binder-form addition must update this one enumeration and both
-/// walks stay in lockstep (`expansion-qualification-scope.md` §2.3).
+/// `param_binders`/`pattern_binder_symbols`) are the ONE value-level
+/// binder-slot enumeration, consumed by `expand_scoped` (this file) and the
+/// fixed-point pass ([`template_scope`]) — a future binder-form addition must
+/// update this one enumeration and both walks
+/// (`expansion-qualification-scope.md` §2.3, §5.4).
 pub(crate) fn is_binding_form(head: &str) -> bool {
     matches!(head, "let" | "fn" | "lambda" | "defn" | "defn-" | "match")
 }
@@ -925,7 +1058,7 @@ pub(crate) fn is_binding_form(head: &str) -> bool {
 /// Is `s` a `:Type`/`:Trait` annotation symbol (reader-macro-like, binds the
 /// following form)? Such symbols are held verbatim in binder brackets.
 pub(crate) fn is_annotation_symbol(s: &Sexp) -> bool {
-    matches!(s, Sexp::Symbol(n, _) if n.starts_with(':'))
+    matches!(s, Sexp::Symbol(n, _, _) if n.starts_with(':'))
 }
 
 /// Does `s` begin with an uppercase letter (a constructor name, not a binder)?
@@ -933,392 +1066,447 @@ pub(crate) fn starts_uppercase(s: &str) -> bool {
     s.chars().next().is_some_and(|c| c.is_uppercase())
 }
 
-/// Generic child recursion used as the defensive fall-back when a binding form
-/// does not match its expected shape (the AST builder reports the arity error).
-fn expand_children_clone(
-    children: &[Sexp],
-    span: Span,
-    resolver: &mut dyn MacroResolver,
-    depth: usize,
-    origin_span: Option<Span>,
-    shadows: &HashSet<String>,
-) -> Result<Sexp, CranelispError> {
-    let expanded: Vec<Sexp> = children
+/// The binder symbols of a param bracket, each name with its span: the one
+/// enumeration behind [`params_scope`]. A binder is read under every
+/// annotation layer, so `[:Tr :Tr2 t]` binds `t`
+/// (`design/int/expansion-qualification-scope.md` §5.4).
+pub(crate) fn param_binders(param_items: &[Sexp]) -> impl Iterator<Item = (&str, Span)> {
+    param_items
         .iter()
-        .map(|c| expand_scoped(c.clone(), resolver, depth, origin_span, shadows))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Sexp::List(expanded, span))
+        .filter_map(|item| match template_scope::innermost(item) {
+            Sexp::Symbol(n, span, _) if !n.starts_with(':') => Some((n.as_str(), *span)),
+            _ => None,
+        })
 }
 
-/// The binder names introduced by a param bracket `[:Int x y]` — every bare
-/// (non-annotation) symbol. Returns `shadows ∪ params`. Shared with the qualify
-/// pass (FIXME 0670; see `is_binding_form`).
-pub(crate) fn params_scope(param_items: &[Sexp], shadows: &HashSet<String>) -> HashSet<String> {
-    let mut scope = shadows.clone();
-    for item in param_items {
-        match item {
-            Sexp::Symbol(n, _) if !n.starts_with(':') => {
-                scope.insert(n.clone());
+/// The variable binders of a match pattern, each name with its span: a bare
+/// lowercase symbol (`g`), or the argument symbols of a constructor pattern at
+/// any nesting depth (`(Box (Some g))` → `g`). A wildcard `_`, a constructor
+/// (uppercase or qualified), and a constructor pattern's head bind nothing.
+pub(crate) fn pattern_binder_symbols(pattern: &Sexp) -> Vec<(&str, Span)> {
+    let mut paths = Vec::new();
+    pattern_binder_paths(pattern, Vec::new(), &mut paths);
+    paths
+        .iter()
+        .filter_map(
+            |path| match node_at(std::slice::from_ref(pattern), &prefixed(0, path)) {
+                Some(Sexp::Symbol(name, span, _)) => Some((name.as_str(), *span)),
+                _ => None,
+            },
+        )
+        .collect()
+}
+
+fn prefixed(first: usize, rest: &[usize]) -> Vec<usize> {
+    std::iter::once(first).chain(rest.iter().copied()).collect()
+}
+
+/// A position inside a list's children: the child's index, then the index
+/// within each nested list, vector or annotated form (`0` the annotation, `1`
+/// the subject).
+pub(crate) type Path = Vec<usize>;
+
+/// One step of a binding form's scope (`design/int/expansion-qualification-scope.md`
+/// §5.4, *The binding surface*), run in order over a scope that starts as the
+/// enclosing one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ScopeStep {
+    /// The node at the path is an expression read in the scope so far.
+    Read(Path),
+    /// The symbol at the path binds its name (a `&` rest marker stripped) for
+    /// the steps after it.
+    Bind(Path),
+    /// The steps run in a copy of the scope, which ends with them.
+    Within(Vec<ScopeStep>),
+}
+
+/// The name a binder symbol binds: a macro's rest parameter `&rest` binds
+/// `rest`.
+pub(crate) fn bound_name(spelling: &str) -> &str {
+    spelling.strip_prefix('&').unwrap_or(spelling)
+}
+
+/// The scope steps of a binding form, the language's one binder enumeration
+/// (§5.4's table): `defn`, `defmacro`, `fn`, `let`, `match`, `deftrait` and
+/// `impl`. `None` for any other list, or a binding form whose shape the
+/// frontend will refuse: its children are then walked as ordinary
+/// expressions. A child no step names is no expression and no binder (a
+/// head, a name a declaration introduces, a parameter's annotation, a
+/// docstring) and is held as written.
+pub(crate) fn binding_steps(children: &[Sexp]) -> Option<Vec<ScopeStep>> {
+    let Some(Sexp::Symbol(head, _, _)) = children.first() else {
+        return None;
+    };
+    match head.as_str() {
+        "defn" | "defn-" | "defmacro" | "defmacro-" => defn_steps(children),
+        "fn" | "lambda" => match children {
+            [_, Sexp::Bracket(params, _), _] => Some(vec![ScopeStep::Within(
+                param_steps(1, params)
+                    .into_iter()
+                    .chain([ScopeStep::Read(vec![2])])
+                    .collect(),
+            )]),
+            _ => None,
+        },
+        "let" => let_steps(children),
+        "match" => match_steps(children),
+        "deftrait" | "deftrait-" => Some(
+            (2..children.len())
+                .filter_map(|index| method_steps(index, &children[index]))
+                .collect(),
+        ),
+        "impl" => Some(
+            (3..children.len())
+                .map(|index| match &children[index] {
+                    Sexp::List(items, _)
+                        if matches!(items.first(), Some(Sexp::Symbol(h, _, _)) if h == "defn" || h == "defn-") =>
+                    {
+                        ScopeStep::Read(vec![index])
+                    }
+                    other => method_steps(index, other).unwrap_or(ScopeStep::Within(Vec::new())),
+                })
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// A parameter vector at child `index`: each parameter under every annotation
+/// layer, a `&` rest marker, and a nested vector's parameters (a macro's
+/// destructuring).
+fn param_steps(index: usize, params: &[Sexp]) -> Vec<ScopeStep> {
+    let mut steps = Vec::new();
+    param_paths(params, vec![index], &mut steps);
+    steps
+}
+
+fn param_paths(params: &[Sexp], at: Path, steps: &mut Vec<ScopeStep>) {
+    for (position, param) in params.iter().enumerate() {
+        let mut path = at.clone();
+        path.push(position);
+        let mut node = param;
+        while let Sexp::Annotated { subject, .. } = node {
+            path.push(1);
+            node = subject;
+        }
+        match node {
+            Sexp::Symbol(name, _, _) if !name.starts_with(':') && !bound_name(name).is_empty() => {
+                steps.push(ScopeStep::Bind(path))
             }
-            Sexp::Annotated { subject, .. } => {
-                if let Sexp::Symbol(n, _) = subject.as_ref() {
-                    scope.insert(n.clone());
-                }
-            }
+            Sexp::Bracket(inner, _) => param_paths(inner, path, steps),
             _ => {}
         }
     }
-    scope
 }
 
-/// The variable binders a match pattern introduces: a bare lowercase symbol
-/// (`g`), or the non-head symbols of a constructor pattern (`(Box g)` → `g`).
-/// A wildcard `_`, a nullary constructor (uppercase), and the constructor head
-/// itself bind nothing. Shared with the qualify pass (FIXME 0670; see
-/// `is_binding_form`).
-pub(crate) fn pattern_binders(pattern: &Sexp) -> Vec<String> {
-    match pattern {
-        Sexp::Symbol(n, _) => {
-            if n == "_" || starts_uppercase(n) {
-                vec![]
-            } else {
-                vec![n.clone()]
-            }
-        }
-        Sexp::List(items, _) => items
-            .iter()
-            .skip(1)
-            .filter_map(|s| match s {
-                Sexp::Symbol(n, _) if n != "_" => Some(n.clone()),
-                _ => None,
-            })
-            .collect(),
-        _ => vec![],
-    }
-}
-
-/// Dispatch a binding special form to its scope-aware expander.
-fn expand_binding_form(
-    head: &str,
-    children: &[Sexp],
-    span: Span,
-    resolver: &mut dyn MacroResolver,
-    depth: usize,
-    origin_span: Option<Span>,
-    shadows: &HashSet<String>,
-) -> Result<Sexp, CranelispError> {
-    match head {
-        "let" => expand_let(children, span, resolver, depth, origin_span, shadows),
-        "fn" | "lambda" => expand_fn(children, span, resolver, depth, origin_span, shadows),
-        "defn" | "defn-" => expand_defn(children, span, resolver, depth, origin_span, shadows),
-        "match" => expand_match(children, span, resolver, depth, origin_span, shadows),
-        _ => unreachable!("invariant: is_binding_form gates expand_binding_form"),
-    }
-}
-
-/// `(let [name val …] body)` — each binding NAME is a binder held verbatim
-/// (never macro-expanded), each VALUE is expanded in the scope accumulated so
-/// far (sequential `let*` semantics), and the body is expanded with every bound
-/// name shadowing the module scope (§8.6.3).
-fn expand_let(
-    children: &[Sexp],
-    span: Span,
-    resolver: &mut dyn MacroResolver,
-    depth: usize,
-    origin_span: Option<Span>,
-    shadows: &HashSet<String>,
-) -> Result<Sexp, CranelispError> {
-    if children.len() != 3 {
-        return expand_children_clone(children, span, resolver, depth, origin_span, shadows);
-    }
-    let Sexp::Bracket(bind_items, bracket_span) = &children[1] else {
-        return expand_children_clone(children, span, resolver, depth, origin_span, shadows);
-    };
-    let mut scope = shadows.clone();
-    let mut new_items: Vec<Sexp> = Vec::with_capacity(bind_items.len());
-    let mut i = 0;
-    while i < bind_items.len() {
-        // Binding NAME — a fresh local binder; held verbatim, never expanded.
-        let binder = match &bind_items[i] {
-            Sexp::Symbol(n, _) => Some(n.clone()),
-            _ => None,
-        };
-        new_items.push(bind_items[i].clone());
-        i += 1;
-        // Optional `:Type` annotations on the value are held verbatim.
-        while i < bind_items.len() && is_annotation_symbol(&bind_items[i]) {
-            new_items.push(bind_items[i].clone());
-            i += 1;
-        }
-        // The value expression is expanded in the scope so far (the binder is
-        // NOT yet in scope for its own RHS — sequential `let`).
-        if i < bind_items.len() {
-            let v = expand_scoped(bind_items[i].clone(), resolver, depth, origin_span, &scope)?;
-            new_items.push(v);
-            i += 1;
-        }
-        // The binder now shadows subsequent bindings and the body.
-        if let Some(b) = binder {
-            scope.insert(b);
-        }
-    }
-    let body = expand_scoped(children[2].clone(), resolver, depth, origin_span, &scope)?;
-    Ok(Sexp::List(
-        vec![
-            children[0].clone(),
-            Sexp::Bracket(new_items, *bracket_span),
-            body,
-        ],
-        span,
-    ))
-}
-
-/// `(fn [params] body)` / `(lambda [params] body)` — the param bracket is held
-/// verbatim (binder names, never expanded) and the body is expanded with the
-/// params shadowing the module scope (§8.6.3).
-fn expand_fn(
-    children: &[Sexp],
-    span: Span,
-    resolver: &mut dyn MacroResolver,
-    depth: usize,
-    origin_span: Option<Span>,
-    shadows: &HashSet<String>,
-) -> Result<Sexp, CranelispError> {
-    if children.len() != 3 {
-        return expand_children_clone(children, span, resolver, depth, origin_span, shadows);
-    }
-    let Sexp::Bracket(param_items, _) = &children[1] else {
-        return expand_children_clone(children, span, resolver, depth, origin_span, shadows);
-    };
-    let scope = params_scope(param_items, shadows);
-    let body = expand_scoped(children[2].clone(), resolver, depth, origin_span, &scope)?;
-    Ok(Sexp::List(
-        vec![children[0].clone(), children[1].clone(), body],
-        span,
-    ))
-}
-
-/// `(defn name "doc"? [params] body…)` (single arity) or
-/// `(defn name "doc"? ([params] body) …)` (multi arity) — the head, name, and
-/// optional docstring are held verbatim; each variant's params are held
-/// verbatim and its body expanded with the params shadowing the module scope.
-fn expand_defn(
-    children: &[Sexp],
-    span: Span,
-    resolver: &mut dyn MacroResolver,
-    depth: usize,
-    origin_span: Option<Span>,
-    shadows: &HashSet<String>,
-) -> Result<Sexp, CranelispError> {
+/// `defn` and `defmacro`: the name binds in every body; one signature's
+/// parameters bind its body, each further signature's its own.
+fn defn_steps(children: &[Sexp]) -> Option<Vec<ScopeStep>> {
     if children.len() < 3 {
-        return expand_children_clone(children, span, resolver, depth, origin_span, shadows);
+        return None;
     }
-    let mut out: Vec<Sexp> = Vec::with_capacity(children.len());
-    out.push(children[0].clone()); // defn / defn-
-    out.push(children[1].clone()); // name (a binder — verbatim)
-    // S115 (FIXME 0718 / `expansion-qualification-scope.md` §2.5): the defn NAME
-    // is in scope inside its own body — a self-call is a reference to THIS
-    // definition. Seed it into the body scope so the walk honours the §2.3
-    // enumeration's defn-name binder slot. `qualify_defn` carries the identical
-    // seeding (P7 — one binder model, two walks).
-    let shadows = &match &children[1] {
-        Sexp::Symbol(n, _) => {
-            let mut s = shadows.clone();
-            s.insert(n.clone());
-            s
-        }
-        _ => shadows.clone(),
-    };
-    let mut idx = 2;
-    if let Some(Sexp::Str(..)) = children.get(idx) {
-        out.push(children[idx].clone()); // docstring
-        idx += 1;
+    let mut steps = vec![ScopeStep::Bind(vec![1])];
+    let mut index = 2;
+    if let Some(Sexp::Str(..)) = children.get(index) {
+        index += 1;
     }
-    match children.get(idx) {
-        // Single arity: [params] followed by the body form(s).
-        Some(Sexp::Bracket(param_items, _)) => {
-            let scope = params_scope(param_items, shadows);
-            out.push(children[idx].clone()); // params verbatim
-            for c in &children[idx + 1..] {
-                out.push(expand_scoped(
-                    c.clone(),
-                    resolver,
-                    depth,
-                    origin_span,
-                    &scope,
-                )?);
-            }
+    match children.get(index)? {
+        Sexp::Bracket(params, _) => {
+            let mut body = param_steps(index, params);
+            body.extend((index + 1..children.len()).map(|at| ScopeStep::Read(vec![at])));
+            steps.push(ScopeStep::Within(body));
         }
-        // Multi arity: each remaining child is a `([params] body)` variant.
-        Some(Sexp::List(..)) => {
-            for c in &children[idx..] {
-                out.push(expand_defn_variant(
-                    c,
-                    resolver,
-                    depth,
-                    origin_span,
-                    shadows,
-                )?);
-            }
-        }
-        // Unexpected shape — recurse generically (the AST builder reports it).
         _ => {
-            for c in &children[idx..] {
-                out.push(expand_scoped(
-                    c.clone(),
-                    resolver,
-                    depth,
-                    origin_span,
-                    shadows,
-                )?);
+            for (at, variant) in children.iter().enumerate().skip(index) {
+                match variant {
+                    Sexp::List(items, _) if matches!(items.first(), Some(Sexp::Bracket(..))) => {
+                        let Some(Sexp::Bracket(params, _)) = items.first() else {
+                            continue;
+                        };
+                        let mut body = Vec::new();
+                        param_paths(params, vec![at, 0], &mut body);
+                        body.extend((1..items.len()).map(|item| ScopeStep::Read(vec![at, item])));
+                        steps.push(ScopeStep::Within(body));
+                    }
+                    _ => steps.push(ScopeStep::Read(vec![at])),
+                }
             }
         }
     }
-    Ok(Sexp::List(out, span))
+    Some(steps)
 }
 
-/// A single multi-arity `defn` variant `([params] body)` — params verbatim,
-/// body expanded with the params shadowing the module scope.
-fn expand_defn_variant(
-    sexp: &Sexp,
-    resolver: &mut dyn MacroResolver,
-    depth: usize,
-    origin_span: Option<Span>,
-    shadows: &HashSet<String>,
-) -> Result<Sexp, CranelispError> {
-    let Sexp::List(items, vspan) = sexp else {
-        return expand_scoped(sexp.clone(), resolver, depth, origin_span, shadows);
+/// `let`: each value is read before its own name binds; the body last.
+fn let_steps(children: &[Sexp]) -> Option<Vec<ScopeStep>> {
+    let [_, Sexp::Bracket(bindings, _), _] = children else {
+        return None;
     };
-    let Some(Sexp::Bracket(param_items, _)) = items.first() else {
-        return expand_scoped(sexp.clone(), resolver, depth, origin_span, shadows);
-    };
-    if items.len() != 2 {
-        return expand_scoped(sexp.clone(), resolver, depth, origin_span, shadows);
+    let mut steps = Vec::new();
+    let mut index = 0;
+    while index < bindings.len() {
+        let binder = index;
+        index += 1;
+        while index < bindings.len() && is_annotation_symbol(&bindings[index]) {
+            index += 1;
+        }
+        if index < bindings.len() {
+            steps.push(ScopeStep::Read(vec![1, index]));
+            index += 1;
+        }
+        if matches!(bindings[binder], Sexp::Symbol(..)) {
+            steps.push(ScopeStep::Bind(vec![1, binder]));
+        }
     }
-    let scope = params_scope(param_items, shadows);
-    let body = expand_scoped(items[1].clone(), resolver, depth, origin_span, &scope)?;
-    Ok(Sexp::List(vec![items[0].clone(), body], *vspan))
+    steps.push(ScopeStep::Read(vec![2]));
+    Some(steps)
 }
 
-/// `(match scrutinee… [pat body pat body …])` — the scrutinee is expanded in
-/// the current scope; each arm's PATTERN is held verbatim (its variables are
-/// binders, not reads) and its BODY expanded with those pattern variables
-/// shadowing the module scope (§8.6.3). The arms bracket is the last child.
-fn expand_match(
-    children: &[Sexp],
+/// `match`: the scrutinees are read; each arm's pattern variables bind its
+/// body.
+fn match_steps(children: &[Sexp]) -> Option<Vec<ScopeStep>> {
+    let last = children.len().checked_sub(1)?;
+    let (true, Sexp::Bracket(arms, _)) = (children.len() >= 3, &children[last]) else {
+        return None;
+    };
+    if !arms.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut steps: Vec<ScopeStep> = (1..last).map(|at| ScopeStep::Read(vec![at])).collect();
+    for arm in (0..arms.len()).step_by(2) {
+        let mut paths = Vec::new();
+        pattern_binder_paths(&arms[arm], vec![last, arm], &mut paths);
+        let mut body: Vec<ScopeStep> = paths.into_iter().map(ScopeStep::Bind).collect();
+        body.push(ScopeStep::Read(vec![last, arm + 1]));
+        steps.push(ScopeStep::Within(body));
+    }
+    Some(steps)
+}
+
+fn pattern_binder_paths(pattern: &Sexp, at: Path, paths: &mut Vec<Path>) {
+    match pattern {
+        Sexp::Symbol(name, _, _) => {
+            if name != "_" && !starts_uppercase(name) && !name.contains('/') {
+                paths.push(at);
+            }
+        }
+        Sexp::List(items, _) => {
+            for (position, item) in items.iter().enumerate().skip(1) {
+                pattern_binder_paths(item, prefixed_path(&at, position), paths);
+            }
+        }
+        Sexp::Bracket(items, _) => {
+            for (position, item) in items.iter().enumerate() {
+                pattern_binder_paths(item, prefixed_path(&at, position), paths);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn prefixed_path(at: &[usize], position: usize) -> Path {
+    at.iter().copied().chain([position]).collect()
+}
+
+/// A trait or impl method `(name "doc"? [params] tail…)` at child `index`:
+/// its parameters bind its tail, the default body when it has one.
+fn method_steps(index: usize, method: &Sexp) -> Option<ScopeStep> {
+    let Sexp::List(items, _) = method else {
+        return None;
+    };
+    let params_at = match items.get(1)? {
+        Sexp::Str(..) => 2,
+        _ => 1,
+    };
+    let Some(Sexp::Bracket(params, _)) = items.get(params_at) else {
+        return None;
+    };
+    let mut body = Vec::new();
+    param_paths(params, vec![index, params_at], &mut body);
+    body.extend((params_at + 1..items.len()).map(|at| ScopeStep::Read(vec![index, at])));
+    Some(ScopeStep::Within(body))
+}
+
+/// The node at `path` among `children`.
+pub(crate) fn node_at<'a>(children: &'a [Sexp], path: &[usize]) -> Option<&'a Sexp> {
+    let (first, rest) = path.split_first()?;
+    let mut node = children.get(*first)?;
+    for index in rest {
+        node = match node {
+            Sexp::List(items, _) | Sexp::Bracket(items, _) => items.get(*index)?,
+            Sexp::Annotated {
+                annotation,
+                subject,
+                ..
+            } => match index {
+                0 => annotation,
+                _ => subject,
+            },
+            _ => return None,
+        };
+    }
+    Some(node)
+}
+
+/// The node at `path` among `children`, to rewrite.
+pub(crate) fn node_at_mut<'a>(children: &'a mut [Sexp], path: &[usize]) -> Option<&'a mut Sexp> {
+    let (first, rest) = path.split_first()?;
+    let mut node = children.get_mut(*first)?;
+    for index in rest {
+        node = match node {
+            Sexp::List(items, _) | Sexp::Bracket(items, _) => items.get_mut(*index)?,
+            Sexp::Annotated {
+                annotation,
+                subject,
+                ..
+            } => match index {
+                0 => annotation,
+                _ => subject,
+            },
+            _ => return None,
+        };
+    }
+    Some(node)
+}
+
+/// Expand a binding form by its scope steps ([`binding_steps`]): each read
+/// expands in the scope its binders give it, and every other child is held
+/// as written. A binder records the expansion of the template that wrote it,
+/// so a template's head is shielded only by its own expansion's binder
+/// (`design/int/expansion-qualification-scope.md` §5.3).
+fn expand_binding_form(
+    children: Vec<Sexp>,
+    steps: &[ScopeStep],
     span: Span,
     resolver: &mut dyn MacroResolver,
-    depth: usize,
-    origin_span: Option<Span>,
-    shadows: &HashSet<String>,
+    walk: (usize, Option<Span>),
+    shadows: &Scope,
 ) -> Result<Sexp, CranelispError> {
-    if children.len() < 3 {
-        return expand_children_clone(children, span, resolver, depth, origin_span, shadows);
-    }
-    let last = children.len() - 1;
-    let Sexp::Bracket(arm_items, arms_span) = &children[last] else {
-        return expand_children_clone(children, span, resolver, depth, origin_span, shadows);
-    };
-    let mut out: Vec<Sexp> = Vec::with_capacity(children.len());
-    out.push(children[0].clone()); // match
-    // Scrutinee region (possibly a `:Type form` pair) — ordinary reads.
-    for c in &children[1..last] {
-        out.push(expand_scoped(
-            c.clone(),
-            resolver,
-            depth,
-            origin_span,
-            shadows,
-        )?);
-    }
-    if !arm_items.len().is_multiple_of(2) {
-        // Malformed arms — recurse generically (the AST builder reports it).
-        let expanded: Vec<Sexp> = arm_items
-            .iter()
-            .map(|c| expand_scoped(c.clone(), resolver, depth, origin_span, shadows))
-            .collect::<Result<Vec<_>, _>>()?;
-        out.push(Sexp::Bracket(expanded, *arms_span));
-        return Ok(Sexp::List(out, span));
-    }
-    let mut new_arms: Vec<Sexp> = Vec::with_capacity(arm_items.len());
-    let mut i = 0;
-    while i + 1 < arm_items.len() {
-        let pattern = &arm_items[i];
-        let body = &arm_items[i + 1];
-        let mut scope = shadows.clone();
-        scope.extend(pattern_binders(pattern));
-        new_arms.push(pattern.clone()); // pattern verbatim (binders, not reads)
-        new_arms.push(expand_scoped(
-            body.clone(),
-            resolver,
-            depth,
-            origin_span,
-            &scope,
-        )?);
-        i += 2;
-    }
-    out.push(Sexp::Bracket(new_arms, *arms_span));
-    Ok(Sexp::List(out, span))
+    let mut children = children;
+    expand_steps(&mut children, steps, resolver, walk, &mut shadows.clone())?;
+    Ok(Sexp::List(children, span))
 }
 
-/// Execute one recognized macro call through the [`JitMacroExpander`]
-/// (`cranelisp_types::MacroExpander`) boundary, then re-expand the result to
-/// fixpoint. The walk recognized `fq` via the LOCKED types primitive and the
-/// resolver ensured its clause code is in memory; execution is uniform.
-///
-/// `call_span` is the user-call span to attribute this invocation to — the
-/// original top-level call, not the synthetic offset of a recursive-expansion
-/// self-call (FIXME 0485). The result's nested calls inherit it via
-/// `origin_span = Some(call_span)`.
+fn expand_steps(
+    children: &mut [Sexp],
+    steps: &[ScopeStep],
+    resolver: &mut dyn MacroResolver,
+    (depth, origin_span): (usize, Option<Span>),
+    scope: &mut Scope,
+) -> Result<(), CranelispError> {
+    for step in steps {
+        match step {
+            ScopeStep::Read(path) => {
+                if let Some(node) = node_at_mut(children, path) {
+                    let read = std::mem::replace(node, Sexp::List(Vec::new(), Span::SYNTHETIC));
+                    *node = expand_scoped(read, resolver, depth, origin_span, scope)?;
+                }
+            }
+            ScopeStep::Bind(path) => {
+                if let Some(binder) = node_at(children, path) {
+                    template_scope::bind(scope, binder, resolver.expansion_ids());
+                }
+            }
+            ScopeStep::Within(inner) => expand_steps(
+                children,
+                inner,
+                resolver,
+                (depth, origin_span),
+                &mut scope.clone(),
+            )?,
+        }
+    }
+    Ok(())
+}
+
 /// Invoke the recognised macro `fq` once on `args` and return its output,
-/// qualified for the using module, not yet expanded itself.
+/// stamped (`design/int/expansion-qualification-scope.md` §5.2) and not yet
+/// expanded itself, with the first module-phase declaration the clause wrote
+/// (§5.5). The invocation takes the written form's next identity (§6.1),
+/// and the output's template symbols carry `Module(fq.module)`, numbered in the
+/// resolver's expansion ids; the caller's own symbols keep their scopes.
+/// This is the one stamping site; `/expand` walks it too.
 fn invoke_recognized(
     fq: &FQSymbol,
     args: &[Sexp],
     call_span: Span,
     resolver: &mut dyn MacroResolver,
-    shadows: &HashSet<String>,
-) -> Result<Sexp, CranelispError> {
+) -> Result<Invoked, CranelispError> {
     #[cfg(test)]
     invocations::record(fq.symbol.as_ref());
+    let identity = resolver.expansion_ids().next_identity(fq, call_span);
     let expansion = {
         let expander = JitMacroExpander {
             symbol_tables: resolver.symbol_tables(),
         };
-        expander
-            .invoke_expansion(fq, args, call_span)
-            .map_err(|e| CranelispError::MacroError {
-                message: e.to_string(),
-                location: ErrorLocation::from_span(call_span),
-            })?
+        expander.invoke_expansion(fq, args, &identity, call_span)?
     };
-    // A macro from another module has its output qualified against that one
-    // defining module before re-expansion, so a call to one of its own macros
-    // is recognised through the qualified head from the using module
-    // (spec §9.3.4, `design/int/s125-binary-clean.md` §5.2). The caller's own
-    // text in the output stays bare (spec §8.6.1). This is the one
-    // qualification site; `/expand` walks it too.
-    Ok(if fq.module == *resolver.current_module() {
-        expansion.sexp
-    } else {
-        qualify::qualify_expansion(
-            qualify::QualifyScope {
-                symbol_tables: resolver.symbol_tables(),
-                current_module: resolver.current_module(),
-                defining_module: &fq.module,
-                caller_text: &expansion.caller_text,
-            },
-            expansion.sexp,
-            shadows,
-        )
+    resolver.expansion_ids().record(&expansion);
+    crate::template_census::stamp(&expansion, fq, call_span);
+    let declaration = emitted_declaration(&expansion.sexp).cloned();
+    Ok(Invoked {
+        output: expansion.sexp,
+        declaration,
     })
+}
+
+/// One invocation's output and the module-phase declaration the clause
+/// wrote in it, if any.
+struct Invoked {
+    output: Sexp,
+    declaration: Option<Sexp>,
+}
+
+/// The first module-phase declaration of a clause's output: the output
+/// itself, or a member of a `begin` at any depth. A declaration-shaped form
+/// inside an expression is no declaration position and is not read.
+fn emitted_declaration(output: &Sexp) -> Option<&Sexp> {
+    if cranelisp_frontend::is_begin(output)
+        && let Sexp::List(items, _) = output
+    {
+        return items.iter().skip(1).find_map(emitted_declaration);
+    }
+    crate::process_form::form_dispatch::module_phase_head(output).map(|_| output)
+}
+
+/// The refusal of a module-phase declaration in the output of macro
+/// `emitter` (language §2.1, §8.12.1), located at `location`. Names the
+/// written call's macro too when another macro's call emitted it.
+pub(crate) fn emitted_declaration_error(
+    declaration: &Sexp,
+    emitter: &FQSymbol,
+    written_macro: &FQSymbol,
+    location: Span,
+) -> CranelispError {
+    let mut text = declaration.format_flat();
+    if text.chars().count() > 48 {
+        text = text.chars().take(45).collect::<String>() + "…";
+    }
+    let called_from = if emitter == written_macro {
+        String::new()
+    } else {
+        format!(" (called from macro `{written_macro}`)")
+    };
+    CranelispError::MacroError {
+        message: format!(
+            "module-phase declaration `{text}` may not appear in the output of macro \
+             `{emitter}`{called_from}; module-phase declarations precede a module's \
+             other forms (spec §2.1, §8.12.1)"
+        ),
+        location: ErrorLocation::from_span(location),
+    }
 }
 
 /// One step of a top-level form's expansion (`design/int/s127-module-load-drive.md`
 /// §2.3, *The walk*): a macro call is invoked once and its output returned
 /// unexpanded, for the walk to enter; any other form expands fully.
 pub(crate) enum OneStep {
-    Call { fq: FQSymbol, output: Sexp },
+    /// A call's output, and the module-phase declaration its clause wrote,
+    /// which the walk refuses.
+    Call {
+        fq: FQSymbol,
+        output: Sexp,
+        declaration: Option<Sexp>,
+    },
     Expanded(Sexp),
 }
 
@@ -1329,28 +1517,34 @@ pub(crate) fn expand_one_step(
     resolver: &mut dyn MacroResolver,
     origin_span: Option<Span>,
 ) -> Result<OneStep, CranelispError> {
-    let shadows = HashSet::new();
     let call = match &sexp {
         Sexp::List(children, span) if !children.is_empty() => match &children[0] {
-            Sexp::Symbol(head, head_span)
+            Sexp::Symbol(head, head_span, scope)
                 if quote_head(children).is_none() && !is_binding_form(head) =>
             {
                 resolver
-                    .recognize(head, *head_span)?
+                    .recognize(head, scope, *head_span)?
                     .map(|fq| (fq, &children[1..], *span))
             }
             _ => None,
         },
-        Sexp::Symbol(name, span) => resolver
-            .recognize(name, *span)?
+        Sexp::Symbol(name, span, scope) => resolver
+            .recognize(name, scope, *span)?
             .map(|fq| (fq, &[][..], *span)),
         _ => None,
     };
     match call {
         Some((fq, args, span)) => {
             let call_span = origin_span.unwrap_or(span);
-            let output = invoke_recognized(&fq, args, call_span, resolver, &shadows)?;
-            Ok(OneStep::Call { fq, output })
+            let Invoked {
+                output,
+                declaration,
+            } = invoke_recognized(&fq, args, call_span, resolver)?;
+            Ok(OneStep::Call {
+                fq,
+                output,
+                declaration,
+            })
         }
         None => expand_sexp_recursive(sexp, resolver, 0, origin_span).map(OneStep::Expanded),
     }
@@ -1397,7 +1591,7 @@ fn expand_recognized_macro(
     call: RecognizedCall<'_>,
     resolver: &mut dyn MacroResolver,
     depth: usize,
-    shadows: &HashSet<String>,
+    shadows: &Scope,
 ) -> Result<Sexp, CranelispError> {
     let RecognizedCall {
         fq,
@@ -1405,7 +1599,15 @@ fn expand_recognized_macro(
         call_span,
         took_level,
     } = call;
-    let result = invoke_recognized(&fq, args, call_span, resolver, shadows)?;
+    let Invoked {
+        output: result,
+        declaration,
+    } = invoke_recognized(&fq, args, call_span, resolver)?;
+    // In expression position a declaration is no declaration: refused as at
+    // top level.
+    if let Some(declaration) = declaration {
+        return Err(emitted_declaration_error(&declaration, &fq, &fq, call_span));
+    }
     // Re-expand the result (may contain further macro calls); nested calls in
     // the expansion inherit the user-call span as their error-attribution origin.
     // The expansion is spliced into the current position, so it stays under the
@@ -1457,11 +1659,13 @@ mod tests {
         tables: dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
         macro_name: &'static str,
         asked: Vec<String>,
+        ids: template_scope::ExpansionIds,
     }
     impl MacroResolver for RecognizeOneStub {
         fn recognize(
             &mut self,
             name: &str,
+            _scope: &ReferenceScope,
             _span: Span,
         ) -> Result<Option<FQSymbol>, CranelispError> {
             self.asked.push(name.to_string());
@@ -1479,9 +1683,8 @@ mod tests {
         ) -> &dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable> {
             &self.tables
         }
-        fn current_module(&self) -> &ModuleFullPath {
-            static USER: std::sync::OnceLock<ModuleFullPath> = std::sync::OnceLock::new();
-            USER.get_or_init(|| ModuleFullPath::from("user"))
+        fn expansion_ids(&mut self) -> &mut template_scope::ExpansionIds {
+            &mut self.ids
         }
     }
 
@@ -1490,8 +1693,7 @@ mod tests {
     // expression: the walk MUST NOT expand it even when that name is currently
     // registered as a zero-arg macro. This is the D1 co-load shape (a
     // macro-defining macro's output redefines a name that is already a macro —
-    // poisoned-regen reload, or the cache-preloaded table during a restart
-    // recompile); without the shield the name rewrites to its expansion and
+    // poisoned-regen reload); without the shield the name rewrites to its expansion and
     // `parse_defmacro` dies with "defmacro name must be a symbol".
     #[test]
     fn expand_defmacro_name_position_shielded_from_zero_arg_macro() {
@@ -1499,6 +1701,7 @@ mod tests {
             tables: dashmap::DashMap::new(),
             macro_name: "x",
             asked: Vec::new(),
+            ids: template_scope::ExpansionIds::default(),
         };
         let form = cranelisp_frontend::parse("(defmacro x [] 1)")
             .unwrap()
@@ -1528,6 +1731,7 @@ mod tests {
             tables: dashmap::DashMap::new(),
             macro_name: "x",
             asked: Vec::new(),
+            ids: template_scope::ExpansionIds::default(),
         };
         let form = cranelisp_frontend::parse("(add-i64 x 1)")
             .unwrap()
@@ -1552,6 +1756,7 @@ mod tests {
             tables: dashmap::DashMap::new(),
             macro_name,
             asked: Vec::new(),
+            ids: template_scope::ExpansionIds::default(),
         }
     }
 
@@ -1618,8 +1823,8 @@ mod tests {
     // zero-arg macro whose name collides with the `defn` being defined does NOT
     // expand in that body. `expansion-qualification-scope.md` §2.5 rules that
     // BOTH scope-aware walks seed the name; this is the EXPANDER half of that
-    // mirror (`qualify_defn`'s half is pinned by
-    // `macro_resolution::tests::qualify_seeds_defn_name_into_its_body_scope`).
+    // mirror (the pass's half is pinned by
+    // `template_scope::tests::each_binder_form_binds_its_own_expansions_reads`).
     //
     // On this side the seeded set gates macro EXPANSION, so the seeding is a real
     // behaviour change and needs its own standing guard: reverting the expander
@@ -1655,8 +1860,7 @@ mod tests {
     }
 
     // spec: spec/08-modules.md §8.6.3 — multi-arity variant bodies share the same
-    // defn self-name scope (`expansion-qualification-scope.md` §2.5; the twin of
-    // `macro_resolution::tests::qualify_seeds_defn_name_into_multi_arity_variant_bodies`).
+    // defn self-name scope (`expansion-qualification-scope.md` §2.5).
     // Same fail-on-revert and same in-cell control as the single-arity cell.
     #[test]
     fn defn_name_shadows_zero_arg_macro_in_multi_arity_variant_bodies() {
@@ -1929,8 +2133,9 @@ mod tests {
             symbol: Symbol::from("twice"),
         };
         let err = expander
-            .invoke(&fq, &[], Span::SYNTHETIC)
-            .expect_err("clause code is absent");
+            .invoke_expansion(&fq, &[], "0_0", Span::SYNTHETIC)
+            .err()
+            .expect("clause code is absent");
         match err {
             MacroInvokeError::Aborted { message, .. } => {
                 assert!(
@@ -1942,7 +2147,56 @@ mod tests {
         }
     }
 
-    /// Hand-build a `MacroClauseEntry` with the given fixed-param count and
+    fn invoke_errors(message: &str) -> [MacroInvokeError; 2] {
+        let fq = || FQSymbol {
+            module: "control".into(),
+            symbol: "cond".into(),
+        };
+        let span = Span::new(12, 21);
+        [
+            MacroInvokeError::Aborted {
+                fq: fq(),
+                message: message.into(),
+                span,
+            },
+            MacroInvokeError::Malformed {
+                fq: fq(),
+                message: message.into(),
+                span,
+            },
+        ]
+    }
+
+    fn assert_names_the_macro(error: &MacroInvokeError) {
+        let rendered = error.to_string();
+        assert!(rendered.contains("control/cond"), "{rendered}");
+        assert!(!rendered.contains("FQSymbol {"), "{rendered}");
+    }
+
+    #[test]
+    fn aborted_display_uses_fq_display_not_debug() {
+        assert_names_the_macro(&invoke_errors("body stopped")[0]);
+    }
+
+    #[test]
+    fn malformed_display_uses_fq_display_not_debug() {
+        assert_names_the_macro(&invoke_errors("not a heap pointer")[1]);
+    }
+
+    // Row EL-2: the caller's error states the position, in the unit it
+    // presents; a span here would be a second one, in bytes.
+    #[test]
+    fn display_renders_the_macro_and_the_message_and_no_span() {
+        assert_eq!(
+            invoke_errors("no clause takes 2 arguments").map(|error| error.to_string()),
+            [
+                "macro `control/cond` aborted: no clause takes 2 arguments",
+                "macro `control/cond` returned malformed sexp: no clause takes 2 arguments",
+            ]
+        );
+    }
+
+    /// Hand-build a `MacroClauseDescriptor` with the given fixed-param count and
     /// variadic flag; the `func_ptr` is never dereferenced by the diagnostic
     /// path (clause matching + message building read only `params`/`rest_param`).
     fn clause(fixed: usize, variadic: bool) -> MacroClauseDescriptor {
@@ -2002,7 +2256,7 @@ mod tests {
     }
 
     // spec: spec/09-macros.md §9.4 — the arity description is derived from the
-    // MacroClauseEntry shapes for ANY multi-clause macro, not a cond-hardcoded
+    // MacroClauseDescriptor shapes for ANY multi-clause macro, not a cond-hardcoded
     // string: fixed count, `+` for variadic, dedup, joined for display.
     #[test]
     fn describe_clause_arities_is_general_not_cond_specific() {
@@ -2148,13 +2402,21 @@ mod tests {
             Sexp::Bool(true, Span::SYNTHETIC),
             Sexp::Bool(false, Span::SYNTHETIC),
             Sexp::Str("hello world".to_string(), Span::SYNTHETIC),
-            Sexp::Symbol("my-var".to_string(), Span::SYNTHETIC),
+            Sexp::Symbol(
+                "my-var".to_string(),
+                Span::SYNTHETIC,
+                cranelisp_types::ReferenceScope::Enclosing,
+            ),
             Sexp::List(
                 vec![Sexp::Int(1, Span::SYNTHETIC), Sexp::Int(2, Span::SYNTHETIC)],
                 Span::SYNTHETIC,
             ),
             Sexp::Bracket(
-                vec![Sexp::Symbol("x".to_string(), Span::SYNTHETIC)],
+                vec![Sexp::Symbol(
+                    "x".to_string(),
+                    Span::SYNTHETIC,
+                    cranelisp_types::ReferenceScope::Enclosing,
+                )],
                 Span::SYNTHETIC,
             ),
         ];
@@ -2170,7 +2432,7 @@ mod tests {
                 }
                 (Sexp::Bool(a, _), Sexp::Bool(b, _)) => assert_eq!(a, b),
                 (Sexp::Str(a, _), Sexp::Str(b, _)) => assert_eq!(a, b),
-                (Sexp::Symbol(a, _), Sexp::Symbol(b, _)) => assert_eq!(a, b),
+                (Sexp::Symbol(a, _, _), Sexp::Symbol(b, _, _)) => assert_eq!(a, b),
                 (Sexp::List(a, _), Sexp::List(b, _)) => assert_eq!(a.len(), b.len()),
                 (Sexp::Bracket(a, _), Sexp::Bracket(b, _)) => assert_eq!(a.len(), b.len()),
                 _ => panic!(
@@ -2187,7 +2449,11 @@ mod tests {
     fn test_slist_roundtrip() {
         let items = vec![
             marshal::sexp_to_runtime(&Sexp::Int(1, Span::SYNTHETIC)),
-            marshal::sexp_to_runtime(&Sexp::Symbol("x".to_string(), Span::SYNTHETIC)),
+            marshal::sexp_to_runtime(&Sexp::Symbol(
+                "x".to_string(),
+                Span::SYNTHETIC,
+                cranelisp_types::ReferenceScope::Enclosing,
+            )),
             marshal::sexp_to_runtime(&Sexp::Str("hello".to_string(), Span::SYNTHETIC)),
         ];
         let slist = marshal::build_runtime_slist(items);
@@ -2197,7 +2463,11 @@ mod tests {
         let wrapped = Sexp::List(
             vec![
                 Sexp::Int(1, Span::SYNTHETIC),
-                Sexp::Symbol("x".to_string(), Span::SYNTHETIC),
+                Sexp::Symbol(
+                    "x".to_string(),
+                    Span::SYNTHETIC,
+                    cranelisp_types::ReferenceScope::Enclosing,
+                ),
                 Sexp::Str("hello".to_string(), Span::SYNTHETIC),
             ],
             Span::SYNTHETIC,
@@ -2208,7 +2478,7 @@ mod tests {
         if let Sexp::List(children, _) = back {
             assert_eq!(children.len(), 3);
             assert!(matches!(&children[0], Sexp::Int(1, _)));
-            assert!(matches!(&children[1], Sexp::Symbol(s, _) if s == "x"));
+            assert!(matches!(&children[1], Sexp::Symbol(s, _, _) if s == "x"));
             assert!(matches!(&children[2], Sexp::Str(s, _) if s == "hello"));
         } else {
             panic!("expected List");

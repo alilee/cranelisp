@@ -287,6 +287,7 @@ mod tests {
             variants: vec![DefnVariant {
                 params: vec![(Symbol::from("v"), None)],
                 body: Expr::Var {
+                    scope: cranelisp_types::ReferenceScope::Enclosing,
                     name: Symbol::from("v"),
                     span: Span::new(40, 41),
                     resolved_call: None,
@@ -311,6 +312,7 @@ mod tests {
         };
         let continuation = Expr::Apply {
             callee: Box::new(Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("keep$String"),
                 span: call_span,
                 resolved_call: sig_dispatch(),
@@ -320,6 +322,7 @@ mod tests {
                 ))),
             }),
             args: vec![Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("h"),
                 span: Span::new(78, 79),
                 resolved_call: None,

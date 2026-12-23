@@ -1,0 +1,1233 @@
+{
+  "build_id": "0.1.0+cacc2f7a5359",
+  "exports": [],
+  "imports": [],
+  "lookup_dependencies": [
+    "primitives"
+  ],
+  "module_preamble": null,
+  "next_seq": 0,
+  "path": "lib",
+  "platforms": [],
+  "schema_version": 48,
+  "submodules": [],
+  "symbols": {
+    "(lib/Box.Bx [primitives/Int] (lib/Box primitives/Int))": {
+      "binding": {
+        "declaration": {
+          "Callable": {
+            "arm": {
+              "life": {
+                "Concrete": {
+                  "ast": {
+                    "body": {
+                      "ConstrADT": {
+                        "fields": [
+                          {
+                            "Var": {
+                              "inferred_type": "Int",
+                              "name": "v",
+                              "resolved_call": null,
+                              "scope": "Enclosing",
+                              "span": {
+                                "end": 0,
+                                "start": 0
+                              }
+                            }
+                          }
+                        ],
+                        "inferred_type": {
+                          "ADT": [
+                            {
+                              "module": "lib",
+                              "name": "Box"
+                            },
+                            [
+                              "Int"
+                            ]
+                          ]
+                        },
+                        "span": {
+                          "end": 0,
+                          "start": 0
+                        },
+                        "tag": 0,
+                        "type_name": {
+                          "module": "lib",
+                          "name": "Box"
+                        }
+                      }
+                    },
+                    "params": [
+                      [
+                        "v",
+                        null
+                      ]
+                    ],
+                    "span": {
+                      "end": 0,
+                      "start": 0
+                    }
+                  },
+                  "callees": [],
+                  "minted_from": {
+                    "template": {
+                      "Binding": {
+                        "module": "lib",
+                        "symbol": "Box.Bx"
+                      }
+                    },
+                    "type_args": [
+                      "Int"
+                    ]
+                  },
+                  "mode_summary": {
+                    "param_flow": [
+                      "Consumed"
+                    ],
+                    "param_modes": [
+                      "Copy"
+                    ],
+                    "result": {
+                      "MayAliasOf": 0
+                    },
+                    "result_unique": true,
+                    "spark_ops": [
+                      false
+                    ]
+                  },
+                  "realization": {
+                    "Body": {
+                      "view": {
+                        "body": {
+                          "ConstrADT": {
+                            "confined": true,
+                            "escapes": true,
+                            "fields": [
+                              {
+                                "Var": {
+                                  "resolution": {
+                                    "Local": {
+                                      "binder": "v",
+                                      "binding_span": {
+                                        "end": 0,
+                                        "start": 0
+                                      }
+                                    }
+                                  },
+                                  "resolved_call": null,
+                                  "span": {
+                                    "end": 0,
+                                    "start": 0
+                                  },
+                                  "ty": "Int"
+                                }
+                              }
+                            ],
+                            "span": {
+                              "end": 0,
+                              "start": 0
+                            },
+                            "tag": 0,
+                            "ty": {
+                              "ADT": [
+                                {
+                                  "module": "lib",
+                                  "name": "Box"
+                                },
+                                [
+                                  "Int"
+                                ]
+                              ]
+                            },
+                            "type_name": {
+                              "module": "lib",
+                              "name": "Box"
+                            },
+                            "unique_static": true
+                          }
+                        },
+                        "mode_summary": {
+                          "param_flow": [
+                            "Consumed"
+                          ],
+                          "param_modes": [
+                            "Copy"
+                          ],
+                          "result": {
+                            "MayAliasOf": 0
+                          },
+                          "result_unique": true,
+                          "spark_ops": [
+                            false
+                          ]
+                        },
+                        "name": "(lib/Box.Bx [primitives/Int] (lib/Box primitives/Int))",
+                        "params": [
+                          "v"
+                        ],
+                        "span": {
+                          "end": 0,
+                          "start": 0
+                        }
+                      }
+                    }
+                  },
+                  "slot": 2,
+                  "value_use": false
+                }
+              },
+              "param_names": [
+                "v"
+              ],
+              "scheme": {
+                "constraints": {},
+                "ty": {
+                  "Fn": [
+                    [
+                      "Int"
+                    ],
+                    {
+                      "ADT": [
+                        {
+                          "module": "lib",
+                          "name": "Box"
+                        },
+                        [
+                          "Int"
+                        ]
+                      ]
+                    }
+                  ]
+                },
+                "type_vars": []
+              }
+            },
+            "docstring": null,
+            "origin": {
+              "Ctor": {
+                "field_count": 1,
+                "tag": 0,
+                "type_def": null,
+                "type_name": {
+                  "module": "lib",
+                  "name": "Box"
+                }
+              }
+            },
+            "seq": 0
+          }
+        },
+        "visibility": "Public"
+      },
+      "references": []
+    },
+    "(lib/g [(lib/Box primitives/Int)] primitives/Int)": {
+      "binding": {
+        "declaration": {
+          "Callable": {
+            "arm": {
+              "life": {
+                "Concrete": {
+                  "ast": {
+                    "body": {
+                      "IntLit": {
+                        "inferred_type": "Int",
+                        "span": {
+                          "end": 132,
+                          "start": 131
+                        },
+                        "value": 5
+                      }
+                    },
+                    "params": [
+                      [
+                        "x",
+                        {
+                          "Named": {
+                            "module": null,
+                            "name": "E",
+                            "scope": "Enclosing"
+                          }
+                        }
+                      ]
+                    ],
+                    "span": {
+                      "end": 133,
+                      "start": 116
+                    }
+                  },
+                  "callees": [],
+                  "minted_from": {
+                    "template": {
+                      "Binding": {
+                        "module": "lib",
+                        "symbol": "g"
+                      }
+                    },
+                    "type_args": [
+                      {
+                        "ADT": [
+                          {
+                            "module": "lib",
+                            "name": "Box"
+                          },
+                          [
+                            "Int"
+                          ]
+                        ]
+                      }
+                    ]
+                  },
+                  "mode_summary": {
+                    "param_flow": [
+                      "Consumed"
+                    ],
+                    "param_modes": [
+                      "Borrowed"
+                    ],
+                    "result": "Fresh",
+                    "result_unique": true,
+                    "spark_ops": [
+                      false
+                    ]
+                  },
+                  "realization": {
+                    "Body": {
+                      "view": {
+                        "body": {
+                          "IntLit": {
+                            "span": {
+                              "end": 132,
+                              "start": 131
+                            },
+                            "ty": "Int",
+                            "value": 5
+                          }
+                        },
+                        "mode_summary": {
+                          "param_flow": [
+                            "Consumed"
+                          ],
+                          "param_modes": [
+                            "Borrowed"
+                          ],
+                          "result": "Fresh",
+                          "result_unique": true,
+                          "spark_ops": [
+                            false
+                          ]
+                        },
+                        "name": "(lib/g [(lib/Box primitives/Int)] primitives/Int)",
+                        "params": [
+                          "x"
+                        ],
+                        "span": {
+                          "end": 133,
+                          "start": 116
+                        }
+                      }
+                    }
+                  },
+                  "slot": 1,
+                  "value_use": false
+                }
+              },
+              "param_names": [
+                "x"
+              ],
+              "scheme": {
+                "constraints": {},
+                "ty": {
+                  "Fn": [
+                    [
+                      {
+                        "ADT": [
+                          {
+                            "module": "lib",
+                            "name": "Box"
+                          },
+                          [
+                            "Int"
+                          ]
+                        ]
+                      }
+                    ],
+                    "Int"
+                  ]
+                },
+                "type_vars": []
+              }
+            },
+            "docstring": null,
+            "origin": "Plain",
+            "seq": 0
+          }
+        },
+        "visibility": "Public"
+      },
+      "references": []
+    },
+    "Box": {
+      "binding": {
+        "declaration": {
+          "Type": {
+            "Defined": {
+              "docstring": null,
+              "info": {
+                "constructors": [
+                  "Bx"
+                ],
+                "name": {
+                  "module": "lib",
+                  "name": "Box"
+                },
+                "type_params": [
+                  "a"
+                ]
+              }
+            }
+          }
+        },
+        "visibility": "Public"
+      },
+      "references": []
+    },
+    "Box.Bx": {
+      "binding": {
+        "declaration": {
+          "Callable": {
+            "arm": {
+              "life": {
+                "Template": {
+                  "body": {
+                    "Synth": {
+                      "variant": {
+                        "body": {
+                          "ConstrADT": {
+                            "fields": [
+                              {
+                                "Var": {
+                                  "inferred_type": {
+                                    "Var": 9
+                                  },
+                                  "name": "v",
+                                  "resolved_call": null,
+                                  "scope": "Enclosing",
+                                  "span": {
+                                    "end": 0,
+                                    "start": 0
+                                  }
+                                }
+                              }
+                            ],
+                            "inferred_type": {
+                              "ADT": [
+                                {
+                                  "module": "lib",
+                                  "name": "Box"
+                                },
+                                [
+                                  {
+                                    "Var": 9
+                                  }
+                                ]
+                              ]
+                            },
+                            "span": {
+                              "end": 0,
+                              "start": 0
+                            },
+                            "tag": 0,
+                            "type_name": {
+                              "module": "lib",
+                              "name": "Box"
+                            }
+                          }
+                        },
+                        "params": [
+                          [
+                            "v",
+                            null
+                          ]
+                        ],
+                        "span": {
+                          "end": 0,
+                          "start": 0
+                        }
+                      }
+                    }
+                  },
+                  "callees": [],
+                  "kind": "Parametric"
+                }
+              },
+              "param_names": [
+                "v"
+              ],
+              "scheme": {
+                "constraints": {},
+                "ty": {
+                  "Fn": [
+                    [
+                      {
+                        "Var": 9
+                      }
+                    ],
+                    {
+                      "ADT": [
+                        {
+                          "module": "lib",
+                          "name": "Box"
+                        },
+                        [
+                          {
+                            "Var": 9
+                          }
+                        ]
+                      ]
+                    }
+                  ]
+                },
+                "type_vars": [
+                  9
+                ]
+              }
+            },
+            "docstring": null,
+            "origin": {
+              "Ctor": {
+                "field_count": 1,
+                "tag": 0,
+                "type_def": null,
+                "type_name": {
+                  "module": "lib",
+                  "name": "Box"
+                }
+              }
+            },
+            "seq": 0
+          }
+        },
+        "visibility": "Public"
+      },
+      "references": []
+    },
+    "Bx": {
+      "binding": null,
+      "references": [
+        {
+          "source": {
+            "module": "lib",
+            "symbol": "Box.Bx"
+          },
+          "visibility": "Public"
+        }
+      ]
+    },
+    "E": {
+      "binding": {
+        "declaration": {
+          "Trait": {
+            "docstring": null,
+            "info": {
+              "head": "Plain",
+              "methods": [
+                {
+                  "docstring": null,
+                  "hkt_param_index": null,
+                  "kind": {
+                    "Required": {
+                      "ret_type": {
+                        "Named": {
+                          "module": "primitives",
+                          "name": "Int",
+                          "scope": "Enclosing"
+                        }
+                      }
+                    }
+                  },
+                  "name": "ee",
+                  "params": [
+                    [
+                      "self",
+                      "SelfType"
+                    ]
+                  ],
+                  "span": {
+                    "end": 68,
+                    "start": 42
+                  }
+                }
+              ],
+              "name": "E"
+            }
+          }
+        },
+        "visibility": "Public"
+      },
+      "references": []
+    },
+    "E.ee": {
+      "binding": {
+        "declaration": {
+          "TraitMethod": {
+            "docstring": null,
+            "param_names": [
+              "self"
+            ],
+            "receiver": 8,
+            "scheme": {
+              "constraints": {
+                "8": [
+                  {
+                    "binding": null,
+                    "trait_name": {
+                      "module": "lib",
+                      "name": "E"
+                    }
+                  }
+                ]
+              },
+              "ty": {
+                "Fn": [
+                  [
+                    {
+                      "Var": 8
+                    }
+                  ],
+                  "Int"
+                ]
+              },
+              "type_vars": [
+                8
+              ]
+            },
+            "trait_name": {
+              "module": "lib",
+              "name": "E"
+            }
+          }
+        },
+        "visibility": "Public"
+      },
+      "references": []
+    },
+    "E.ee$lib/Box": {
+      "binding": {
+        "declaration": {
+          "Callable": {
+            "arm": {
+              "life": {
+                "Concrete": {
+                  "ast": {
+                    "body": {
+                      "IntLit": {
+                        "inferred_type": "Int",
+                        "span": {
+                          "end": 113,
+                          "start": 112
+                        },
+                        "value": 8
+                      }
+                    },
+                    "params": [
+                      [
+                        "x",
+                        null
+                      ]
+                    ],
+                    "span": {
+                      "end": 114,
+                      "start": 99
+                    }
+                  },
+                  "callees": [],
+                  "minted_from": null,
+                  "mode_summary": {
+                    "param_flow": [
+                      "Consumed"
+                    ],
+                    "param_modes": [
+                      "Borrowed"
+                    ],
+                    "result": "Fresh",
+                    "result_unique": true,
+                    "spark_ops": [
+                      false
+                    ]
+                  },
+                  "realization": {
+                    "Body": {
+                      "view": {
+                        "body": {
+                          "IntLit": {
+                            "span": {
+                              "end": 113,
+                              "start": 112
+                            },
+                            "ty": "Int",
+                            "value": 8
+                          }
+                        },
+                        "mode_summary": {
+                          "param_flow": [
+                            "Consumed"
+                          ],
+                          "param_modes": [
+                            "Borrowed"
+                          ],
+                          "result": "Fresh",
+                          "result_unique": true,
+                          "spark_ops": [
+                            false
+                          ]
+                        },
+                        "name": "E.ee$lib/Box",
+                        "params": [
+                          "x"
+                        ],
+                        "span": {
+                          "end": 114,
+                          "start": 99
+                        }
+                      }
+                    }
+                  },
+                  "slot": 0,
+                  "value_use": false
+                }
+              },
+              "param_names": [
+                "x"
+              ],
+              "scheme": {
+                "constraints": {},
+                "ty": {
+                  "Fn": [
+                    [
+                      {
+                        "ADT": [
+                          {
+                            "module": "lib",
+                            "name": "Box"
+                          },
+                          [
+                            "Int"
+                          ]
+                        ]
+                      }
+                    ],
+                    "Int"
+                  ]
+                },
+                "type_vars": []
+              }
+            },
+            "docstring": null,
+            "origin": {
+              "TraitMethod": {
+                "impl_type": {
+                  "module": "lib",
+                  "name": "Box"
+                },
+                "shell": {
+                  "module": "lib",
+                  "symbol": "impl$lib/Box$lib/E"
+                },
+                "trait_name": {
+                  "module": "lib",
+                  "name": "E"
+                }
+              }
+            },
+            "seq": 0
+          }
+        },
+        "visibility": "Public"
+      },
+      "references": []
+    },
+    "bad": {
+      "binding": {
+        "declaration": {
+          "Callable": {
+            "arm": {
+              "life": {
+                "Concrete": {
+                  "ast": {
+                    "body": {
+                      "Apply": {
+                        "args": [
+                          {
+                            "Apply": {
+                              "args": [
+                                {
+                                  "IntLit": {
+                                    "inferred_type": "Int",
+                                    "span": {
+                                      "end": 155,
+                                      "start": 154
+                                    },
+                                    "value": 3
+                                  }
+                                }
+                              ],
+                              "callee": {
+                                "Var": {
+                                  "inferred_type": {
+                                    "Fn": [
+                                      [
+                                        "Int"
+                                      ],
+                                      {
+                                        "ADT": [
+                                          {
+                                            "module": "lib",
+                                            "name": "Box"
+                                          },
+                                          [
+                                            "Int"
+                                          ]
+                                        ]
+                                      }
+                                    ]
+                                  },
+                                  "name": "Bx",
+                                  "resolved_call": null,
+                                  "scope": "Enclosing",
+                                  "span": {
+                                    "end": 153,
+                                    "start": 151
+                                  }
+                                }
+                              },
+                              "inferred_type": {
+                                "ADT": [
+                                  {
+                                    "module": "lib",
+                                    "name": "Box"
+                                  },
+                                  [
+                                    "Int"
+                                  ]
+                                ]
+                              },
+                              "resolved_call": {
+                                "SigDispatch": {
+                                  "target": {
+                                    "Binding": {
+                                      "module": "lib",
+                                      "symbol": "(lib/Box.Bx [primitives/Int] (lib/Box primitives/Int))"
+                                    }
+                                  }
+                                }
+                              },
+                              "span": {
+                                "end": 156,
+                                "start": 150
+                              }
+                            }
+                          }
+                        ],
+                        "callee": {
+                          "Var": {
+                            "inferred_type": {
+                              "Fn": [
+                                [
+                                  {
+                                    "ADT": [
+                                      {
+                                        "module": "lib",
+                                        "name": "Box"
+                                      },
+                                      [
+                                        "Int"
+                                      ]
+                                    ]
+                                  }
+                                ],
+                                "Int"
+                              ]
+                            },
+                            "name": "g",
+                            "resolved_call": null,
+                            "scope": "Enclosing",
+                            "span": {
+                              "end": 149,
+                              "start": 148
+                            }
+                          }
+                        },
+                        "inferred_type": "Int",
+                        "resolved_call": {
+                          "SigDispatch": {
+                            "target": {
+                              "Binding": {
+                                "module": "lib",
+                                "symbol": "(lib/g [(lib/Box primitives/Int)] primitives/Int)"
+                              }
+                            }
+                          }
+                        },
+                        "span": {
+                          "end": 157,
+                          "start": 147
+                        }
+                      }
+                    },
+                    "params": [],
+                    "span": {
+                      "end": 158,
+                      "start": 134
+                    }
+                  },
+                  "callees": [
+                    {
+                      "module": "lib",
+                      "symbol": "(lib/Box.Bx [primitives/Int] (lib/Box primitives/Int))"
+                    },
+                    {
+                      "module": "lib",
+                      "symbol": "(lib/g [(lib/Box primitives/Int)] primitives/Int)"
+                    },
+                    {
+                      "module": "lib",
+                      "symbol": "g"
+                    }
+                  ],
+                  "minted_from": null,
+                  "mode_summary": {
+                    "param_flow": [],
+                    "param_modes": [],
+                    "result": "Fresh",
+                    "result_unique": true,
+                    "spark_ops": []
+                  },
+                  "realization": {
+                    "Body": {
+                      "view": {
+                        "body": {
+                          "Apply": {
+                            "args": [
+                              {
+                                "Apply": {
+                                  "args": [
+                                    {
+                                      "IntLit": {
+                                        "span": {
+                                          "end": 155,
+                                          "start": 154
+                                        },
+                                        "ty": "Int",
+                                        "value": 3
+                                      }
+                                    }
+                                  ],
+                                  "callee": {
+                                    "Var": {
+                                      "resolution": {
+                                        "Global": {
+                                          "module": "lib",
+                                          "symbol": "Box.Bx"
+                                        }
+                                      },
+                                      "resolved_call": null,
+                                      "span": {
+                                        "end": 153,
+                                        "start": 151
+                                      },
+                                      "ty": {
+                                        "Fn": [
+                                          [
+                                            "Int"
+                                          ],
+                                          {
+                                            "ADT": [
+                                              {
+                                                "module": "lib",
+                                                "name": "Box"
+                                              },
+                                              [
+                                                "Int"
+                                              ]
+                                            ]
+                                          }
+                                        ]
+                                      }
+                                    }
+                                  },
+                                  "confined": false,
+                                  "dispatch": {
+                                    "Dispatch": {
+                                      "module": "lib",
+                                      "symbol": "(lib/Box.Bx [primitives/Int] (lib/Box primitives/Int))"
+                                    }
+                                  },
+                                  "escapes": false,
+                                  "provenance": null,
+                                  "resolved_call": {
+                                    "SigDispatch": {
+                                      "target": {
+                                        "Binding": {
+                                          "module": "lib",
+                                          "symbol": "(lib/Box.Bx [primitives/Int] (lib/Box primitives/Int))"
+                                        }
+                                      }
+                                    }
+                                  },
+                                  "span": {
+                                    "end": 156,
+                                    "start": 150
+                                  },
+                                  "ty": {
+                                    "ADT": [
+                                      {
+                                        "module": "lib",
+                                        "name": "Box"
+                                      },
+                                      [
+                                        "Int"
+                                      ]
+                                    ]
+                                  },
+                                  "unique_static": null
+                                }
+                              }
+                            ],
+                            "callee": {
+                              "Var": {
+                                "resolution": {
+                                  "Global": {
+                                    "module": "lib",
+                                    "symbol": "g"
+                                  }
+                                },
+                                "resolved_call": null,
+                                "span": {
+                                  "end": 149,
+                                  "start": 148
+                                },
+                                "ty": {
+                                  "Fn": [
+                                    [
+                                      {
+                                        "ADT": [
+                                          {
+                                            "module": "lib",
+                                            "name": "Box"
+                                          },
+                                          [
+                                            "Int"
+                                          ]
+                                        ]
+                                      }
+                                    ],
+                                    "Int"
+                                  ]
+                                }
+                              }
+                            },
+                            "confined": true,
+                            "dispatch": {
+                              "Dispatch": {
+                                "module": "lib",
+                                "symbol": "(lib/g [(lib/Box primitives/Int)] primitives/Int)"
+                              }
+                            },
+                            "escapes": true,
+                            "provenance": null,
+                            "resolved_call": {
+                              "SigDispatch": {
+                                "target": {
+                                  "Binding": {
+                                    "module": "lib",
+                                    "symbol": "(lib/g [(lib/Box primitives/Int)] primitives/Int)"
+                                  }
+                                }
+                              }
+                            },
+                            "span": {
+                              "end": 157,
+                              "start": 147
+                            },
+                            "ty": "Int",
+                            "unique_static": null
+                          }
+                        },
+                        "mode_summary": {
+                          "param_flow": [],
+                          "param_modes": [],
+                          "result": "Fresh",
+                          "result_unique": true,
+                          "spark_ops": []
+                        },
+                        "name": "bad",
+                        "params": [],
+                        "span": {
+                          "end": 158,
+                          "start": 134
+                        }
+                      }
+                    }
+                  },
+                  "slot": 3,
+                  "value_use": false
+                }
+              },
+              "param_names": [],
+              "scheme": {
+                "constraints": {},
+                "ty": {
+                  "Fn": [
+                    [],
+                    "Int"
+                  ]
+                },
+                "type_vars": []
+              }
+            },
+            "docstring": null,
+            "origin": "Plain",
+            "seq": 0
+          }
+        },
+        "visibility": "Public"
+      },
+      "references": []
+    },
+    "ee": {
+      "binding": null,
+      "references": [
+        {
+          "source": {
+            "module": "lib",
+            "symbol": "E.ee"
+          },
+          "visibility": "Public"
+        }
+      ]
+    },
+    "g": {
+      "binding": {
+        "declaration": {
+          "Callable": {
+            "arm": {
+              "life": {
+                "Template": {
+                  "body": {
+                    "Ast": {
+                      "body": {
+                        "IntLit": {
+                          "inferred_type": "Int",
+                          "span": {
+                            "end": 132,
+                            "start": 131
+                          },
+                          "value": 5
+                        }
+                      },
+                      "params": [
+                        [
+                          "x",
+                          {
+                            "Named": {
+                              "module": null,
+                              "name": "E",
+                              "scope": "Enclosing"
+                            }
+                          }
+                        ]
+                      ],
+                      "span": {
+                        "end": 133,
+                        "start": 116
+                      }
+                    }
+                  },
+                  "callees": [],
+                  "kind": "Constrained"
+                }
+              },
+              "param_names": [
+                "x"
+              ],
+              "scheme": {
+                "constraints": {
+                  "10": [
+                    {
+                      "binding": null,
+                      "trait_name": {
+                        "module": "lib",
+                        "name": "E"
+                      }
+                    }
+                  ]
+                },
+                "ty": {
+                  "Fn": [
+                    [
+                      {
+                        "Var": 10
+                      }
+                    ],
+                    "Int"
+                  ]
+                },
+                "type_vars": [
+                  10
+                ]
+              }
+            },
+            "docstring": null,
+            "origin": "Plain",
+            "seq": 0
+          }
+        },
+        "visibility": "Public"
+      },
+      "references": []
+    }
+  },
+  "written_origins": {
+    "Box": {
+      "end": 29,
+      "start": 0
+    },
+    "E": {
+      "end": 69,
+      "start": 30
+    },
+    "bad": {
+      "end": 158,
+      "start": 134
+    },
+    "g": {
+      "end": 133,
+      "start": 116
+    },
+    "impl$lib/Box$lib/E": {
+      "end": 115,
+      "start": 70
+    }
+  },
+  "written_trait_impls": [
+    {
+      "authored_label": "E.Box",
+      "binding": null,
+      "impl_module": "lib",
+      "impl_type": {
+        "module": "lib",
+        "name": "Box"
+      },
+      "methods": [
+        "ee"
+      ],
+      "trait_name": {
+        "module": "lib",
+        "name": "E"
+      },
+      "visibility": "Public"
+    }
+  ]
+}

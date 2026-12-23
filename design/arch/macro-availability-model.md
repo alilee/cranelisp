@@ -115,7 +115,7 @@ cluster check (the hazard §7 records).
   redefinition paths — with `src/expander.rs::expand_sexp_recursive`,
   `src/process_form/macro_resolution.rs` (`compile_macro_if_needed`) and
   `src/process_form/macro_clause.rs` (`compile_macro_checkpoint`).
-- **Execution.** `JitMacroExpander` behind `cranelisp_types::MacroExpander`;
+- **Execution.** The binary's `JitMacroExpander::invoke_expansion`;
   only committed clauses are invoked.
 - **Publication.** The prepared commit and
   `SymbolTable::publish_compiled_staged` with

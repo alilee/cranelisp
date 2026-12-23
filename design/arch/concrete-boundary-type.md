@@ -184,8 +184,8 @@ them was the original leak; treat any new one as a defect.
 ### 3.1.1 Signature-driven targets
 
 - Constructor and accessor bodies are synthesised and typed by the declaration's scheme, not
-  by body node types. Typecheck builds their views with
-  `MonoExpr::synthetic_local_from_expr`.
+  by body node types. Each synthesised body carries its declaration's types on its nodes,
+  and its view is built by `MonoExpr::from_expr` with empty resolution maps (row R18-1).
 - At a concrete use site the field type converts. A generic declaration such as
   `(deftype (Option a) (Some [:a v]))` has a residual declared parameter, and it is never
   classified: field types that feed classification, release or glue are read at the
@@ -197,15 +197,20 @@ them was the original leak; treat any new one as a defect.
   monomorphic type, a parenthesised head declares the complete parameter list, and every
   field carries a written type. Missing field types and undeclared variables are located
   frontend errors, so no legal monomorphic declaration has a free field variable.
+- `MonoExpr::from_expr` is the sole view builder in a production build (row R18-1; user
+  ruling 2026-12-13, "Q8 A"). A synthesised body it refuses is a located error, never a
+  placeholder. Safety-register row R18 holds the census that keeps it so.
 - Open residuals outside §3.1.2:
-  - `MonoExpr::lenient_from_expr` and `synthetic_local_from_expr` fill a non-concrete node type
-    with a placeholder that only the signature path may read. This is the fabrication site
-    tracked by safety-register row R18. Ruled end state: both builders are deleted and
-    `MonoExpr::from_expr` is the sole view builder, once synthesised bodies are stamped with
-    real concrete node types. `synthetic_local_from_expr` has production callers in typecheck
-    and `src/bootstrap.rs` and stays public. The lenient builder is `pub(crate)`: its one
-    production caller is `synthetic_local_from_expr`, and other crates' test fixtures reach
-    it through `cranelisp_types::test_support::lenient_from_expr`.
+  - `MonoExpr::lenient_from_expr` fills a node type that is absent or not concrete with a
+    placeholder. It is compiled for tests only. Ruled end state: it is deleted.
+    - *Not scheduled.* The walk stays behind `test-support`, reached through
+      `cranelisp_types::test_support::lenient_from_expr` by fixtures in the tests of backend
+      and the binary. `qa`'s census excludes it by its gate and reports any ungated mention
+      ([S130 evidence delta §6.16](../../tests/plan/s130-evidence-delta.md#616-condition-95-c-no-fabricating-walk-in-production-row-r18-1)).
+      Owner of the deletion: `arch` (types), after `dev`(backend) and `dev`(`src/`) move
+      their fixtures to stamped bodies. Trigger: the next sprint that takes backend or
+      `src/` as its focus module or gives either a larger change, or at once if a fixture's
+      placeholder type is found to mask or cause a test result.
 
 ### 3.1.2 The S124 close — no RC operation on a word without a category
 

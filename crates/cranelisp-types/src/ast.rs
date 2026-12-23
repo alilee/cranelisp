@@ -3,8 +3,8 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    FQTypeName, ResolvedCall, Sexp, Span, Symbol, SymbolRef, TraitName, TraitRef, Type, TypeName,
-    TypeRef,
+    FQTypeName, ReferenceScope, ResolvedCall, Sexp, Span, Symbol, SymbolRef, TraitName, TraitRef,
+    Type, TypeName, TypeRef,
 };
 
 // --- Type Expressions ---
@@ -45,20 +45,45 @@ pub enum TypeExpr {
     /// trait bounds, never both. Holding one-of-{type, bounds} in the single
     /// `Option<TypeExpr>` param slot captures that exclusion by construction
     /// (a sidecar `{ty, bounds}` struct would model a state, both specified,
-    /// that cannot exist). The
-    /// `TraitRef`s carry as-written qualification (`:fmt/Display`); typecheck
-    /// resolves them and accumulates the bounds onto the type variable's
-    /// `Scheme.constraints` (spec §3.9.3 try-type-then-trait).
-    Bounds(Vec<TraitRef>),
+    /// that cannot exist). Each [`BoundRef`] is a bound as written
+    /// (`:fmt/Display`, `:(Lookup Int)`); typecheck resolves them and
+    /// accumulates the bounds onto the type variable's `Scheme.constraints`
+    /// (spec §3.9.3 try-type-then-trait).
+    ///
+    /// The subject is the parameter, which has no written type. A run of one
+    /// annotation is not a `Bounds`: it stays the type expression it is.
+    Bounds(Vec<BoundRef>),
+    /// A bound type variable in a type position: `:(user/Lookup a) b` inside
+    /// `(Fn […] …)` or an applied type's arguments (spec §3.9.2, REPL §1.4).
+    ///
+    /// The subject is a bare type variable by construction, so a bound on a
+    /// named or applied type cannot be carried. In a type position an
+    /// annotated form can only be a bound, so the run holds one bound or
+    /// more. Which positions admit one is typecheck's.
+    BoundedVar(Vec<BoundRef>, Symbol),
+}
+
+/// A trait bound as written: the trait reference and its arguments, none for
+/// `:Display` and one for `:(Lookup Int)`.
+///
+/// The frontend keeps what was written. Typecheck alone judges the argument
+/// count and whether the trait's head takes an argument, as it does for the
+/// single annotation that arrives as [`TypeExpr::Applied`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoundRef {
+    /// The trait, with its as-written qualification.
+    pub trait_ref: TraitRef,
+    /// The bound's arguments, as written.
+    pub args: Vec<TypeExpr>,
 }
 
 impl TypeExpr {
     /// Returns the head `TypeRef` for `Named` and `Applied` variants — the
     /// reference the typecheck resolver must lift to `FQTypeName`. Returns
-    /// `None` for `TypeVar`, `SelfType`, and `FnType` (which have no single
-    /// head identifier — `TypeVar` is a free name, `SelfType` is a marker
-    /// resolved against the enclosing impl target, and `FnType` is
-    /// structurally compound).
+    /// `None` for every other variant: `TypeVar` and `BoundedVar` are type
+    /// variables, `SelfType` is a marker resolved against the enclosing impl
+    /// target, `FnType` is structurally compound, and `Bounds` names traits,
+    /// not a type.
     pub fn head_ref(&self) -> Option<&TypeRef> {
         match self {
             TypeExpr::Named(r) | TypeExpr::Applied(r, _) => Some(r),
@@ -157,6 +182,9 @@ pub enum Expr {
     Var {
         name: Symbol,
         span: Span,
+        /// Where the name is read ([`ReferenceScope`]). Under
+        /// [`ReferenceScope::Module`] no local binding binds it.
+        scope: ReferenceScope,
         /// How a value-position trait-method reference was resolved by the
         /// typechecker. `None` for ordinary variable references and before
         /// typecheck; `Some` only when this `Var` names a trait method used
@@ -335,10 +363,15 @@ impl Expr {
     /// sets `resolved_call` / `inferred_type` post-construction via the
     /// annotate pass; tests and passes that need a non-default annotation use
     /// the struct literal directly.
+    ///
+    /// The reference is [`ReferenceScope::Enclosing`]: this is the compiler's
+    /// own synthesis. A `Var` built from a source symbol names that symbol's
+    /// scope through the struct literal.
     pub fn var(name: Symbol, span: Span) -> Expr {
         Expr::Var {
             name,
             span,
+            scope: ReferenceScope::Enclosing,
             resolved_call: None,
             inferred_type: None,
         }
@@ -599,12 +632,33 @@ pub struct TraitMethodSig {
     pub hkt_param_index: Option<usize>,
 }
 
+/// The head of a `deftrait`, as written (spec §7.1).
+///
+/// Closed, and deliberately not `#[non_exhaustive]`: a new head breaks every
+/// match. A reader matches the variant for the head's role.
+///
+/// It derives no `PartialEq`. A binder's spelling is what was written and is
+/// not part of a trait's interface (spec §7.1.6, REPL §18.6), so `==` on two
+/// heads would answer a question the language does not ask.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum TraitHead {
+    /// `(deftrait Display …)`: no variable in the head.
+    Plain,
+    /// `(deftrait (Functor f) …)`: the constructor variable of a
+    /// higher-kinded trait.
+    Constructor(Symbol),
+    /// `(deftrait (Lookup [a]) …)`: one impl-fixed variable. Each
+    /// implementing type fixes one binding for it.
+    ImplFixed(Symbol),
+}
+
 /// Trait declaration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TraitDecl {
     pub name: TraitName,
     pub docstring: Option<String>,
-    pub type_params: Vec<Symbol>,
+    /// The head as written.
+    pub head: TraitHead,
     pub methods: Vec<UnresolvedTraitMethodSig>,
     pub visibility: Visibility,
     pub span: Span,
@@ -636,10 +690,12 @@ pub struct TraitDecl {
 /// `Decl::ImplShell` stored on the trait's defining module per Decision
 /// 45 — distinct type, FQ names throughout.
 ///
-/// `type_constraints: Vec<(Symbol, TraitRef)>` carries polymorphic-impl
-/// constraints — `(impl :(Display a) (Option a) …)` produces
-/// `[("a", TraitRef::new(None, "Display"))]`. Constraints can themselves be
-/// qualified (`:(fmt/Display a)`); `TraitRef`'s optional module captures that
+/// `type_constraints: Vec<(Symbol, BoundRef)>` carries polymorphic-impl
+/// constraints — `(impl Display (Option :Display a) …)` produces the variable
+/// `a` with a [`BoundRef`] to `Display` and no arguments. It is the same
+/// `BoundRef` a parameter's bound holds, so one conversion builds every
+/// written bound and none drops a written argument. Constraints can themselves
+/// be qualified (`:fmt/Display a`); the bound's `TraitRef` captures that
 /// uniformly. The type-variable bindings live structurally inside `target` (any
 /// `TypeExpr::TypeVar` reachable from `target` is a polymorphic-impl
 /// type-var introduced by this impl).
@@ -651,8 +707,9 @@ pub struct TraitDecl {
 /// `Some("f")`, spelling verbatim as written. The parser only records the
 /// shape bit; it performs NO kind classification or echo validation
 /// (Principle 24 — one classifier). The sole consumer is typecheck's §7.3.5
-/// Case-3 seam (`design/typecheck/hkt.md` §5.4 step 3), which validates shape
-/// AND con_var spelling against the trait's declaration. `#[serde(default)]`:
+/// Case-3 seam (`design/typecheck/hkt.md` §5.4 step 3), which validates the
+/// shape against the trait's declaration. The variable's spelling is the
+/// `impl`'s own and need not be the trait's (spec §5.4.4). `#[serde(default)]`:
 /// a pre-b0 serialized form deserializes as `None`, which equals the
 /// fresh-parse value for the bare-head form — the schema-bump-exempt class
 /// (`crates/cranelisp-types/AGENTS.md` §serde-shape).
@@ -666,7 +723,7 @@ pub struct TraitImpl {
     #[serde(default)]
     pub head_con_var: Option<Symbol>,
     pub target: TypeExpr,
-    pub type_constraints: Vec<(Symbol, TraitRef)>,
+    pub type_constraints: Vec<(Symbol, BoundRef)>,
     pub methods: Vec<Defn>,
     pub span: Span,
 }
@@ -725,6 +782,9 @@ pub type Program = Vec<TopLevel>;
 /// Dotted names (e.g., `Type.Constructor`, `Trait.method`) are always treated
 /// as global references and excluded.
 ///
+/// A reference read at a module's top level ([`ReferenceScope::Module`]) is
+/// never free: no local binding binds it.
+///
 /// This is a pure AST traversal with no external dependencies, suitable for
 /// pre-typecheck analysis passes.
 pub fn free_vars_expr(expr: &Expr, globals: &HashSet<Symbol>) -> HashSet<Symbol> {
@@ -734,9 +794,12 @@ pub fn free_vars_expr(expr: &Expr, globals: &HashSet<Symbol>) -> HashSet<Symbol>
         | Expr::BoolLit { .. }
         | Expr::StringLit { .. } => HashSet::new(),
 
-        Expr::Var { name, .. } => {
+        Expr::Var { name, scope, .. } => {
             // Dotted names are always global references.
-            if globals.contains(name) || name.contains('.') {
+            if matches!(scope, ReferenceScope::Module(_))
+                || globals.contains(name)
+                || name.contains('.')
+            {
                 HashSet::new()
             } else {
                 let mut s = HashSet::new();

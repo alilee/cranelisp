@@ -46,6 +46,7 @@ pub(crate) fn respan_copy(expr: &mut Expr, copies: &mut HashMap<Span, Span>) {
         | Expr::Var {
             name: _,
             span,
+            scope: _,
             resolved_call: _,
             inferred_type: _,
         } => fresh(span, copies),

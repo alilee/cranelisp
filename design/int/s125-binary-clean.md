@@ -528,6 +528,9 @@ regeneration writes each entry once, in authored order.
     take file positions in member order.
   - The next regeneration writes them as members, so the file converges
     to conforming source.
+    **Superseded in design (S130, not yet built):** a save keeps the file's
+    `begin` as written
+    ([S130 defects §22.3](s130-src-defects.md#223-step-2-a-definition-at-the-prompt)).
   - Refusing a file `begin`, the SHOULD's error, would be a separate
     change in the batch and file-load path, with its own cells. It is
     flagged for `sprint` and `spec`, and not designed here.
@@ -1337,7 +1340,10 @@ and int §7.7 (ACT-1085).
     provides no module (review F2, spec §8.3.7).
   - The `{gap:?}` rendering (§2) is replaced at every site by
     `dependency::unresolved_reference_message`, which names `module/member`.
-- **1100.** The qualifier is `src/expander/qualify.rs`, called from
+- **1100.** *(S125 record; the qualifier, the former `qualify.rs`, was
+  deleted in S130 Wave 3e and replaced by scoped symbols, see
+  [expansion qualification §5](expansion-qualification-scope.md#5-row-mh-1-a-templates-references-bind-where-the-macro-is-defined).)*
+  The qualifier was the former `qualify.rs`, called from
   `expand_recognized_macro` with the call site's lexical scope, so a name the
   caller binds and passes as an argument stays bare. `MacroResolver` gains
   `current_module`.

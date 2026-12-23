@@ -72,14 +72,27 @@ impl FileState {
         FileState::Source(cranelisp_backend::cache::manifest::hash_source(source))
     }
 
-    /// The state a read result implies; `None` when the file does not exist.
+    /// The state a read result implies; `None` when the file does not exist
+    /// or cannot be opened, neither of which is a save
+    /// (`design/int/s130-src-defects.md` §32).
     pub(crate) fn of_read(read: &std::io::Result<String>) -> Option<Self> {
         match read {
             Ok(content) => Some(FileState::of_source(content)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound || cannot_open(error) => {
+                None
+            }
             Err(_) => Some(FileState::Unreadable),
         }
     }
+}
+
+/// Whether `error` says the file cannot be opened: no permission, or a
+/// directory in its place (`design/int/s130-src-defects.md` §32).
+pub(crate) fn cannot_open(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::IsADirectory
+    )
 }
 
 /// The state of `path` now; `None` when it does not exist, which is never a
@@ -148,8 +161,8 @@ impl FileWatcher {
     ///
     /// Drains all queued events in one pass, adds the files first seen since
     /// the last poll, and returns those whose state on disk differs from
-    /// `recorded`, or `None` when there are none. Skips `.cl.tmp` files to
-    /// avoid spurious events during atomic saves. The poll never updates the
+    /// `recorded`, or `None` when there are none. A
+    /// save's own temporary file does not end in `.cl`, so it is no candidate. The poll never updates the
     /// record: the reload's own read does.
     pub(crate) fn poll_changes(&mut self, recorded: &RecordedSources) -> Option<Vec<PathBuf>> {
         let mut candidates: HashSet<PathBuf> = std::mem::take(&mut self.first_sight);
@@ -161,10 +174,7 @@ impl FileWatcher {
                 match event.kind {
                     EventKind::Create(_) | EventKind::Modify(_) => {
                         for path in event.paths {
-                            // Only .cl files, skip .cl.tmp (atomic save intermediates).
-                            if path.extension() == Some(std::ffi::OsStr::new("cl"))
-                                && !path.to_str().is_some_and(|s| s.ends_with(".cl.tmp"))
-                            {
+                            if path.extension() == Some(std::ffi::OsStr::new("cl")) {
                                 let canonical = path.canonicalize().unwrap_or(path);
                                 candidates.insert(canonical);
                             }

@@ -104,6 +104,15 @@ Keep each beside the artifacts it governs:
 - [checking-allocator fence lane](scripts/asan/README.md) —
   `scripts/asan/run_fences_checked.sh`.
 
+## Generated comparisons
+
+`scripts/s130-twins/f.py` generates programs that call a function of several
+forms, and runs each beside its twin with separate functions; `v.py` does so
+for the known defects; `fz.py` checks the cache against random edits and kills. `scripts/s130-replay/` replays session and program
+matrices on two compilers and prints every difference. Each file's first lines
+say how to run it. Neither is part of nextest; both serve Sprint 131's
+typecheck repair.
+
 ## User-documentation sample harness
 
 `user_samples.rs` invokes `scripts/user_samples.py` to check `user/**/*.md`
@@ -233,9 +242,9 @@ MUST measure a control/subject **pair** and assert on the difference. Absolute
 `allocs == deallocs`, and thresholds like `residue <= 1400`, are both banned for
 this class.
 
-**Why:** every stdlib-prelude child carries a program-independent compile-time
-residual (FIXME 0889; its macro-turn share was fixed in S122, and an
-unclassified remainder stands). An absolute cell
+**Why:** a prelude can contribute a program-independent compile-time
+residual. FIXME 0889's remainder measured zero in S130; the marginal rule
+keeps the workload independent of that ambient term. An absolute cell
 over such a child measures **only** that residual: it reads RED regardless of
 the runtime behaviour it is named after, and it would read GREEN again the
 moment 0889 is fixed even if that behaviour had rotted meanwhile. Either way it
@@ -296,6 +305,13 @@ from accidental use.
 
 ## Test standards
 
+- Sprint 130 sampled-start cells use 10 fresh and 5 cached starts by default.
+  Set `CRANELISP_S130_FULL_STARTS=1` for 60 fresh and 20 cached starts, and
+  150 fresh starts per DL5 setting. Each cell prints its count. Only the full
+  count is closure evidence; run it for changes to `src/` or the cache and
+  before checkpoints. Nextest's `s130-starts` group reserves the runner for
+  these cells, one at a time.
+
 - **Names describe behaviour, not implementation.**
   `let_polymorphism_infers_identity`, not `test_case_47`.
 - **Language-semantics tests run through all modes.** Use
@@ -352,6 +368,21 @@ one snapshot, no rlib-vs-bundle skew.
   add the crate to `tests/scripts/build-link-prereqs.sh`.
 - `CRANELISP_PLATFORM_PATH` wiring is per-test runtime config (in the harness),
   not a build step.
+
+## Disk syncs
+
+Nextest makes `fsync` and `fdatasync` no-ops for every test and for the
+compilers it starts: the setup script `tests/scripts/nosync.sh` builds
+`tests/scripts/nosync.c` into `target/nosync` and preloads it (Linux only). A <!-- doc-check: literal reason="Generated directory of the setup script" -->
+test cannot observe a sync, and a slow disk turns their cost into time-limit
+failures.
+
+- The filter in `.config/nextest.toml` leaves out a small set that keeps real
+  syncs: the module tests of the source writer and of the two cache writers, and
+  one end-to-end save. A new test of a writer's own steps joins that filter.
+- `sync_mode.rs` proves which mode is active, one test for each.
+- A child started with a cleared environment, as in the marginal-balance
+  harness, keeps real syncs.
 
 ## The agent lane (`--features agent`) — isolated target dir
 
@@ -578,6 +609,9 @@ never pollutes the frequency counts.
 | `split-read` | One decision is made from two reads of a source that can change between them, so its parts come from different versions and the recorded state names only the second (S129 reload plan: the `mod` list from one save, the body from the next) |
 | `admission-only-guard` | A state that must stop an action is tested where turns are admitted and not at the action, so a route that does not pass admission performs it (S129: a document edit regenerated a module held by an ancestor failure and emptied its file) |
 | `unanchored-marker-match` | A scanner takes a structural marker wherever its bytes occur, where the format gives the marker a position, so author text that spells the marker is read as structure. Instance: `extract_layout_hash` returns the rest of a preamble comment line that quotes `;; layout-hash:`, where the header line carries the hash (S129, condition 67). Class the SCANNER. Distinct from `spelling-keyed-decision` (a declaration's bare spelling stands in for its resolved identity) and `silent-accept` (malformed input accepted; here the input is well formed) (added S129, /qa) |
+| `record-regrowth` | A persisted record is written back from its restored content joined to the run's own derivation of the same facts, so each run adds a copy. Instance: the entry module's cached import records (S130; write-site attribution remains provisional). |
+| `failure-kind-keyed-stop` | A stop required for every failure is taken for only some failure kinds, so later work proceeds after the others. Instance: a REPL `begin` stops at a module-load or expansion failure but not a type error (S130). |
+| `session-state-persisted` | State belonging to one session's live table is cached and restored into a later session, where nothing can release it. Instance: retired slots restored by entry preload leave a restarted module full (S130, row TS-1). |
 
 **Retired synonyms.** A tag found in source under one of these names is
 re-pointed to the class beside it when its owner next edits the test; no row

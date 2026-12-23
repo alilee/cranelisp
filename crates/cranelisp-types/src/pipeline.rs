@@ -16,7 +16,6 @@ pub enum CodegenBehaviour {
     ObjectOnly,
 }
 
-
 /// Slot count of every module's GOT table.
 ///
 /// It cannot be raised alone: every producer of a GOT — the backend's tables

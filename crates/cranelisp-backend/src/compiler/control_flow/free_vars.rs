@@ -6,9 +6,10 @@
 
 use std::collections::HashSet;
 
-use cranelisp_types::{MonoExpr, Symbol};
+use cranelisp_types::{MonoExpr, Symbol, VarRef};
 
-/// Find free variables in an expression (variables not bound by local let/lambda/match).
+/// Find the free local binders of an expression: local references not bound
+/// by a `let`, lambda or `match` inside it, in first-occurrence order.
 pub(crate) fn find_free_vars(expr: &MonoExpr, bound: &[Symbol]) -> Vec<Symbol> {
     let mut free = Vec::new();
     let mut seen = HashSet::new();
@@ -25,12 +26,20 @@ fn collect_free_vars(
     seen: &mut HashSet<Symbol>,
 ) {
     match expr {
-        MonoExpr::Var { name, .. } => {
-            if !bound.contains(name) && !seen.contains(name) {
-                seen.insert(name.clone());
-                free.push(name.clone());
+        // Only a local reference can be free: a global is never a binder.
+        MonoExpr::Var {
+            resolution: VarRef::Local { binder, .. },
+            ..
+        } => {
+            if !bound.contains(binder) && !seen.contains(binder) {
+                seen.insert(binder.clone());
+                free.push(binder.clone());
             }
         }
+        MonoExpr::Var {
+            resolution: VarRef::Global(_),
+            ..
+        } => {}
         MonoExpr::Let { bindings, body, .. } => {
             let mut extended = bound.clone();
             for (name, val_expr) in bindings {

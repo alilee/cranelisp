@@ -932,6 +932,12 @@ fn assert_non_int_main_exits_zero_silently(value: &str) {
         .current_dir(&link.tmpdir)
         .stdin(std::process::Stdio::null())
         .output()
+        .inspect(|out| {
+            helpers::e2e::assert_no_concrete_instance_demand(
+                &String::from_utf8_lossy(&out.stdout),
+                &String::from_utf8_lossy(&out.stderr),
+            )
+        })
         .unwrap_or_else(|e| panic!("spawn linked {}: {e}", exe.display()));
     assert_eq!(
         (
@@ -1744,6 +1750,12 @@ fn rs_link_elapsed_ms(t1: i64, t2: i64) -> u128 {
         .current_dir(&out.tmpdir)
         .env("CRANELISP_PLATFORM_PATH", &platform_path)
         .output()
+        .inspect(|out| {
+            helpers::e2e::assert_no_concrete_instance_demand(
+                &String::from_utf8_lossy(&out.stdout),
+                &String::from_utf8_lossy(&out.stderr),
+            )
+        })
         .expect("exec produced --link binary");
     let elapsed = start.elapsed();
 
@@ -1963,6 +1975,12 @@ fn prog_link_elapsed_ms(source: &str, expected_exit: i32) -> u128 {
         .current_dir(&out.tmpdir)
         .env("CRANELISP_PLATFORM_PATH", &platform_path)
         .output()
+        .inspect(|out| {
+            helpers::e2e::assert_no_concrete_instance_demand(
+                &String::from_utf8_lossy(&out.stdout),
+                &String::from_utf8_lossy(&out.stderr),
+            )
+        })
         .expect("exec produced --link binary");
     let elapsed = start.elapsed();
     assert_eq!(
@@ -2309,6 +2327,7 @@ fn s124_1063_p_race_run() {
     s124_value(
         Cranelisp::new(),
         r#"(import [primitives [*]])
+(defn race [a b] (primitives/select [a b]))
 (defn ap [k] (k (fn [v] (primitives/pure v))))
 (defn then [io f] (bind io f))
 (defn main [] (let [k (race (primitives/pure 5))] (k (primitives/pure 5))))"#,
@@ -2324,6 +2343,7 @@ fn s124_1063_p_race_link() {
     s124_value(
         Cranelisp::new(),
         r#"(import [primitives [*]])
+(defn race [a b] (primitives/select [a b]))
 (defn ap [k] (k (fn [v] (primitives/pure v))))
 (defn then [io f] (bind io f))
 (defn main [] (let [k (race (primitives/pure 5))] (k (primitives/pure 5))))"#,
@@ -2339,6 +2359,7 @@ fn s124_1063_p_race_repl() {
     s124_value(
         Cranelisp::new(),
         r#"(import [primitives [*]])
+(defn race [a b] (primitives/select [a b]))
 (defn ap [k] (k (fn [v] (primitives/pure v))))
 (defn then [io f] (bind io f))
 (defn main [] (let [k (race (primitives/pure 5))] (k (primitives/pure 5))))"#,
@@ -3007,6 +3028,7 @@ fn s124_1063_value_race_run() {
     s124_value(
         Cranelisp::new(),
         r#"(import [primitives [*]])
+(defn race [a b] (primitives/select [a b]))
 (defn ap [f] (f (primitives/pure 5) (fn [v] (primitives/pure v))))
 (defn aps [f] (f [(primitives/pure 5) (primitives/pure 5)]))
 (defn main [] (let [k race] (k (primitives/pure 5) (primitives/pure 5))))"#,
@@ -3022,6 +3044,7 @@ fn s124_1063_value_race_link() {
     s124_value(
         Cranelisp::new(),
         r#"(import [primitives [*]])
+(defn race [a b] (primitives/select [a b]))
 (defn ap [f] (f (primitives/pure 5) (fn [v] (primitives/pure v))))
 (defn aps [f] (f [(primitives/pure 5) (primitives/pure 5)]))
 (defn main [] (let [k race] (k (primitives/pure 5) (primitives/pure 5))))"#,
@@ -3037,6 +3060,7 @@ fn s124_1063_value_race_repl() {
     s124_value(
         Cranelisp::new(),
         r#"(import [primitives [*]])
+(defn race [a b] (primitives/select [a b]))
 (defn ap [f] (f (primitives/pure 5) (fn [v] (primitives/pure v))))
 (defn aps [f] (f [(primitives/pure 5) (primitives/pure 5)]))
 (defn main [] (let [k race] (k (primitives/pure 5) (primitives/pure 5))))"#,
@@ -3444,6 +3468,7 @@ fn s124_1063_value_race_direct_control_run() {
     s124_value(
         Cranelisp::new(),
         r#"(import [primitives [*]])
+(defn race [a b] (primitives/select [a b]))
 (defn ap [f] (f (primitives/pure 5) (fn [v] (primitives/pure v))))
 (defn aps [f] (f [(primitives/pure 5) (primitives/pure 5)]))
 (defn main [] (race (primitives/pure 5) (primitives/pure 5)))"#,
@@ -3458,6 +3483,7 @@ fn s124_1063_value_race_direct_control_link() {
     s124_value(
         Cranelisp::new(),
         r#"(import [primitives [*]])
+(defn race [a b] (primitives/select [a b]))
 (defn ap [f] (f (primitives/pure 5) (fn [v] (primitives/pure v))))
 (defn aps [f] (f [(primitives/pure 5) (primitives/pure 5)]))
 (defn main [] (race (primitives/pure 5) (primitives/pure 5)))"#,
@@ -3472,6 +3498,7 @@ fn s124_1063_value_race_direct_control_repl() {
     s124_value(
         Cranelisp::new(),
         r#"(import [primitives [*]])
+(defn race [a b] (primitives/select [a b]))
 (defn ap [f] (f (primitives/pure 5) (fn [v] (primitives/pure v))))
 (defn aps [f] (f [(primitives/pure 5) (primitives/pure 5)]))
 (defn main [] (race (primitives/pure 5) (primitives/pure 5)))"#,
@@ -3828,6 +3855,11 @@ fn s124_rc_counts(stderr: &str) -> (i64, i64) {
 }
 
 fn s124_0934_balance(combinator: &str, mode: &str) {
+    let race_definition = if combinator == "race" {
+        "(defn race [a b] (primitives/select [a b]))"
+    } else {
+        ""
+    };
     let child = |heap: bool| {
         let operands = if heap {
             "(primitives/pure (str-concat \"a\" \"bc\")) (primitives/pure (str-concat \"d\" \"ef\"))"
@@ -3841,7 +3873,7 @@ fn s124_0934_balance(combinator: &str, mode: &str) {
         };
         let result = if heap { "(str-len x)" } else { "x" };
         let program = format!(
-            "(import [primitives [*]]) (defn main [] (bind {io} (fn [x] (primitives/pure {result}))))"
+            "(import [primitives [*]]) {race_definition} (defn main [] (bind {io} (fn [x] (primitives/pure {result}))))"
         );
         let cr = Cranelisp::new()
             .env("CRANELISP_RC_STATS", "1")
@@ -3943,6 +3975,7 @@ fn s124_f_0975_race() {
         r#"(platform poll-pool)
 (import [platform.poll-pool [poll-read poll-log]])
 (import [primitives [*]])
+(defn race [a b] (primitives/select [a b]))
 (defn fan [n] (if (eq-i64 n 0) (primitives/pure 0) (let [m (sub-i64 n 1)] (bind (poll-log n 1 20 "") (fn [r] (fan m))))))
 (defn main [] (bind (race (poll-read 1 1 20) (poll-read 2 1 20)) (fn [a] (bind (poll-read 8 1 10) (fn [b] (primitives/pure (sub-i64 (add-i64 a b) 30)))))))"#,
         "run",
@@ -4003,7 +4036,8 @@ fn s124_1063_direct_bind_control_repl() {
 fn s124_1063_direct_race_control_run() {
     s124_value(
         Cranelisp::new(),
-        r#"(import [primitives [*]]) (defn main [] (race (primitives/pure 5) (primitives/pure 5)))"#,
+        r#"(import [primitives [*]])
+(defn race [a b] (primitives/select [a b])) (defn main [] (race (primitives/pure 5) (primitives/pure 5)))"#,
         "run",
         5,
     );
@@ -4014,7 +4048,8 @@ fn s124_1063_direct_race_control_run() {
 fn s124_1063_direct_race_control_link() {
     s124_value(
         Cranelisp::new(),
-        r#"(import [primitives [*]]) (defn main [] (race (primitives/pure 5) (primitives/pure 5)))"#,
+        r#"(import [primitives [*]])
+(defn race [a b] (primitives/select [a b])) (defn main [] (race (primitives/pure 5) (primitives/pure 5)))"#,
         "link",
         5,
     );
@@ -4025,7 +4060,8 @@ fn s124_1063_direct_race_control_link() {
 fn s124_1063_direct_race_control_repl() {
     s124_value(
         Cranelisp::new(),
-        r#"(import [primitives [*]]) (defn main [] (race (primitives/pure 5) (primitives/pure 5)))"#,
+        r#"(import [primitives [*]])
+(defn race [a b] (primitives/select [a b])) (defn main [] (race (primitives/pure 5) (primitives/pure 5)))"#,
         "repl",
         5,
     );
@@ -4214,6 +4250,11 @@ fn s124_1065_d_renamed_primitive_bind_keeps_overlap() {
 
 fn s124_1063_heap_payload_balance(primitive: &str, mode: &str) {
     use helpers::marginal::{Child, MarginalPair};
+    let race_definition = if primitive == "race" {
+        "(defn race [a b] (primitives/select [a b]))"
+    } else {
+        ""
+    };
     let application = |callee: &str| match primitive {
         "bind" => {
             format!("({callee} (primitives/pure [1 2 3]) (fn [v] (primitives/pure (vec-len v))))")
@@ -4231,7 +4272,8 @@ fn s124_1063_heap_payload_balance(primitive: &str, mode: &str) {
         _ => unreachable!(),
     };
     let child = |body: String| {
-        let program = format!("(import [primitives [*]])\n(defn main [] {body})\n");
+        let program =
+            format!("(import [primitives [*]])\n{race_definition}\n(defn main [] {body})\n");
         let child = match mode {
             "run" => Child::new(&program),
             "link" => Child::new(&program).link_then_run(),

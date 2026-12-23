@@ -4,11 +4,10 @@
 > **Status**: current design, verified against source 2026-09-25; §2.6 at
 > `441e31ea`, 2026-11-18; §1, §10, §12 and §14 at `1e4b0ce4`, 2026-11-18,
 > with §12.1 built at `777412a7`; §12.1 and §15 at `044bd8da`, and §12.2 at
-> `39db1bb1`, 2026-11-20. §19 is the S127 Phase 3 design for direct calls,
-> read against `66561a42` and not yet built. §2.1, §3, §8, §9.1.2, §9.1.3, §11 and §13.1 (row
-> PF-1, in its amended shape) verified against the uncommitted S126 Phase 5
-> working tree, 2026-12-03. §8, §11 and §13.2 state row PF-2, approved by
-> `arch` 2026-12-03 and not yet built.
+> `39db1bb1`, 2026-11-20. §2.1, §3, §8, §9.1.2, §9.1.3, §11 and §13.1 (row
+> PF-1) read 2026-12-03 and in source at `d9f9515a`; §7.1, §8's accessors,
+> §11's slot check, §12.1's combinators, §13.2 (row PF-2) and §19 verified 2026-12-16. §19.1
+> describes the source §19 replaced.
 > **Authority**: `design/arch/bounded-contexts.md` §3 owns the boundary and its
 > invariants; the rustdoc in `crates/cranelisp-backend/src/lib.rs` owns the exact
 > signatures. This document explains how the one entry is organised and why.
@@ -206,8 +205,9 @@ The backend compiles exactly the targets it is handed:
 Every GOT-indirect call or load emits the same three steps: import the target
 module's `__cranelisp_got_{M}` as a `Linkage::Import` data symbol, take its
 address with `global_value`, and load `base + slot × 8`. The slot comes from the
-callee's keyed entry. The data-symbol name is the types-owned
-`got_data_symbol_name`; the backend forwards to it and must not re-derive it.
+callee's keyed entry. The backend never composes the symbol's name;
+[per-module GOT §5](per-module-got.md#5-where-the-symbols-name-comes-from-row-gs-1)
+states where it comes from.
 
 ### 5.2 Two resolvers, one reference
 
@@ -254,8 +254,8 @@ before any target is declared.
 ## 7. Function labels and linkage
 
 Each target is declared under its executable label with `Linkage::Local`,
-uniformly across modules. Once §19.4 is built, the module-level name is the
-label's reserved spelling, so no import can bind it.
+uniformly across modules. The module-level name is the label's reserved
+spelling (§19.4), so no import can bind it.
 
 - **Why local suffices.** Every call is GOT-indirect, including calls within a
   module (redefinition correctness), so no function symbol is referenced across
@@ -268,6 +268,51 @@ label's reserved spelling, so no import can bind it.
 - **Glue is the exception.** Drop glue is exported under the types-owned
   per-module name because cache-hit and linked execution locate it by symbol
   ([transitive drop glue](transitive-drop-glue.md) §3.3).
+
+### 7.1 A label is unique within one module's compile, not across modules
+
+A target's label is its owner's symbol, with an arm or clause suffix
+(`callable_target_label` in `lib.rs`). It carries no module, so functions
+`a/f` and `b/f` have the same reserved local name. The name stays unique
+because each Cranelift module holds one cranelisp module's targets, and
+because the cache linker keeps a locally bound symbol per object. Read
+against source on 2026-12-15:
+
+- **Within one call:** **structural**. `compile_to_module` refuses a target
+  whose owner is outside `module_path`, and one table holds each symbol once.
+- **JIT:** every production compile builds a fresh `Jit` for one call, for
+  one module. That covers cluster publication (`worker.rs`), trace
+  recompilation (`trace_recompile.rs`) and platform releases
+  (`platform/releases.rs`). This is **asserted**, a convention at each
+  binary site. If it breaks, the second definition of a shared name is
+  refused as a duplicate: a loud refusal, not wrong code.
+- **Objects:** the object worker builds one `ObjectModule` for each module's
+  `.o` (`session_v4/nice_worker.rs`). A label has local linkage, so the
+  system linker never resolves it across objects under `--link`.
+- **Cache restore:** **structural** for a locally bound symbol, whatever
+  the binary shares. `Linker::load_object` keeps every text or data symbol of
+  local binding, and every `.L` symbol, in the loading object's own map, and
+  returns that map. `load_cached_object` resolves its targets in it, so
+  another object's same label cannot answer them. A relocation against a
+  locally bound target takes its GOT indirection slot from a per-object map
+  too, so two objects that take their own `f`'s address get their own slots.
+  A globally bound symbol still has one entry, and one GOT slot, across the
+  linker. GOT observer events are unchanged.
+  - Each cached module still loads through its own `Linker`
+    (`load_cached_module_via_linker` in `worker.rs`). That is no longer what
+    keeps labels apart.
+  - The session linker's other registrations use bare table names, never the
+    reserved spelling (§19.4), so a lookup by label cannot reach them.
+  - **Measured** by `cache/linker/tests.rs`, built in S130. In
+    `a_local_name_defined_by_two_objects_answers_each_its_own_body`, one
+    linker loads two objects that define one label, and each lookup answers
+    its own body. In `a_local_address_taken_through_the_got_is_each_objects_own`,
+    each object takes its own label's address through the GOT, for ELF and
+    Mach-O. Each has a distinct-label control. The GOT row went red,
+    `(1, 1)`, on the shared-slot linker, and green after the change. This
+    document does not record the lookup row's red leg.
+- *Falsifier for the asserted JIT leg:* a production path that compiles twice
+  into one `Jit`.
 
 ## 8. Returned artefacts
 
@@ -550,7 +595,7 @@ wrapper's captured arguments, are the forwarding template of
 ### 12.1 Host-promised primitives as values (ACT-1063, S124)
 
 Spec §3.2.1 makes every function a first-class value, and the host-promised
-primitives are functions: the IO combinators `bind`, `race`, `select`,
+primitives are functions: the IO combinators `bind`, `select`,
 `sleep` and `pure`; the Trace field accessors; `sconcat`; and `discover-tests`. Each is a
 `RustPrimitive` entry whose life is `HostPromised`, which carries no GOT slot
 by construction ([BC §7](../arch/bounded-contexts.md#7-cross-crate-types--cratescranelisp-types),
@@ -571,13 +616,11 @@ and was refused.
   by ABI name, and every other host-promised entry imports its entry key by
   name. Both apply to the fn-as-value wrapper and to the auto-curry wrapper's
   builtin arm.
-- **Partial application.** Of the family, `bind`, `race` and `sconcat` take
-  two operands, so only they have a partial face. Before rule 4, the curry
-  builtin arm's last resort imported any unlisted builtin by its bare name,
-  which resolves against whatever the host process exports rather than
-  against an entry. A partial `bind` linked and aborted at run time, and a
-  partial `race` panicked the compile worker. Rule 4 removes both faces, and
-  the bare-name fallback is gone.
+- **Partial application.** Of the family, `bind` and `sconcat` take two
+  operands, so only they have a partial face. Rule 4 serves it. No builtin is
+  imported by its bare name as a last resort: such a name resolves against
+  whatever the host process exports rather than against an entry, and a
+  partial `bind` once linked that way and aborted at run time.
 - **The auto-curry wrapper's rules, as built.** Rule 4 is decided first, from
   the curry carrier or from the `BuiltinFn` carrier's name in `primitives`.
   For a `BuiltinFn` target the remaining rules, in order, are:
@@ -622,8 +665,8 @@ and was refused.
   type itself, and the same derivation gives the `Pure` node's glue word
   ([io-trampoline.md](io-trampoline.md) §2.1).
 - **Counts unchanged.** Host-promised primitives consume every argument (BC §3
-  invariant 2). An IO combinator's node takes its owned operands, and a race
-  takes both through its branch Vec. The forwarding template therefore stays
+  invariant 2). An IO combinator's node takes its owned operands. The
+  forwarding template therefore stays
   the wrapper body's only RC emission
   ([uniform counting](uniform-counting.md) §3.3).
 - **Totality, structural.** Rule 4 is selected by matching the fetched entry's
@@ -633,14 +676,9 @@ and was refused.
   has lost its slot. That is an internal invariant failure, and its text is
   worded as one rather than naming a carrier
   ([REPL §5.5](../../repl/spec/05-error-presentation.md)).
-- **Extent, observed by `qa`** ([evidence delta](../../tests/plan/s124-evidence-delta.md)
-  §3.9, REPRO-1063 and REPRO-1063-p). As values, `bind`, `race`, `select`,
-  `sleep`, `nanos`, `name`, `sconcat` and `discover-tests` are refused at
-  rule 5. The other three Trace accessors are refused by source reading only.
-  A partial `(bind io)` compiles, links and aborts on a misaligned pointer in
-  `--run`, the REPL and the linked executable. A partial `(race a)` panics the
-  compile worker. `quote-sexp` carries a slot, so it is outside this family
-  and works as a value.
+- **Extent.** The family is the one `qa` observed before rule 4
+  ([evidence delta](../../tests/plan/s124-evidence-delta.md) §3.9, REPRO-1063
+  and REPRO-1063-p). `quote-sexp` carries a slot, so it is outside the family.
 - **Not covered.** The direct call's unrecognised-builtin arm
   (`compile_platform_or_direct_extern_call`) keeps its by-name extern
   fallback, and no program is known to reach it. A host promise that int
@@ -648,7 +686,7 @@ and was refused.
   error. Neither has been observed. The trigger for designing either is a
   program that reaches it.
 - **Falsifier.** The design is falsified if any REPRO-1063 or REPRO-1063-p
-  leg fails with rule 4 built. It is also falsified if a value use or partial
+  leg fails. It is also falsified if a value use or partial
   application emits an IO node whose tag, fields or disposer differ from the
   direct application's (T-1063-b, M-1063).
 
@@ -732,7 +770,7 @@ call is GOT-indirect, including calls within a module").
 
 ### 13.1 Per-function artefacts (row PF-1)
 
-Built with the change, in the uncommitted S126 Phase 5 working tree. Each
+In source (`d9f9515a`). Each
 module test names its row in a `// spec:` comment. Condition 45 of the
 [evidence delta](../../tests/plan/s126-evidence-delta.md#2710-addendum-introspection-of-a-multi-function-compile-and-qualified-disasm-2026-12-03)
 is the acceptance cell, owned by `test`.
@@ -758,16 +796,14 @@ is the acceptance cell, owned by `test`.
   joined is public
   ([Principle 05](../arch/principles/05-testability-is-structural.md)).
 - **Privacy** has no module row: it is a compile-time fact (§8).
-- **Row PF-2 migrates these tests.** Every `produce_disasm` call drops its
-  `fq` argument. E keeps its assertion that the refusal names the
-  binding `seven` in module `user`, now read as the owner of the artefact's
-  binding target.
+- **The refusal in E names the owner.** It is the binding `seven` in module
+  `user`, read as the owner of the artefact's binding target (row PF-2).
 
 ### 13.2 Disassembly by artefact (row PF-2)
 
-Owed by `dev`(backend) with the change-set, in
+In source (`d9f9515a`), in
 `crates/cranelisp-backend/src/jit/disasm_tests.rs`, each with a `// spec:`
-comment naming this section. Not built. The fixture is an overloaded
+comment naming this section. The fixture is an overloaded
 declaration with two arms of different code size, installed with
 `install_overloaded_entry` and targeted with `overload_target`, both in
 `crates/cranelisp-backend/src/test_support.rs`. The e2e cell for `/disasm :(Fn …) f` on an
@@ -775,15 +811,13 @@ overloaded name is `qa`'s to allocate.
 
 | Row | Test | Setup, action and observation |
 |---|---|---|
-| F. Two arms, two artefacts | `two_overload_arms_both_disassemble` | Both arms compiled in one JIT call. Precondition: the two artefacts' addresses and sizes differ. Observes exactly two entries, keyed by the two `OverloadArm` targets, and each artefact disassembles to a listing whose first address is that artefact's `jit_address()` and which has exactly one `ret`. Red first against today's read, which refuses both because the owner has no callable slot under its name. |
+| F. Two arms, two artefacts | `two_overload_arms_both_disassemble` | Both arms compiled in one JIT call. Precondition: the two artefacts' addresses and sizes differ. Observes exactly two entries, keyed by the two `OverloadArm` targets, and each artefact disassembles to a listing whose first address is that artefact's `jit_address()` and which has exactly one `ret`. A read keyed by the owner's name refuses both, because the owner has no callable slot under its name. |
 | G. One arm recompiled | `a_recompiled_arms_old_artifact_is_refused` | Both arms compiled in JIT A, kept alive; arm 0 alone compiled again in JIT B, which republishes arm 0's slot. Precondition: arm 0's two addresses differ. Arm 0's JIT A artefact is refused with `SymbolNotCompilable` naming the owner. Negative legs: arm 1's JIT A artefact still disassembles, and arm 0's JIT B artefact disassembles. |
 
-- **Detection proofs.** `dev` runs G with the slot comparison removed: the
-  stale leg must fail because the read succeeds. `dev` runs F and G with step
-  1 planted to read arm 0's slot for every arm: F's arm 1 leg and G's arm 1
-  negative leg must fail. Both plants are reverted and the tests pass. JIT A
-  stays alive so that the planted reads are memory-safe and addresses cannot
-  be reused.
+- **Detection proofs.** With the slot comparison removed, G's stale leg fails
+  because the read succeeds. With step 1 reading arm 0's slot for every arm,
+  F's arm 1 leg and G's arm 1 negative leg fail. JIT A stays alive so that
+  the planted reads are memory-safe and addresses cannot be reused.
 
 ## 14. Open points
 
@@ -799,7 +833,10 @@ identity is in hand, and the original cause and location pass through
 unchanged; the helper must not format and re-parse either. A later-member
 failure may leave declarations inside the caller-owned, unpublished module,
 but it cannot publish a function pointer to the live GOT, so the backend gains
-no rollback, retention or transaction responsibility.
+no rollback, retention or transaction responsibility. If row CE-1 is built,
+the member is named by its typed `CallableTarget` in place of the module and
+label, attached at the same point
+([release contract](non-concrete-release-contract.md) §7.2.2).
 
 - **Rejected sources of the identity**, each a second resolver for a fact the
   loop already has: the failing body's callee or punctuation, a "last name"
@@ -858,8 +895,7 @@ error.
 
 **Status:** the S126 design for the backend's share of row
 [B18](../arch/interfaces.md#the-typed-intrinsics-batch-row-b18) parts 1, 3 and
-4, approved by the user on 2026-11-29. It is in the uncommitted S126 Phase 5
-working tree (2026-12-01). The trace
+4, approved by the user on 2026-11-29. It is in source (`d9f9515a`). The trace
 family of the same row is [trace codegen](trace-codegen.md) §5. The catalog's
 shape and its class derivation are intrinsics'
 ([intrinsics table](../intrinsics/intrinsics-table.md) §2–§4); this section is
@@ -1014,10 +1050,9 @@ address and stores it in a poll node
 
 ## 19. Direct calls
 
-**Status:** S127 Phase 3 design, not built. Read against `66561a42`, not run.
-§19.1–§19.3 were approved by `arch`; §19.4 (imports) answers `arch`'s return
-of the same review
-([keyed consumption](../arch/backend-keyed-consumer.md) §1.3, §3). It closes
+**Status:** in source (`da9bdb64`), verified 2026-12-16. Its architecture
+authority is [keyed consumption](../arch/backend-keyed-consumer.md) §1.3 and
+§3. It closes
 the wrong-callee face of defect 1075 in this crate
 ([S127 evidence delta §8.7](../../tests/plan/s127-evidence-delta.md#87-third-intake-tests-delivery-and-the-design-returns)).
 Typecheck owns the missed instance itself
@@ -1029,9 +1064,11 @@ The recorded storage identity is the only key the call's emission reads
 message. Neither a lookup by spelling nor a declaration by name can reach a
 function the carrier does not name.
 
-### 19.1 The faults
+### 19.1 The faults it removed
 
-Two name-keyed routes let a call reach a function its carrier does not name.
+This section describes the source before §19, read at `66561a42`. It stays
+because it says what the rules below prevent. Two name-keyed routes let a call
+reach a function its carrier did not name.
 
 **The direct-call tail.** `compile_direct_call` (`compiler/apply.rs`) fetches
 the carrier's entry once, then tries three arms: a poll-shape platform effect,
@@ -1112,19 +1149,20 @@ until it decides how a call reaches it.
   ([REPL §5.5](../../repl/spec/05-error-presentation.md#55-compiler-stage-diagnostics-name-user-facing-subjects)),
   and states an internal failure, not a user mistake. The exact text is
   `dev`'s.
-- **The tail is deleted, not narrowed.** A tail keyed by storage identity
+- **There is no tail.** A tail keyed by storage identity
   (same module, symbol in the unit's map) was considered and rejected. It
   would keep a production branch that only fixtures reach, it would call an
   unsettled entry, and it would emit a direct call into the unit, which §12.2
   forbids.
-- **The function map leaves the body compiler.** With the tail gone, nothing
-  under `compiler/` reads the unit's function map by name. It is removed from
-  `CompileContext`, and so is the per-name arity map (§19.3). `lib.rs` keeps
-  both for declaration, GOT data emission and publication.
+- **The body compiler holds no function map.** Nothing under `compiler/`
+  reads the unit's functions by name, and `CompileContext` carries neither a
+  function map nor a per-name arity map (§19.3). `lib.rs` keeps the function
+  ids for declaration, GOT data emission and publication.
 
-### 19.3 Paths that share the tail
+### 19.3 Paths that shared the tail
 
-Every call path that ends in `compile_direct_call` reached the tail:
+Every call path that ends in `compile_direct_call` once reached the tail, and
+now takes §19.2's arms:
 
 - **Bare-name application** (`compile_var_apply`): the 1075 subject and its
   arity variant (`Verifier errors`).
@@ -1139,22 +1177,17 @@ Every call path that ends in `compile_direct_call` reached the tail:
   when the entry has a slot, so they never reached the tail. Their slotless
   arms are imports, which §19.4 covers.
 
-The value position has the same keying fault in three reads, all in
-`compiler/control_flow/fn_as_value.rs`. Each now uses the carrier:
+The value position makes three reads, all in
+`compiler/control_flow/fn_as_value.rs`, and each uses the carrier:
 
-- **The callable gate** (`is_known_function`) first asks whether the written
-  name is in the unit's map. In the 1075 value form, `f` passes because of
-  `main`'s `f`, and the template backstop (keyed consumption §7) is skipped.
-  The gate becomes the keyed read alone.
-- **The arity** comes from the per-name map before the carrier, so the wrapper
-  is built at the local function's arity. It becomes `arity_at` on the carrier.
-- **Rule 1 of §12** treats a missing carrier as in the unit and then looks up
-  the written name in the unit's slots. A target is in the unit when the
-  carrier's module is the compiling module, and its slot is found under the
-  carrier's symbol. A missing carrier is refused.
-
-Today each value-position read ends in a loud refusal, but the message names the
-wrong fault. After the change a template value use reaches the §7 backstop.
+- **The callable gate** (`is_known_function`) is the keyed read alone. A gate
+  that also asked whether the written name is in the unit would pass a
+  template because of a local namesake and skip the template backstop (keyed
+  consumption §7).
+- **The arity** is `arity_at` on the carrier, never a local namesake's.
+- **Rule 1 of §12:** a target is in the unit when the carrier's module is the
+  compiling module, and its slot is found under the carrier's symbol. A
+  missing carrier is refused.
 
 ### 19.4 Imports cannot bind a unit function
 
@@ -1168,14 +1201,13 @@ but an import is refused.
   function name the backend declares. Its input is a closed sum of kinds:
   a unit function's label, and each synthesised body (function-value and
   partial-application wrappers, lambda bodies, spark and continuation bodies,
-  and the capture, poll-state and Vec glue bodies). Today these are separate
-  `format!` spellings across `compiler/`. A shared prefix alone is not enough.
-  A user function literally named `__wrap_f_…__` would collide with `f`'s
-  wrapper (`fn_as_value.rs`).
+  the capture, poll-state and Vec glue bodies, and the discharges of
+  [transitive drop glue §3.5.2](transitive-drop-glue.md#352-identity-retention-and-the-registry)).
+  A shared prefix alone is not enough: a user function spelled like another
+  body's name would collide with it.
   - Each name is the marker, then a tag for its kind, then the kind's
     components, each length-prefixed. Decoding is unambiguous whatever a
-    label contains, so two distinct inputs never yield one name. The exact
-    encoding is `dev`'s.
+    label contains, so two distinct inputs never yield one name.
   - The function declaration of §7 and cache restore's symbol read (§10) both
     call it, so they cannot drift.
   - Labels stay what §4 and §7 describe everywhere else, including
@@ -1214,7 +1246,7 @@ but an import is refused.
   function `discover-tests`. Rejected: renaming the import, since the host
   symbol's name is fixed by its provider.
 
-*Grade after the build:*
+*Grade:*
 
 - **Injectivity of local names: structural.** It follows from the encoding,
   given that every local declaration calls the naming function.
@@ -1224,13 +1256,13 @@ but an import is refused.
 - **"Every declaration goes through the two functions": asserted.**
   Cranelift's `Module` cannot be narrowed to forbid a direct
   `declare_function`. *Falsifier:* a `declare_function` call under `src/` other
-  than those two, found when `review` re-runs the keyed-consumption §3 grep. The
+  than those two routes, found when `review` re-runs the keyed-consumption §3 grep. The
   linkage check catches a bypassing local that collides with an import.
   A collision between two bypassing locals is caught only by that grep.
 
 ### 19.5 Evidence
 
-- **The call (§19.2): structural after the build.** The arms are an
+- **The call (§19.2): structural.** The arms are an
   exhaustive match on the closed `Life` sum and the body compiler holds no
   name-keyed function map. A by-name module declaration is the remaining
   route, and §19.4 holds it.
@@ -1239,12 +1271,12 @@ but an import is refused.
   through the one import declaration. That every declaration takes those
   routes is asserted, and §19.4 names its falsifier.**
 
-Unit cells `dev` writes, each seen RED first where it pins a defect:
+Unit cells:
 
 - `compiler/apply/keyed_miss_tests.rs`: a unit compiles a concrete `f` beside
   a caller whose call carrier names a template `m/f` in another module. The
   call is refused, the message names `m/f`, and no direct call to the unit's
-  `f` is emitted. RED at `66561a42`, which is its detection proof.
+  `f` is emitted.
   - Control: the same call with its carrier naming the unit's `f` goes through
     `f`'s slot.
   - Cells for the `Declared`, `Inline` and not-callable arms, one each
@@ -1276,9 +1308,8 @@ Unit cells `dev` writes, each seen RED first where it pins a defect:
 End to end, for `qa` to allocate:
 
 - The 1075 wrong-callee subject never exits 20, and the arity variant never
-  fails with `Verifier errors`. Until typecheck mints the instance, `--run`,
-  `--link` and the REPL each refuse it at the call; afterwards each exits 2.
-  The existing 1075 cells stay RED until then, and their locus is typecheck's.
+  fails with `Verifier errors`. A call whose instance typecheck did not mint is
+  refused at the call in every mode; with the instance, each mode exits 2.
 - `arch`'s `discover-tests` repro returns 0 at the REPL, with `wrapper-dt`
   as its control. It has no `--run` or `--link` leg, because that primitive is
   refused outside the REPL.
@@ -1288,28 +1319,20 @@ End to end, for `qa` to allocate:
   diagnostic, in every mode. The fixture name must be a catalog intrinsic with
   the catalog's first signature, or the cell passes without meeting the
   defect.
-- The full suite after the build is the falsifier of §19.1's *no legitimate
-  production reach*: an e2e cell newly RED with the §19.2 refusal refutes it.
+- The full suite is the falsifier of §19.1's *no legitimate production
+  reach*: an e2e cell RED with the §19.2 refusal refutes it.
 
 ### 19.6 Cost and boundary
 
 - **No public item changes.** `CompileContext`, `FnCompiler`, the naming
   function and the import declaration are crate-private, so `public-api.txt`
   moves +0. Labels are not persisted, and no persisted shape changes.
-- **The cache schema steps.** The change alters which programs the compiler
-  accepts: the 1075 subject is refused under `--run` and `--link` where it ran,
-  and the `discover-tests` program runs where it exhausted the stack. It also
-  changes the object's function symbol names, which cache restore reads
-  (§10). The standing obligation in [arch](../arch/AGENTS.md) therefore applies:
-  the backend change-set steps `CACHE_SCHEMA_VERSION` by one. If it lands in the
-  same change-set as S127's existing step, it rides that step.
-- **Fixture migration is the cost.** About sixteen test files compile a
-  caller against a declared-only callee through the tail. A callee that is
-  only declared is now refused. Each fixture gives its callee a `Concrete`
-  entry with a slot. An executing fixture also publishes that slot, as the
-  production entry does (§9.1.3). Where a fixture asserts a direct `call` in
-  CLIF, it now sees the GOT load, which is the production shape. A fixture
-  that reads a function symbol by its bare label reads it through the naming
-  function.
+- **`CACHE_SCHEMA_VERSION` covers the object's function symbol names**, which
+  cache restore reads (§10). A change to the naming function steps it.
+- **A fixture's callee takes the production shape.** A callee that is only
+  declared is refused, so each fixture gives its callee a `Concrete` entry
+  with a slot, and an executing fixture also publishes that slot, as the
+  production entry does (§9.1.3). A fixture that reads a function symbol reads
+  it through the naming function.
 - **No crate boundary moves.** Typecheck still owns the instance. The backend
   refuses where it would otherwise run the wrong function.

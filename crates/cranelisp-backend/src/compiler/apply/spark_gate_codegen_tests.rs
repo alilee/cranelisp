@@ -16,6 +16,7 @@ fn int(value: i64, span: Span) -> Expr {
 
 fn var(name: &str, span: Span) -> Expr {
     Expr::Var {
+        scope: cranelisp_types::ReferenceScope::Enclosing,
         name: Symbol::from(name),
         span,
         resolved_call: None,
@@ -23,6 +24,8 @@ fn var(name: &str, span: Span) -> Expr {
     }
 }
 
+/// `(name args…)`; the callee `Var` takes the span one past the `Apply`'s
+/// start, so an argument must not sit there.
 fn call(name: &str, args: Vec<Expr>, span: Span) -> Expr {
     Expr::Apply {
         callee: Box::new(var(name, Span::new(span.start + 1, span.start + 2))),
@@ -57,7 +60,7 @@ fn emitted_apply_gate_pair() -> (String, String) {
             vec![
                 call(
                     "single",
-                    vec![var("n", Span::new(11, 12))],
+                    vec![var("n", Span::new(12, 13))],
                     Span::new(10, 13),
                 ),
                 int(7, Span::new(14, 15)),
@@ -70,8 +73,8 @@ fn emitted_apply_gate_pair() -> (String, String) {
         call(
             "sink",
             vec![
-                call("pair", vec![var("n", Span::new(31, 32))], Span::new(30, 33)),
-                call("pair", vec![var("n", Span::new(35, 36))], Span::new(34, 37)),
+                call("pair", vec![var("n", Span::new(32, 33))], Span::new(30, 33)),
+                call("pair", vec![var("n", Span::new(36, 37))], Span::new(34, 37)),
             ],
             Span::new(20, 38),
         ),

@@ -12,13 +12,73 @@ use cranelisp_types::{CranelispError, ErrorLocation, ModuleFullPath, Span, Type}
 // Module file resolution
 // ---------------------------------------------------------------------------
 
-/// Resolve a module name to its `.cl` file, or `None` when it has none.
+/// The reserved word no source module has as a component of its path
+/// (spec §8.1.2). Synthetic modules `platform.<name>` have no file (§8.9.3).
+const RESERVED_MODULE_NAME: &str = "platform";
+
+/// Whether a source module may have the path `module`: the one judge of the
+/// name rule of spec §8.1.2, which compares whole components. `platform_x`
+/// is an ordinary name.
+pub(crate) fn may_name_source_module(module: &ModuleFullPath) -> bool {
+    !module
+        .as_ref()
+        .split('.')
+        .any(|component| component == RESERVED_MODULE_NAME)
+}
+
+/// The file that gives a source module the refused name `module`, or `None`
+/// when the name is legal or no such file exists: the file of the prefix that
+/// ends in the reserved word, else `module`'s own.
+pub(crate) fn refused_module_file(
+    module: &ModuleFullPath,
+    project_root: &Path,
+    lib_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    let components: Vec<&str> = module.as_ref().split('.').collect();
+    let reserved = components
+        .iter()
+        .position(|component| *component == RESERVED_MODULE_NAME)?;
+    let named = ModuleFullPath::from(components[..=reserved].join("."));
+    find_module_file(&named, project_root, lib_dirs)
+        .or_else(|| find_module_file(module, project_root, lib_dirs))
+}
+
+/// The refusal of the source module `module`, whose name `file` gives it.
+pub(crate) fn refused_module_message(module: &ModuleFullPath, file: &Path) -> String {
+    format!(
+        "module '{module}' cannot be loaded from '{}': `{RESERVED_MODULE_NAME}` is a reserved \
+         word and cannot name a module (spec §8.1.2); rename that file or directory",
+        file.display()
+    )
+}
+
+/// The refusal of the entry `entry`, which has no file to rename.
+pub(crate) fn refused_entry_message(entry: &ModuleFullPath) -> String {
+    format!(
+        "module '{entry}' cannot be the entry: `{RESERVED_MODULE_NAME}` is a reserved word and \
+         cannot name a module (spec §8.1.2); choose another entry name"
+    )
+}
+
+/// Resolve a module name to its `.cl` file, or `None` when it has none. A
+/// path no source module may have ([`may_name_source_module`]) has none.
 ///
 /// A module with an ancestor file resolves only beside that file
 /// ([`module_file_target`], spec §8.2.5). Otherwise the tier search of spec
 /// §8.11.2 applies: the project root, `{project_root}/{name}.cl`, then each
 /// lib directory in order. Every module-file question asks this one resolver.
 pub fn resolve_module_file(
+    module: &ModuleFullPath,
+    project_root: &Path,
+    lib_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    may_name_source_module(module)
+        .then(|| find_module_file(module, project_root, lib_dirs))
+        .flatten()
+}
+
+/// [`resolve_module_file`] without the judge of the name.
+fn find_module_file(
     module: &ModuleFullPath,
     project_root: &Path,
     lib_dirs: &[PathBuf],
@@ -76,26 +136,40 @@ pub(crate) fn expected_module_file(
     }
 }
 
+/// Every file `module` would be read from, in the order the search tries
+/// them: the anchored path, or each tier's candidate (`design/int/
+/// s130-src-defects.md` §32 W3). The first is the one a new user would make.
+pub(crate) fn module_file_candidates(
+    module: &ModuleFullPath,
+    project_root: &Path,
+    lib_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
+    match module_file_target(module, project_root, lib_dirs) {
+        ModuleFileTarget::Anchored(path) => vec![path],
+        ModuleFileTarget::Searched => tier_candidates(module, project_root, lib_dirs),
+    }
+}
+
+/// Tier 2, the project root's candidate, then tier 3, each library folder's.
+fn tier_candidates(
+    module: &ModuleFullPath,
+    project_root: &Path,
+    lib_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
+    let relative = module_relative_path(module);
+    std::iter::once(project_root_candidate(module, project_root))
+        .chain(lib_dirs.iter().map(|dir| dir.join(&relative)))
+        .collect()
+}
+
 fn tier_search(
     module: &ModuleFullPath,
     project_root: &Path,
     lib_dirs: &[PathBuf],
 ) -> Option<PathBuf> {
-    // Tier 2: project root.
-    let root_candidate = project_root_candidate(module, project_root);
-    if root_candidate.is_file() {
-        return Some(root_candidate);
-    }
-
-    // Tier 3: lib directories.
-    let relative = module_relative_path(module);
-    for dir in lib_dirs {
-        let candidate = dir.join(&relative);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    tier_candidates(module, project_root, lib_dirs)
+        .into_iter()
+        .find(|candidate| candidate.is_file())
 }
 
 /// The file that `module`'s name maps to under `project_root`, and the first
@@ -125,23 +199,23 @@ thread_local! {
     > = const { std::cell::RefCell::new(None) };
 }
 
-/// Execute the current module's already-compiled `__expr` entry and return
+/// Execute the current module's already-compiled `(expression)` entry and return
 /// `(value, type)`.
 ///
 /// S76 W-Collapse: the REPL expression-eval path no longer hand-rolls a
 /// second JIT. `worker::inline_jit_codegen_for_module` (called by the eval
-/// driver before this fn) compiled the synthetic `__expr` defn through the
+/// driver before this fn) compiled the synthetic `(expression)` defn through the
 /// unified `compile_to_module` path, which populated its per-module GOT slot
 /// and installed a `Code::Jit(Arc<Jit>)` lifecycle owner on the entry. This
 /// function reads the GOT address, transmutes it to a zero-arg `extern "C"`
 /// fn, calls it, and (for IO results) trampolines inline while the `Arc<Jit>`
-/// on the `__expr` entry keeps the code mapped.
+/// on the `(expression)` entry keeps the code mapped.
 ///
-/// Sprint 57 Wave 6 (IO-path SIGBUS fix, preserved): when `__expr`'s inferred
+/// Sprint 57 Wave 6 (IO-path SIGBUS fix, preserved): when `(expression)`'s inferred
 /// type is `IO a`, the raw IO pointer is forced through `run_io_trampoline`
 /// *before this fn returns* — the IO tree may carry heap closures whose
 /// `code_ptr`s point into the JIT's mmap'd pages. The `Arc<Jit>` retained on
-/// the `__expr` entry keeps those pages live for the duration of the call +
+/// the `(expression)` entry keeps those pages live for the duration of the call +
 /// trampoline. (Eval-result lifetime / reclaim is driven by the `Code::Jit`
 /// `Drop` when the entry is later replaced — `int.md` §5.3.)
 ///
@@ -163,7 +237,7 @@ pub fn execute_compiled_expr(
     });
     let symbol_tables = &shared.symbol_tables;
     // Read the GOT address + observed type + code lifetime owner for the
-    // compiled `__expr` entry, in ONE read (`design/int/result-owner.md` §4.3
+    // compiled `(expression)` entry, in ONE read (`design/int/result-owner.md` §4.3
     // — the result owner's release target must pair with the retention owner
     // of the code that produced the result, and the type must come from the
     // same read that produced the pointer).
@@ -176,16 +250,16 @@ pub fn execute_compiled_expr(
                     location: ErrorLocation::from_span(Span::SYNTHETIC),
                 })?;
         let entry = table
-            .get("__expr")
+            .get(cranelisp_types::EXPRESSION_WRAPPER)
             .ok_or_else(|| CranelispError::CodegenError {
-                message: "no `__expr` entry found in current module".into(),
+                message: "no compiled expression found in current module".into(),
                 location: ErrorLocation::from_span(Span::SYNTHETIC),
             })?;
         // The callable slot now rides on the `DefKind` variant (S83 reshape,
         // FIXME 0356/0357) — read it via the `callable_got_slot()` chokepoint.
         let Some(slot) = entry.callable_got_slot() else {
             return Err(CranelispError::CodegenError {
-                message: "`__expr` entry has no GOT slot (codegen did not run)".into(),
+                message: "the compiled expression has no GOT slot (codegen did not run)".into(),
                 location: ErrorLocation::from_span(Span::SYNTHETIC),
             });
         };
@@ -194,7 +268,7 @@ pub fn execute_compiled_expr(
         let codegen_result_ty = entry.codegen_view().map(|view| view.body.ty().clone());
         let Some(callable) = entry.callable() else {
             return Err(CranelispError::CodegenError {
-                message: "`__expr` entry is not a Def".into(),
+                message: "the compiled expression is not a Def".into(),
                 location: ErrorLocation::from_span(Span::SYNTHETIC),
             });
         };
@@ -205,7 +279,7 @@ pub fn execute_compiled_expr(
         } = &callable.arm.life
         else {
             return Err(CranelispError::CodegenError {
-                message: "`__expr` entry is not a concrete body".into(),
+                message: "the compiled expression is not a concrete body".into(),
                 location: ErrorLocation::from_span(Span::SYNTHETIC),
             });
         };
@@ -221,7 +295,8 @@ pub fn execute_compiled_expr(
 
     if got_addr.is_null() {
         return Err(CranelispError::CodegenError {
-            message: "`__expr` GOT slot is null (codegen did not populate it)".into(),
+            message: "the compiled expression's GOT slot is null (codegen did not populate it)"
+                .into(),
             location: ErrorLocation::from_span(Span::SYNTHETIC),
         });
     }
@@ -231,8 +306,8 @@ pub fn execute_compiled_expr(
     // clean run (`design/int/io-integration.md` §1.2).
     //
     // SAFETY: `got_addr` is the finalized code pointer for the zero-arg
-    // `__expr` wrapper, written by `compile_to_module`. The `Arc<Jit>` on the
-    // `__expr` entry keeps the pages mapped for the duration of this call +
+    // `(expression)` wrapper, written by `compile_to_module`. The `Arc<Jit>` on the
+    // `(expression)` entry keeps the pages mapped for the duration of this call +
     // the IO drive the program driver performs internally.
     let is_io = ty.is_io();
     // A failed stdout write is ignored, as for every REPL display line.
@@ -256,7 +331,7 @@ pub fn execute_compiled_expr(
     )
 }
 
-/// The type an executed `__expr` is observed at (`design/int/result-owner.md`
+/// The type an executed `(expression)` is observed at (`design/int/result-owner.md`
 /// §4.3.1): the check's display type, else the body's inferred type, else the
 /// result of the arm's scheme. The chain is total; no type is supplied by
 /// default.
@@ -306,7 +381,7 @@ mod tests {
     }
 
     // spec: design/int/result-owner.md §4.3.1 — with no display type and no
-    // inferred body type, `__expr` is observed at its scheme's result, and an
+    // inferred body type, `(expression)` is observed at its scheme's result, and an
     // `IO` scheme selects forcing.
     #[test]
     fn an_expr_with_no_display_or_inferred_type_takes_its_scheme_result() {
@@ -467,6 +542,33 @@ mod tests {
             tree.resolve("a.b.c", &["lib"]),
             Some(tree.path("lib/a/b/c.cl"))
         );
+    }
+
+    // spec: spec/08-modules.md §8.1.2 — a path with a component that is
+    // exactly `platform` names no source module, in the project or a library;
+    // a name that only contains the word is ordinary.
+    #[test]
+    fn no_source_module_resolves_at_a_path_holding_platform() {
+        for directory in ["proj", "lib"] {
+            for (module, resolves) in [
+                ("platform", false),
+                ("platform.x", false),
+                ("platform.a.b", false),
+                ("m.platform", false),
+                ("platform_x", true),
+                ("platform-x", true),
+                ("platformx", true),
+                ("plat.x", true),
+            ] {
+                let file = format!("{directory}/{}.cl", module.replace('.', "/"));
+                let tree = SearchTree::new(&[&file]);
+                assert_eq!(
+                    tree.resolve(module, &["lib"]),
+                    resolves.then(|| tree.path(&file)),
+                    "{file}"
+                );
+            }
+        }
     }
 
     // spec: spec/08-modules.md §8.2.5 — the child file the writer extracts an

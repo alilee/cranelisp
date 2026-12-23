@@ -28,6 +28,9 @@
 //! `AGENTS.md` §"Stdlib separation"): the showcase depends on `stdlib/` by
 //! design, so `CRANELISP_LIB` points at the workspace tree here.
 
+#[path = "helpers/mod.rs"]
+mod helpers;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -70,6 +73,12 @@ fn spawn(program: &Path, dir: &Path, args: &[&str]) -> std::process::Output {
         .env("CRANELISP_LIB", root.join("stdlib"))
         .env("CRANELISP_PLATFORM_PATH", root.join("target/debug"))
         .output()
+        .inspect(|out| {
+            helpers::e2e::assert_no_concrete_instance_demand(
+                &String::from_utf8_lossy(&out.stdout),
+                &String::from_utf8_lossy(&out.stderr),
+            )
+        })
         .unwrap_or_else(|e| panic!("spawn {}: {e}", program.display()))
 }
 

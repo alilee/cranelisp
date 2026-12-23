@@ -2747,3 +2747,176 @@ fn long_flat_vec_release_run() {
 fn long_flat_vec_release_link() {
     assert_value_release(true, 1_000_000, true);
 }
+
+fn s130_release_shape(program: &str, link: bool, count: bool) {
+    let mut failures = Vec::new();
+    for size in [10_000, 100_000, 1_000_000] {
+        let program = program
+            .replace("HALF", &(size / 2).to_string())
+            .replace(" N ", &format!(" {size} "));
+        let cr = Cranelisp::new()
+            .with_prelude(PreludeVariant::None)
+            .env("CRANELISP_NO_LENIENT", "1")
+            .env("CRANELISP_RC_STATS", "1")
+            .user(&program);
+        let out = if link {
+            cr.link_then_run("user.cl").output()
+        } else {
+            cr.run("user.cl").output()
+        };
+        eprintln!(
+            "depth {size}: {:?}\n{}\n{}",
+            out.status, out.stdout, out.stderr
+        );
+        if !value_release_succeeded(&out, link) {
+            failures.push(format!("depth {size}: expected exit 42"));
+        }
+        if count && size == 1_000_000 && out.status.code() == Some(42) {
+            let field = |key: &str| {
+                out.stderr
+                    .lines()
+                    .find(|l| l.contains("[RC_STATS]"))
+                    .and_then(|l| {
+                        l.split_whitespace()
+                            .find_map(|v| v.strip_prefix(key)?.parse::<u64>().ok())
+                    })
+            };
+            let stats = field("allocs=").zip(field("deallocs="));
+            assert!(stats.is_some(), "{}", out.stderr);
+            let (a, d) = stats.unwrap();
+            if a == 0 || a != d {
+                failures.push(format!("unbalanced {a}/{d}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// spec: spec/12-runtime.md §12.3.1, §12.7.5 — release at finite depth.
+// defect: class=value-depth-stack-exhaustion locus=crates/cranelisp-backend/src found=S130 owner=/dev
+#[test]
+fn left_deep_tree_release_does_not_exhaust_the_stack_run() {
+    s130_release_shape(
+        r#"(deftype T Leaf (Node [:T l :primitives/Int v :T r]))
+(defn build [n t] (if (primitives/eq-i64 n 0) t (build (primitives/sub-i64 n 1) (Node t 42 Leaf))))
+(defn main [] (primitives/pure (let [t (build N Leaf)] (match t [Leaf 91 (Node l v r) v]))))"#,
+        false,
+        false,
+    );
+}
+
+// spec: spec/12-runtime.md §12.3.1, §12.7.5 — release at finite depth.
+// defect: class=value-depth-stack-exhaustion locus=crates/cranelisp-backend/src found=S130 owner=/dev
+#[test]
+fn mutually_recursive_value_release_does_not_exhaust_the_stack_run() {
+    s130_release_shape(
+        r#"(deftype A ANil (ACons [:primitives/Int h :B t]))
+(deftype B BNil (BCons [:primitives/Int h :A t]))
+(defn build [n a] (if (primitives/eq-i64 n 0) a (build (primitives/sub-i64 n 1) (ACons 42 (BCons 7 a)))))
+(defn main [] (primitives/pure (let [a (build HALF ANil)] (match a [ANil 91 (ACons h t) h]))))"#,
+        false,
+        false,
+    );
+}
+
+// spec: spec/12-runtime.md §12.3.1, §12.7.5 — release at finite depth.
+// defect: class=value-depth-stack-exhaustion locus=crates/cranelisp-backend/src found=S130 owner=/dev
+#[test]
+fn closure_chain_release_does_not_exhaust_the_stack_run() {
+    s130_release_shape(
+        r#"(defn build [n :(Fn [primitives/Int] primitives/Int) f] :(Fn [primitives/Int] primitives/Int) (if (primitives/eq-i64 n 0) f (build (primitives/sub-i64 n 1) (fn [x] (if (primitives/eq-i64 x 0) 42 (f x))))))
+(defn main [] (primitives/pure (let [f (build N (fn [x] 42))] (f 0))))"#,
+        false,
+        false,
+    );
+}
+
+// spec: spec/12-runtime.md §12.3.1, §12.7.5 — release at finite depth.
+// defect: class=value-depth-stack-exhaustion locus=crates/cranelisp-backend/src found=S130 owner=/dev
+#[test]
+fn closure_chain_release_does_not_exhaust_the_stack_link() {
+    s130_release_shape(
+        r#"(defn build [n :(Fn [primitives/Int] primitives/Int) f] :(Fn [primitives/Int] primitives/Int) (if (primitives/eq-i64 n 0) f (build (primitives/sub-i64 n 1) (fn [x] (if (primitives/eq-i64 x 0) 42 (f x))))))
+(defn main [] (primitives/pure (let [f (build N (fn [x] 42))] (f 0))))"#,
+        true,
+        false,
+    );
+}
+
+// spec: spec/12-runtime.md §12.3.1, §12.7.5 — release at finite depth.
+// defect: class=value-depth-stack-exhaustion locus=crates/cranelisp-backend/src found=S130 owner=/dev
+#[test]
+fn vec_nested_value_release_does_not_exhaust_the_stack_run() {
+    s130_release_shape(
+        r#"(deftype R RNil (RNode [:(primitives/Vec R) kids]))
+(defn build [n r] (if (primitives/eq-i64 n 0) r (build (primitives/sub-i64 n 1) (RNode [r]))))
+(defn main [] (primitives/pure (let [r (build N RNil)] (match r [RNil 91 (RNode ks) (primitives/add-i64 41 (primitives/vec-len ks))]))))"#,
+        false,
+        false,
+    );
+}
+
+// spec: spec/12-runtime.md §12.3.1, §12.7.5 — release at finite depth.
+// defect: class=value-depth-stack-exhaustion locus=crates/cranelisp-backend/src found=S130 owner=/dev
+#[test]
+fn long_string_list_release_is_balanced_run() {
+    s130_release_shape(
+        r#"(deftype L Nil (Cons [:primitives/String h :L t]))
+(defn build [n xs] (if (primitives/eq-i64 n 0) xs (build (primitives/sub-i64 n 1) (Cons (primitives/int-to-string n) xs))))
+(defn main [] (primitives/pure (let [xs (build N Nil)] (match xs [Nil 91 (Cons h t) (primitives/add-i64 41 (primitives/str-len h))]))))"#,
+        false,
+        true,
+    );
+}
+
+// spec: spec/12-runtime.md §12.3.1, §12.7.5 — release at finite depth.
+// defect: class=value-depth-stack-exhaustion locus=crates/cranelisp-intrinsics/src found=S130 owner=/dev
+#[test]
+fn unforced_bind_chain_release_does_not_exhaust_the_stack_run() {
+    s130_release_shape(
+        r#"(defn chain [n :(primitives/IO primitives/Int) io] :(primitives/IO primitives/Int) (if (primitives/eq-i64 n 0) io (chain (primitives/sub-i64 n 1) (primitives/bind io (fn [x] (primitives/pure x))))))
+(defn drop-it [:(primitives/IO primitives/Int) c] 42)
+(defn main [] (primitives/pure (drop-it (chain N (primitives/pure 1)))))"#,
+        false,
+        false,
+    );
+}
+
+// spec: spec/12-runtime.md §12.3.1, §12.7.5 — release at finite depth.
+// defect: class=value-depth-stack-exhaustion locus=crates/cranelisp-intrinsics/src found=S130 owner=/dev
+#[test]
+fn unforced_bind_chain_release_does_not_exhaust_the_stack_link() {
+    s130_release_shape(
+        r#"(defn chain [n :(primitives/IO primitives/Int) io] :(primitives/IO primitives/Int) (if (primitives/eq-i64 n 0) io (chain (primitives/sub-i64 n 1) (primitives/bind io (fn [x] (primitives/pure x))))))
+(defn drop-it [:(primitives/IO primitives/Int) c] 42)
+(defn main [] (primitives/pure (drop-it (chain N (primitives/pure 1)))))"#,
+        true,
+        false,
+    );
+}
+
+// spec: spec/12-runtime.md §12.3.1, §12.7.5 — release at finite depth.
+// defect: class=value-depth-stack-exhaustion locus=crates/cranelisp-intrinsics/src found=S130 owner=/dev
+#[test]
+fn forced_bind_chain_does_not_exhaust_the_stack_run() {
+    s130_release_shape(
+        r#"(defn chain [n :(primitives/IO primitives/Int) io] :(primitives/IO primitives/Int) (if (primitives/eq-i64 n 0) io (chain (primitives/sub-i64 n 1) (primitives/bind io (fn [x] (primitives/pure x))))))
+(defn drop-it [:(primitives/IO primitives/Int) c] 42)
+(defn main [] (chain N (primitives/pure 42)))"#,
+        false,
+        false,
+    );
+}
+
+// spec: spec/12-runtime.md §12.3.1, §12.7.5 — release at finite depth.
+// defect: class=value-depth-stack-exhaustion locus=crates/cranelisp-intrinsics/src found=S130 owner=/dev
+#[test]
+fn unforced_continuation_deep_bind_chain_release_does_not_exhaust_the_stack_run() {
+    s130_release_shape(
+        r#"(defn chain [n :(primitives/IO primitives/Int) io] :(primitives/IO primitives/Int) (if (primitives/eq-i64 n 0) io (chain (primitives/sub-i64 n 1) (primitives/bind (primitives/pure 1) (fn [x] io)))))
+(defn drop-it [:(primitives/IO primitives/Int) c] 42)
+(defn main [] (primitives/pure (drop-it (chain N (primitives/pure 1)))))"#,
+        false,
+        false,
+    );
+}

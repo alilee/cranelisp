@@ -96,7 +96,7 @@ fn scoped_alias_exact_and_undeclared_passthrough() {
             &ModuleFullPath::from("client"),
             &ModuleFullPath::from("u")
         ),
-        ModuleFullPath::from("core.util")
+        Some(ModuleFullPath::from("core.util"))
     );
     assert_eq!(
         substitute_module_alias(
@@ -104,7 +104,7 @@ fn scoped_alias_exact_and_undeclared_passthrough() {
             &ModuleFullPath::from("other"),
             &ModuleFullPath::from("u")
         ),
-        ModuleFullPath::from("u")
+        Some(ModuleFullPath::from("u"))
     );
 }
 
@@ -125,7 +125,7 @@ fn two_referrers_cannot_borrow_each_others_local_alias() {
             &ModuleFullPath::from("a"),
             &ModuleFullPath::from("u.deep")
         ),
-        ModuleFullPath::from("left.deep")
+        Some(ModuleFullPath::from("left.deep"))
     );
     assert_eq!(
         substitute_module_alias(
@@ -133,7 +133,7 @@ fn two_referrers_cannot_borrow_each_others_local_alias() {
             &ModuleFullPath::from("b"),
             &ModuleFullPath::from("u.deep")
         ),
-        ModuleFullPath::from("right.deep")
+        Some(ModuleFullPath::from("right.deep"))
     );
 }
 
@@ -154,7 +154,7 @@ fn public_submodule_mount_walks_by_resolved_prefix() {
             &ModuleFullPath::from("client"),
             &ModuleFullPath::from("u.sub.deep")
         ),
-        ModuleFullPath::from("mounted.target.deep")
+        Some(ModuleFullPath::from("mounted.target.deep"))
     );
 }
 
@@ -171,25 +171,71 @@ fn private_submodule_mount_is_not_traversed_downstream() {
             &ModuleFullPath::from("client"),
             &ModuleFullPath::from("lib.hidden.deep")
         ),
-        ModuleFullPath::from("lib.hidden.deep")
+        Some(ModuleFullPath::from("lib.hidden.deep"))
     );
 }
 
-#[test]
-fn referring_module_may_traverse_its_private_full_path_mount() {
+/// The aliases of cell AL3: `m` imports `x.b` under the alias `a`, and also
+/// declares a child `a`, whose full path `m.a` is the alias's key.
+fn alias_beside_a_child() -> ModuleAliases {
     let aliases = ModuleAliases::new();
     aliases.insert(
-        module_alias_key(&ModuleFullPath::from("client"), "hidden"),
-        alias_entry("secret", Visibility::Private),
+        module_alias_key(&ModuleFullPath::from("m"), "a"),
+        alias_entry("x.b", Visibility::Private),
+    );
+    aliases
+}
+
+// spec: spec/08-modules.md §8.11.2.1 — a written path starts at the top
+// level, so a module's own import alias has no claim on a later segment.
+#[test]
+fn own_import_alias_is_not_traversed_through_the_modules_full_path() {
+    let aliases = alias_beside_a_child();
+    let m = ModuleFullPath::from("m");
+    for written in ["m.a", "m.a.deep"] {
+        assert_eq!(
+            substitute_module_alias(&aliases, &m, &ModuleFullPath::from(written)),
+            Some(ModuleFullPath::from(written)),
+            "`{written}` written in `m` names the child, not the alias's target"
+        );
+    }
+}
+
+// spec: spec/08-modules.md §8.3.6 — an import alias is a first segment.
+#[test]
+fn own_import_alias_still_leads_a_path() {
+    let aliases = alias_beside_a_child();
+    let m = ModuleFullPath::from("m");
+    assert_eq!(
+        substitute_module_alias(&aliases, &m, &ModuleFullPath::from("a")),
+        Some(ModuleFullPath::from("x.b"))
     );
     assert_eq!(
-        substitute_module_alias(
-            &aliases,
-            &ModuleFullPath::from("client"),
-            &ModuleFullPath::from("client.hidden.deep")
-        ),
-        ModuleFullPath::from("secret.deep")
+        substitute_module_alias(&aliases, &m, &ModuleFullPath::from("a.deep")),
+        Some(ModuleFullPath::from("x.b.deep"))
     );
+}
+
+// spec: spec/08-modules.md §8.4.4 — a public mount is part of its module's
+// path for every reader, the module itself included.
+#[test]
+fn public_mount_is_traversed_through_the_full_path_from_inside_and_outside() {
+    let aliases = ModuleAliases::new();
+    aliases.insert(
+        module_alias_key(&ModuleFullPath::from("m"), "pub"),
+        alias_entry("mounted", Visibility::Public),
+    );
+    for referring in ["m", "client"] {
+        assert_eq!(
+            substitute_module_alias(
+                &aliases,
+                &ModuleFullPath::from(referring),
+                &ModuleFullPath::from("m.pub.deep")
+            ),
+            Some(ModuleFullPath::from("mounted.deep")),
+            "read from `{referring}`"
+        );
+    }
 }
 
 #[test]
@@ -211,7 +257,7 @@ fn alias_walk_refuses_more_than_the_shared_depth_limit() {
     let path = ModuleFullPath::from(segments.join("."));
     assert_eq!(
         substitute_module_alias(&aliases, &ModuleFullPath::from("client"), &path),
-        path
+        Some(path)
     );
 }
 
@@ -1321,4 +1367,245 @@ fn own_module_qualifier_answers_a_dotted_member_through_its_parent() {
         scope.resolve("x/V.Mk", Span::SYNTHETIC).unwrap().canonical,
         fq("x", "U.Mk")
     );
+}
+
+// --- Rows MP-1b and MP-1d: `super` has one reader, and the walk asks it ---
+
+// spec: spec/08-modules.md §8.3.8, §8.11.2.1 — how a written module path reads
+#[test]
+fn a_written_module_path_reads_as_the_parent_a_path_or_no_module() {
+    let child = ModuleFullPath::from("a.b");
+    assert_eq!(
+        ModuleReference::read(&child, "super"),
+        Some(ModuleReference::Parent(ModuleFullPath::from("a")))
+    );
+    assert_eq!(
+        ModuleReference::read(&ModuleFullPath::from("a.b.c"), "super"),
+        Some(ModuleReference::Parent(ModuleFullPath::from("a.b")))
+    );
+    assert_eq!(
+        ModuleReference::read(&child, "a"),
+        Some(ModuleReference::Path(ModuleFullPath::from("a")))
+    );
+    // `super` is the whole spelling only.
+    assert_eq!(
+        ModuleReference::read(&child, "super.x"),
+        Some(ModuleReference::Path(ModuleFullPath::from("super.x")))
+    );
+    assert_eq!(
+        ModuleReference::read(&ModuleFullPath::from("top"), "super.x"),
+        Some(ModuleReference::Path(ModuleFullPath::from("super.x")))
+    );
+    assert_eq!(
+        ModuleReference::read(&ModuleFullPath::from("top"), "super"),
+        None
+    );
+}
+
+// spec: spec/08-modules.md §8.3.8, §8.6.6 step 3 — `super` is the parent and
+//   is never read through an alias
+#[test]
+fn the_walk_reads_super_as_the_parent_under_an_alias_named_like_the_parent() {
+    let aliases = ModuleAliases::new();
+    let referring = ModuleFullPath::from("a.b");
+    // `(import [(x a) []])` inside `a.b`: the alias `a` names `x`.
+    aliases.insert(
+        module_alias_key(&referring, "a"),
+        alias_entry("x", Visibility::Private),
+    );
+    assert_eq!(
+        substitute_module_alias(&aliases, &referring, &ModuleFullPath::from("super")),
+        Some(ModuleFullPath::from("a"))
+    );
+    // The written path `a` is subject to the alias: the two are told apart.
+    assert_eq!(
+        substitute_module_alias(&aliases, &referring, &ModuleFullPath::from("a")),
+        Some(ModuleFullPath::from("x"))
+    );
+    // An alias named `super` does not capture the spelling either.
+    aliases.insert(
+        module_alias_key(&referring, "super"),
+        alias_entry("y", Visibility::Private),
+    );
+    assert_eq!(
+        substitute_module_alias(&aliases, &referring, &ModuleFullPath::from("super")),
+        Some(ModuleFullPath::from("a"))
+    );
+}
+
+// spec: spec/08-modules.md §8.3.8 — `super` in a top-level module names no module
+#[test]
+fn the_walk_answers_no_module_for_super_in_a_top_level_module() {
+    let aliases = ModuleAliases::new();
+    let top = ModuleFullPath::from("top");
+    assert_eq!(
+        substitute_module_alias(&aliases, &top, &ModuleFullPath::from("super")),
+        None
+    );
+    // An alias or a loaded module named `super` does not supply the parent.
+    aliases.insert(
+        module_alias_key(&top, "super"),
+        alias_entry("elsewhere", Visibility::Private),
+    );
+    assert_eq!(
+        substitute_module_alias(&aliases, &top, &ModuleFullPath::from("super")),
+        None
+    );
+    // Any other path keeps the walk's answer.
+    assert_eq!(
+        substitute_module_alias(&aliases, &top, &ModuleFullPath::from("other.deep")),
+        Some(ModuleFullPath::from("other.deep"))
+    );
+}
+
+fn parent_and_child_tables() -> SymbolTables<(), ()> {
+    let tables = SymbolTables::new();
+    tables.insert(
+        ModuleFullPath::from("a"),
+        table("a", vec![("f", declared(Visibility::Public))]),
+    );
+    tables.insert(ModuleFullPath::from("a.b"), table("a.b", vec![]));
+    // A top-level module named `super`, which the spelling must never reach.
+    tables.insert(
+        ModuleFullPath::from("super"),
+        table("super", vec![("f", declared(Visibility::Public))]),
+    );
+    tables.insert(ModuleFullPath::from("top"), table("top", vec![]));
+    tables
+}
+
+// spec: spec/08-modules.md §8.6.6 step 3, §8.3.8 — `super/f` addresses the
+//   parent's `f`; in a top-level module it is an error and loads nothing
+#[test]
+fn a_super_qualifier_resolves_in_a_child_and_is_refused_in_a_top_level_module() {
+    let tables = parent_and_child_tables();
+    let aliases = ModuleAliases::new();
+
+    let child = table("a.b", vec![]);
+    let child_view = View::single(&child);
+    let child_path = ModuleFullPath::from("a.b");
+    let from_child = ResolutionScope::new(&tables, &aliases, &child_view, &child_path, None);
+    assert_eq!(
+        from_child
+            .resolve("super/f", Span::SYNTHETIC)
+            .unwrap()
+            .canonical,
+        FQSymbol {
+            module: ModuleFullPath::from("a"),
+            symbol: Symbol::from("f"),
+        }
+    );
+
+    let top = table("top", vec![]);
+    let top_view = View::single(&top);
+    let top_path = ModuleFullPath::from("top");
+    let from_top = ResolutionScope::new(&tables, &aliases, &top_view, &top_path, None);
+    let span = Span::new(5, 12);
+    match from_top.resolve("super/f", span) {
+        Err(ResolveError::NoParentModule {
+            from_module,
+            name,
+            span: reported,
+        }) => {
+            assert_eq!(from_module, top_path);
+            assert_eq!(name, Symbol::from("f"));
+            assert_eq!(reported, span);
+        }
+        other => panic!("expected NoParentModule, got {other:?}"),
+    }
+    let error = from_top.resolve("super/f", span).unwrap_err();
+    assert_eq!(error.span(), span);
+    let message = error.message();
+    for part in ["super", "top-level module 'top'", "no parent"] {
+        assert!(message.contains(part), "{part:?} in {message}");
+    }
+    assert!(!message.contains("not loaded"), "{message}");
+}
+
+// spec: spec/08-modules.md §8.3.8 — a macro head `(super/m …)` in a top-level
+//   module is refused at expansion, not answered as not-a-macro
+#[test]
+fn a_parentless_super_macro_head_is_a_hard_error() {
+    let tables = parent_and_child_tables();
+    let aliases = ModuleAliases::new();
+    let top = table("top", vec![]);
+    let top_view = View::single(&top);
+    let top_path = ModuleFullPath::from("top");
+    let from_top = ResolutionScope::new(&tables, &aliases, &top_view, &top_path, None);
+    assert!(matches!(
+        from_top.resolve_macro_head("super/f", Span::SYNTHETIC),
+        Err(ResolveError::NoParentModule { .. })
+    ));
+
+    // Control: in a child the same head reaches the parent's `f`, which is
+    // not a macro, so the head may yet prove to be one elsewhere.
+    let child = table("a.b", vec![]);
+    let child_view = View::single(&child);
+    let child_path = ModuleFullPath::from("a.b");
+    let from_child = ResolutionScope::new(&tables, &aliases, &child_view, &child_path, None);
+    assert_eq!(
+        from_child
+            .resolve_macro_head("super/f", Span::SYNTHETIC)
+            .unwrap(),
+        None
+    );
+}
+
+// spec: spec/01-lexical.md §1.4.9; design/arch/interfaces.md row XN-1 — the
+// test accepts what the mint gives and nothing else.
+#[test]
+fn macro_clause_name_is_recognised_exactly() {
+    for (name, index) in [("m", 0), ("when-let", 12), ("->", 3), ("/", 0), ("a b", 1)] {
+        let key = macro_clause_name(name, index);
+        assert!(is_macro_clause_name(key.as_ref()), "{key}");
+    }
+    assert_eq!(macro_clause_name("m", 0).as_ref(), "(macro m 0)");
+    for other in [
+        "__macro_m_clause_0",
+        "macro m 0",
+        "(macro m 0",
+        "macro m 0)",
+        "(macro m)",
+        "(macro  0)",
+        "(macro m 00)",
+        "(macro m +1)",
+        "(macro m 0) ",
+        "(macro m x)",
+        "(macros m 0)",
+        EXPRESSION_WRAPPER,
+        "",
+    ] {
+        assert!(!is_macro_clause_name(other), "{other:?}");
+    }
+}
+
+// spec: spec/01-lexical.md §1.4.9 — two macros, or two clauses, never share
+// a key.
+#[test]
+fn macro_clause_names_are_distinct_by_macro_and_index() {
+    let keys = [
+        macro_clause_name("m", 0),
+        macro_clause_name("m", 1),
+        macro_clause_name("m", 10),
+        macro_clause_name("m1", 0),
+        macro_clause_name("n", 0),
+    ];
+    for (i, a) in keys.iter().enumerate() {
+        for b in &keys[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
+}
+
+// spec: spec/01-lexical.md §1.4.9 — neither of the compiler's names is one
+// symbol of source: each holds a parenthesis, which ends a symbol.
+#[test]
+fn the_compilers_names_hold_what_no_source_symbol_holds() {
+    for name in [
+        EXPRESSION_WRAPPER.to_string(),
+        macro_clause_name("m", 0).to_string(),
+    ] {
+        assert!(name.starts_with('(') && name.ends_with(')'), "{name}");
+    }
+    assert_ne!(EXPRESSION_WRAPPER, "__expr");
 }

@@ -5,8 +5,8 @@
 //! only in whether an annotation pins the residual parameter.
 //!
 //! ```text
-//! subject : (Err "boom")                        :(primitives/Result a primitives/String)
-//! control : :(Result String String) (Err "boom") :(primitives/Result primitives/String primitives/String)
+//! subject : (Err "boom")                        :(user/Result a primitives/String)
+//! control : :(Result String String) (Err "boom") :(user/Result primitives/String primitives/String)
 //! ```
 //!
 //! Measured at S118 HEAD over 20 identical turns, child exit counters:
@@ -44,11 +44,13 @@ use helpers::marginal::{Child, Instrument, MarginalPair};
 /// (2 allocations/turn) dwarfs any one-off; the assertion is exact regardless.
 const TURNS: usize = 20;
 
-/// Both children open with the SAME import so `Result`/`Err` resolve without a
+/// Both children define the SAME local `Result`/`Err` without a
 /// prelude file (root `AGENTS.md` §"Stdlib separation"), then repeat one turn.
 /// Everything but the annotation is common and cancels in the marginal.
 fn session(turn: &str) -> String {
-    let mut s = String::from("(import [primitives [*]])\n");
+    let mut s = String::from(
+        "(import [primitives [*]])\n(deftype (Result a e) (Ok [:a val]) (Err [:e err]))\n",
+    );
     for _ in 0..TURNS {
         s.push_str(turn);
         s.push('\n');

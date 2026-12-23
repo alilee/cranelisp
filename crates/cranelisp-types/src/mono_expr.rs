@@ -90,10 +90,9 @@ pub struct MonoMatchArm {
 ///
 /// Carried non-optionally on [`MonoExpr::Var`]`.resolution`; produced totally
 /// by typecheck into `MethodResolutions.var_refs` (keyed by `Var` span);
-/// transported by [`MonoExpr::from_expr`] and the crate-private lenient
-/// builder, whose miss behaviour is the phase-boundary gate
-/// ([`ViewBuildError::Unresolved`] / the tier-3 seam assert). Serde-visible
-/// on the persisted `codegen_view`.
+/// transported by [`MonoExpr::from_expr`], whose miss behaviour is the
+/// phase-boundary gate ([`ViewBuildError::Unresolved`]). Serde-visible on the
+/// persisted `codegen_view`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VarRef {
     /// A local binding — defn/fn param, `let` name, `match` var-pattern
@@ -147,15 +146,14 @@ pub enum ApplyRef {
 ///   (the pre-flip `NotConcrete` failure, re-wrapped). Legitimate for
 ///   multi-sig `f$Var` variants and forward-reference result vars. The
 ///   caller decides: typecheck defaults eligible residual parameters and
-///   retries, and otherwise reports a located error. No production caller
-///   builds a lenient view; that builder is crate-private and reaches other
-///   crates' tests only through `test_support::lenient_from_expr`.
+///   retries, and otherwise reports a located error. A production build
+///   holds no lenient builder.
 /// - [`ViewBuildError::Unresolved`] — a real-span `Var`/`Apply` has NO
 ///   `var_refs`/`apply_refs` verdict. This is the phase-boundary gate the
 ///   carrier exists for: a reference typecheck could not classify surfaces
 ///   HERE as a **located typecheck-phase error** — it MUST NOT be routed as
 ///   `NotConcrete` (doing so re-opens the check-gate-leak class one level
-///   up; the lenient walk seam-asserts on the same miss).
+///   up).
 ///
 /// **NOT `#[non_exhaustive]`** — same closed-sum exception class as
 /// [`VarRef`]/[`ApplyRef`] (types `AGENTS.md` §Public-surface mechanics): the
@@ -239,8 +237,10 @@ pub enum MonoExpr {
         #[serde(default)]
         unique_static: Option<bool>,
     },
+    /// A variable reference. It holds no name: what it refers to is
+    /// `resolution` alone, typecheck's verdict, so no reader can decide local
+    /// or global from a spelling against the binders in scope.
     Var {
-        name: Symbol,
         span: Span,
         /// How a value-position trait-method reference was resolved by the
         /// typechecker — carried verbatim from `Expr::Var.resolved_call` (the
@@ -449,8 +449,9 @@ impl MonoExpr {
     /// paired check-run's real-span references (the producer contract,
     /// `design/arch/interfaces.md` §"Method Resolutions"): an all-local body
     /// carries `VarRef::Local` entries, so empty maps are never a legal
-    /// argument for a real body. Synthetic bodies go through
-    /// [`MonoExpr::synthetic_local_from_expr`].
+    /// argument for a real body. A compiler-synthesised constructor or
+    /// accessor body, whose every node carries [`Span::SYNTHETIC`] and its
+    /// declaration's type, is built here with empty resolution maps.
     ///
     /// # The view-build gate (miss behaviour)
     ///
@@ -524,7 +525,6 @@ impl MonoExpr {
                         name: name.clone(),
                     })?;
                 Ok(MonoExpr::Var {
-                    name: name.clone(),
                     span: *span,
                     resolved_call: resolved_call.clone(),
                     resolution,
@@ -769,48 +769,33 @@ impl MonoExpr {
         }
     }
 
-    /// Build a `MonoExpr` from a body `Expr`, **tolerating** non-concrete node
-    /// types (`design/arch/concrete-boundary-type.md` §3.1.1) — the LENIENT
-    /// counterpart of the strict, choke-pointed [`MonoExpr::from_expr`].
+    /// Build a `MonoExpr` from a test fixture body, **tolerating** non-concrete
+    /// node types (`design/arch/concrete-boundary-type.md` §3.1.1) — the
+    /// lenient counterpart of the strict [`MonoExpr::from_expr`].
     ///
-    /// View construction has ONE home, this crate, and typecheck is the sole
-    /// mono-view producer (`design/arch/backend-keyed-consumer.md` §5). Same
-    /// REQUIRED sidecar parameters as [`MonoExpr::from_expr`]
-    /// (Principle 18) — a lenient view carries the same typed
-    /// `resolution`/`dispatch`/`resolved_ctor` carriers as a strict one.
-    ///
-    /// **Tolerance is for TYPES only**
-    /// (`design/arch/backend-keyed-consumer.md` §4): resolution verdicts
-    /// come from the same paired check-run and are equally TOTAL. A real-span
-    /// `Var`/`Apply` with no `var_refs`/`apply_refs` entry is an in-process
-    /// producer-bug breach and PANICS via an always-on tier-3 seam assertion
-    /// (`design/arch/safety-invariants.md` §2) — it is never silently
-    /// manufactured into a `Local`/`ViaCallee` verdict (the only all-local
-    /// population is the synthetic bodies, which take
-    /// [`MonoExpr::synthetic_local_from_expr`], so this walk's real-span
-    /// population has NO legitimate miss). A [`Span::SYNTHETIC`]
-    /// node with no entry takes the all-local verdict — the same carve-out as
-    /// the strict walk (synthetic nodes are structurally outside span-keyed
-    /// transport).
-    ///
-    /// **Remaining role.** The fallback for entries that legitimately have NO
-    /// strictly-concrete body-AST (signature-driven ctor/accessor synthetic
-    /// bodies whose field `Var`s carry the generic ctor template's `Type::Var`;
-    /// generic / best-effort templates; REPL `__expr`; non-concretized
-    /// macro-clause bodies). Every non-concrete / absent node type is filled
-    /// with a placeholder (`ConcreteType::Int`), so the walk yields a total
-    /// `MonoExpr`. The placeholder is a fabricated type, not knowledge
-    /// (`design/arch/safety-invariants.md` row R18, instance 3): the backend
-    /// reader that classified by signature is deleted, and a consumer must
-    /// not classify a node by it. Byte-identical to the strict builder on a
-    /// fully-concrete body (every `node_ty` succeeds; carriers identical).
-    ///
-    /// **Crate-private.** Its callers are
-    /// [`MonoExpr::synthetic_local_from_expr`] and the feature-gated
-    /// `test_support::lenient_from_expr`, which forwards to it for other
-    /// crates' test fixtures. No production code outside this crate builds a
-    /// lenient view. The ruled end state deletes this builder
+    /// **Not in a production build.** It is compiled only under `test` or the
+    /// `test-support` feature, so no production build contains a function that
+    /// fabricates a node type (`design/arch/safety-invariants.md` row R18).
+    /// Its one caller is `test_support::lenient_from_expr`, which forwards to
+    /// it for the fixtures of other crates' tests. Do not call it from an
+    /// ungated function: the suite's build enables `test-support` for the
+    /// binary under test, so such a call compiles there and fails only in a
+    /// build without tests. The ruled end state deletes this builder
     /// (`design/arch/concrete-boundary-type.md` §3.1.1).
+    ///
+    /// Every non-concrete or absent node type is filled with a placeholder
+    /// (`ConcreteType::Int`), so the walk yields a total `MonoExpr`. The
+    /// placeholder is a fabricated type, not knowledge: a consumer must not
+    /// classify a node by it. On a fully concrete body the result equals the
+    /// strict builder's.
+    ///
+    /// **Tolerance is for types only.** It takes the same sidecar parameters
+    /// as [`MonoExpr::from_expr`], and resolution verdicts are equally total:
+    /// a real-span `Var` or `Apply` with no `var_refs`/`apply_refs` entry
+    /// panics, and is never manufactured into a `Local`/`ViaCallee` verdict. A
+    /// [`Span::SYNTHETIC`] node with no entry takes the all-local verdict, the
+    /// same carve-out as the strict walk.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn lenient_from_expr(
         expr: &Expr,
         pattern_ctors: &HashMap<Span, FQSymbol>,
@@ -857,7 +842,6 @@ impl MonoExpr {
                 resolved_call,
                 ..
             } => MonoExpr::Var {
-                name: name.clone(),
                 span: *span,
                 resolved_call: resolved_call.clone(),
                 resolution: var_verdict(name, *span, var_refs).unwrap_or_else(|| {
@@ -1018,138 +1002,14 @@ impl MonoExpr {
             },
         }
     }
-
-    /// Build a `MonoExpr` from a SYNTHETIC, **all-local** body — the sanctioned
-    /// entry point for compiler-synthesised bodies whose every reference is a
-    /// local **by construction**
-    /// (`design/arch/backend-keyed-consumer.md` §4): the deftype ctor body
-    /// (`Expr::ConstrADT` over param `Var`s) and the field-accessor body
-    /// (`(match self [(Ctor .. field ..) field])` — `self` param + `field`
-    /// match-var), both synthesised in typecheck's `adt.rs` with
-    /// [`Span::SYNTHETIC`] on every node. Classifying these `Var`s local is a
-    /// POSITIVE verdict, not a silent default masking a table-reference miss.
-    ///
-    /// Two structural properties keep that distinction airtight (the
-    /// distinction the [`VarRef`]/[`ApplyRef`] flip enforces):
-    ///
-    /// - **No resolution-map parameters.** The all-local license is the
-    ///   signature itself — there is no `var_refs`/`apply_refs` sidecar
-    ///   to consult and none to forget, retiring the "pass empty maps for
-    ///   all-local bodies" convention. `pattern_ctors` IS still taken: a
-    ///   match-arm ctor identity is not a local — synthesis holds it in hand
-    ///   and transports it through the sidecar keyed by the (synthetic)
-    ///   pattern span, as the accessor body does.
-    /// - **Always-on synthetic-span assertion** (tier-3 seam assert,
-    ///   `design/arch/safety-invariants.md` §2). Every produced node's span
-    ///   must be [`Span::SYNTHETIC`]; a real-span node panics. A real
-    ///   (check-run) body routed through this builder would grant its table
-    ///   references a silent local verdict — the assert bounds the license by
-    ///   a machine-checked property instead of call-site discipline, so
-    ///   "unresolved has no constructor" cannot be re-smuggled through this
-    ///   door.
-    ///
-    /// **All-local mode of the ONE shared walk.** The
-    /// interior delegates to the crate-private lenient builder with empty
-    /// resolution maps: under the shared walk's [`Span::SYNTHETIC`] carve-out
-    /// every (asserted-synthetic) `Var` takes `VarRef::Local { binder,
-    /// binding_span: Span::SYNTHETIC }` and every `Apply` takes
-    /// [`ApplyRef::ViaCallee`] — the all-local mode is the span-directed
-    /// behaviour of the one walk, never a hand-built second
-    /// node-construction walk (`design/arch/interfaces.md` §"Method Resolutions").
-    /// The synthetic-span assert is what bounds the license: a real-span node
-    /// in the body panics here (and the shared walk's real-span seam assert
-    /// would refuse it a silent local verdict regardless).
-    pub fn synthetic_local_from_expr(
-        expr: &Expr,
-        pattern_ctors: &HashMap<Span, FQSymbol>,
-    ) -> MonoExpr {
-        let mono =
-            MonoExpr::lenient_from_expr(expr, pattern_ctors, &HashMap::new(), &HashMap::new());
-        assert_all_synthetic(&mono);
-        mono
-    }
 }
 
-/// Tier-3 seam assertion for [`MonoExpr::synthetic_local_from_expr`]: every
-/// node of a synthesis body carries [`Span::SYNTHETIC`]. A real-span node here
-/// means a check-run body reached the all-local builder — its table references
-/// would be silently classified local, the exact ambiguity the
-/// [`VarRef`]/[`ApplyRef`] flip exists to kill — an in-process producer-bug
-/// breach, asserted always-on (`design/arch/safety-invariants.md` §2 tier 3;
-/// the walked bodies are tiny per-ADT synthesis artefacts, so the check is
-/// free).
-fn assert_all_synthetic(m: &MonoExpr) {
-    assert!(
-        m.span() == Span::SYNTHETIC,
-        "synthetic_local_from_expr: non-SYNTHETIC span {:?} on a synthesis-body node — \
-         a real (check-run) body must go through from_expr/lenient_from_expr, never the \
-         all-local builder (design/arch/backend-keyed-consumer.md §4)",
-        m.span()
-    );
-    match m {
-        MonoExpr::IntLit { .. }
-        | MonoExpr::FloatLit { .. }
-        | MonoExpr::BoolLit { .. }
-        | MonoExpr::StringLit { .. }
-        | MonoExpr::Var { .. } => {}
-        MonoExpr::Let { bindings, body, .. } | MonoExpr::ParBind { bindings, body, .. } => {
-            for (_, e) in bindings {
-                assert_all_synthetic(e);
-            }
-            assert_all_synthetic(body);
-        }
-        MonoExpr::If {
-            cond,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            assert_all_synthetic(cond);
-            assert_all_synthetic(then_branch);
-            assert_all_synthetic(else_branch);
-        }
-        MonoExpr::Lambda { body, .. } | MonoExpr::Trace { body, .. } => assert_all_synthetic(body),
-        MonoExpr::Apply { callee, args, .. } => {
-            assert_all_synthetic(callee);
-            for a in args {
-                assert_all_synthetic(a);
-            }
-        }
-        MonoExpr::Match {
-            scrutinee, arms, ..
-        } => {
-            assert_all_synthetic(scrutinee);
-            for arm in arms {
-                assert_all_synthetic(&arm.body);
-            }
-        }
-        MonoExpr::VecLit { elements, .. } => {
-            for e in elements {
-                assert_all_synthetic(e);
-            }
-        }
-        MonoExpr::LaunchContinue {
-            launched,
-            continuation,
-            ..
-        } => {
-            assert_all_synthetic(launched);
-            assert_all_synthetic(continuation);
-        }
-        MonoExpr::ConstrADT { fields, .. } => {
-            for f in fields {
-                assert_all_synthetic(f);
-            }
-        }
-    }
-}
-
-/// The ONE resolution-verdict rule for a `Var` node, shared by the strict and
-/// lenient walks: a map hit carries typecheck's verdict; a
+/// The ONE resolution-verdict rule for a `Var` node, shared by the strict walk
+/// and the test-only lenient walk: a map hit carries typecheck's verdict; a
 /// [`Span::SYNTHETIC`] miss takes the all-local verdict (synthetic nodes are
 /// structurally outside span-keyed transport — `design/arch/interfaces.md`
-/// §"Method Resolutions"); a real-span miss is `None` — the caller decides the failure shape
-/// ([`ViewBuildError::Unresolved`] strict; tier-3 seam panic lenient).
+/// §"Method Resolutions"); a real-span miss is `None`, which the strict walk
+/// reports as [`ViewBuildError::Unresolved`].
 fn var_verdict(name: &Symbol, span: Span, var_refs: &HashMap<Span, VarRef>) -> Option<VarRef> {
     match var_refs.get(&span) {
         Some(v) => Some(v.clone()),
@@ -1226,9 +1086,13 @@ fn node_ty(expr: &Expr) -> Result<ConcreteType, NotConcrete> {
 /// `cranelisp-typecheck::ownership::fixpoint::collect_universe` membership =
 /// "would this body have carried a STRICT (not lenient) view pre-flip" —
 /// exactly this TYPE question (`design/arch/backend-keyed-consumer.md` §4
-/// W0.b / §5): mono instances and genuine concrete defns answer `true`;
-/// ctor/accessor synthesis bodies (`inferred_type: None` nodes) and
-/// lenient-fallback concrete defns answer `false`.
+/// W0.b / §5): mono instances and genuine concrete defns answer `true`, and
+/// so does a synthesised constructor body of a concrete declaration, whose
+/// nodes carry its declaration's types
+/// ([`build_adt_entries`](crate::build_adt_entries)). A body with an absent or
+/// residual node type answers `false`. A consumer that must leave synthesised
+/// bodies out selects by [`CallableOrigin`](crate::CallableOrigin), not by
+/// this predicate.
 pub fn is_strict_type_concrete(expr: &Expr) -> bool {
     match expr {
         // The erased node — mirrors `from_expr`'s `Annotate` arm: no own-type

@@ -1,4 +1,5 @@
 use super::*;
+use cranelisp_types::ReferenceScope;
 
 /// Helper: parse source text into a single Sexp.
 fn parse_one(src: &str) -> Sexp {
@@ -10,13 +11,13 @@ fn parse_one(src: &str) -> Sexp {
 /// Helper: check if a Sexp is a list whose head symbol matches `name`.
 fn is_list_headed_by(sexp: &Sexp, name: &str) -> bool {
     matches!(sexp, Sexp::List(ch, _) if !ch.is_empty()
-            && matches!(&ch[0], Sexp::Symbol(s, _) if s == name))
+            && matches!(&ch[0], Sexp::Symbol(s, _, _) if s == name))
 }
 
 /// Helper: recursively check if a symbol appears anywhere in a Sexp tree.
 fn contains_symbol(sexp: &Sexp, name: &str) -> bool {
     match sexp {
-        Sexp::Symbol(s, _) => s == name,
+        Sexp::Symbol(s, _, _) => s == name,
         Sexp::List(children, _) | Sexp::Bracket(children, _) => {
             children.iter().any(|c| contains_symbol(c, name))
         }
@@ -228,7 +229,7 @@ fn shorthand_form_after_body_rejects_at_that_form() {
     let src = "(defmacro m [] 1 2)";
     assert_eq!(shape_error_span(src), span_of(src, "2"));
     let info = parse_defmacro(&parse_one("(defmacro m [x] x)")).unwrap();
-    assert!(matches!(&info.clauses[0].body_sexp, Sexp::Symbol(s, _) if s == "x"));
+    assert!(matches!(&info.clauses[0].body_sexp, Sexp::Symbol(s, _, _) if s == "x"));
 }
 
 // spec: 09-macros.md §9.2.2 — a rest parameter is last, at top level and in a
@@ -288,7 +289,7 @@ fn sexp_annotations(sexp: &Sexp) -> Vec<&Sexp> {
                 subject,
                 ..
             } => {
-                if matches!(annotation.as_ref(), Sexp::Symbol(s, _) if s == "macros/Sexp") {
+                if matches!(annotation.as_ref(), Sexp::Symbol(s, _, _) if s == "macros/Sexp") {
                     found.push(node);
                 }
                 stack.push(subject);
@@ -312,7 +313,7 @@ fn every_clause_shape_annotates_its_body_at_the_body_span() {
     ] {
         let info = parse_defmacro(&parse_one(src)).unwrap();
         let clause = &info.clauses[0];
-        let defn = synthesize_macro_clause_defn("m", 0, clause, info.span);
+        let defn = ClauseForm::of(clause, info.span).form;
         let found = sexp_annotations(&defn);
         assert_eq!(found.len(), 1, "{src}: {defn:?}");
         let Sexp::Annotated { subject, span, .. } = found[0] else {
@@ -330,18 +331,140 @@ fn synthesize_simple_clause() {
     let clause = MacroClause {
         fixed_params: vec![MacroParam::Name("a".into()), MacroParam::Name("b".into())],
         rest_param: None,
-        body_sexp: Sexp::Symbol("a".to_string(), Span::SYNTHETIC),
+        body_sexp: Sexp::Symbol("a".to_string(), Span::SYNTHETIC, ReferenceScope::Enclosing),
     };
-    let result = synthesize_macro_clause_defn("test", 0, &clause, Span::SYNTHETIC);
+    let result = ClauseForm::of(&clause, Span::SYNTHETIC).form;
 
-    // Should be (defn- __macro_test_clause_0 [...] (match ...))
+    // Should be (defn- macro-clause [...] (match ...))
     assert!(is_list_headed_by(&result, "defn-"));
     // Check function name
     if let Sexp::List(ch, _) = &result {
-        assert!(matches!(&ch[1], Sexp::Symbol(s, _) if s == "__macro_test_clause_0"));
+        assert!(matches!(&ch[1], Sexp::Symbol(s, _, _) if s == "macro-clause"));
         // Should have nested match chain with macros/SCons patterns
         assert!(contains_symbol(&result, "macros/SCons"));
         assert!(contains_symbol(&result, "match"));
+    }
+}
+
+// spec: 01-lexical.md §1.4.9, 09-macros.md §9.2, §9.2.3 (DN5) — a finished
+// clause is one private function under the caller's key, whatever its macro is
+// called, and takes the arguments and the call's identity whether or not it
+// holds an `x#`
+#[test]
+fn a_finished_clause_has_its_key_and_both_parameters() {
+    for name in ["m", "->", "/"] {
+        let src = format!("(defmacro {name} ([] '1) ([x] `(let [x# ~x] x#)))");
+        let info = parse_defmacro(&parse_one(&src)).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(info.name.as_ref(), name);
+        for (index, clause) in info.clauses.iter().enumerate() {
+            let key = cranelisp_types::macro_clause_name(name, index);
+            let defn = synthesize_macro_clause_defn(key.clone(), clause, info.span)
+                .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            assert_eq!(defn.name, key);
+            assert_eq!(defn.visibility, cranelisp_types::Visibility::Private);
+            assert_eq!(defn.span, info.span);
+            let params: Vec<_> = defn.params().iter().map(|(p, _)| p.as_ref()).collect();
+            assert_eq!(params, ["clause0-args", "clause0-call"], "{key}");
+            assert!(defn.params().iter().all(|(_, ty)| ty.is_some()), "{key}");
+        }
+    }
+}
+
+// spec: 09-macros.md §9.9.1 — an error in a clause's body is refused at its own
+// span
+#[test]
+fn a_clause_that_does_not_build_is_refused_in_its_body() {
+    for (src, at) in [
+        ("(defmacro m [] (if 1 2))", "(if 1 2)"),
+        ("(defmacro m [] (fn [u] `x#))", "x#"),
+    ] {
+        let info = parse_defmacro(&parse_one(src)).unwrap();
+        let err =
+            synthesize_macro_clause_defn("m".into(), &info.clauses[0], info.span).expect_err(src);
+        assert_eq!(
+            (err.span().start, err.span().end),
+            span_of(src, at),
+            "{src}"
+        );
+    }
+}
+
+/// The generated names of `src`'s first clause, in order: the text each starts
+/// with, and the local that ends it.
+fn generated_names(src: &str) -> Vec<(String, String)> {
+    fn walk(sexp: &Sexp, out: &mut Vec<(String, String)>) {
+        let (Sexp::List(items, _) | Sexp::Bracket(items, _)) = sexp else {
+            if let Sexp::Annotated { subject, .. } = sexp {
+                walk(subject, out);
+            }
+            return;
+        };
+        if let [
+            Sexp::Symbol(concat, _, _),
+            Sexp::Str(start, _),
+            Sexp::Symbol(call, _, _),
+        ] = &items[..]
+            && concat == "primitives/str-concat"
+        {
+            out.push((start.clone(), call.clone()));
+        }
+        items.iter().for_each(|item| walk(item, out));
+    }
+    let info = parse_defmacro(&parse_one(src)).unwrap();
+    let lowered = ClauseForm::of(&info.clauses[0], info.span)
+        .lowered()
+        .unwrap();
+    let mut names = Vec::new();
+    walk(&lowered, &mut names);
+    names
+}
+
+// spec: 09-macros.md §9.8.1 (AG1) — in one clause, one `x#` of one template
+// gives one name, and another symbol or another template gives another; the
+// clause synthesised again gives the same
+#[test]
+fn a_generated_name_belongs_to_one_template_of_one_call() {
+    let src = "(defmacro m [v] (f `(let [x# ~v y# 1] x#) 'x# `x# `(a ~(g `x#))))";
+    let names = generated_names(src);
+    let starts: Vec<_> = names.iter().map(|(start, _)| start.as_str()).collect();
+    assert_eq!(
+        starts,
+        [
+            "x__auto_0_",
+            "y__auto_0_",
+            "x__auto_0_",
+            "x__auto_1_",
+            "x__auto_3_"
+        ]
+    );
+    assert!(
+        names.iter().all(|(_, call)| call == "clause0-call"),
+        "{names:?}"
+    );
+    generated_names("(defmacro other [] `z#)");
+    assert_eq!(generated_names(src), names);
+}
+
+// spec: 09-macros.md §9.8.1 (AG1) — the local a name reads is the clause's
+// second parameter, and is no name the clause holds
+#[test]
+fn a_generated_name_reads_the_clauses_own_parameter() {
+    for (src, call) in [
+        ("(defmacro m [x] `x#)", "clause0-call"),
+        (
+            "(defmacro m [clause0-call] `(x# ~clause0-call))",
+            "clause1-call",
+        ),
+        ("(defmacro m [] (let [clause0-call 1] `x#))", "clause1-call"),
+    ] {
+        assert_eq!(
+            generated_names(src),
+            [("x__auto_0_".into(), call.into())],
+            "{src}"
+        );
+        let info = parse_defmacro(&parse_one(src)).unwrap();
+        let defn = synthesize_macro_clause_defn("m".into(), &info.clauses[0], info.span).unwrap();
+        assert_eq!(defn.params()[1].0.as_ref(), call, "{src}");
     }
 }
 
@@ -353,9 +476,9 @@ fn synthesize_zero_arg_clause() {
         rest_param: None,
         body_sexp: Sexp::Int(42, Span::SYNTHETIC),
     };
-    let result = synthesize_macro_clause_defn("const", 0, &clause, Span::SYNTHETIC);
+    let result = ClauseForm::of(&clause, Span::SYNTHETIC).form;
 
-    // Should be (defn- __macro_const_clause_0 [...] :macros/Sexp 42)
+    // Should be (defn- macro-clause [...] :macros/Sexp 42)
     assert!(is_list_headed_by(&result, "defn-"));
     // No match chain: the body is the annotated literal itself
     let Sexp::List(ch, _) = &result else {
@@ -371,9 +494,9 @@ fn synthesize_rest_param_clause() {
     let clause = MacroClause {
         fixed_params: vec![MacroParam::Name("x".into())],
         rest_param: Some("rest".into()),
-        body_sexp: Sexp::Symbol("x".to_string(), Span::SYNTHETIC),
+        body_sexp: Sexp::Symbol("x".to_string(), Span::SYNTHETIC, ReferenceScope::Enclosing),
     };
-    let result = synthesize_macro_clause_defn("thread", 0, &clause, Span::SYNTHETIC);
+    let result = ClauseForm::of(&clause, Span::SYNTHETIC).form;
 
     // The match chain should bind rest directly as the tail
     assert!(contains_symbol(&result, "rest"));
@@ -392,15 +515,252 @@ fn synthesize_bracket_destructure_clause() {
             MacroParam::Name("body".into()),
         ],
         rest_param: None,
-        body_sexp: Sexp::Symbol("body".to_string(), Span::SYNTHETIC),
+        body_sexp: Sexp::Symbol(
+            "body".to_string(),
+            Span::SYNTHETIC,
+            ReferenceScope::Enclosing,
+        ),
     };
-    let result = synthesize_macro_clause_defn("mylet", 0, &clause, Span::SYNTHETIC);
+    let result = ClauseForm::of(&clause, Span::SYNTHETIC).form;
 
     // Should contain SexpBracket pattern for bracket destructuring
     assert!(contains_symbol(&result, "macros/SexpBracket"));
-    // Inner bindings should use __inner_t prefixed names (not __t)
-    // The main param chain should use __t or direct bindings
     assert!(contains_symbol(&result, "macros/SCons"));
+}
+
+// -- The clause's own locals (design/frontend/defmacro-synthesis.md §2.4) --
+
+/// The clause shapes: no parameter, fixed, a rest, and a bracket first, last
+/// and twice, with and without its own rest. Each body uses its parameters.
+const CLAUSE_SHAPES: &[&str] = &[
+    "(defmacro m [] 1)",
+    "(defmacro m [& r] r)",
+    "(defmacro m [x] x)",
+    "(defmacro m [x y z] (f x y z))",
+    "(defmacro m [x y & r] (f x y r))",
+    "(defmacro m [[a b] y z] (f a b y z))",
+    "(defmacro m [x y [a b]] (f x y a b))",
+    "(defmacro m [[a b & q] y z] (f a b q y z))",
+    "(defmacro m [x [a b & q] & r] (f x a b q r))",
+    "(defmacro m [[a b c] [d e g] z] (f a b c d e g z))",
+    "(defmacro m [[a b & p] [d e & q] & r] (f a b p d e q r))",
+    "(defmacro m [[& p] [] z] (f p z))",
+    "(defmacro m [clause0-args clause0-tail-0 [clause0-bracket-1 b]] (f clause0-args))",
+    "(defmacro m [x y [a b]] (let [clause0-tail-1 x clause0-items-1 y] (f a b)))",
+    "(defmacro m [x [a b c] z] (quote (clause0-inner-tail-1 clause0-bracket-2 clause1-args)))",
+    "(defmacro m [clause0-call [a b]] (f clause0-call a b))",
+    "(defmacro m [clause1-tail-0 y] (f clause0-tail-0 clause1-tail-0 y))",
+    "(defmacro m [__args__ y] __args__)",
+    "(defmacro m [x __t0__] __t0__)",
+    "(defmacro m [__t1__ y] __t1__)",
+    "(defmacro m [__inner_t1__ [a b]] __inner_t1__)",
+    "(defmacro m [__bracket_1___items__ [a b]] __bracket_1___items__)",
+];
+
+/// `(defmacro m [N [a b]] N)` with the parameter `N` named by hand, as a macro
+/// can name it (XN4).
+fn forged_clause(name: &str) -> DefmacroInfo {
+    let mut info = parse_defmacro(&parse_one("(defmacro m [N [a b]] N)")).unwrap();
+    let clause = &mut info.clauses[0];
+    clause.fixed_params[0] = MacroParam::Name(name.into());
+    clause.body_sexp = Sexp::Symbol(name.to_string(), Span::SYNTHETIC, ReferenceScope::Enclosing);
+    info
+}
+
+/// Every symbol the clause's parameters and body hold.
+fn clause_symbols(info: &DefmacroInfo) -> Vec<String> {
+    fn walk(sexp: &Sexp, out: &mut Vec<String>) {
+        match sexp {
+            Sexp::Symbol(name, _, _) => out.push(name.clone()),
+            Sexp::List(items, _) | Sexp::Bracket(items, _) => {
+                items.iter().for_each(|item| walk(item, out));
+            }
+            Sexp::Annotated {
+                annotation,
+                subject,
+                ..
+            } => {
+                walk(annotation, out);
+                walk(subject, out);
+            }
+            _ => {}
+        }
+    }
+    let mut out = written_names(info);
+    walk(&info.clauses[0].body_sexp, &mut out);
+    out
+}
+
+/// The parameter names `info`'s first clause writes.
+fn written_names(info: &DefmacroInfo) -> Vec<String> {
+    let clause = &info.clauses[0];
+    let mut names: Vec<String> = clause.rest_param.iter().map(|r| r.to_string()).collect();
+    for param in &clause.fixed_params {
+        match param {
+            MacroParam::Name(name) => names.push(name.to_string()),
+            MacroParam::Bracket { fixed, rest } => {
+                names.extend(fixed.iter().chain(rest).map(|n| n.to_string()));
+            }
+        }
+    }
+    names
+}
+
+/// The clause's chain, outermost match first: what each match opens, and the
+/// names its first arm binds.
+fn match_chain(defn: &Sexp) -> Vec<(String, Vec<String>)> {
+    fn text(sexp: &Sexp) -> String {
+        match sexp {
+            Sexp::Symbol(name, _, _) => name.clone(),
+            other => panic!("expected a symbol, got {other:?}"),
+        }
+    }
+    let Sexp::List(items, _) = defn else {
+        panic!("expected a list, got {defn:?}");
+    };
+    let mut steps = Vec::new();
+    let mut at = &items[3];
+    while let Sexp::List(form, _) = at {
+        assert_eq!(text(&form[0]), "match");
+        let Sexp::Bracket(arms, _) = &form[2] else {
+            panic!("expected arms, got {:?}", form[2]);
+        };
+        let bound = match &arms[0] {
+            Sexp::List(pattern, _) => pattern[1..].iter().map(text).collect(),
+            variable => vec![text(variable)],
+        };
+        steps.push((text(&form[1]), bound));
+        at = &arms[1];
+    }
+    assert!(
+        matches!(at, Sexp::Annotated { .. }),
+        "ends in the body: {at:?}"
+    );
+    steps
+}
+
+/// What the clause's two parameters are called.
+fn clause_parameters(defn: &Sexp) -> Vec<String> {
+    let Sexp::List(items, _) = defn else {
+        panic!("expected a list, got {defn:?}");
+    };
+    let Sexp::Bracket(params, _) = &items[2] else {
+        panic!("expected parameters, got {:?}", items[2]);
+    };
+    assert_eq!(params.len(), 2, "{params:?}");
+    params
+        .iter()
+        .map(|param| match param {
+            Sexp::Annotated { subject, .. } => subject.format_flat(),
+            other => panic!("expected an annotated parameter, got {other:?}"),
+        })
+        .collect()
+}
+
+// spec: 09-macros.md §9.2.2 (CL1) — every name a clause binds is one of the
+// program's, or occurs nowhere in its parameters and body, whether written there
+// or built by a macro (XN4)
+#[test]
+fn a_clause_binds_only_the_programs_names_and_names_it_does_not_hold() {
+    let forged = [
+        "(clause bracket 1)",
+        "(clause args)",
+        "__bracket_1__",
+        "clause0-bracket-1",
+    ];
+    let shapes = CLAUSE_SHAPES
+        .iter()
+        .map(|src| (src.to_string(), parse_defmacro(&parse_one(src)).unwrap()))
+        .chain(forged.map(|name| (format!("forged `{name}`"), forged_clause(name))));
+    for (src, info) in shapes {
+        let written = written_names(&info);
+        let held = clause_symbols(&info);
+        let defn = ClauseForm::of(&info.clauses[0], info.span).form;
+        let mut bound = clause_parameters(&defn);
+        bound.extend(match_chain(&defn).into_iter().flat_map(|(_, names)| names));
+        for name in &bound {
+            assert!(
+                written.contains(name) || !held.contains(name),
+                "{src}: the clause binds `{name}`, which its parameters or body hold"
+            );
+        }
+        for name in &written {
+            assert_eq!(
+                bound.iter().filter(|b| *b == name).count(),
+                1,
+                "{src}: `{name}` is bound once"
+            );
+        }
+        synthesize_macro_clause_defn("m".into(), &info.clauses[0], info.span)
+            .unwrap_or_else(|e| panic!("{src}: {e:?}"));
+    }
+}
+
+// spec: 09-macros.md §9.2.2 (CL1) — the locals take the smallest n for which
+// no symbol of the clause begins with the literal text `clause<n>-`
+#[test]
+fn a_clause_takes_the_smallest_prefix_no_symbol_begins_with() {
+    for (src, args) in [
+        ("(defmacro m [x] x)", "clause0-args"),
+        ("(defmacro m [clause00-args] clause00-args)", "clause0-args"),
+        ("(defmacro m [clause+0-a] clause+0-a)", "clause0-args"),
+        ("(defmacro m [clause0args] clause0args)", "clause0-args"),
+        ("(defmacro m [clause0-] 1)", "clause1-args"),
+        ("(defmacro m [clause01-a clause0-a] 1)", "clause1-args"),
+        ("(defmacro m [clause0-a] (quote clause1-b))", "clause2-args"),
+    ] {
+        let info = parse_defmacro(&parse_one(src)).unwrap();
+        let defn = ClauseForm::of(&info.clauses[0], info.span).form;
+        assert_eq!(clause_parameters(&defn)[0], args, "{src}");
+    }
+}
+
+// spec: 09-macros.md §9.2.2 (CL1) — a clause's locals depend on its text
+// alone: the same clause synthesised twice, with others between, binds the same
+#[test]
+fn a_clause_synthesised_twice_binds_the_same_locals() {
+    let locals = |src: &str| {
+        let info = parse_defmacro(&parse_one(src)).unwrap();
+        let defn = ClauseForm::of(&info.clauses[0], info.span).form;
+        let mut bound = clause_parameters(&defn);
+        bound.extend(match_chain(&defn).into_iter().flat_map(|(_, names)| names));
+        bound
+    };
+    let src = "(defmacro m [x [a b] & r] (f x a b r))";
+    let first = locals(src);
+    for other in CLAUSE_SHAPES {
+        locals(other);
+    }
+    assert_eq!(locals(src), first);
+}
+
+// spec: 09-macros.md §9.2.2, §9.2.7 (CL2) — each match opens the local the
+// chain bound for it: no step rebinds a local that is still to be opened
+#[test]
+fn a_clause_opens_each_local_as_the_chain_bound_it() {
+    for src in CLAUSE_SHAPES {
+        let info = parse_defmacro(&parse_one(src)).unwrap();
+        let written = written_names(&info);
+        let defn = ClauseForm::of(&info.clauses[0], info.span).form;
+        let steps = match_chain(&defn);
+        let mut scope = clause_parameters(&defn);
+        for (index, (opened, bound)) in steps.iter().enumerate() {
+            assert!(scope.contains(opened), "{src}: `{opened}` is bound");
+            scope.retain(|name| name != opened);
+            let opened_later = |name: &String| steps[index + 1..].iter().any(|(o, _)| o == name);
+            for (place, name) in bound.iter().enumerate() {
+                assert!(
+                    !bound[..place].contains(name),
+                    "{src}: `{name}` is bound twice by one pattern"
+                );
+                assert!(
+                    !(scope.contains(name) && (written.contains(name) || opened_later(name))),
+                    "{src}: step {index} rebinds the live `{name}`"
+                );
+                scope.push(name.clone());
+            }
+        }
+    }
 }
 
 // -- Type annotation in synthesized param --
@@ -412,9 +772,9 @@ fn synthesize_has_slist_sexp_annotation() {
     let clause = MacroClause {
         fixed_params: vec![MacroParam::Name("x".into())],
         rest_param: None,
-        body_sexp: Sexp::Symbol("x".to_string(), Span::SYNTHETIC),
+        body_sexp: Sexp::Symbol("x".to_string(), Span::SYNTHETIC, ReferenceScope::Enclosing),
     };
-    let result = synthesize_macro_clause_defn("test", 0, &clause, Span::SYNTHETIC);
+    let result = ClauseForm::of(&clause, Span::SYNTHETIC).form;
 
     // The param bracket contains the reader-folded annotation shape, with
     // the FQ element type required for cross-module resolution.
@@ -424,7 +784,9 @@ fn synthesize_has_slist_sexp_annotation() {
     let Sexp::Bracket(params, _) = &defn[2] else {
         panic!("expected synthesized parameter bracket");
     };
-    assert_eq!(params.len(), 1);
+    assert_eq!(params.len(), 2);
+    assert!(matches!(&params[1], Sexp::Annotated { annotation, .. }
+        if matches!(annotation.as_ref(), Sexp::Symbol(ty, _, _) if ty == "primitives/String")));
     let Sexp::Annotated {
         annotation,
         subject,
@@ -436,10 +798,10 @@ fn synthesize_has_slist_sexp_annotation() {
     assert!(matches!(
         annotation.as_ref(),
         Sexp::List(items, _) if matches!(items.as_slice(),
-            [Sexp::Symbol(list, _), Sexp::Symbol(element, _)]
+            [Sexp::Symbol(list, _, _), Sexp::Symbol(element, _, _)]
                 if list == "macros/SList" && element == "macros/Sexp")
     ));
-    assert!(matches!(subject.as_ref(), Sexp::Symbol(name, _) if name == "__args__"));
+    assert!(matches!(subject.as_ref(), Sexp::Symbol(name, _, _) if name == "clause0-args"));
 }
 
 // -------------------------------------------------------------------

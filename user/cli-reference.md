@@ -193,6 +193,12 @@ If no entry function exists, the diagnostic names the entry file and missing
 [CLI §0.6](../repl/spec/00-cli-invocation.md) and
 [type ambiguity](../spec/03-types.md#3111-the-ambiguity-rule-is-scoped-to-codegen-reaching-value-positions).
 
+In batch errors and at the REPL, a numeric location such as `6..14` counts
+Unicode characters (scalar values), starting at zero and excluding the end:
+it covers characters 6 through 13 in the source text. See
+[error locations](errors/trait-impl-diagnostics.md#reading-error-locations) and
+[REPL §5.1](../repl/spec/05-error-presentation.md#51-error-format).
+
 Operation failures return typed values in every mode. Exhaustion or a compiler
 or runtime defect can still end the process by signal or non-zero status, with
 no recovery guarantee. See [handling failures](getting-started.md#handle-operation-failures-as-values)
@@ -580,8 +586,17 @@ ones (`CRANELISP_LIB`, `CRANELISP_PLATFORM_PATH`) are covered inline above and i
 |---|---|
 | `CRANELISP_LIB` | Colon-separated list of extra lib directories, searched before `Cranelisp.toml` and `{project-root}/stdlib/`. See [the lib search path](#where-cranelisp-looks-for-libraries-cranelisptoml). |
 | `CRANELISP_PLATFORM_PATH` | Directory to find the platform DLL when no checked-in symlink is present (e.g. `target/debug`). See [getting-started](getting-started.md). | <!-- doc-check: literal reason="Example symbol or generated runtime path, not a source citation" -->
+| `CRANELISP_REACTOR_BACKSTOP_MS=N` | Opt-in debugging limit in positive whole milliseconds on a reactor drive's waiting time. Exceeding it exits `70` with a message naming `CRANELISP_REACTOR_BACKSTOP_MS`. Unset, zero or invalid means no limit. For a linked executable, set it at **link time**; relink to change it. See [waiting and deadlines](guide/concurrency.md#waiting-and-deadlines). |
 | `CRANELISP_SPARK_BUDGET=N` | Caps how much CPU computation runs in parallel at once (see [automatic parallelism](getting-started.md#automatic-parallelism)). `0` disables auto-parallelism entirely (everything runs serially). Unset uses a sensible default scaled to the number of cores. |
 | `CRANELISP_NO_LENIENT=1` | Also disables auto-parallelism, forcing strictly serial left-to-right evaluation. Useful for a serial baseline when measuring or for debugging. |
+
+The runtime has no default time limit: pending input or output keeps waiting
+under `--run`, in a linked executable and at the REPL. A program that needs a
+deadline uses a [timer race or `timeout`](guide/concurrency.md#timeout--bound-work-by-a-deadline),
+or a platform operation that provides one. `CRANELISP_DRIVE_MODE` is retired;
+a leftover setting is ignored. Executables linked with an earlier compiler
+retain their old limit until relinked. The liveness and debugging-limit contract
+is in [reactor §8](../design/intrinsics/reactor.md#8-liveness--no-progress-detection-not-a-wall-clock-cap).
 
 `CRANELISP_SPARK_BUDGET` and `CRANELISP_NO_LENIENT` are user-facing knobs over the
 parallel evaluation described in

@@ -112,9 +112,8 @@ adapters match the shared allocation and add repository entry context only.
 
 **Dispatch.** Use a fresh named subagent in the primary harness when it offers
 the exact shared provider, model and effort; fresh context supplies review
-independence. The package allocates `arch`, `design`, `dev` and `qa` to Claude and the
-other subordinate roles to Codex; see `.agents/CONSUMING.md` §Role allocation
-and dispatch.
+independence. The package currently allocates every subordinate role to Claude;
+see `.agents/CONSUMING.md` §Role allocation and dispatch.
 For a role hosted by another provider, use the corresponding shared transport
 from the repository root: `python3 .agents/tools/codex_role.py <role> <brief-file>`
 or `python3 .agents/tools/claude_role.py <role> <brief-file>`, as selected by the
@@ -169,6 +168,7 @@ Current state and trajectory:
 - `sprints/ROADMAP.md` — sprint-by-sprint progress
 - `sprints/SPRINT.md` — the active sprint plan (absent between sprints; archived to `sprints/archive/`)
 - [Sprint template](sprints/SPRINT_TEMPLATE.md) — canonical starting structure for a new sprint plan
+- [Questions for the user](sprints/questions/AGENTS.md) — every decision put to the user, one per file
 
 The following collections are established here for document discovery:
 
@@ -290,6 +290,12 @@ individual behavior is not language specification.
 - **Single agent at a time for source-touching work.** Worktree isolation is broken on this project, so parallel agents share one working tree. Two agents editing concurrently race on the git index and on the editor/linter — a subagent `git stash` or a mid-edit linter pass will silently clobber another agent's changes (observed Sprint 81: a parallel `/dev` fan-out corrupted the tree; recovery cost a full reconciliation). Read-only fan-outs (search, survey, design-planning that only returns text) may run in parallel; any agent that *edits source* runs serially.
 - **Every fix lands with a unit test; assess the e2e need BEFORE writing the fix.** A **unit test is mandatory** for every fix — it pins the behaviour at the exact seam where the bug lived and is the fastest guard against a re-break. **Before** writing the fix, also assess whether an **e2e test** is warranted (add one when the bug is observable end-to-end or crosses `--run`/`--link`/REPL modes — unit and e2e answer different questions). Write the failing test(s) **first**; the fix flips them green; test(s) and fix land in the **same change-set**. A fix guarded only by an e2e — or only by "the suite still passes" — is incomplete, and deferring the test to a follow-up FIXME (the "test owed" anti-pattern) inverts the discipline and routinely never gets done. (Binding statement: `sprints/METHOD.md` §2.2.)
 - **Failing-not-ignored defect repros**: the suite deliberately carries a small number of **known-defect guards** — failing, NOT `#[ignore]`'d — so each flips green when the owning role fixes its defect. Hiding a spec violation behind `#[ignore]` is itself a defect. **Do not enumerate or count the guards here** — the set changes every sprint and is knowable from the live sources: run `cargo nextest run --no-fail-fast` to see the current REDs; each intentional guard traces to an open filing naming the owner. A **genuine regression** is any RED that does **not** trace to a known open defect that way. (Defect-repro history/analysis: the `// defect:` notation per `tests/AGENTS.md` §"Defect-repro notation"; the former failure ledger was retired in S108 (Git history).)
+
+## Temporary files
+
+- **Put every temporary file in the repository's `tmp` directory:** probes, briefs, reports, replay output, saved builds and test working directories. Do not use the system temporary directory, a home cache or any other directory outside the repository. Git ignores its contents.
+- **Point tools there:** run tests and role transports with `TMPDIR` set to its absolute path.
+- **Clean the directory at sprint close.** Before then, delete bulky output, such as replay copies, once its result is recorded. Nothing may cite a file there as a lasting record; put what must last in its owning document.
 
 ## Git & Remote
 

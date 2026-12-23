@@ -91,6 +91,7 @@ fn test_compile_program_multiple_defns() {
         variants: vec![DefnVariant {
             params: vec![(Symbol::from("x"), None)],
             body: Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("x"),
                 span: Span::new(20, 21),
                 resolved_call: None,
@@ -192,6 +193,7 @@ fn test_compile_with_default_method_defns() {
             params: vec![],
             body: Expr::Apply {
                 callee: Box::new(Expr::Var {
+                    scope: cranelisp_types::ReferenceScope::Enclosing,
                     name: Symbol::from("default-ne"),
                     span: Span::new(10, 20),
                     resolved_call: None,
@@ -279,6 +281,7 @@ fn test_mono_defn_self_recursive_tco() {
     // Build: (if (eq-i64 n 0) 0 (countdown (sub-i64 n 1)))
     let cond = Expr::Apply {
         callee: Box::new(Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("eq-i64"),
             span: Span::new(31, 37),
             resolved_call: None,
@@ -286,6 +289,7 @@ fn test_mono_defn_self_recursive_tco() {
         }),
         args: vec![
             Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("n"),
                 span: n_span,
                 resolved_call: None,
@@ -304,6 +308,7 @@ fn test_mono_defn_self_recursive_tco() {
 
     let sub_call = Expr::Apply {
         callee: Box::new(Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("sub-i64"),
             span: Span::new(51, 58),
             resolved_call: None,
@@ -311,6 +316,7 @@ fn test_mono_defn_self_recursive_tco() {
         }),
         args: vec![
             Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("n"),
                 span: Span::new(55, 56),
                 resolved_call: None,
@@ -331,6 +337,7 @@ fn test_mono_defn_self_recursive_tco() {
     // but its SigDispatch resolves to the concrete executable identity.
     let recurse = Expr::Apply {
         callee: Box::new(Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("countdown"),
             span: Span::new(71, 80),
             resolved_call: None,
@@ -823,6 +830,7 @@ fn test_compile_multi_sig_defn_end_to_end() {
             DefnVariant {
                 params: vec![(Symbol::from("x"), None)],
                 body: Expr::Var {
+                    scope: cranelisp_types::ReferenceScope::Enclosing,
                     name: Symbol::from("x"),
                     span: Span::new(15, 16),
                     resolved_call: None,
@@ -833,6 +841,7 @@ fn test_compile_multi_sig_defn_end_to_end() {
             DefnVariant {
                 params: vec![(Symbol::from("a"), None), (Symbol::from("b"), None)],
                 body: Expr::Var {
+                    scope: cranelisp_types::ReferenceScope::Enclosing,
                     name: Symbol::from("a"),
                     span: Span::new(45, 46),
                     resolved_call: None,
@@ -854,6 +863,7 @@ fn test_compile_multi_sig_defn_end_to_end() {
             params: vec![],
             body: Expr::Apply {
                 callee: Box::new(Expr::Var {
+                    scope: cranelisp_types::ReferenceScope::Enclosing,
                     name: Symbol::from("f"),
                     span: Span::new(101, 102),
                     resolved_call: None,
@@ -939,6 +949,7 @@ fn test_compile_multi_sig_second_variant() {
             DefnVariant {
                 params: vec![(Symbol::from("x"), None)],
                 body: Expr::Var {
+                    scope: cranelisp_types::ReferenceScope::Enclosing,
                     name: Symbol::from("x"),
                     span: Span::new(15, 16),
                     resolved_call: None,
@@ -950,6 +961,7 @@ fn test_compile_multi_sig_second_variant() {
                 params: vec![(Symbol::from("a"), None), (Symbol::from("b"), None)],
                 // Return b (second param) to prove we dispatched to the right variant.
                 body: Expr::Var {
+                    scope: cranelisp_types::ReferenceScope::Enclosing,
                     name: Symbol::from("b"),
                     span: Span::new(45, 46),
                     resolved_call: None,
@@ -971,6 +983,7 @@ fn test_compile_multi_sig_second_variant() {
             params: vec![],
             body: Expr::Apply {
                 callee: Box::new(Expr::Var {
+                    scope: cranelisp_types::ReferenceScope::Enclosing,
                     name: Symbol::from("g"),
                     span: Span::new(101, 102),
                     resolved_call: None,
@@ -1368,6 +1381,7 @@ fn sprint56_compile_to_module_owned_arm_compiles_without_expansion() {
             params: vec![(Symbol::from("x"), None), (Symbol::from("y"), None)],
             // Body returns x (proves the variant body is what got compiled).
             body: Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("x"),
                 span: Span::new(5, 6),
                 resolved_call: None,
@@ -1443,9 +1457,7 @@ fn sprint56_compile_to_module_owned_arm_compiles_without_expansion() {
 // backend's vantage point.
 #[test]
 fn sprint56_constrained_template_excluded_by_defined_symbols() {
-    use cranelisp_types::{
-        CallableOrigin, ConstrainedMeta, Scheme, TemplateBody, TemplateKind, Visibility,
-    };
+    use cranelisp_types::{CallableOrigin, Scheme, TemplateBody, TemplateKind, Visibility};
 
     let module = ModuleFullPath::from("user");
     let template_name = Symbol::from("identity");
@@ -1476,6 +1488,7 @@ fn sprint56_constrained_template_excluded_by_defined_symbols() {
         variants: vec![DefnVariant {
             params: vec![(Symbol::from("x"), None)],
             body: Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("x"),
                 span: Span::new(0, 1),
                 resolved_call: None,
@@ -1504,7 +1517,7 @@ fn sprint56_constrained_template_excluded_by_defined_symbols() {
             0,
             CallableOrigin::Plain,
             TemplateBody::Ast(template_defn.variants[0].clone()),
-            TemplateKind::Constrained(Box::new(ConstrainedMeta::new(HashMap::new()))),
+            TemplateKind::Constrained,
             vec![],
             Visibility::Public,
         )
@@ -1633,7 +1646,7 @@ fn decision_23_got_data_symbol_defined_as_export_in_object_path() {
     .expect("compile_to_module<ObjectModule> should succeed");
 
     // The GOT data symbol should now be a defined Export data symbol.
-    let got_name = crate::compiler::got_data_symbol_name(&module);
+    let got_name = got_symbol_of(&tables, &module);
     let id = obj
         .get_name(&got_name)
         .expect("GOT data symbol must be declared");
@@ -1702,6 +1715,40 @@ fn decision_23_got_data_symbol_defined_as_export_in_object_path() {
     );
 }
 
+// spec: design/backend/per-module-got.md §5.5 row 4 — a module's object
+// exports the GOT symbol its own table answers, and no other. No production
+// object is built for a table over an exported slab; that leg shows that the
+// definition asks the table.
+#[test]
+fn a_module_exports_the_got_symbol_its_table_answers() {
+    for (mut table, expected) in [
+        (
+            SymbolTable::new(ModuleFullPath::from("platform.a_b")),
+            "__cranelisp_got__u000070latform_da__b",
+        ),
+        (
+            static_backed_table("platform.x", "__cranelisp_got_platform_x"),
+            "__cranelisp_got_platform_x",
+        ),
+    ] {
+        let module = table.path.clone();
+        install_def_entry_at_slot(&mut table, make_int_defn("answer", 42), 0);
+        let tables = DashMap::new();
+        tables.insert(module.clone(), table);
+        let mut object = make_object_module();
+        compile_names_to_module(
+            module,
+            &[Symbol::from("answer")],
+            &tables,
+            &mut object,
+            false,
+        )
+        .expect("the module compiles");
+        let bytes = object.finish().emit().expect("the object emits");
+        assert_eq!(object_got_symbols(&bytes).exports, [expected]);
+    }
+}
+
 // spec: design/arch/AGENTS.md Decision 23 — JIT-mode GOT-data definition
 // lives outside compile_to_module (`Jit::new`'s symbol binding).
 // compile_to_module<JITModule>'s `define_module_got_data` is a no-op and
@@ -1727,7 +1774,7 @@ fn decision_23_got_data_symbol_jit_path_is_noop() {
     // It might be an Import declaration if the compiled code emitted a
     // GOT-indirect call (unlikely in this minimal test — answer is a
     // direct expression), but it must NEVER be Export-defined here.
-    let got_name = crate::compiler::got_data_symbol_name(&module);
+    let got_name = got_symbol_of(&tables, &module);
     let m = jit.jit_module();
     if let Some(cranelift_module::FuncOrDataId::Data(data_id)) = m.get_name(&got_name) {
         let decl = m.declarations().get_data_decl(data_id);
@@ -1772,7 +1819,7 @@ fn decision_23_got_data_size_matches_slot_count() {
     // Verify in-Module declaration size; we cannot rely on the .o
     // symbol-table `size()` (Mach-O reports 0). The Cranelift
     // declaration carries the requested initialization size.
-    let got_name = crate::compiler::got_data_symbol_name(&module);
+    let got_name = got_symbol_of(&tables, &module);
     let data_id = match obj.get_name(&got_name) {
         Some(cranelift_module::FuncOrDataId::Data(id)) => id,
         other => panic!("expected DataId for {got_name}, got {other:?}"),
@@ -1933,7 +1980,7 @@ fn decision_23_got_data_symbol_not_in_bss() {
     use ::object::{Object, ObjectSection, ObjectSymbol, SectionKind};
     let parsed =
         ::object::File::parse(&*bytes).expect("emitted bytes must parse as an object file");
-    let got_name = crate::compiler::got_data_symbol_name(&module);
+    let got_name = got_symbol_of(&tables, &module);
     let got_sym = parsed
         .symbols()
         .find(|s| {
@@ -1985,6 +2032,7 @@ fn s117_body_failure_defn(name: &str, span: Span) -> Defn {
         variants: vec![DefnVariant {
             params: vec![],
             body: Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("missing-local"),
                 span,
                 resolved_call: None,
@@ -2032,10 +2080,10 @@ fn s117_assert_attributed_body_failure(
             assert_eq!(actual_module, module);
             assert_eq!(&symbol, expected_symbol);
             assert_eq!(location.span, expected_span);
-            assert_eq!(location.file, None);
-            assert_eq!(location.fq, None);
-            assert_eq!(location.line_col, None);
-            assert_eq!(location.context, None);
+            assert_eq!(location.file(), None);
+            assert_eq!(location.fq(), None);
+            assert_eq!(location.line_col(), None);
+            assert_eq!(location.context(), None);
             assert!(
                 cause.contains("missing-local") && cause.contains("VarRef::Local"),
                 "the original body-codegen cause must be preserved, got: {cause}"
@@ -2221,12 +2269,12 @@ fn s117_attribution_helper_preserves_cause_and_full_location() {
     let module = ModuleFullPath::from("diagnostics.helper");
     let defn = make_int_defn("member", 1);
     let mut location = ErrorLocation::from_span(Span::new(701, 709));
-    location.file = Some(std::path::PathBuf::from("src/diagnostic.cl"));
-    location.fq = Some(cranelisp_types::FQSymbol {
+    location.set_file(Some(std::path::PathBuf::from("src/diagnostic.cl")));
+    location.set_fq(Some(cranelisp_types::FQSymbol {
         module: module.clone(),
         symbol: defn.name.clone(),
-    });
-    location.context = Some("(missing-local)".into());
+    }));
+    location.set_context(Some("(missing-local)".into()));
     let error = CranelispError::CodegenError {
         message: "sentinel body cause".into(),
         location: location.clone(),
@@ -2246,10 +2294,10 @@ fn s117_attribution_helper_preserves_cause_and_full_location() {
                 "the location travels in `location`"
             );
             assert_eq!(actual_location.span, location.span);
-            assert_eq!(actual_location.file, location.file);
-            assert_eq!(actual_location.fq, location.fq);
-            assert_eq!(actual_location.line_col, location.line_col);
-            assert_eq!(actual_location.context, location.context);
+            assert_eq!(actual_location.file(), location.file());
+            assert_eq!(actual_location.fq(), location.fq());
+            assert_eq!(actual_location.line_col(), location.line_col());
+            assert_eq!(actual_location.context(), location.context());
         }
         other => panic!("expected CodegenFailed, got {other:?}"),
     }

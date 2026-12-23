@@ -10,53 +10,134 @@
 // `SharedState.module_structures` dissolves; this module reads everything
 // from `SymbolTable`.
 
-use std::io::Write;
-use std::path::Path;
-
 use cranelisp_types::{
     Binding, CallableOrigin, Decl, ExportSpec, FQSymbol, ImportEntry, ImportNames, ImportSpec,
-    ModDecl, ModuleFullPath, ModuleName, PlatformSpec, Sexp, TypeRecord,
+    ModDecl, ModuleFullPath, ModuleName, ModuleReference, PlatformSpec, Sexp, TypeRecord,
 };
 
 use dashmap::DashMap;
 
 use crate::session_v4::{AuthoredPosition, EntryKey, Introspection};
 
-// ---------------------------------------------------------------------------
-// Regeneration role gate (FIXME 0343)
-// ---------------------------------------------------------------------------
-
-/// Pure predicate: MAY the entry-module persistence path overwrite this
-/// module's backing `.cl` with regenerated source?
-///
-/// Returns `false` — i.e. PRESERVE the file verbatim, do NOT regenerate —
-/// when the module declares a submodule that still carries an inline body
-/// (`ModDecl.inline_body == Some`). Such a parent's backing file holds an
-/// authored `(mod child form…)` block whose definitions live in the CHILD's
-/// symbol table, NOT the parent's; regenerating from the parent table alone
-/// would emit a bare `(mod child)` and silently DROP the entire submodule body
-/// from disk — a data-corruption defect (FIXME 0343, same class as 0217).
-///
-/// In REPL mode the inline body is deliberately NOT extracted to a bare
-/// reference (`process_form::handle_mod` runs the extraction rewrite only in
-/// batch mode), so the in-memory `ModDecl` keeps its `inline_body` — the signal
-/// this gate keys on. A manually-created / already-extracted submodule carries
-/// `inline_body: None`, so an ordinary `(mod util)`-bearing module regenerates
-/// normally (the child lives in its own file the regen never touches).
-///
-/// Extracted as a pure fn (no `&self`, no FS) so the role gate is unit-testable
-/// (`src/AGENTS.md` testability discipline; mirrors `splice_inline_mod_to_bare`
-/// / `layout_hash_gate`).
-pub(crate) fn should_regenerate(symbol_table: &crate::code::SessionSymbolTable) -> bool {
-    !symbol_table
-        .submodules
-        .iter()
-        .any(|decl| decl.inline_body.is_some())
-}
+#[cfg(feature = "agent")]
+pub(crate) mod document_edit;
+mod patch;
 
 // ---------------------------------------------------------------------------
 // Source regeneration — pure function
 // ---------------------------------------------------------------------------
+
+/// The text a save of `module` writes (`design/int/s130-src-defects.md`
+/// §22.4, *One writer*): with the file's text `file`, that text with the
+/// table's changes made in it and checked; with none, the whole text from the
+/// table. The one function that decides a saved text.
+pub(crate) fn saved_source(
+    symbol_table: &crate::code::SessionSymbolTable,
+    introspection: Option<&DashMap<FQSymbol, Introspection>>,
+    module_path: &ModuleFullPath,
+    file: Option<&str>,
+) -> Result<String, String> {
+    let unrendered = |unrendered: UnrenderedEntries| format!("no recorded source for {unrendered}");
+    let Some(old) = file else {
+        return generate_module_source(symbol_table, introspection, module_path)
+            .map_err(unrendered);
+    };
+    let definitions =
+        definitions(symbol_table, introspection, module_path, false).map_err(unrendered)?;
+    let list = patch_entries(&definitions, module_path)?;
+    let declared = patch::Declared {
+        platforms: first_occurrences(symbol_table.platforms.iter().map(|p| p.name.to_string())),
+        mods: &symbol_table.submodules,
+        imports: symbol_table
+            .imports
+            .iter()
+            .filter(|spec| user_authored(spec))
+            .collect(),
+        exports: &symbol_table.exports,
+    };
+    let resolve = |key: &EntryKey| match key {
+        EntryKey::Name(name) => Some(name.clone()),
+        EntryKey::Impl(label) => match crate::session_v4::match_impl_record(
+            &symbol_table.written_trait_impls,
+            module_path,
+            label,
+        ) {
+            crate::session_v4::ImplRecordMatch::One(record) => {
+                Some(crate::session_v4::impl_identity(record).symbol)
+            }
+            _ => None,
+        },
+    };
+    let new = patch::patch(old, &list, &declared, module_path, &resolve)
+        .map_err(|reason| format!("its text could not be made: {reason}"))?;
+    patch::check(old, &new, &list, module_path)
+        .map_err(|reason| format!("the text was refused before the write: {reason}"))?;
+    Ok(new)
+}
+
+/// The check of a save of `module` from `old` to `new`, with the list its
+/// table gives.
+#[cfg(test)]
+pub(crate) fn check_saved(
+    symbol_table: &crate::code::SessionSymbolTable,
+    introspection: Option<&DashMap<FQSymbol, Introspection>>,
+    module_path: &ModuleFullPath,
+    old: &str,
+    new: &str,
+) -> Result<(), String> {
+    let definitions = definitions(symbol_table, introspection, module_path, false)
+        .map_err(|unrendered| unrendered.to_string())?;
+    let list = patch_entries(&definitions, module_path)?;
+    patch::check(old, new, &list, module_path)
+}
+
+/// The list a patching save writes: one item for each entry, the definitions a
+/// macro call made sharing the call's.
+fn patch_entries(
+    definitions: &[Definition],
+    module_path: &ModuleFullPath,
+) -> Result<Vec<patch::Entry>, String> {
+    let mut list: Vec<patch::Entry> = Vec::new();
+    let mut entry_at: Option<(AuthoredPosition, String)> = None;
+    for definition in definitions {
+        let flat = |text: &str| match cranelisp_frontend::parse(text) {
+            Ok(forms) if forms.len() == 1 => Ok(forms[0].format_flat()),
+            _ => Err(format!(
+                "the text of `{}` does not read as one form",
+                definition.key
+            )),
+        };
+        let superseded = definition.superseded.as_ref().map(Sexp::format_flat);
+        if let Some(position) = definition.position {
+            let same = entry_at
+                .as_ref()
+                .is_some_and(|(at, seen)| *at == position && *seen == definition.decl.form);
+            if same && let Some(item) = list.last_mut() {
+                item.keys.push(definition.key.clone());
+                item.superseded.extend(superseded);
+                continue;
+            }
+            entry_at = Some((position, definition.decl.form.clone()));
+        }
+        list.push(patch::Entry {
+            keys: vec![definition.key.clone()],
+            form: flat(&definition.decl.text)?,
+            text: definition.decl.text.clone(),
+            // Typed at the prompt since the last write, and not rendered.
+            typed: definition.decl.typed && definition.retyped,
+            from_file: definition.position.is_some_and(AuthoredPosition::is_file),
+            generated: definition.generated,
+            superseded: superseded.into_iter().collect(),
+            macros_used: definition
+                .macros_used
+                .iter()
+                .filter(|used| used.module == *module_path)
+                .map(|used| used.symbol.clone())
+                .collect(),
+        });
+    }
+    Ok(list)
+}
 
 /// Generate complete module source from the module's `SymbolTable`.
 ///
@@ -73,7 +154,7 @@ pub(crate) fn should_regenerate(symbol_table: &crate::code::SessionSymbolTable) 
 /// itself — `imports` records only user-authored forms (CP3 / option (b),
 /// see `design/int/int.md` §6.5) but the filter remains as a
 /// belt-and-braces guard.
-pub(crate) fn generate_module_source(
+fn generate_module_source(
     symbol_table: &crate::code::SessionSymbolTable,
     introspection: Option<&DashMap<FQSymbol, Introspection>>,
     module_path: &ModuleFullPath,
@@ -217,7 +298,7 @@ fn reconcile_docstring(sexp: &Sexp, docstring: Option<&str>) -> Option<Sexp> {
     };
     let is_defn = matches!(
         children.first(),
-        Some(Sexp::Symbol(head, _)) if head == "defn" || head == "defn-"
+        Some(Sexp::Symbol(head, _, _)) if head == "defn" || head == "defn-"
     );
     if !is_defn || children.len() < 2 {
         return None;
@@ -237,7 +318,7 @@ fn reconcile_docstring(sexp: &Sexp, docstring: Option<&str>) -> Option<Sexp> {
 /// `true` iff `s` is the bare colon-annotation marker symbol (`":"`), the
 /// reader's representation of a `:`-prefix on a COMPOUND (`(…)`) type form.
 fn is_bare_colon(s: &Sexp) -> bool {
-    matches!(s, Sexp::Symbol(name, _) if name == ":")
+    matches!(s, Sexp::Symbol(name, _, _) if name == ":")
 }
 
 /// Flat (single-line) render with colon-binding suppression of the separator.
@@ -341,58 +422,6 @@ fn render_decl_sexp_indented(sexp: &Sexp, indent: usize) -> String {
 // Module-preamble wiring (frontend → int seam; design/frontend/module-preamble.md §5)
 // ---------------------------------------------------------------------------
 
-/// Capture the leading-comment-block module preamble from `source` (via
-/// `cranelisp_frontend::capture_module_preamble`) and write it onto the live
-/// `SymbolTable.module_preamble` for `module`, ensuring the table exists.
-///
-/// The frontend hands off a pure `&str -> Option<String>`; int threads it onto
-/// the right module's table at each fresh-source load site (§5). This is the
-/// "one call + one field assignment per load site" wiring — orthogonal to
-/// `extract_module_declarations` (the structural-decl peel is left untouched).
-///
-/// Cache restore does NOT call this: a cache-restored module carries its
-/// preamble through serde (`#[serde(default)]`, schema 8→9), so re-capturing on
-/// a cache hit would be redundant. Capture runs only on a fresh source parse.
-///
-/// The live table persists across the typecheck commit
-/// (`worker::commit_staging_to_live` only writes `symbols`, never
-/// `module_preamble`), so setting the field here survives codegen.
-pub(crate) fn apply_module_preamble(
-    symbol_tables: &DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
-    module: &ModuleFullPath,
-    source: &str,
-) {
-    let preamble = cranelisp_frontend::capture_module_preamble(source);
-    cranelisp_types::ensure_module_exists(symbol_tables, module);
-    if let Some(mut st) = symbol_tables.get_mut(module) {
-        st.module_preamble = preamble;
-    }
-}
-
-/// Set the module preamble field directly to the agent-supplied STRIPPED prose
-/// (no `;;` markers) and persist it byte-stably (`design/int/agent.md §17.1`,
-/// S89 Cluster C — the Document-mode write path, R4). Unlike
-/// `apply_module_preamble` (which CAPTURES from `;;`-marked source on load), the
-/// agent supplies the stripped prose — exactly the form `/doc <module>` reads
-/// back — so the field is set directly. Only `module_preamble` is touched, so the
-/// unmodified-rest-of-file invariant (§8.16.5 no-reflow) holds by construction;
-/// `generate_preamble` re-emits the canonical `;; ` block on the next regen (the
-/// byte-stable inverse of capture). Ensures the module table exists first.
-#[cfg(feature = "agent")]
-pub(crate) fn apply_preamble_edit(
-    symbol_tables: &DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
-    open: &crate::scheduler::OpenGeneration,
-    new_preamble_text: &str,
-) {
-    // `module_preamble` is serialised, so the edit runs under the module's
-    // open generation (`design/int/int.md` §7.7).
-    let module = open.module();
-    cranelisp_types::ensure_module_exists(symbol_tables, module);
-    if let Some(mut st) = symbol_tables.get_mut(module) {
-        st.module_preamble = Some(new_preamble_text.to_string());
-    }
-}
-
 /// Render stripped preamble prose as the canonical leading `;;` comment block —
 /// the exact form `generate_module_source` emits at section 0, so the agent's
 /// Document-mode consultative gate can SHOW the user precisely what it proposes
@@ -425,16 +454,16 @@ fn generate_preamble(text: &str) -> String {
 fn generate_mod_decls(decls: &[ModDecl]) -> String {
     decls
         .iter()
-        .map(|decl| {
-            let keyword = if decl.visibility == cranelisp_types::Visibility::Private {
-                "mod-"
-            } else {
-                "mod"
-            };
-            format!("({} {})", keyword, decl.name)
-        })
+        .map(|decl| format!("({} {})", mod_head(decl), decl.name))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+pub(crate) fn mod_head(decl: &ModDecl) -> &'static str {
+    match decl.visibility {
+        cranelisp_types::Visibility::Private => "mod-",
+        cranelisp_types::Visibility::Public => "mod",
+    }
 }
 
 /// One `(platform …)` form per platform, in the table's order, which is the
@@ -448,16 +477,62 @@ fn generate_platforms(specs: &[PlatformSpec]) -> String {
 /// `import` contributes one entry per spec, and an exact repeat of an earlier
 /// spec is written once. The implicit prelude import is filtered.
 fn generate_imports(specs: &[ImportSpec]) -> String {
-    let user_authored = specs.iter().filter(|s| {
-        !(s.module_path == "prelude" && s.names == ImportNames::Glob && s.alias.is_none())
-    });
-    first_occurrences(user_authored.map(|spec| {
+    first_occurrences(specs.iter().filter(|spec| user_authored(spec)).map(|spec| {
         format!(
             "(import [{}])",
-            render_pair(&spec.module_path, spec.alias.as_ref(), &spec.names)
+            render_pair(&spec.module, spec.alias.as_ref(), &spec.names)
         )
     }))
     .join("\n")
+}
+
+/// `text` with the children `mods` added where a save places a `mod`
+/// (`design/int/s130-src-defects.md` §22.3, *Structural forms*); `None` when
+/// the text does not parse.
+pub(crate) fn declarations_into(
+    text: &str,
+    mods: &[ModDecl],
+    module_path: &ModuleFullPath,
+) -> Option<String> {
+    patch::declared_into(text, mods, module_path)
+}
+
+/// `text` with the head of the `mod` form of `decl`'s name made `decl`'s, and
+/// every other byte kept; `None` when no form of `text` differs from it.
+pub(crate) fn visibility_into(
+    text: &str,
+    decl: &ModDecl,
+    module: &ModuleFullPath,
+) -> Option<String> {
+    let forms = cranelisp_frontend::parse(text).ok()?;
+    let form = forms.iter().find(|form| {
+        crate::process_form::mod_declarations(std::slice::from_ref(form), module)
+            .first()
+            .is_some_and(|held| held.name == decl.name)
+    })?;
+    let Sexp::List(items, _) = form else {
+        return None;
+    };
+    let head = items.first()?.span();
+    let (start, end) = (head.start as usize, head.end as usize);
+    let written = mod_head(decl);
+    (&text[start..end] != written).then(|| format!("{}{written}{}", &text[..start], &text[end..]))
+}
+
+/// Whether an entry a save writes has no authored form recorded yet.
+pub(crate) fn has_unrecorded_entries(
+    symbol_table: &crate::code::SessionSymbolTable,
+    introspection: &DashMap<FQSymbol, Introspection>,
+    module_path: &ModuleFullPath,
+) -> bool {
+    definitions(symbol_table, Some(introspection), module_path, false).is_err()
+}
+
+/// Whether `spec` was written by the user: not the implicit prelude import.
+fn user_authored(spec: &ImportSpec) -> bool {
+    let spelled_prelude =
+        matches!(&spec.module, ModuleReference::Path(path) if path.as_ref() == "prelude");
+    !(spelled_prelude && spec.names == ImportNames::Glob && spec.alias.is_none())
 }
 
 /// `forms` in order, each exact repeat of an earlier one dropped.
@@ -472,17 +547,23 @@ fn generate_exports(specs: &[ExportSpec]) -> String {
     }
     let parts: Vec<String> = specs
         .iter()
-        .map(|spec| render_pair(&spec.module_path, spec.alias.as_ref(), &spec.names))
+        .map(|spec| render_pair(&spec.module, spec.alias.as_ref(), &spec.names))
         .collect();
     format!("(export [{}])", parts.join(" "))
 }
 
 /// One `module-spec names-list` pair: `m` or `(m alias)`, then the list.
+/// A `super` spec is written `super`, so the file reads it as the parent
+/// again rather than as a top-level path an alias could capture (int §6.9.1).
 fn render_pair(
-    module_path: &ModuleFullPath,
+    module: &ModuleReference,
     alias: Option<&ModuleName>,
     names: &ImportNames,
 ) -> String {
+    let module_path = match module {
+        ModuleReference::Parent(_) => "super",
+        ModuleReference::Path(path) => path.as_ref(),
+    };
     let module_spec = match alias {
         Some(alias) => format!("({module_path} {alias})"),
         None => module_path.to_string(),
@@ -568,7 +649,7 @@ fn form_docstring(form: &Sexp) -> Option<String> {
     };
     let is_defn = matches!(
         children.first(),
-        Some(Sexp::Symbol(head, _)) if head == "defn" || head == "defn-"
+        Some(Sexp::Symbol(head, _, _)) if head == "defn" || head == "defn-"
     );
     if !is_defn {
         return None;
@@ -588,7 +669,7 @@ fn form_docstring(form: &Sexp) -> Option<String> {
 /// the render, which splices the live docstring); otherwise the reconciled
 /// sexp render (byte-behaviour identical to pre-D2 for entries with no
 /// verbatim record).
-fn emit_decl_text(sexp: &Sexp, source: Option<&str>, live_doc: Option<&str>) -> String {
+fn emit_decl_text(sexp: &Sexp, source: Option<&str>, live_doc: Option<&str>) -> (String, bool) {
     if let Some(src) = source {
         let src = src.trim();
         if sexp_matches_source(sexp, src) {
@@ -607,11 +688,11 @@ fn emit_decl_text(sexp: &Sexp, source: Option<&str>, live_doc: Option<&str>) -> 
                     .is_some_and(|doc| doc == d),
             };
             if doc_consistent {
-                return src.to_string();
+                return (src.to_string(), true);
             }
         }
     }
-    render_decl_sexp(sexp, live_doc)
+    (render_decl_sexp(sexp, live_doc), false)
 }
 
 /// Choose the emitted text for one definition from its record: source-text
@@ -629,16 +710,21 @@ fn emit_decl_or_source(
     live_doc: Option<&str>,
 ) -> Option<RenderedDecl> {
     match (sexp, source) {
-        (Some(sexp), src) => Some(RenderedDecl {
-            text: emit_decl_text(&sexp, src.as_deref(), live_doc),
-            form: sexp.format_flat(),
-        }),
+        (Some(sexp), src) => {
+            let (text, typed) = emit_decl_text(&sexp, src.as_deref(), live_doc);
+            Some(RenderedDecl {
+                text,
+                typed,
+                form: sexp.format_flat(),
+            })
+        }
         (None, Some(src)) => {
             let trimmed = src.trim();
             match cranelisp_frontend::parse(trimmed) {
                 Ok(forms) if forms.len() == 1 => Some(RenderedDecl {
                     form: forms[0].format_flat(),
                     text: trimmed.to_string(),
+                    typed: true,
                 }),
                 _ => None,
             }
@@ -651,6 +737,8 @@ fn emit_decl_or_source(
 struct RenderedDecl {
     form: String,
     text: String,
+    /// The text is the one recorded, not one rendered from the form.
+    typed: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -684,7 +772,7 @@ enum PersistedKind {
 /// module's written-implementation records, never from a binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Exclusion {
-    /// A synthetic internal name: an `__expr` wrapper, a mangled variant.
+    /// A synthetic internal name: an `(expression)` wrapper, a mangled variant.
     Internal,
     /// A minted instance of a template, product constructors included
     /// (ACT-1101): the definitions that use it demand it again.
@@ -739,6 +827,16 @@ fn persistence(name: &str, entry: &Binding<crate::code::Code>) -> Persistence {
     }
 }
 
+/// Whether a save writes `entry` as a function, with one signature or several,
+/// and so keeps its docstring: the functions a document edit accepts.
+#[cfg(feature = "agent")]
+pub(crate) fn is_written_function(name: &str, entry: &Binding<crate::code::Code>) -> bool {
+    matches!(
+        persistence(name, entry),
+        Persistence::Persisted(PersistedKind::Function | PersistedKind::Family)
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Definitions in authorship order (design/int/s125-binary-clean.md §4.2)
 // ---------------------------------------------------------------------------
@@ -749,6 +847,10 @@ struct Definition {
     key: cranelisp_types::Symbol,
     position: Option<AuthoredPosition>,
     decl: RenderedDecl,
+    generated: bool,
+    superseded: Option<Sexp>,
+    retyped: bool,
+    macros_used: Vec<FQSymbol>,
 }
 
 /// The module's definitions, one sequence in authorship order (repl §15.4
@@ -758,13 +860,27 @@ fn generate_definitions(
     introspection: Option<&DashMap<FQSymbol, Introspection>>,
     module_path: &ModuleFullPath,
 ) -> Result<String, UnrenderedEntries> {
+    definitions(st, introspection, module_path, true)
+        .map(|definitions| emit_definitions(&definitions))
+}
+
+/// The module's definitions in authorship order, or every selected entry that
+/// has no recorded authored form. `trace` names each excluded entry under
+/// `CRANELISP_MODULE_TRACE`, for a regeneration only: a patching save's walk
+/// renders no module.
+fn definitions(
+    st: &crate::code::SessionSymbolTable,
+    introspection: Option<&DashMap<FQSymbol, Introspection>>,
+    module_path: &ModuleFullPath,
+    trace: bool,
+) -> Result<Vec<Definition>, UnrenderedEntries> {
     let mut unrendered = Vec::new();
     let mut definitions = Vec::new();
     for (name, entry) in st.all_symbols() {
         let kind = match persistence(name.as_ref(), entry) {
             Persistence::Persisted(kind) => kind,
             Persistence::Excluded(reason) => {
-                if std::env::var("CRANELISP_MODULE_TRACE").is_ok() {
+                if trace && std::env::var("CRANELISP_MODULE_TRACE").is_ok() {
                     eprintln!("module-trace: regeneration excludes {name}: {reason:?}");
                 }
                 continue;
@@ -784,6 +900,10 @@ fn generate_definitions(
                 key: name.clone(),
                 position: record.position,
                 decl,
+                generated: record.generated,
+                superseded: record.superseded,
+                retyped: record.retyped,
+                macros_used: record.macros_used,
             }),
             None => unrendered.push(Unrendered::Named(name.clone())),
         }
@@ -805,6 +925,10 @@ fn generate_definitions(
                 key,
                 position: authored.position,
                 decl,
+                generated: authored.generated,
+                superseded: authored.superseded,
+                retyped: authored.retyped,
+                macros_used: authored.macros_used,
             }),
             None => unrendered.push(Unrendered::Impl {
                 trait_name: record.trait_name.clone(),
@@ -829,7 +953,7 @@ fn generate_definitions(
                 b.key.as_ref(),
             ))
     });
-    Ok(emit_definitions(&definitions))
+    Ok(definitions)
 }
 
 /// The authored carriers a definition is written from.
@@ -837,6 +961,10 @@ struct AuthoredRecord {
     sexp: Option<Sexp>,
     source: Option<String>,
     position: Option<AuthoredPosition>,
+    generated: bool,
+    superseded: Option<Sexp>,
+    retyped: bool,
+    macros_used: Vec<FQSymbol>,
 }
 
 /// The record of `name`'s authored form, empty when none is recorded. The
@@ -857,13 +985,36 @@ fn authored_record(
             sexp: record.sexp.clone(),
             source: record.source.clone(),
             position: record.position,
+            generated: matches!(
+                record.origin,
+                crate::session_v4::DefinitionOrigin::Generated(_)
+            ),
+            superseded: record.superseded.clone(),
+            retyped: record.retyped,
+            macros_used: record.macros_used.clone(),
         },
         None => AuthoredRecord {
             sexp: None,
             source: None,
             position: None,
+            generated: false,
+            superseded: None,
+            retyped: false,
+            macros_used: Vec::new(),
         },
     }
+}
+
+/// The form `record` holds for its definition, if any: what the module's file
+/// must hold for a document edit to change it there.
+#[cfg(feature = "agent")]
+pub(crate) fn authored_form(record: &Introspection) -> Option<Sexp> {
+    record.sexp.clone().or_else(
+        || match cranelisp_frontend::parse(record.source.as_ref()?) {
+            Ok(forms) if forms.len() == 1 => forms.into_iter().next(),
+            _ => None,
+        },
+    )
 }
 
 /// Write each entry once, in the definitions' authored order
@@ -960,7 +1111,8 @@ pub(crate) fn rehydrate_introspection_from_source(
 /// The keys one top-level form's definitions record under before `impl`
 /// identities settle, each with the member form that defines it: its own, or
 /// each member's of a `begin`, recursively. Structural forms, expressions and
-/// macro calls define none, and a member that does not build is skipped.
+/// macro calls define none, and a member whose declaration does not build is
+/// skipped; a body is not read, since the form's macros are unexpanded.
 pub(crate) fn entry_keys(form: &Sexp, module_path: &ModuleFullPath) -> Vec<(Sexp, EntryKey)> {
     use crate::process_form::form_dispatch::{FormKind, classify_form};
     cranelisp_frontend::flatten_begin(form.clone())
@@ -972,8 +1124,8 @@ pub(crate) fn entry_keys(form: &Sexp, module_path: &ModuleFullPath) -> Vec<(Sexp
                 if !matches!(classify_form(&member, module_path), Ok(FormKind::Regular)) {
                     return None;
                 }
-                let built =
-                    crate::worker::build_program_compat(std::slice::from_ref(&member)).ok()?;
+                let declared = crate::process_form::without_bodies(&member);
+                let built = crate::worker::build_program_compat(&[declared]).ok()?;
                 let [top] = built.as_slice() else {
                     return None;
                 };
@@ -999,28 +1151,6 @@ pub(crate) fn entry_key_of(
             crate::session_v4::BuiltIdentity::Impl(_) => None,
         },
     }
-}
-
-// ---------------------------------------------------------------------------
-// Atomic write
-// ---------------------------------------------------------------------------
-
-/// Write content to a file atomically (temp file + rename).
-/// The temp file is placed in the same directory to ensure atomic rename.
-pub fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    if !dir.exists() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp_path = path.with_extension("cl.tmp");
-    let mut file = std::fs::File::create(&tmp_path)?;
-    file.write_all(content.as_bytes())?;
-    file.flush()?;
-    // fsync for durability
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&tmp_path, path)?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1115,7 +1245,7 @@ mod tests {
     #[test]
     fn merge_imports_filters_prelude() {
         let specs = vec![ImportSpec {
-            module_path: "prelude".into(),
+            module: cranelisp_types::ModuleReference::Path("prelude".into()),
             alias: None,
             names: ImportNames::Glob,
             span: Span::SYNTHETIC,
@@ -1126,7 +1256,7 @@ mod tests {
     #[test]
     fn merge_imports_specific() {
         let specs = vec![ImportSpec {
-            module_path: "core".into(),
+            module: cranelisp_types::ModuleReference::Path("core".into()),
             alias: None,
             names: ImportNames::Specific(vec![
                 crate::imports::plain_entry("foo"),
@@ -1139,7 +1269,7 @@ mod tests {
 
     fn import_spec(module: &str, names: ImportNames) -> ImportSpec {
         ImportSpec {
-            module_path: module.into(),
+            module: cranelisp_types::ModuleReference::Path(module.into()),
             alias: None,
             names,
             span: Span::SYNTHETIC,
@@ -1148,7 +1278,7 @@ mod tests {
 
     fn export_spec(module: &str, names: ImportNames) -> ExportSpec {
         ExportSpec {
-            module_path: module.into(),
+            module: cranelisp_types::ModuleReference::Path(module.into()),
             alias: None,
             names,
             span: Span::SYNTHETIC,
@@ -1164,6 +1294,46 @@ mod tests {
             source: Symbol::from(source),
             local: Symbol::from(local),
         }
+    }
+
+    // spec: spec/08-modules.md §8.3.8; design/int/int.md §6.9.1 — a `super`
+    // spec regenerates as `super`, so the file reads the parent again rather
+    // than a top-level path an alias could capture; a path spec is unchanged.
+    #[test]
+    fn super_spec_regenerates_as_super() {
+        let parent = ModuleReference::Parent(ModuleFullPath::from("a"));
+        let import = ImportSpec {
+            module: parent.clone(),
+            alias: None,
+            names: names(&[crate::imports::plain_entry("f")]),
+            span: Span::SYNTHETIC,
+        };
+        let export = ExportSpec {
+            module: parent,
+            alias: Some(ModuleName::from("up")),
+            names: ImportNames::Glob,
+            span: Span::SYNTHETIC,
+        };
+        assert_eq!(generate_imports(&[import]), "(import [super [f]])");
+        assert_eq!(generate_exports(&[export]), "(export [(super up) [*]])");
+        assert_eq!(
+            generate_imports(&[import_spec("a", names(&[crate::imports::plain_entry("f")]))]),
+            "(import [a [f]])"
+        );
+    }
+
+    // spec: spec/08-modules.md §8.8.1 — only a path spelled `prelude`
+    // suppresses the implicit import; a parent named `prelude` is not that
+    // spelling.
+    #[test]
+    fn parent_named_prelude_is_not_the_implicit_import() {
+        let spec = ImportSpec {
+            module: ModuleReference::Parent(ModuleFullPath::from("prelude")),
+            alias: None,
+            names: ImportNames::Glob,
+            span: Span::SYNTHETIC,
+        };
+        assert_eq!(generate_imports(&[spec]), "(import [super [*]])");
     }
 
     // spec: repl/spec/15-session-persistence.md §15.4 rule 4;
@@ -1595,7 +1765,7 @@ mod tests {
         let module = ModuleFullPath::from("user");
         let mut st = crate::code::SessionSymbolTable::new_with_params(module.clone());
         install_userfn(&mut st, "f", 0, Vec::new());
-        st.set_plain_callable_docstring(&Symbol::from("f"), "new doc".to_string())
+        st.set_function_docstring(&Symbol::from("f"), "new doc".to_string())
             .expect("plain callable docstring fixture updates through funnel");
 
         let authored = "(defn f \"old doc\" [x] x)";
@@ -1629,7 +1799,7 @@ mod tests {
         let module = ModuleFullPath::from("user");
         let mut st = crate::code::SessionSymbolTable::new_with_params(module.clone());
         install_userfn(&mut st, "f", 0, Vec::new());
-        st.set_plain_callable_docstring(&Symbol::from("f"), "the doc".to_string())
+        st.set_function_docstring(&Symbol::from("f"), "the doc".to_string())
             .expect("plain callable docstring fixture updates through funnel");
 
         let authored = "(defn f \"the doc\" [x]    x)"; // authored spacing preserved
@@ -1676,66 +1846,6 @@ mod tests {
             Some("(defn g [x]\n    (mul-i64 x   2))"),
             "rehydrated source is the exact file slice"
         );
-    }
-
-    // FIXME 0343: a parent whose backing file holds an authored inline
-    // `(mod child form…)` block (ModDecl retains `inline_body`) MUST NOT be
-    // regenerated — regen from the parent table alone would emit a bare
-    // `(mod child)` and DROP the child body from disk (data corruption). The
-    // role gate `should_regenerate` returns `false` for such a parent.
-    // spec: design/arch/fixmes/0343; repl/spec.md §15.4
-    #[test]
-    fn should_regenerate_false_when_submodule_retains_inline_body() {
-        let module = ModuleFullPath::from("user");
-        let mut st = crate::code::SessionSymbolTable::new_with_params(module);
-        let p = |s: &str| cranelisp_frontend::parse(s).unwrap();
-        st.submodules.push(ModDecl {
-            name: "test".into(),
-            visibility: cranelisp_types::Visibility::Public,
-            inline_body: Some(p("(defn g [] 2)")),
-            span: Span::SYNTHETIC,
-        });
-        assert!(
-            !should_regenerate(&st),
-            "a body-bearing (mod child …) parent MUST NOT regenerate (would drop the body)"
-        );
-    }
-
-    // The gate fires ONLY for inline-body submodules — a manually-created /
-    // already-extracted submodule (bare `(mod util)`, `inline_body: None`) does
-    // NOT suppress regeneration; the child lives in its own file the regen never
-    // touches.
-    // spec: design/arch/fixmes/0343
-    #[test]
-    fn should_regenerate_true_for_bare_submodule_decl() {
-        let module = ModuleFullPath::from("user");
-        let mut st = crate::code::SessionSymbolTable::new_with_params(module);
-        st.submodules.push(ModDecl {
-            name: "util".into(),
-            visibility: cranelisp_types::Visibility::Public,
-            inline_body: None,
-            span: Span::SYNTHETIC,
-        });
-        assert!(
-            should_regenerate(&st),
-            "a bare (mod util) submodule (no inline body) MUST regenerate normally"
-        );
-    }
-
-    // A plain module with no submodules regenerates normally.
-    #[test]
-    fn should_regenerate_true_for_no_submodules() {
-        let st = crate::code::SessionSymbolTable::new_with_params(ModuleFullPath::from("user"));
-        assert!(should_regenerate(&st));
-    }
-
-    #[test]
-    fn atomic_write_creates_file() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("test.cl");
-        atomic_write(&path, "(defn foo [] 42)\n").expect("write");
-        let content = std::fs::read_to_string(&path).expect("read");
-        assert_eq!(content, "(defn foo [] 42)\n");
     }
 
     // -----------------------------------------------------------------------
@@ -1939,11 +2049,8 @@ mod tests {
         let module = ModuleFullPath::from("user");
         let mut st = crate::code::SessionSymbolTable::new_with_params(module.clone());
         install_userfn(&mut st, "double", 0, Vec::new());
-        st.set_plain_callable_docstring(
-            &Symbol::from("double"),
-            "doubles its argument".to_string(),
-        )
-        .expect("plain callable docstring fixture updates through funnel");
+        st.set_function_docstring(&Symbol::from("double"), "doubles its argument".to_string())
+            .expect("plain callable docstring fixture updates through funnel");
         let introspection: DashMap<FQSymbol, Introspection> = DashMap::new();
         let fq = FQSymbol {
             module: module.clone(),
@@ -1966,36 +2073,6 @@ mod tests {
     // -----------------------------------------------------------------------
     // §8.16 module preamble — wiring + byte-stable regen round-trip
     // -----------------------------------------------------------------------
-
-    // Wiring (§8.16.5 / design/frontend/module-preamble.md §5): loading a module
-    // (here, applying preamble capture over its source) populates the live
-    // `SymbolTable.module_preamble` from the leading comment block.
-    // spec: spec/08-modules.md §8.16.2 — stored representation
-    #[test]
-    fn apply_module_preamble_populates_field_from_leading_comment_block() {
-        let module = ModuleFullPath::from("user");
-        let tables: DashMap<ModuleFullPath, crate::code::SessionSymbolTable> = DashMap::new();
-        let source = ";; Module docs line 1\n;; line 2\n(defn f [] 0)\n";
-        apply_module_preamble(&tables, &module, source);
-        let st = tables.get(&module).expect("table created");
-        assert_eq!(
-            st.module_preamble.as_deref(),
-            Some("Module docs line 1\nline 2"),
-            "preamble text must be the marker-stripped, newline-joined block"
-        );
-    }
-
-    // A module with NO leading comment block stores `None` (the common, valid
-    // case — §8.16.2).
-    // spec: spec/08-modules.md §8.16.2
-    #[test]
-    fn apply_module_preamble_none_when_no_leading_comment() {
-        let module = ModuleFullPath::from("user");
-        let tables: DashMap<ModuleFullPath, crate::code::SessionSymbolTable> = DashMap::new();
-        apply_module_preamble(&tables, &module, "(defn f [] 0)\n");
-        let st = tables.get(&module).expect("table created");
-        assert_eq!(st.module_preamble, None);
-    }
 
     // Inverse-pair invariant (§8.16.5 / §6.3): capture's strip (marker + one
     // space) ∘ re-emit's re-mark (`;; ` + line) == identity on the canonical
@@ -2075,13 +2152,13 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // FIXME 0549 — non-defining `__expr` forms are NOT persisted
+    // FIXME 0549 — non-defining `(expression)` forms are NOT persisted
     // -----------------------------------------------------------------------
 
-    // A bare top-level expression is recorded as a synthetic `__expr`-named
+    // A bare top-level expression is recorded as a synthetic `(expression)`-named
     // `UserFn`. `generate_fns_and_macros` MUST suppress its SOURCE emission
     // (symmetric with the `$`-mangled filter), while leaving the live
-    // in-session `__expr` symbol-table entry untouched — only emission is
+    // in-session `(expression)` symbol-table entry untouched — only emission is
     // suppressed, not the entry the reload path reads.
     // spec: repl/spec.md §15.7 — transient expressions are session-only
     #[test]
@@ -2089,14 +2166,14 @@ mod tests {
         let module = ModuleFullPath::from("user");
         let mut st = crate::code::SessionSymbolTable::new_with_params(module.clone());
         // The synthetic expression wrapper + a real user fn.
-        install_userfn(&mut st, "__expr", 0, Vec::new());
+        install_userfn(&mut st, cranelisp_types::EXPRESSION_WRAPPER, 0, Vec::new());
         install_userfn(&mut st, "g", 1, Vec::new());
 
         let introspection: DashMap<FQSymbol, Introspection> = DashMap::new();
         introspection
             .entry(FQSymbol {
                 module: module.clone(),
-                symbol: "__expr".into(),
+                symbol: cranelisp_types::EXPRESSION_WRAPPER.into(),
             })
             .or_default()
             .source = Some("(add-i64 1 2)".to_string());
@@ -2110,8 +2187,8 @@ mod tests {
 
         let out = regen_ok(&st, Some(&introspection), &module);
         assert!(
-            !out.contains("add-i64") && !out.contains("__expr"),
-            "the transient `__expr` expression MUST NOT be persisted: {out:?}"
+            !out.contains("add-i64") && !out.contains(cranelisp_types::EXPRESSION_WRAPPER),
+            "the transient `(expression)` expression MUST NOT be persisted: {out:?}"
         );
         assert!(
             out.contains("(defn g"),
@@ -2121,51 +2198,49 @@ mod tests {
         // The live in-session entry is untouched — only its emission is
         // suppressed (the reload and cache-restore paths read this entry).
         assert!(
-            st.get(&cranelisp_types::Symbol::from("__expr")).is_some(),
-            "the live `__expr` symbol-table entry MUST remain after regeneration"
+            st.get(&cranelisp_types::Symbol::from(
+                cranelisp_types::EXPRESSION_WRAPPER
+            ))
+            .is_some(),
+            "the live `(expression)` symbol-table entry MUST remain after regeneration"
         );
     }
 
-    // Data-loss edge (the over-broad-filter guard): the exclusion matches the
-    // synthetic `__expr` wrapper EXACTLY, never as a prefix. A legitimate user
-    // definition whose name merely STARTS WITH `__expr` (`__expr-helper`) is
-    // real module content and MUST survive regeneration — an over-broad
-    // `starts_with("__expr")` filter would silently drop it.
-    // spec: repl/spec.md §15.7 — only the exact `__expr` wrapper is transient
+    // Only the compiler's own wrapper is transient. A program's `__expr` is
+    // module content and survives regeneration beside it.
+    // spec: repl/spec.md §15.7; design/int/s130-src-defects.md §31
     #[test]
     fn regen_preserves_user_defn_named_like_expr_wrapper() {
         let module = ModuleFullPath::from("user");
         let mut st = crate::code::SessionSymbolTable::new_with_params(module.clone());
-        // A real user fn whose name starts with `__expr` but is NOT the wrapper.
-        install_userfn(&mut st, "__expr-helper", 0, Vec::new());
+        install_userfn(&mut st, "__expr", 0, Vec::new());
         // The transient wrapper itself, for contrast.
-        install_userfn(&mut st, "__expr", 1, Vec::new());
+        install_userfn(&mut st, cranelisp_types::EXPRESSION_WRAPPER, 1, Vec::new());
 
         let introspection: DashMap<FQSymbol, Introspection> = DashMap::new();
-        introspection
-            .entry(FQSymbol {
-                module: module.clone(),
-                symbol: "__expr-helper".into(),
-            })
-            .or_default()
-            .sexp = Some(parse1("(defn __expr-helper [] 1)"));
         introspection
             .entry(FQSymbol {
                 module: module.clone(),
                 symbol: "__expr".into(),
             })
             .or_default()
+            .sexp = Some(parse1("(defn __expr [] 1)"));
+        introspection
+            .entry(FQSymbol {
+                module: module.clone(),
+                symbol: cranelisp_types::EXPRESSION_WRAPPER.into(),
+            })
+            .or_default()
             .source = Some("(add-i64 1 2)".to_string());
 
         let out = regen_ok(&st, Some(&introspection), &module);
         assert!(
-            out.contains("(defn __expr-helper [] 1)"),
-            "a user defn named like the wrapper MUST be preserved (exact-match \
-             filter, not prefix): {out:?}"
+            out.contains("(defn __expr [] 1)"),
+            "a program's own `__expr` is preserved: {out:?}"
         );
         assert!(
             !out.contains("add-i64"),
-            "the exact `__expr` wrapper's transient expression is still suppressed: {out:?}"
+            "the exact `(expression)` wrapper's transient expression is still suppressed: {out:?}"
         );
     }
 
@@ -2194,7 +2269,7 @@ mod tests {
             Decl::Trait(TraitRecord::new(
                 TraitDeclInfo {
                     name: trait_name.into(),
-                    type_params: vec![],
+                    head: cranelisp_types::TraitHead::Plain,
                     methods: vec![],
                 },
                 None,
@@ -2371,7 +2446,10 @@ mod tests {
             FQTraitName::new(home.clone(), trait_name.into()),
             FQTypeName::new(impl_type_module.clone(), impl_type.into()),
             impl_module.clone(),
-            vec!["dp".into()],
+            vec![cranelisp_types::ImplMethod {
+                name: "dp".into(),
+                source: cranelisp_types::ImplMethodSource::Written,
+            }],
             Visibility::Public,
             format!("{trait_name}.{impl_type}").into(),
         );
@@ -2556,7 +2634,10 @@ mod tests {
                 FQTraitName::new(ModuleFullPath::from(trait_home), trait_name.into()),
                 FQTypeName::new(type_home.clone(), impl_type.into()),
                 writer,
-                vec!["m".into()],
+                vec![cranelisp_types::ImplMethod {
+                    name: "m".into(),
+                    source: cranelisp_types::ImplMethodSource::Written,
+                }],
                 Visibility::Public,
                 label.into(),
             ))
@@ -3056,7 +3137,7 @@ mod tests {
         let module = ModuleFullPath::from("user");
         let mut st = crate::code::SessionSymbolTable::new_with_params(module.clone());
         install_userfn(&mut st, "f", 0, Vec::new());
-        install_userfn(&mut st, "__expr", 1, Vec::new());
+        install_userfn(&mut st, cranelisp_types::EXPRESSION_WRAPPER, 1, Vec::new());
         let product = FQTypeName::new(module.clone(), "Pt".into());
         install_callable(
             &mut st,
@@ -3096,7 +3177,10 @@ mod tests {
         let class = |name: &str| persistence(name, st.get(name).expect("fixture installed"));
         use Persistence::{Excluded, Persisted};
         assert_eq!(class("f"), Persisted(PersistedKind::Function));
-        assert_eq!(class("__expr"), Excluded(Exclusion::Internal));
+        assert_eq!(
+            class(cranelisp_types::EXPRESSION_WRAPPER),
+            Excluded(Exclusion::Internal)
+        );
         assert_eq!(class("Pt"), Persisted(PersistedKind::Type));
         assert_eq!(class("Leaf"), Excluded(Exclusion::Constructor));
         assert_eq!(class("m"), Persisted(PersistedKind::Macro));
@@ -3211,5 +3295,47 @@ mod tests {
                 && at("(export") < at("(import"),
             "{out}"
         );
+    }
+
+    // A macro call's argument is data until the call expands, so a key is
+    // read from the head and the parameter lists alone: `ARG` need not be
+    // well formed as code.
+    // spec: repl/spec/15-session-persistence.md §15.4 rule 6; row AG12 of
+    // design/int/expansion-qualification-scope.md §6.4
+    #[test]
+    fn a_definitions_key_does_not_depend_on_its_unexpanded_body() {
+        let module = ModuleFullPath::from("user");
+        let name = || vec![EntryKey::Name("f".into())];
+        let shapes = [
+            ("(defn f [] (keep ARG))", name()),
+            ("(defn f [] :primitives/Int (keep ARG))", name()),
+            ("(defn f \"doc\" ([] (keep ARG)) ([x] (keep ARG)))", name()),
+            (
+                "(impl T primitives/Int (defn m [self] (keep ARG)))",
+                vec![EntryKey::Impl("T.primitives/Int".into())],
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for arg in ["`(a x#)", "(if 1 2)"] {
+            for (shape, expected) in &shapes {
+                let form = parse1(&shape.replace("ARG", arg));
+                let (members, keys): (Vec<_>, Vec<_>) =
+                    entry_keys(&form, &module).into_iter().unzip();
+                if &keys != expected || members != [form.clone()] {
+                    wrong.push(format!("{}: {keys:?}", form.format_flat()));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+
+        for none in [
+            "(defn f [] 1 2)",
+            "(defn f ([] 1 2))",
+            "(defn f [])",
+            "(keep [x] (if 1 2))",
+        ] {
+            let keys = entry_keys(&parse1(none), &module);
+            assert!(keys.is_empty(), "{none}: {keys:?}");
+        }
     }
 }

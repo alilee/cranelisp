@@ -15,12 +15,29 @@ watcher suppression and restore.
 
 ### 1.1 Trigger
 
-The session regenerates the current module's backing file after every
-successful definition-like turn: a definition, a structural form (`import`,
-`mod`, `platform`), an accepted agent write (`design/int/agent.md` §15.3,
-§17.1) or a committed redefinition. Expression turns and failed turns never
-trigger it, and nothing regenerates while the session is locked
+The session regenerates the current module's backing file after every turn
+that installed something regeneration renders: a definition, a macro, a
+committed redefinition or a structural form (`import`, `mod`, `platform`).
+This holds whatever the turn answers: a definition echo, a value or an error
+(REPL §15.1, §15.4; language §5.13.2 keeps a `begin` member completed before
+a failing member). A turn that installed nothing writes nothing. Accepted
+agent writes regenerate on their own routes (`design/int/agent.md` §15.3,
+§17.1). Nothing regenerates while the session is locked
 ([§2.4.4](#244-failed-source)).
+
+**To change** (designed S130 from Q-0081, not built): a write that failed, and a file
+that is missing or cannot be opened, are tried after every turn, locked or not, for
+every module the program uses
+([band §32](s130-src-defects.md#32-what-is-owed-to-a-file-is-written-after-every-turn-q-0081)).
+
+- **The turn's own record decides** (designed S130 for L-7, not built). The
+  turn keeps one record of what it installed, across every `begin` member,
+  every form of a multi-form line and every macro checkpoint. The session
+  reads it once, at the end of its turn, on every answer. No front-end
+  decides from the answer's variant. As built today, the REPL loop and the
+  agent's submit regenerate only on a definition answer, never on an error,
+  and always on an empty answer
+  ([S130 band §3](s130-src-defects.md#3-a-turn-that-installed-anything-regenerates-l-7)).
 
 ### 1.2 Stateless generation
 
@@ -28,6 +45,10 @@ trigger it, and nothing regenerates while the session is locked
 the current table and its introspection. It keeps no history. A redefinition
 replaces the binding, so the file carries only the latest successful
 definition.
+
+The table holds no comment between forms, so a hand-written file loses them at
+its first save. [S130 defects §22](s130-src-defects.md#22-a-save-keeps-the-rest-of-the-file-ag2-ag3)
+designs a save that changes only what changed (REPL §15.4 rule 5). An agent's document edit is built so. A definition at the prompt is designed so and not built; when it is, the order of §§1.3 and 1.4 governs only forms the session adds and a module with no file, and §2.3's guard only the latter.
 
 ### 1.3 Section order
 
@@ -120,9 +141,15 @@ its verbatim text when known. §2.4 states how each install path supplies it.
 
 ### 2.3 Inline submodule guard
 
-A module whose file holds an authored inline `(mod child form…)` body is not
-regenerated (`should_regenerate`): the child's definitions live in the child's
+A file that exists and holds an authored inline `(mod child form…)` body is not
+regenerated (`save::inline_child` finds it): the child's definitions live in the child's
 table, and regeneration would reduce the body to a bare `(mod child)`.
+
+A missing file holds no body to lose, and the child's own file has it. So the
+file is written whole, with `(mod child)`, and the declaration then drops its
+inline body (S130, [band §23.9](s130-src-defects.md#239-a-reload-loses-definitions-the-file-does-not-hold-rl1-to-rl4)).
+The guard goes when a save patches the file's text
+([band §22.4](s130-src-defects.md#224-one-writer-size-and-the-existing-tests)).
 
 ### 2.4 Authored-form records
 
@@ -187,7 +214,9 @@ A cache hit requires the file's hash to equal the manifest
   keys by its module's written-impl record whose authored label equals the
   form's, and takes that record's settled pair (§12.3;
   [int §6.13](int.md#613-import-and-export-entries-and-export-mounts-s124)).
-  A form that cannot be keyed is skipped, and §2.4.3 reports it.
+  A form that cannot be keyed is skipped, and §2.4.3 reports it. The key is
+  read without the form's bodies, whose macros are not expanded yet
+  ([expansion scope §6.6](expansion-qualification-scope.md#66-a-form-read-before-its-macros-are-expanded)).
 - **Liveness.** A keyed form is rehydrated only if the key names a live
   entry. For an ordinary entry, the key is in the module's table. For an
   `impl`, it is in the table's `written_trait_impls`, which also covers impls
@@ -248,8 +277,7 @@ disk as saved.
 #### 2.4.5 Editing a cache-installed module
 
 Regeneration writes only the current module. A module becomes current and
-editable through `/mod M`; the entry module is always compiled from source over
-its preloaded table.
+editable through `/mod M`; the entry module is always compiled from source.
 
 - **Rule.** When `/mod M` names a module whose live generation was installed
   from the object cache, the session first recompiles M from its backing file
@@ -281,8 +309,11 @@ its preloaded table.
 
 ### 3.1 Atomic write
 
-`save::atomic_write` writes `{file}.cl.tmp` in the target directory, fsyncs it
-and renames it over the target, so a crash never leaves a partial file. An
+`source_file::write` writes the text to a new file beside the target, under a
+name that nothing has, fsyncs it, looks at the target once more and renames
+onto it. So a crash never leaves a partial file, no other file is opened, and
+a target changed since the session read it is kept and the save refused
+([one writer](s130-src-defects.md#42-no-save-loses-text)). An
 empty generation is not written.
 
 ### 3.2 Backing path
@@ -336,8 +367,9 @@ extracted inline body beside the parent module's own file:
 `pipeline::resolve_module_file` rules the loader uses, including lib
 directories, and never relative to the process working directory.
 `project_root` joined with the dotted path is only a fallback when the parent
-file cannot be found. An existing extraction-stable file is recognised and
-not rewritten.
+file cannot be found. An existing file is recognised and
+not rewritten, which is against language §8.2.2 and is to be repaired
+([S130 band §35](s130-src-defects.md#35-an-inline-mod-is-ignored-when-the-child-has-a-file-mi1)).
 
 ### 10.2 Annotation spacing
 
@@ -359,9 +391,10 @@ The regeneration renderer suppresses the separator after a bare `:` marker, so
 
 ### 11.3a The renderer contract
 
-The live `Def.docstring` is authoritative for a function's docstring, and a
-`set-doc` edit changes only that field (`design/int/agent.md` §17.2).
-Regeneration reads it:
+The live `Def.docstring` is authoritative for a function's docstring. A
+`set-doc` edit changes the file, then that field and the function's record
+together ([S130 defects §22.2](s130-src-defects.md#222-step-1-a-document-edit);
+built and accepted). Regeneration reads it:
 
 1. `generate_fns_and_macros` passes each plain function's live docstring to
    the renderer; macros pass none.
@@ -373,12 +406,12 @@ Regeneration reads it:
    any docstring already in the stored form, so the form never carries two.
    With `None`, the stored form's own docstring, if any, round-trips unchanged,
    and no empty literal is invented.
-4. The stored form is never mutated. `/source` and macro-clause recompilation
-   keep seeing authored source.
+4. The stored form equals the function's authored source. An edit changes that
+   source, so it changes the record's text and form with it, and nothing else
+   does outside a definition. Rule 3 is the fallback for a record whose text
+   the edit could not be made in; it loses the comments inside the function.
 
-The rejected alternative, rewriting the stored form when an edit is made,
-would create a second writer and break the rule that the stored form equals
-authored source. The preamble follows the same shape: the regenerator reads a
+The preamble follows the same shape: the regenerator reads a
 live field.
 
 ## 12. Impl regeneration

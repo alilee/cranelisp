@@ -1422,7 +1422,7 @@ fn s124_child_index_session(project_file: bool) -> helpers::e2e::CrOutput {
     let session = Cranelisp::new()
         .with_prelude(PreludeVariant::None)
         .lib_dir("lib")
-        .file("lib/m.cl", "(mod t)\n(import [t [v]])\n(defn f [] (v))\n")
+        .file("lib/m.cl", "(mod t)\n(import [m.t [v]])\n(defn f [] (v))\n")
         .file("lib/m/t.cl", "(defn v [] 5)\n(defn libonly-zq [] 1)\n");
     let session = if project_file {
         session.file("m/t.cl", "(defn v [] 6)\n(defn projonly-zq [] 2)\n")
@@ -1694,4 +1694,121 @@ fn s127_unreferenced_depth_4_indexed_control() {
     ]);
     let out = out.assert_stdout_contains("(import [deep [depth-marker]])");
     s127_assert_unreferenced_file_keeps_session(out);
+}
+
+fn s130_ix1(kind: &str) {
+    let mut cr = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .user("(defn z [] 1)\n")
+        .file("tr.cl", "(defn gen [x] 1)\n");
+    let body = match kind {
+        "import" => "(import [tr [gen]])\n(defn bone [] (gen 1))\n",
+        "missing" => "(defn bone [] (missing/gen 1))\n",
+        "two" => {
+            cr = cr.file("mid.cl", "(defn gen [x] (tr/gen x))\n");
+            "(defn bone [] (mid/gen 1))\n"
+        }
+        _ => "(defn bone [] (tr/gen 1))\n",
+    };
+    if kind == "missing" {
+        cr = cr.env("CRANELISP_MODULE_TRACE", "1");
+    }
+    let out = cr.file("b.cl", body).staged_output(&[
+        Stage::LineUntilOutput("/search gen", "(import [tr [gen]])"),
+        Stage::Line("/search bone"),
+    ]);
+    eprintln!("IX1 {kind}: {}{}", out.stdout, out.stderr);
+    assert!(
+        out.stdout.contains("(import [tr [gen]])"),
+        "IX1 gen control: {}{}",
+        out.stdout,
+        out.stderr
+    );
+    if kind == "missing" {
+        assert!(
+            !out.stdout.contains("(import [b [bone]])")
+                && out.stderr.contains("could not index b")
+                && out.stderr.contains("missing"),
+            "IX1 failed pass: {}{}",
+            out.stdout,
+            out.stderr
+        );
+    } else {
+        assert!(
+            out.stdout.contains("(import [b [bone]])"),
+            "IX1 missing module: {}{}",
+            out.stdout,
+            out.stderr
+        );
+    }
+}
+// spec: repl/spec/17a-agent-language-awareness.md §17.19 R10 — IX1 indexes a qualified dependency without preloading it.
+// defect: class=enumeration-miss locus=src/session_v4/index_worker.rs found=S130 owner=/dev
+#[test]
+fn s130_ix1_qualified() {
+    s130_ix1("qualified");
+}
+// spec: repl/spec/17a-agent-language-awareness.md §17.19 R10 — IX1 follows two qualified steps.
+// defect: class=enumeration-miss locus=src/session_v4/index_worker.rs found=S130 owner=/dev
+#[test]
+fn s130_ix1_two_steps() {
+    s130_ix1("two");
+}
+// spec: repl/spec/17a-agent-language-awareness.md §17.19 R10 — IX1 explicit-import control.
+#[test]
+fn s130_ix1_import_control() {
+    s130_ix1("import");
+}
+// spec: repl/spec/17a-agent-language-awareness.md §17.19 R10 — IX1 reports a failed index pass.
+#[test]
+fn s130_ix1_missing_refused() {
+    s130_ix1("missing");
+}
+
+// spec: repl/spec/17a-agent-language-awareness.md §17.19 — legal program names beginning __ remain searchable; compiler functions do not (IX2).
+// defect: class=enumeration-miss locus=src/session_v4/index_worker.rs found=S130 owner=/dev
+#[test]
+fn s130_ix2_program_double_underscore_name_is_searchable() {
+    let out = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .file(
+            "m.cl",
+            "(defn __x [] 7)\n(defn index-ready [] 3)\n(defmacro helper [x] x)\n9\n",
+        )
+        .file(
+            "loaded.cl",
+            "(defmacro loaded-helper [x] x)\n(defn ready [] 7)\n",
+        )
+        .staged_output(&[
+            Stage::LineUntilOutput("/search index-ready", "(import [m [index-ready]])"),
+            Stage::Line("818181"),
+            Stage::Line("/search __x"),
+            Stage::Line("919191"),
+            Stage::Line("/search helper"),
+            Stage::Line("/search expression"),
+            Stage::Line("(loaded/ready)"),
+            Stage::Line("/search loaded-helper"),
+            Stage::Line("/search macro"),
+        ]);
+    assert!(
+        out.stdout.contains(":primitives/Int 7"),
+        "loaded macro module control: {}{}",
+        out.stdout,
+        out.stderr
+    );
+    let result = helpers::e2e::marked_repl_turn(&out);
+    assert!(
+        !out.stdout.contains("[__macro_")
+            && !out.stdout.contains("[(macro ")
+            && !out.stdout.contains("[(expression)]"),
+        "compiler functions offered: {}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(
+        out.status.success() && result.contains("(import [m [__x]])"),
+        "IX2: {}{}",
+        out.stdout,
+        out.stderr
+    );
 }

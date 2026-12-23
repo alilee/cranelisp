@@ -237,7 +237,7 @@ The `--run` and `--link` flags are boolean modifiers — they do not take parame
 | `cranelisp --link dir/mymod` | `dir/` | `mymod` | Link mode with path |
 
 #### 0.5.5 Error Handling
-<!-- coverage: [R4 S52] -->
+<!-- coverage: [Uncovered S130 — missing-entry placeholder; was R4 S52] -->
 
 1. If the target contains a directory component and the directory does not exist, the binary MUST print an error to stderr naming the missing directory and exit with status code 1.
 2. If the resolved entry module source file (using the module-to-file mapping of language §8.1 beneath `{project_root}`) does not exist:
@@ -245,6 +245,11 @@ The `--run` and `--link` flags are boolean modifiers — they do not take parame
    - In `--run` mode: the binary MUST print an error to stderr naming the missing file and exit with status code 1. [Tested tests/cli_missing_entry.rs::run_missing_entry_file_is_named_on_stderr — exit 1 and the file named in the message body; the refusal before registration is unit-pinned at src/session_v4/lifecycle.rs::entry_registration_tests::run_mode_refuses_a_missing_entry_before_registration]
    - In `--link` mode: the binary MUST print an error to stderr naming the missing file and exit with status code 1. [Tested tests/cli_missing_entry.rs::link_missing_entry_file_is_named_on_stderr — exit 1 and the file named in the message body; the refusal before registration is unit-pinned at src/session_v4/lifecycle.rs::entry_registration_tests::link_mode_refuses_a_missing_entry_before_registration]
    - In `--test` mode: the binary MUST print an error to stderr naming the missing file and exit with status code 1. [Tested+Neg tests/cli_missing_entry.rs::test_mode_missing_entry_file_is_named_on_stderr, tests/test_runner.rs::test_mode_neg_missing_entry_file_errors_without_report — the first cell requires the file named in the message body; the second is credited only for the absent report, because its filename substring is satisfied by the location prefix alone]
+
+   The missing-entry diagnostics in these three batch modes use the placeholder
+   positions defined in [§5.5](05-error-presentation.md#55-compiler-stage-diagnostics-name-user-facing-subjects),
+   including both diagnostic lines under `--test`. [Uncovered S130 — Q-0064 placeholder position; no former covering set]
+
 3. If the target is ambiguous (e.g. both a file `mymod.cl` and a directory `mymod/` exist in cwd), **the file wins**: the target resolves to the entry module `mymod` (file `mymod.cl`) with project root cwd, and `mymod/` is treated as the directory holding `mymod`'s submodules (per `spec/08-modules.md §8.11`). This is the normal shape of a project whose entry file declares submodules with `(mod child)`. Rule 3 in §0.5.1 (directory-as-project-root) only fires when there is *no* same-named `.cl` file beside the directory.
 4. If the resolved entry module source file exists but cannot be read, for example because it is not valid UTF-8 or permission is denied, the binary MUST report a located error naming the file, in every mode. In `--run`, `--link` and `--test` mode it then exits with status code 1. In REPL mode the entry module stands failed and the session locks (§14.5), so the file is never overwritten. [Tested tests/cli_missing_entry.rs::run_unreadable_entry_file_is_a_located_error_naming_it, tests/cli_missing_entry.rs::link_unreadable_entry_file_is_a_located_error_naming_it, tests/cli_missing_entry.rs::test_mode_unreadable_entry_file_is_a_located_error_naming_it, tests/cli_missing_entry.rs::repl_unreadable_entry_file_locks_session_and_keeps_its_bytes, tests/cli_missing_entry.rs::repl_unreadable_entry_first_readable_save_releases_lock — an entry that is not valid UTF-8: `--run`, `--link` and `--test` exit 1 with a located error naming the file; the REPL locks, keeps the bytes, and is released by the first readable compiling save. The read failure is unit-pinned at src/session_v4/lifecycle.rs::an_unreadable_entry_is_a_located_error_with_no_registration. Permission denied has no cell: it takes the same read-error arm, and a suite run as root can read a mode-000 file]
 

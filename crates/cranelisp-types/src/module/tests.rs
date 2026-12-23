@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
-    Expr, MonoDefnVariant, MonoDemand, MonoExpr, SynthSpec, TraitRecord, Type, TypeRecord,
+    Expr, MonoDefnVariant, MonoDemand, MonoExpr, ReferenceScope, SynthSpec, TraitRecord, Type,
+    TypeRecord,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -12,6 +13,40 @@ fn scheme(ty: Type) -> Scheme {
         constraints: HashMap::new(),
         ty,
     }
+}
+
+/// What a refused operation must leave unchanged: the table's persisted form
+/// and its retirements, which that form does not hold (row TS-1).
+fn refusal_snapshot<C: CodeStore, L: LinkerStore>(
+    table: &SymbolTable<C, L>,
+) -> (serde_json::Value, Vec<RetiredSlot>) {
+    (
+        serde_json::to_value(table).unwrap(),
+        table.retired_slots().to_vec(),
+    )
+}
+
+/// A trait-method record of type `(Fn [self] result)`, whose receiver is
+/// variable 0, bounded by `trait_name`.
+fn method_record(
+    result: Type,
+    param_names: Vec<Symbol>,
+    docstring: Option<String>,
+    trait_name: FQTraitName,
+) -> TraitMethodRecord {
+    let scheme = Scheme {
+        type_vars: vec![0],
+        constraints: HashMap::from([(
+            0,
+            vec![TraitBound {
+                trait_name: trait_name.clone(),
+                binding: None,
+            }],
+        )]),
+        ty: Type::Fn(vec![Type::Var(0)], Box::new(result)),
+    };
+    TraitMethodRecord::new(scheme, 0, param_names, docstring, trait_name)
+        .expect("the receiver is quantified and bounded by the record's trait")
 }
 
 fn concrete_scheme() -> Scheme {
@@ -547,7 +582,7 @@ fn macro_preserve_pairs_only_equal_patterns_at_the_same_ordinal() {
         Symbol::from("mac"),
         None,
         0,
-        Sexp::Symbol("mac".into(), Span::SYNTHETIC),
+        Sexp::Symbol("mac".into(), Span::SYNTHETIC, ReferenceScope::Enclosing),
         vec![macro_draft("x", "mac$0"), macro_draft("y", "mac$1")],
         Visibility::Public,
     )
@@ -568,7 +603,7 @@ fn macro_preserve_pairs_only_equal_patterns_at_the_same_ordinal() {
             Symbol::from("mac"),
             None,
             0,
-            Sexp::Symbol("mac".into(), Span::SYNTHETIC),
+            Sexp::Symbol("mac".into(), Span::SYNTHETIC, ReferenceScope::Enclosing),
             vec![macro_draft("x", "mac$0"), macro_draft("z", "mac$1")],
             Visibility::Public,
         )
@@ -598,12 +633,19 @@ fn macro_preserve_pairs_only_equal_patterns_at_the_same_ordinal() {
     );
 }
 
+fn bound(trait_name: &FQTraitName, binding: Option<Type>) -> TraitBound {
+    TraitBound {
+        trait_name: trait_name.clone(),
+        binding,
+    }
+}
+
 #[test]
 fn complete_scheme_alpha_equivalence_includes_constraints_and_tycon_heads() {
     let trait_name = FQTraitName::new(ModuleFullPath::from("traits"), TraitName::from("Show"));
     let left = Scheme {
         type_vars: vec![7, 8],
-        constraints: HashMap::from([(7, vec![trait_name.clone()])]),
+        constraints: HashMap::from([(7, vec![bound(&trait_name, None)])]),
         ty: Type::Fn(
             vec![Type::TyConApp(8, vec![Type::Var(7)])],
             Box::new(Type::Var(7)),
@@ -611,7 +653,7 @@ fn complete_scheme_alpha_equivalence_includes_constraints_and_tycon_heads() {
     };
     let right = Scheme {
         type_vars: vec![40, 41],
-        constraints: HashMap::from([(40, vec![trait_name])]),
+        constraints: HashMap::from([(40, vec![bound(&trait_name, None)])]),
         ty: Type::Fn(
             vec![Type::TyConApp(41, vec![Type::Var(40)])],
             Box::new(Type::Var(40)),
@@ -630,7 +672,7 @@ fn assert_plain_docstring_update(
     let revision = table.symbol_revision(name);
 
     table
-        .set_plain_callable_docstring(name, docstring.to_owned())
+        .set_function_docstring(name, docstring.to_owned())
         .unwrap();
 
     assert_eq!(
@@ -760,7 +802,7 @@ fn plain_callable_docstring_refusals_are_exact_and_atomic() {
 
     let missing = Symbol::from("missing");
     assert_eq!(
-        table.set_plain_callable_docstring(&missing, "new".into()),
+        table.set_function_docstring(&missing, "new".into()),
         Err(LifecycleError::MissingBinding {
             symbol: missing.clone(),
         })
@@ -782,7 +824,7 @@ fn plain_callable_docstring_refusals_are_exact_and_atomic() {
     let candidates = table.name_candidates(&candidate_only);
     let revision = table.symbol_revision(&candidate_only);
     assert_eq!(
-        table.set_plain_callable_docstring(&candidate_only, "new".into()),
+        table.set_function_docstring(&candidate_only, "new".into()),
         Err(LifecycleError::MissingBinding {
             symbol: candidate_only.clone(),
         })
@@ -807,7 +849,7 @@ fn plain_callable_docstring_refusals_are_exact_and_atomic() {
     let binding = format!("{:?}", table.get(non_callable.as_ref()).unwrap());
     let revision = table.symbol_revision(&non_callable);
     assert_eq!(
-        table.set_plain_callable_docstring(&non_callable, "new".into()),
+        table.set_function_docstring(&non_callable, "new".into()),
         Err(LifecycleError::NotCallable {
             symbol: non_callable.clone(),
         })
@@ -833,10 +875,10 @@ fn plain_callable_docstring_refusals_are_exact_and_atomic() {
     let binding = format!("{:?}", table.get(non_plain.as_ref()).unwrap());
     let revision = table.symbol_revision(&non_plain);
     assert_eq!(
-        table.set_plain_callable_docstring(&non_plain, "new".into()),
+        table.set_function_docstring(&non_plain, "new".into()),
         Err(LifecycleError::WrongState {
             symbol: non_plain.clone(),
-            expected: "plain callable",
+            expected: "written function",
         })
     );
     assert_eq!(
@@ -1536,7 +1578,7 @@ fn staged_publication_absent_decision_refusal_matrix_is_atomic() {
         let live_slot = live.get("f").unwrap().callable_got_slot().unwrap();
         let frozen = std::ptr::dangling::<u8>();
         live.got.store_slot(live_slot, frozen);
-        let before = serde_json::to_string(&live).unwrap();
+        let before = refusal_snapshot(&live);
         let revisions = ["f", "type", "template", "candidate"].map(|name| {
             let name = Symbol::from(name);
             (name.clone(), live.symbol_revision(&name))
@@ -1564,7 +1606,7 @@ fn staged_publication_absent_decision_refusal_matrix_is_atomic() {
         ));
         let (_, recovered) = rejection.into_parts();
         assert_eq!(recovered[&binding_target("m", "new")], "submitted");
-        assert_eq!(serde_json::to_string(&live).unwrap(), before);
+        assert_eq!(refusal_snapshot(&live), before);
         assert_eq!(compiled_owner(&live, "f"), Some("old-f"));
         assert_eq!(live.got.load_slot(live_slot), frozen);
         for (name, revision) in revisions {
@@ -1602,7 +1644,7 @@ fn absent_retirement_dangling_candidate_refusal_returns_all_submitted_owners() {
         Visibility::Private,
     )
     .unwrap();
-    let before = serde_json::to_string(&live).unwrap();
+    let before = refusal_snapshot(&live);
     let f_revision = live.symbol_revision(&Symbol::from("f"));
     let g_revision = live.symbol_revision(&Symbol::from("g"));
     let h_revision = live.symbol_revision(&Symbol::from("h"));
@@ -1647,7 +1689,7 @@ fn absent_retirement_dangling_candidate_refusal_returns_all_submitted_owners() {
         rejection.reason(),
         LifecycleError::WrongState { .. }
     ));
-    assert_eq!(serde_json::to_string(&live).unwrap(), before);
+    assert_eq!(refusal_snapshot(&live), before);
     assert_eq!(live.symbol_revision(&Symbol::from("f")), f_revision);
     assert_eq!(live.symbol_revision(&Symbol::from("g")), g_revision);
     assert_eq!(live.symbol_revision(&Symbol::from("h")), h_revision);
@@ -1923,13 +1965,13 @@ fn compiled_staged_publication_commits_preserve_change_template_and_new_as_one_c
     live.module_preamble = Some("live preamble".into());
     live.schema_version = 17;
     live.imports.push(ImportSpec {
-        module_path: ModuleFullPath::from("dep.import"),
+        module: ModuleReference::Path(ModuleFullPath::from("dep.import")),
         alias: None,
         names: ImportNames::Glob,
         span: Span::SYNTHETIC,
     });
     live.exports.push(ExportSpec {
-        module_path: ModuleFullPath::from("dep.export"),
+        module: ModuleReference::Path(ModuleFullPath::from("dep.export")),
         alias: None,
         names: ImportNames::Specific(vec![ImportEntry::Name {
             source: Symbol::from("x"),
@@ -2027,7 +2069,7 @@ fn compiled_staged_publication_commits_preserve_change_template_and_new_as_one_c
         FQTraitName::new(ModuleFullPath::from("traits"), TraitName::from("Eq")),
         FQTypeName::new(ModuleFullPath::from("types"), TypeName::from("Other")),
         ModuleFullPath::from("m"),
-        vec![Symbol::from("eq")],
+        vec![written_method("eq")],
         Visibility::Public,
         Symbol::from("Eq.Other"),
     );
@@ -2092,9 +2134,15 @@ fn compiled_staged_publication_commits_preserve_change_template_and_new_as_one_c
     assert_eq!(live.module_preamble.as_deref(), Some("live preamble"));
     assert_eq!(live.schema_version, 17);
     assert_eq!(live.imports.len(), 1);
-    assert_eq!(live.imports[0].module_path.as_ref(), "dep.import");
+    assert_eq!(
+        live.imports[0].module,
+        ModuleReference::Path(ModuleFullPath::from("dep.import"))
+    );
     assert_eq!(live.exports.len(), 1);
-    assert_eq!(live.exports[0].module_path.as_ref(), "dep.export");
+    assert_eq!(
+        live.exports[0].module,
+        ModuleReference::Path(ModuleFullPath::from("dep.export"))
+    );
     assert_eq!(live.platforms.len(), 1);
     assert_eq!(live.platforms[0].name, "io");
     assert_eq!(live.submodules.len(), 1);
@@ -2181,8 +2229,8 @@ fn owner_coverage_staging() -> SymbolTable<String, ()> {
     staging
         .install_trait_method(
             Symbol::from("method"),
-            TraitMethodRecord::new(
-                concrete_scheme(),
+            method_record(
+                Type::Int,
                 Vec::new(),
                 None,
                 FQTraitName::new(ModuleFullPath::from("m"), TraitName::from("Trait")),
@@ -3226,7 +3274,6 @@ fn install_instance_derives_key_preserves_backlink_and_mints_slot() {
             body(),
             Some(ast()),
             Vec::new(),
-            Visibility::Private,
         )
         .unwrap();
     assert_eq!(key, expected_key);
@@ -3288,7 +3335,6 @@ fn template_owner_is_the_owning_declaration_for_an_instance_only() {
                 body(),
                 Some(ast()),
                 Vec::new(),
-                Visibility::Private,
             )
             .unwrap()
             .0
@@ -3356,7 +3402,10 @@ fn mismatched_instance_candidate_is_rejected_before_mutation() {
     .unwrap();
     let actual = Symbol::from("wrong-key");
     let slot = table
-        .mint_callable_slot(&scheme(Type::Fn(vec![Type::Int], Box::new(Type::Int))))
+        .mint_callable_slot(
+            &Symbol::from("f"),
+            &scheme(Type::Fn(vec![Type::Int], Box::new(Type::Int))),
+        )
         .unwrap();
     let candidate = Callable {
         docstring: None,
@@ -3417,7 +3466,6 @@ fn restored_instance_with_tampered_storage_key_is_rejected_exactly() {
             body(),
             Some(ast()),
             Vec::new(),
-            Visibility::Private,
         )
         .unwrap();
 
@@ -3496,6 +3544,20 @@ fn impl_type() -> FQTypeName {
     FQTypeName::new(ModuleFullPath::from("types"), TypeName::from("Thing"))
 }
 
+fn written_method(name: &str) -> ImplMethod {
+    ImplMethod {
+        name: Symbol::from(name),
+        source: ImplMethodSource::Written,
+    }
+}
+
+fn inherited_method(name: &str) -> ImplMethod {
+    ImplMethod {
+        name: Symbol::from(name),
+        source: ImplMethodSource::Inherited,
+    }
+}
+
 fn written_impl(writer: &str, method: &str) -> WrittenTraitImpl {
     labelled_written_impl(writer, method, "Display.Thing")
 }
@@ -3505,7 +3567,7 @@ fn labelled_written_impl(writer: &str, method: &str, label: &str) -> WrittenTrai
         trait_name(),
         impl_type(),
         ModuleFullPath::from(writer),
-        vec![Symbol::from(method)],
+        vec![written_method(method)],
         Visibility::Public,
         Symbol::from(label),
     )
@@ -3514,8 +3576,8 @@ fn labelled_written_impl(writer: &str, method: &str, label: &str) -> WrittenTrai
 #[test]
 fn trait_method_install_is_idempotent_and_conflict_checked() {
     let mut table = SymbolTable::new(ModuleFullPath::from("traits"));
-    let method = TraitMethodRecord::new(
-        concrete_scheme(),
+    let method = method_record(
+        Type::Int,
         vec![Symbol::from("self")],
         Some("display".into()),
         trait_name(),
@@ -3527,12 +3589,7 @@ fn trait_method_install_is_idempotent_and_conflict_checked() {
         .install_trait_method(Symbol::from("display"), method, Visibility::Public)
         .unwrap();
     assert_eq!(table.name_candidates(&Symbol::from("display")).len(), 1);
-    let divergent = TraitMethodRecord::new(
-        template_scheme(),
-        vec![Symbol::from("self")],
-        None,
-        trait_name(),
-    );
+    let divergent = method_record(Type::Bool, vec![Symbol::from("self")], None, trait_name());
     assert!(matches!(
         table.install_trait_method(Symbol::from("display"), divergent, Visibility::Public),
         Err(LifecycleError::WrongState { .. })
@@ -3548,7 +3605,7 @@ fn trait_method_install_is_idempotent_and_conflict_checked() {
     assert!(matches!(
         table.install_trait_method(
             Symbol::from("occupied"),
-            TraitMethodRecord::new(concrete_scheme(), Vec::new(), None, trait_name()),
+            method_record(Type::Int, Vec::new(), None, trait_name()),
             Visibility::Private,
         ),
         Err(LifecycleError::WrongState { .. })
@@ -3560,8 +3617,8 @@ fn trait_method_dedicated_funnel_cannot_be_bypassed_or_removed() {
     let mut table = SymbolTable::new(ModuleFullPath::from("traits"));
     let name = Symbol::from("display");
     let canonical = crate::member_key("Display", "display");
-    let method = TraitMethodRecord::new(
-        concrete_scheme(),
+    let method = method_record(
+        Type::Int,
         vec![Symbol::from("self")],
         Some("original".into()),
         trait_name(),
@@ -3577,8 +3634,8 @@ fn trait_method_dedicated_funnel_cannot_be_bypassed_or_removed() {
         .install_trait_method(name.clone(), method, Visibility::Public)
         .unwrap();
     let divergent = Binding::new(
-        Decl::TraitMethod(TraitMethodRecord::new(
-            template_scheme(),
+        Decl::TraitMethod(method_record(
+            Type::Bool,
             Vec::new(),
             Some("divergent".into()),
             trait_name(),
@@ -3611,12 +3668,7 @@ fn trait_method_is_dispatchable_but_never_defined() {
     table
         .install_trait_method(
             Symbol::from("display"),
-            TraitMethodRecord::new(
-                concrete_scheme(),
-                vec![Symbol::from("self")],
-                None,
-                trait_name(),
-            ),
+            method_record(Type::Int, vec![Symbol::from("self")], None, trait_name()),
             Visibility::Public,
         )
         .unwrap();
@@ -3636,12 +3688,7 @@ fn trait_method_uses_qualified_storage_and_bare_projection() {
     table
         .install_trait_method(
             method.clone(),
-            TraitMethodRecord::new(
-                concrete_scheme(),
-                vec![Symbol::from("self")],
-                None,
-                trait_name(),
-            ),
+            method_record(Type::Int, vec![Symbol::from("self")], None, trait_name()),
             Visibility::Public,
         )
         .unwrap();
@@ -3674,7 +3721,7 @@ fn trait_method_funnels_refuse_wrong_home_and_source_atomically() {
     assert!(matches!(
         table.install_trait_method(
             Symbol::from("display"),
-            TraitMethodRecord::new(concrete_scheme(), Vec::new(), None, trait_name()),
+            method_record(Type::Int, Vec::new(), None, trait_name()),
             Visibility::Public,
         ),
         Err(LifecycleError::WrongState { .. })
@@ -3710,7 +3757,7 @@ fn accessor_and_trait_method_candidates_coexist() {
     table
         .install_trait_method(
             method.clone(),
-            TraitMethodRecord::new(concrete_scheme(), Vec::new(), None, trait_name()),
+            method_record(Type::Int, Vec::new(), None, trait_name()),
             Visibility::Public,
         )
         .unwrap();
@@ -3868,8 +3915,8 @@ fn name_candidate_load_validation_rejects_dangling_sources() {
     wrong_home.replace_binding(
         canonical.clone(),
         Binding::new(
-            Decl::TraitMethod(TraitMethodRecord::new(
-                concrete_scheme(),
+            Decl::TraitMethod(method_record(
+                Type::Int,
                 Vec::new(),
                 None,
                 FQTraitName::new(ModuleFullPath::from("other"), TraitName::from("Display")),
@@ -3888,7 +3935,7 @@ fn cross_table_candidate_validation_direct_probes_terminal() {
     let mut home = SymbolTable::new(ModuleFullPath::from("traits"));
     home.install_trait_method(
         Symbol::from("display"),
-        TraitMethodRecord::new(concrete_scheme(), Vec::new(), None, trait_name()),
+        method_record(Type::Int, Vec::new(), None, trait_name()),
         Visibility::Public,
     )
     .unwrap();
@@ -3920,7 +3967,7 @@ fn module_replacement_drops_name_candidates_with_the_table() {
     let mut old = SymbolTable::new(path.clone());
     old.install_trait_method(
         Symbol::from("display"),
-        TraitMethodRecord::new(concrete_scheme(), Vec::new(), None, trait_name()),
+        method_record(Type::Int, Vec::new(), None, trait_name()),
         Visibility::Public,
     )
     .unwrap();
@@ -3946,7 +3993,7 @@ fn remove_non_callable_refuses_trait_and_trait_method_terminals() {
                 Decl::Trait(TraitRecord::new(
                     TraitDeclInfo {
                         name: TraitName::from("Display"),
-                        type_params: Vec::new(),
+                        head: crate::TraitHead::Plain,
                         methods: Vec::new(),
                     },
                     None,
@@ -3958,7 +4005,7 @@ fn remove_non_callable_refuses_trait_and_trait_method_terminals() {
     table
         .install_trait_method(
             Symbol::from("display"),
-            TraitMethodRecord::new(concrete_scheme(), Vec::new(), None, trait_name()),
+            method_record(Type::Int, Vec::new(), None, trait_name()),
             Visibility::Public,
         )
         .unwrap();
@@ -4159,7 +4206,6 @@ fn checked_body_rejects_synth_uniform_instance_and_foreign_realizations() {
             body(),
             Some(ast()),
             Vec::new(),
-            Visibility::Private,
         )
         .unwrap();
     assert!(matches!(
@@ -4697,6 +4743,273 @@ fn staged_impl_shell_refuses_intervening_occupant() {
         table.get(key.as_ref()).unwrap(),
         &intervening
     ));
+}
+
+fn shell_key(record: &WrittenTraitImpl) -> Symbol {
+    crate::trait_impl_key(&record.impl_type, &record.trait_name)
+}
+
+fn shell_reserved(table: &SymbolTable, key: &Symbol) -> bool {
+    table
+        .transactions
+        .0
+        .lock()
+        .unwrap()
+        .staged_shells
+        .contains(key)
+}
+
+fn parked_count(table: &SymbolTable) -> usize {
+    table.transactions.0.lock().unwrap().parked_shells.len()
+}
+
+// Row SH-2: a restage of a key whose rollback was deferred applies that
+// rollback first, under its own guard, and reads the entry it restored.
+#[test]
+fn restage_after_defer_applies_the_parked_rollback_and_reads_the_prior() {
+    let mut table = SymbolTable::new(ModuleFullPath::from("traits"));
+    let first = written_impl("writer", "first");
+    let replacement = written_impl("writer", "replacement");
+    let key = shell_key(&first);
+    table.stage_trait_impl_shell(&first).unwrap().commit();
+
+    table.stage_trait_impl_shell(&replacement).unwrap().defer();
+    // Deferred, not applied: the shell is live and its key stays reserved.
+    assert!(binding_matches_written_trait_impl(
+        table.get(key.as_ref()).unwrap(),
+        &replacement
+    ));
+    assert!(shell_reserved(&table, &key));
+    assert_eq!(parked_count(&table), 1);
+
+    let restaged = table.stage_trait_impl_shell(&replacement).unwrap();
+    assert_eq!(parked_count(&table), 0);
+    // The new token's prior is `first`, so its rollback restores `first`.
+    table.rollback_trait_impl_shell(restaged).unwrap();
+    assert!(binding_matches_written_trait_impl(
+        table.get(key.as_ref()).unwrap(),
+        &first
+    ));
+    assert!(!shell_reserved(&table, &key));
+}
+
+#[test]
+fn enrol_after_defer_applies_the_parked_rollback_first() {
+    let mut table = SymbolTable::new(ModuleFullPath::from("traits"));
+    let staged = written_impl("writer", "staged");
+    let restored = written_impl("writer", "restored");
+    let key = shell_key(&staged);
+    table.stage_trait_impl_shell(&staged).unwrap().defer();
+
+    assert_eq!(
+        enrol_written_trait_impl(&mut table, &restored).unwrap(),
+        EnrolOutcome::Enrolled
+    );
+    assert!(binding_matches_written_trait_impl(
+        table.get(key.as_ref()).unwrap(),
+        &restored
+    ));
+    assert!(!shell_reserved(&table, &key));
+    assert_eq!(parked_count(&table), 0);
+}
+
+#[test]
+fn deferred_rollbacks_drain_exactly_and_refuse_a_changed_key() {
+    let mut table = SymbolTable::new(ModuleFullPath::from("traits"));
+    let first = written_impl("writer", "first");
+    let replacement = written_impl("writer", "replacement");
+    let key = shell_key(&first);
+    table.stage_trait_impl_shell(&first).unwrap().commit();
+    let before = table.get(key.as_ref()).unwrap().clone();
+
+    table.stage_trait_impl_shell(&replacement).unwrap().defer();
+    assert!(table.roll_back_deferred_impl_shells().is_empty());
+    let after = table.get(key.as_ref()).unwrap();
+    assert!(binding_matches_written_trait_impl(after, &first));
+    assert_eq!(format!("{after:?}"), format!("{before:?}"));
+    assert!(!shell_reserved(&table, &key));
+    assert_eq!(parked_count(&table), 0);
+    // Nothing parked: a second drain does nothing.
+    assert!(table.roll_back_deferred_impl_shells().is_empty());
+
+    table.stage_trait_impl_shell(&replacement).unwrap().defer();
+    let intervening = table.get(key.as_ref()).unwrap().clone();
+    table.replace_binding(key.clone(), intervening);
+    table.note_symbol_mutation(&key);
+    let refusals = table.roll_back_deferred_impl_shells();
+    assert_eq!(refusals.len(), 1);
+    assert!(refusals[0].to_string().contains("changed before rollback"));
+    // The refused shell stays live; its key is released.
+    assert!(binding_matches_written_trait_impl(
+        table.get(key.as_ref()).unwrap(),
+        &replacement
+    ));
+    assert!(!shell_reserved(&table, &key));
+    assert_eq!(parked_count(&table), 0);
+}
+
+// Row SH-2: between parking and the token's drop, another thread may apply
+// the rollback and stage a successor. The old token's drop must not release
+// the successor's reservation.
+#[test]
+fn a_deferred_token_dropped_after_a_restage_keeps_the_successor_reserved() {
+    let mut table = SymbolTable::new(ModuleFullPath::from("traits"));
+    let first = written_impl("writer", "first");
+    let replacement = written_impl("writer", "replacement");
+    let key = shell_key(&first);
+    table.stage_trait_impl_shell(&first).unwrap().commit();
+
+    let mut deferred = table.stage_trait_impl_shell(&replacement).unwrap();
+    deferred.park();
+    let successor = table.stage_trait_impl_shell(&replacement).unwrap();
+    drop(deferred);
+
+    assert!(shell_reserved(&table, &key));
+    assert!(table.stage_trait_impl_shell(&replacement).is_err());
+    table.rollback_trait_impl_shell(successor).unwrap();
+    assert!(binding_matches_written_trait_impl(
+        table.get(key.as_ref()).unwrap(),
+        &first
+    ));
+    assert!(!shell_reserved(&table, &key));
+}
+
+// Row SH-2: publication writes a shell key too, so it applies the key's
+// parked rollback first.
+#[test]
+fn publication_over_a_parked_key_applies_the_rollback_first() {
+    let mut table = SymbolTable::new(ModuleFullPath::from("traits"));
+    let first = written_impl("writer", "first");
+    let replacement = written_impl("writer", "replacement");
+    let published = written_impl("writer", "published");
+    let key = shell_key(&first);
+    table.stage_trait_impl_shell(&first).unwrap().commit();
+    table.stage_trait_impl_shell(&replacement).unwrap().defer();
+
+    let mut staging = SymbolTable::new(ModuleFullPath::from("traits"));
+    enrol_written_trait_impl(&mut staging, &published).unwrap();
+    table.publish_staged(staging, &[]).unwrap();
+
+    assert!(binding_matches_written_trait_impl(
+        table.get(key.as_ref()).unwrap(),
+        &published
+    ));
+    assert_eq!(parked_count(&table), 0);
+    assert!(!shell_reserved(&table, &key));
+    assert!(table.roll_back_deferred_impl_shells().is_empty());
+}
+
+#[test]
+fn publication_over_a_parked_key_whose_rollback_is_refused_is_refused() {
+    let mut table = SymbolTable::new(ModuleFullPath::from("traits"));
+    let replacement = written_impl("writer", "replacement");
+    let published = written_impl("writer", "published");
+    let key = shell_key(&published);
+    table.stage_trait_impl_shell(&replacement).unwrap().defer();
+    table.note_symbol_mutation(&key);
+
+    let mut staging = SymbolTable::new(ModuleFullPath::from("traits"));
+    enrol_written_trait_impl(&mut staging, &published).unwrap();
+    assert!(matches!(
+        table.publish_staged(staging, &[]),
+        Err(LifecycleError::WrongState { symbol, .. }) if symbol == key
+    ));
+    assert!(binding_matches_written_trait_impl(
+        table.get(key.as_ref()).unwrap(),
+        &replacement
+    ));
+    assert_eq!(parked_count(&table), 0);
+    assert!(!shell_reserved(&table, &key));
+}
+
+#[test]
+fn compiled_publication_over_a_parked_key_applies_the_rollback_first() {
+    let mut table = SymbolTable::new(ModuleFullPath::from("traits"));
+    let replacement = written_impl("writer", "replacement");
+    let published = written_impl("writer", "published");
+    let key = shell_key(&published);
+    table.stage_trait_impl_shell(&replacement).unwrap().defer();
+
+    let mut staging = SymbolTable::new(ModuleFullPath::from("traits"));
+    enrol_written_trait_impl(&mut staging, &published).unwrap();
+    assert!(
+        table
+            .publish_compiled_staged(staging, &[], HashMap::new())
+            .is_ok()
+    );
+
+    assert!(binding_matches_written_trait_impl(
+        table.get(key.as_ref()).unwrap(),
+        &published
+    ));
+    assert_eq!(parked_count(&table), 0);
+    assert!(!shell_reserved(&table, &key));
+}
+
+// Row SH-2: the generic writers apply a parked rollback of their key first,
+// so none can invalidate it. `review`'s scenario: commit A, stage B and defer
+// it, write the key generically; the write acts on A, and nothing is refused.
+fn shell_with_parked_rollback() -> (SymbolTable, Symbol, WrittenTraitImpl) {
+    let mut table = SymbolTable::new(ModuleFullPath::from("traits"));
+    let first = written_impl("writer", "first");
+    let key = shell_key(&first);
+    table.stage_trait_impl_shell(&first).unwrap().commit();
+    table
+        .stage_trait_impl_shell(&written_impl("writer", "replacement"))
+        .unwrap()
+        .defer();
+    (table, key, first)
+}
+
+#[test]
+fn remove_non_callable_over_a_parked_key_removes_the_restored_shell() {
+    let (mut table, key, first) = shell_with_parked_rollback();
+    let removed = table.remove_non_callable(&key).unwrap().unwrap();
+    assert!(binding_matches_written_trait_impl(&removed, &first));
+    assert!(table.get(key.as_ref()).is_none());
+    assert_eq!(parked_count(&table), 0);
+    assert!(!shell_reserved(&table, &key));
+    assert!(table.roll_back_deferred_impl_shells().is_empty());
+}
+
+#[test]
+fn install_binding_over_a_parked_key_displaces_the_restored_shell() {
+    let (mut table, key, first) = shell_with_parked_rollback();
+    let previous = table
+        .install_binding(key.clone(), non_callable_binding())
+        .unwrap()
+        .unwrap();
+    assert!(binding_matches_written_trait_impl(&previous, &first));
+    assert_eq!(parked_count(&table), 0);
+    assert!(!shell_reserved(&table, &key));
+    assert!(table.roll_back_deferred_impl_shells().is_empty());
+}
+
+#[test]
+fn a_generic_write_over_a_parked_key_whose_rollback_is_refused_is_refused() {
+    let (mut table, key, _) = shell_with_parked_rollback();
+    table.note_symbol_mutation(&key);
+    assert!(matches!(
+        table.remove_non_callable(&key),
+        Err(LifecycleError::WrongState { symbol, .. }) if symbol == key
+    ));
+    assert!(table.get(key.as_ref()).is_some());
+    assert_eq!(parked_count(&table), 0);
+}
+
+#[test]
+fn a_table_dropped_holding_a_parked_rollback_releases_its_registry() {
+    let mut table = SymbolTable::new(ModuleFullPath::from("traits"));
+    table
+        .stage_trait_impl_shell(&written_impl("writer", "staged"))
+        .unwrap()
+        .defer();
+    assert_eq!(parked_count(&table), 1);
+    // The parked rollback holds no handle on its own registry.
+    assert_eq!(Arc::strong_count(&table.transactions.0), 1);
+    let registry = Arc::downgrade(&table.transactions.0);
+    drop(table);
+    assert!(registry.upgrade().is_none());
 }
 
 #[test]
@@ -5376,7 +5689,7 @@ fn unpublished_synthesized_replacement_refuses_wrong_origin_and_shape_atomically
     let mut table = SymbolTable::new(ModuleFullPath::from("m"));
     let name = Symbol::from("Box.v");
     install_packet_a_accessor(&mut table, name.as_ref(), None);
-    let before = serde_json::to_string(&table).unwrap();
+    let before = refusal_snapshot(&table);
 
     assert!(matches!(
         table.replace_unpublished_synthesized_template(
@@ -5390,7 +5703,7 @@ fn unpublished_synthesized_replacement_refuses_wrong_origin_and_shape_atomically
         ),
         Err(LifecycleError::ConcreteTemplate { .. })
     ));
-    assert_eq!(serde_json::to_string(&table).unwrap(), before);
+    assert_eq!(refusal_snapshot(&table), before);
 
     assert!(matches!(
         table.replace_unpublished_synthesized_concrete(
@@ -5405,7 +5718,7 @@ fn unpublished_synthesized_replacement_refuses_wrong_origin_and_shape_atomically
         ),
         Err(LifecycleError::SlotMint(SlotMintError::NotConcrete(_)))
     ));
-    assert_eq!(serde_json::to_string(&table).unwrap(), before);
+    assert_eq!(refusal_snapshot(&table), before);
 
     assert!(matches!(
         table.replace_unpublished_synthesized_template(
@@ -5419,7 +5732,7 @@ fn unpublished_synthesized_replacement_refuses_wrong_origin_and_shape_atomically
         ),
         Err(LifecycleError::IllegalOriginState { .. })
     ));
-    assert_eq!(serde_json::to_string(&table).unwrap(), before);
+    assert_eq!(refusal_snapshot(&table), before);
 
     assert!(matches!(
         table.replace_unpublished_synthesized_concrete(
@@ -5434,7 +5747,7 @@ fn unpublished_synthesized_replacement_refuses_wrong_origin_and_shape_atomically
         ),
         Err(LifecycleError::WrongState { .. })
     ));
-    assert_eq!(serde_json::to_string(&table).unwrap(), before);
+    assert_eq!(refusal_snapshot(&table), before);
     assert!(table.retired_slots().is_empty());
 }
 
@@ -5443,7 +5756,7 @@ fn unpublished_synthesized_replacement_refuses_published_owner_without_mutation(
     let mut table = SymbolTable::<String, ()>::new_with_params(ModuleFullPath::from("m"));
     let name = Symbol::from("Box.v");
     install_packet_a_accessor(&mut table, name.as_ref(), Some("compiled".into()));
-    let before = serde_json::to_string(&table).unwrap();
+    let before = refusal_snapshot(&table);
 
     assert!(matches!(
         table.replace_unpublished_synthesized_template(
@@ -5458,7 +5771,7 @@ fn unpublished_synthesized_replacement_refuses_published_owner_without_mutation(
         Err(LifecycleError::WrongState { .. })
     ));
 
-    assert_eq!(serde_json::to_string(&table).unwrap(), before);
+    assert_eq!(refusal_snapshot(&table), before);
     assert!(matches!(
         &table.get(name.as_ref()).unwrap().callable().unwrap().arm.life,
         Life::Concrete {
@@ -5478,7 +5791,7 @@ fn unpublished_synthesized_replacement_refuses_non_null_got_without_mutation() {
     let slot = install_packet_a_accessor(&mut table, name.as_ref(), None);
     let published = std::ptr::dangling::<u8>();
     table.got.store_slot(slot.index(), published);
-    let before = serde_json::to_string(&table).unwrap();
+    let before = refusal_snapshot(&table);
 
     assert!(matches!(
         table.replace_unpublished_synthesized_concrete(
@@ -5494,7 +5807,7 @@ fn unpublished_synthesized_replacement_refuses_non_null_got_without_mutation() {
         Err(LifecycleError::WrongState { .. })
     ));
 
-    assert_eq!(serde_json::to_string(&table).unwrap(), before);
+    assert_eq!(refusal_snapshot(&table), before);
     assert_eq!(table.got.load_slot(slot.index()), published);
     assert_eq!(
         table.get(name.as_ref()).unwrap().callable_got_slot(),
@@ -5709,13 +6022,13 @@ fn cross_class_plain_overload_publication_conserves_slots_and_owners() {
                     .unwrap()
             })
             .collect();
-        let before = serde_json::to_value(&live).unwrap();
+        let before = refusal_snapshot(&live);
         let preservation = live.publish_staged(
             staging.clone(),
             &[StagedPublicationDecision::PreserveAbi { symbol: "f".into() }],
         );
         assert!(preservation.is_err());
-        assert_eq!(serde_json::to_value(&live).unwrap(), before);
+        assert_eq!(refusal_snapshot(&live), before);
         let records = live
             .publish_staged(
                 staging,
@@ -5797,7 +6110,7 @@ fn cross_class_publication_does_not_admit_non_plain_origins() {
         } else {
             (primitive, overloaded)
         };
-        let before = serde_json::to_value(&live).unwrap();
+        let before = refusal_snapshot(&live);
         assert!(matches!(
             validate_publication_collision(
                 &live,
@@ -5807,7 +6120,7 @@ fn cross_class_publication_does_not_admit_non_plain_origins() {
             ),
             Err(LifecycleError::NotCallable { .. })
         ));
-        assert_eq!(serde_json::to_value(&live).unwrap(), before);
+        assert_eq!(refusal_snapshot(&live), before);
     }
 }
 
@@ -5963,7 +6276,7 @@ fn generic_box_ctor(var: TypeId, field: Type) -> SymbolTable<String, ()> {
 fn staged_publication_refuses_synthesized_member_with_changed_scheme_atomically() {
     for member in ["Box", "Box.v"] {
         let mut live = concrete_box_members(Type::Int, &["Box", "Box.v"]);
-        let before = serde_json::to_string(&live).unwrap();
+        let before = refusal_snapshot(&live);
         let refused = live
             .publish_staged(
                 concrete_box_members(Type::String, &[member]),
@@ -5979,11 +6292,11 @@ fn staged_publication_refuses_synthesized_member_with_changed_scheme_atomically(
             ),
             "{member} field-type change must be refused, got {refused:?}"
         );
-        assert_eq!(serde_json::to_string(&live).unwrap(), before, "{member}");
+        assert_eq!(refusal_snapshot(&live), before, "{member}");
     }
 
     let mut live = generic_box_ctor(0, Type::Var(0));
-    let before = serde_json::to_string(&live).unwrap();
+    let before = refusal_snapshot(&live);
     let refused = live
         .publish_staged(generic_box_ctor(0, Type::Int), &[])
         .err();
@@ -5994,7 +6307,7 @@ fn staged_publication_refuses_synthesized_member_with_changed_scheme_atomically(
         ),
         "generic field-type change must be refused, got {refused:?}"
     );
-    assert_eq!(serde_json::to_string(&live).unwrap(), before);
+    assert_eq!(refusal_snapshot(&live), before);
 }
 
 // spec: repl/spec/18-redefinition.md §18.5 — a structurally identical
@@ -6133,132 +6446,6 @@ fn written_origins_survive_conversion_and_absence_fails_to_decode() {
     );
 }
 
-fn settled_concrete(table: &mut SymbolTable, name: &str) -> CallableSlot {
-    declare(table, name, concrete_scheme(), CallableOrigin::Plain);
-    table
-        .settle_concrete(&Symbol::from(name), body(), Some(ast()), Vec::new())
-        .unwrap()
-}
-
-fn decoded(table: &SymbolTable) -> SymbolTable {
-    let decoded: SymbolTable =
-        serde_json::from_str(&serde_json::to_string(table).unwrap()).unwrap();
-    decoded.validate_lifecycle().unwrap();
-    decoded
-}
-
-#[test]
-fn released_callable_slot_is_reissued_and_tombstones_are_kept() {
-    let mut written = SymbolTable::new(ModuleFullPath::from("m"));
-    let released_slot = settled_concrete(&mut written, "f");
-    let retired_slot = settled_concrete(&mut written, "retired");
-    written
-        .retire_abi_changing(&Symbol::from("retired"))
-        .unwrap();
-    let kept_slot = settled_concrete(&mut written, "g");
-    let mut table = decoded(&written);
-    let tombstones = table.retired_slots().to_vec();
-    let revision = table.symbol_revision(&Symbol::from("f"));
-
-    table.release_callable(&Symbol::from("f")).unwrap();
-
-    assert!(table.get("f").is_none());
-    assert_eq!(table.retired_slots(), tombstones);
-    assert_eq!(table.retired_slots()[0].slot, retired_slot);
-    assert_eq!(
-        table.symbol_revision(&Symbol::from("f")),
-        revision.wrapping_add(1)
-    );
-    assert_eq!(
-        table.get("g").unwrap().callable_got_slot(),
-        Some(kept_slot.index())
-    );
-    table.validate_lifecycle().unwrap();
-
-    assert_eq!(settled_concrete(&mut table, "h"), released_slot);
-    table.validate_lifecycle().unwrap();
-}
-
-#[test]
-fn release_accepts_a_slotless_callable() {
-    let mut written = SymbolTable::new(ModuleFullPath::from("m"));
-    written
-        .install_template(
-            Symbol::from("generic"),
-            template_scheme(),
-            Vec::new(),
-            None,
-            0,
-            CallableOrigin::Plain,
-            TemplateBody::Ast(ast()),
-            TemplateKind::Parametric,
-            Vec::new(),
-            Visibility::Public,
-        )
-        .unwrap();
-    let mut table = decoded(&written);
-
-    table.release_callable(&Symbol::from("generic")).unwrap();
-
-    assert!(table.get("generic").is_none());
-    assert!(table.retired_slots().is_empty());
-}
-
-#[test]
-fn release_refusals_are_exact_and_leave_the_table_unchanged() {
-    let mut written = SymbolTable::new(ModuleFullPath::from("m"));
-    let slot = settled_concrete(&mut written, "f");
-    written
-        .install_binding(Symbol::from("x"), non_callable_binding())
-        .unwrap();
-    let alias = Symbol::from("alias");
-    written
-        .expose_candidate(
-            alias.clone(),
-            FQSymbol {
-                module: ModuleFullPath::from("m"),
-                symbol: Symbol::from("f"),
-            },
-            Visibility::Public,
-        )
-        .unwrap();
-    let mut table = decoded(&written);
-    let before = serde_json::to_value(&table).unwrap();
-    let revisions = |table: &SymbolTable| {
-        ["missing", "x", "f"].map(|name| table.symbol_revision(&Symbol::from(name)))
-    };
-    let revisions_before = revisions(&table);
-
-    let missing = Symbol::from("missing");
-    assert_eq!(
-        table.release_callable(&missing),
-        Err(LifecycleError::MissingBinding { symbol: missing })
-    );
-    let non_callable = Symbol::from("x");
-    assert_eq!(
-        table.release_callable(&non_callable),
-        Err(LifecycleError::NotCallable {
-            symbol: non_callable
-        })
-    );
-    assert_eq!(
-        table.release_callable(&Symbol::from("f")),
-        Err(LifecycleError::WrongState {
-            symbol: Symbol::from("f"),
-            expected: "terminal local name-candidate source",
-        })
-    );
-
-    assert_eq!(serde_json::to_value(&table).unwrap(), before);
-    assert_eq!(revisions(&table), revisions_before);
-    assert_eq!(
-        table.get("f").unwrap().callable_got_slot(),
-        Some(slot.index())
-    );
-    assert_eq!(table.name_candidates(&alias).len(), 1);
-    table.validate_lifecycle().unwrap();
-}
-
 // spec: design/arch/trait-impl-cache-carrier.md §2.1 — the label is serde-mandatory
 #[test]
 fn written_impl_record_without_its_authored_label_does_not_decode() {
@@ -6294,7 +6481,7 @@ fn import_entries_and_export_mount_round_trip_in_source_order() {
         },
     ]);
     let export = ExportSpec {
-        module_path: ModuleFullPath::from("dep.shapes"),
+        module: ModuleReference::Path(ModuleFullPath::from("dep.shapes")),
         alias: Some(ModuleName::from("sh")),
         names: names.clone(),
         span: Span::SYNTHETIC,
@@ -6318,4 +6505,1122 @@ fn import_entries_and_export_mount_round_trip_in_source_order() {
         serde_json::from_value(serde_json::to_value(&renamed).unwrap()).unwrap();
     assert_eq!(decoded_renamed, renamed);
     assert_ne!(decoded_renamed, plain);
+}
+
+// --- Row MC-1: an exhaustion names the key whose mint failed ---
+
+fn full_table() -> SymbolTable<String, ()> {
+    let mut table = SymbolTable::<String, ()>::new_with_params(ModuleFullPath::from("m"));
+    for index in 0..GOT_TABLE_SIZE {
+        table.retired_slots.push(RetiredSlot {
+            slot: CallableSlot(index),
+            reason: RetireReason::AbiChanging {
+                symbol: Symbol::from("retired"),
+            },
+        });
+    }
+    table
+}
+
+fn exhausted_definition(error: &LifecycleError) -> &GotExhausted {
+    match error {
+        LifecycleError::SlotMint(SlotMintError::Exhausted(exhausted)) => exhausted,
+        other => panic!("expected a slot exhaustion, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_tables_mint_names_the_key_it_failed_for() {
+    let mut table = full_table();
+    let error = table
+        .install_concrete(
+            Symbol::from("late"),
+            concrete_scheme(),
+            Vec::new(),
+            None,
+            0,
+            CallableOrigin::Plain,
+            owner_body(None),
+            Some(ast()),
+            Vec::new(),
+            Visibility::Public,
+        )
+        .unwrap_err();
+    let exhausted = exhausted_definition(&error);
+    assert_eq!(exhausted.module, ModuleFullPath::from("m"));
+    assert_eq!(exhausted.definition, Symbol::from("late"));
+
+    // An overload arm's exhaustion names the owning declaration.
+    let error = full_table()
+        .install_overloaded(
+            Symbol::from("family"),
+            None,
+            0,
+            vec![CallableArmDraft::concrete_body(
+                concrete_scheme(),
+                Vec::new(),
+                ast(),
+                view(),
+                Vec::new(),
+            )],
+            Visibility::Public,
+        )
+        .unwrap_err();
+    assert_eq!(
+        exhausted_definition(&error).definition,
+        Symbol::from("family")
+    );
+}
+
+#[test]
+fn the_publication_mint_names_the_key_it_failed_for() {
+    let mut live = full_table();
+    let mut staged = SymbolTable::<String, ()>::new_with_params(ModuleFullPath::from("m"));
+    staged
+        .install_concrete(
+            Symbol::from("published"),
+            concrete_scheme(),
+            Vec::new(),
+            None,
+            0,
+            CallableOrigin::Plain,
+            owner_body(None),
+            Some(ast()),
+            Vec::new(),
+            Visibility::Public,
+        )
+        .unwrap();
+    let rejection = match live.publish_compiled_staged(
+        staged,
+        &[],
+        HashMap::from([(binding_target("m", "published"), "code".to_string())]),
+    ) {
+        Err(rejection) => rejection,
+        Ok(_) => panic!("a full table must refuse a fresh published slot"),
+    };
+    let exhausted = exhausted_definition(rejection.reason());
+    assert_eq!(exhausted.module, ModuleFullPath::from("m"));
+    assert_eq!(exhausted.definition, Symbol::from("published"));
+}
+
+#[test]
+fn an_exhaustion_states_the_limit_in_slots_and_prints_no_key() {
+    let exhausted = GotExhausted {
+        module: ModuleFullPath::from("m"),
+        definition: Symbol::from("impl$Display$Int$show"),
+    };
+    let text = exhausted.to_string();
+    assert!(text.contains("'m'"), "{text}");
+    assert!(text.contains(&format!("{GOT_TABLE_SIZE} slots")), "{text}");
+    for absent in ["impl$", "definitions", "session"] {
+        assert!(!text.contains(absent), "{absent:?} in {text}");
+    }
+}
+
+// --- Row TS-1: a retired slot lasts for its table, not for its file ---
+
+#[test]
+fn a_decoded_table_holds_no_retirement_and_keeps_its_claims() {
+    let mut table = SymbolTable::new(ModuleFullPath::from("m"));
+    declare(&mut table, "gone", concrete_scheme(), CallableOrigin::Plain);
+    let retired = table
+        .settle_concrete(&Symbol::from("gone"), body(), Some(ast()), Vec::new())
+        .unwrap();
+    declare(&mut table, "kept", concrete_scheme(), CallableOrigin::Plain);
+    let kept = table
+        .settle_concrete(&Symbol::from("kept"), body(), Some(ast()), Vec::new())
+        .unwrap();
+    table.retire_abi_changing(&Symbol::from("gone")).unwrap();
+    assert_eq!(table.retired_slots().len(), 1);
+
+    let mut decoded: SymbolTable =
+        serde_json::from_value(serde_json::to_value(&table).unwrap()).unwrap();
+    assert!(decoded.retired_slots().is_empty());
+    assert_eq!(
+        decoded.get("kept").unwrap().callable_got_slot(),
+        Some(kept.index())
+    );
+    decoded.validate_lifecycle().unwrap();
+
+    declare(
+        &mut decoded,
+        "next",
+        concrete_scheme(),
+        CallableOrigin::Plain,
+    );
+    let reissued = decoded
+        .settle_concrete(&Symbol::from("next"), body(), Some(ast()), Vec::new())
+        .unwrap();
+    assert_eq!(reissued, retired);
+
+    // The live table, which holds the retirement, does not reissue the index.
+    declare(&mut table, "next", concrete_scheme(), CallableOrigin::Plain);
+    let fresh = table
+        .settle_concrete(&Symbol::from("next"), body(), Some(ast()), Vec::new())
+        .unwrap();
+    assert_ne!(fresh, retired);
+}
+
+// --- Row MP-1c: a spec's module is a typed reference ---
+
+#[test]
+fn a_specs_module_round_trips_with_its_arm() {
+    for module in [
+        ModuleReference::Parent(ModuleFullPath::from("a")),
+        ModuleReference::Path(ModuleFullPath::from("a")),
+    ] {
+        let import = ImportSpec {
+            module: module.clone(),
+            alias: None,
+            names: ImportNames::Glob,
+            span: Span::SYNTHETIC,
+        };
+        let decoded: ImportSpec =
+            serde_json::from_value(serde_json::to_value(&import).unwrap()).unwrap();
+        assert_eq!(decoded.module, module);
+
+        let export = ExportSpec {
+            module: module.clone(),
+            alias: None,
+            names: ImportNames::None,
+            span: Span::SYNTHETIC,
+        };
+        let decoded: ExportSpec =
+            serde_json::from_value(serde_json::to_value(&export).unwrap()).unwrap();
+        assert_eq!(decoded.module, module);
+    }
+    // The two arms over one path are different references and different bytes.
+    assert_ne!(
+        serde_json::to_value(ModuleReference::Parent(ModuleFullPath::from("a"))).unwrap(),
+        serde_json::to_value(ModuleReference::Path(ModuleFullPath::from("a"))).unwrap()
+    );
+}
+
+// --- Row IV-1: the method record's receiver (S130 evidence delta §7.1) ---
+
+fn fq_trait(module: &str, name: &str) -> FQTraitName {
+    FQTraitName::new(ModuleFullPath::from(module), TraitName::from(name))
+}
+
+/// The shared fixture: trait `m/T` and a scheme of type `(Fn [a b] Int)` over
+/// two variables, both bounded by `m/T`. A search of the bounds cannot tell
+/// the two apart; only the receiver given to `new` does.
+fn two_bounded_scheme(a: TypeId, b: TypeId) -> Scheme {
+    let t = fq_trait("m", "T");
+    Scheme {
+        type_vars: vec![a, b],
+        constraints: HashMap::from([(a, vec![bound(&t, None)]), (b, vec![bound(&t, None)])]),
+        ty: Type::Fn(vec![Type::Var(a), Type::Var(b)], Box::new(Type::Int)),
+    }
+}
+
+fn two_bounded_record(receiver: TypeId) -> TraitMethodRecord {
+    TraitMethodRecord::new(
+        two_bounded_scheme(0, 1),
+        receiver,
+        vec![Symbol::from("x"), Symbol::from("y")],
+        None,
+        fq_trait("m", "T"),
+    )
+    .expect("both variables are quantified and bounded by m/T")
+}
+
+// Cell R1.
+#[test]
+fn a_receiver_the_scheme_does_not_quantify_is_refused() {
+    let mut scheme = two_bounded_scheme(0, 1);
+    scheme
+        .constraints
+        .insert(5, vec![bound(&fq_trait("m", "T"), None)]);
+    assert!(
+        TraitMethodRecord::new(scheme, 5, Vec::new(), None, fq_trait("m", "T")).is_none(),
+        "variable 5 is bounded by m/T and is not quantified"
+    );
+}
+
+// Cell R2.
+#[test]
+fn a_quantified_receiver_not_bounded_by_the_records_trait_is_refused() {
+    // (a) No bounds entry at all.
+    let mut unbounded = two_bounded_scheme(0, 1);
+    unbounded.type_vars.push(2);
+    assert!(TraitMethodRecord::new(unbounded, 2, Vec::new(), None, fq_trait("m", "T")).is_none());
+
+    // (b) Bounded only by a trait named `T` in another module, while another
+    // variable is bounded by m/T.
+    let mut foreign = two_bounded_scheme(0, 1);
+    foreign.type_vars.push(2);
+    foreign
+        .constraints
+        .insert(2, vec![bound(&fq_trait("other", "T"), None)]);
+    assert!(TraitMethodRecord::new(foreign, 2, Vec::new(), None, fq_trait("m", "T")).is_none());
+}
+
+// Cell R3.
+#[test]
+fn the_receiver_given_is_kept_among_several_bounded_variables() {
+    assert_eq!(two_bounded_record(0).receiver(), 0);
+    assert_eq!(two_bounded_record(1).receiver(), 1);
+
+    // The receiver's m/T bound carries a binding and stands second in its
+    // list, after a bound of another trait.
+    let mut scheme = two_bounded_scheme(0, 1);
+    scheme.constraints.insert(
+        1,
+        vec![
+            bound(&fq_trait("other", "Show"), None),
+            bound(&fq_trait("m", "T"), Some(Type::Var(0))),
+        ],
+    );
+    let record = TraitMethodRecord::new(scheme, 1, Vec::new(), None, fq_trait("m", "T"))
+        .expect("the receiver is bounded by m/T, with a binding, second in its list");
+    assert_eq!(record.receiver(), 1);
+}
+
+// Cells R4 and R5.
+#[test]
+fn a_decoded_record_keeps_its_receiver_and_a_foreign_receiver_fails_to_decode() {
+    let record = two_bounded_record(1);
+    let serialised = serde_json::to_value(&record).unwrap();
+    let decoded: TraitMethodRecord = serde_json::from_value(serialised.clone()).unwrap();
+    assert_eq!(decoded.receiver(), 1);
+
+    // A holder of an owned record can assign its public scheme. The value
+    // differs from the control only in the receiver's standing.
+    let mut foreign = record;
+    foreign.scheme.constraints.remove(&1);
+    let foreign = serde_json::to_value(&foreign).unwrap();
+    assert_ne!(foreign, serialised);
+    let error = serde_json::from_value::<TraitMethodRecord>(foreign).unwrap_err();
+    assert!(error.to_string().contains("receiver"), "{error}");
+
+    // A record persisted without its receiver is refused, not defaulted.
+    let mut without = serialised;
+    without.as_object_mut().unwrap().remove("receiver").unwrap();
+    assert!(serde_json::from_value::<TraitMethodRecord>(without).is_err());
+}
+
+fn table_m_with_method(record: TraitMethodRecord) -> SymbolTable {
+    let mut table = SymbolTable::new(ModuleFullPath::from("m"));
+    table
+        .install_trait_method(Symbol::from("go"), record, Visibility::Public)
+        .unwrap();
+    table
+}
+
+// Cell R6.
+#[test]
+fn records_that_differ_only_in_the_receiver_are_different_records_to_the_table() {
+    // The identical-install comparison.
+    let mut table = table_m_with_method(two_bounded_record(0));
+    assert!(matches!(
+        table.install_trait_method(
+            Symbol::from("go"),
+            two_bounded_record(1),
+            Visibility::Public
+        ),
+        Err(LifecycleError::WrongState { .. })
+    ));
+    table
+        .install_trait_method(
+            Symbol::from("go"),
+            two_bounded_record(0),
+            Visibility::Public,
+        )
+        .expect("control: equal receivers are the same record");
+
+    // Publication (row RT-1).
+    let mut live = table_m_with_method(two_bounded_record(0));
+    let before = refusal_snapshot(&live);
+    assert!(matches!(
+        live.publish_staged(table_m_with_method(two_bounded_record(1)), &[]),
+        Err(LifecycleError::WrongState { .. })
+    ));
+    assert_eq!(refusal_snapshot(&live), before);
+    live.publish_staged(table_m_with_method(two_bounded_record(0)), &[])
+        .expect("control: equal receivers are admitted");
+    assert_eq!(
+        live.get("T.go").unwrap().trait_method().unwrap().receiver(),
+        0
+    );
+}
+
+// --- Row IV-1: scheme equivalence compares bindings ---
+
+#[test]
+fn scheme_equivalence_compares_bindings_under_the_types_renaming() {
+    let lookup = fq_trait("m", "Lookup");
+    let scheme = |receiver: TypeId, element: TypeId, binding: Type| Scheme {
+        type_vars: vec![receiver, element],
+        constraints: HashMap::from([(receiver, vec![bound(&lookup, Some(binding))])]),
+        ty: Type::Fn(
+            vec![Type::Var(receiver), Type::Var(element)],
+            Box::new(Type::Bool),
+        ),
+    };
+    // The binding is the second parameter's variable on both sides.
+    assert!(schemes_alpha_equivalent(
+        &scheme(0, 1, Type::Var(1)),
+        &scheme(7, 9, Type::Var(9))
+    ));
+    // A binding moved to another variable, a changed binding, and a binding
+    // against none are each a different scheme.
+    assert!(!schemes_alpha_equivalent(
+        &scheme(0, 1, Type::Var(1)),
+        &scheme(7, 9, Type::Var(7))
+    ));
+    assert!(!schemes_alpha_equivalent(
+        &scheme(0, 1, Type::Int),
+        &scheme(7, 9, Type::String)
+    ));
+    let mut unbound = scheme(7, 9, Type::Var(9));
+    unbound.constraints.insert(7, vec![bound(&lookup, None)]);
+    assert!(!schemes_alpha_equivalent(
+        &scheme(0, 1, Type::Var(1)),
+        &unbound
+    ));
+}
+
+// --- Row IV-1: an impl's binding ---
+
+#[test]
+fn an_impl_binding_refuses_a_free_variable_and_numbers_from_its_target() {
+    // `(Table k v)` binding the impl-fixed variable to `v`.
+    let binding = ImplBinding::new(vec![Type::Var(40), Type::Var(12)], Type::Var(12)).unwrap();
+    assert_eq!(binding.target_args(), &[Type::Var(0), Type::Var(1)]);
+    assert_eq!(binding.binding(), &Type::Var(1));
+
+    // Equal up to renaming is equal.
+    let renamed = ImplBinding::new(vec![Type::Var(3), Type::Var(8)], Type::Var(8)).unwrap();
+    assert_eq!(binding, renamed);
+    // A binding to the other argument is a different binding.
+    let other = ImplBinding::new(vec![Type::Var(3), Type::Var(8)], Type::Var(3)).unwrap();
+    assert_ne!(binding, other);
+
+    // A variable no target argument holds, bare or nested.
+    assert!(ImplBinding::new(vec![Type::Var(0)], Type::Var(1)).is_none());
+    assert!(
+        ImplBinding::new(
+            vec![Type::Var(0)],
+            Type::Fn(vec![Type::Var(0)], Box::new(Type::Var(2)))
+        )
+        .is_none()
+    );
+    // A concrete binding over a concrete target holds no variable.
+    let concrete = ImplBinding::new(Vec::new(), Type::Int).unwrap();
+    assert!(concrete.target_args().is_empty());
+    assert_eq!(concrete.binding(), &Type::Int);
+}
+
+#[test]
+fn a_decoded_impl_binding_goes_through_its_constructor() {
+    let binding = ImplBinding::new(vec![Type::Var(5)], Type::Var(5)).unwrap();
+    let serialised = serde_json::to_value(&binding).unwrap();
+    let decoded: ImplBinding = serde_json::from_value(serialised.clone()).unwrap();
+    assert_eq!(decoded, binding);
+
+    // The same value with its binding moved to a variable the target lacks.
+    let mut foreign = serialised.clone();
+    foreign["binding"] = serde_json::to_value(Type::Var(9)).unwrap();
+    assert!(serde_json::from_value::<ImplBinding>(foreign).is_err());
+
+    // A stored value under another numbering decodes to the record's own.
+    let mut renumbered = serialised;
+    renumbered["target_args"] = serde_json::to_value(vec![Type::Var(30)]).unwrap();
+    renumbered["binding"] = serde_json::to_value(Type::Var(30)).unwrap();
+    assert_eq!(
+        serde_json::from_value::<ImplBinding>(renumbered).unwrap(),
+        binding
+    );
+}
+
+#[test]
+fn the_keyed_read_of_a_writers_record_hits_and_misses() {
+    let mut table = SymbolTable::new(ModuleFullPath::from("writer"));
+    assert!(
+        table
+            .written_trait_impl(&impl_type(), &trait_name())
+            .is_none()
+    );
+
+    let mut record = written_impl("writer", "show");
+    assert!(record.binding.is_none(), "`new` leaves the binding unset");
+    record.binding = ImplBinding::new(Vec::new(), Type::Int);
+    table.upsert_written_trait_impl(record.clone()).unwrap();
+
+    assert_eq!(
+        table.written_trait_impl(&impl_type(), &trait_name()),
+        Some(&record)
+    );
+    let other_type = FQTypeName::new(ModuleFullPath::from("types"), TypeName::from("Other"));
+    assert!(
+        table
+            .written_trait_impl(&other_type, &trait_name())
+            .is_none()
+    );
+    assert!(
+        table
+            .written_trait_impl(&impl_type(), &fq_trait("traits", "Other"))
+            .is_none()
+    );
+
+    // The binding is persisted with the record.
+    let decoded: WrittenTraitImpl =
+        serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
+    assert_eq!(decoded, record);
+}
+
+// --- Row RT-1: a re-established trait publishes ---
+
+fn required_sig(name: &str, docstring: Option<&str>, params: &[&str]) -> crate::TraitMethodSig {
+    crate::TraitMethodSig {
+        name: Symbol::from(name),
+        docstring: docstring.map(str::to_owned),
+        params: params
+            .iter()
+            .map(|param| (Symbol::from(*param), crate::TypeExpr::SelfType))
+            .collect(),
+        kind: crate::TraitMethodKind::Required {
+            ret_type: crate::TypeExpr::SelfType,
+        },
+        span: Span::SYNTHETIC,
+        hkt_param_index: None,
+    }
+}
+
+fn default_sig(name: &str, docstring: Option<&str>, value: i64) -> crate::TraitMethodSig {
+    crate::TraitMethodSig {
+        kind: crate::TraitMethodKind::Default {
+            body: Expr::IntLit {
+                value,
+                span: Span::SYNTHETIC,
+                inferred_type: None,
+            },
+            result_constraint: None,
+        },
+        ..required_sig(name, docstring, &["self"])
+    }
+}
+
+/// A method record of trait `traits/Shape`, of type `(Fn [receiver other] Int)`
+/// with only the receiver bounded.
+fn shape_method(
+    type_vars: [TypeId; 2],
+    receiver: TypeId,
+    other: TypeId,
+    params: [&str; 2],
+    docstring: Option<&str>,
+) -> TraitMethodRecord {
+    let shape = fq_trait("traits", "Shape");
+    TraitMethodRecord::new(
+        Scheme {
+            type_vars: type_vars.to_vec(),
+            constraints: HashMap::from([(receiver, vec![bound(&shape, None)])]),
+            ty: Type::Fn(
+                vec![Type::Var(receiver), Type::Var(other)],
+                Box::new(Type::Int),
+            ),
+        },
+        receiver,
+        params.iter().map(|param| Symbol::from(*param)).collect(),
+        docstring.map(str::to_owned),
+        shape,
+    )
+    .unwrap()
+}
+
+/// A trait `traits/Shape` authored as a first declaration authors it: each
+/// method through `install_trait_method`, then the trait record.
+fn shape_trait_table(
+    visibility: Visibility,
+    docstring: Option<&str>,
+    methods: Vec<(crate::TraitMethodSig, TraitMethodRecord, Visibility)>,
+) -> SymbolTable {
+    let mut table = SymbolTable::new(ModuleFullPath::from("traits"));
+    let mut signatures = Vec::new();
+    for (signature, record, method_visibility) in methods {
+        table
+            .install_trait_method(signature.name.clone(), record, method_visibility)
+            .unwrap();
+        signatures.push(signature);
+    }
+    table
+        .install_binding(
+            Symbol::from("Shape"),
+            Binding::new(
+                Decl::Trait(TraitRecord::new(
+                    TraitDeclInfo {
+                        name: TraitName::from("Shape"),
+                        head: crate::TraitHead::Plain,
+                        methods: signatures,
+                    },
+                    docstring.map(str::to_owned),
+                )),
+                visibility,
+            ),
+        )
+        .unwrap();
+    table
+}
+
+fn live_shape_trait() -> SymbolTable {
+    shape_trait_table(
+        Visibility::Public,
+        Some("old trait"),
+        vec![
+            (
+                required_sig("holds", Some("old holds"), &["s", "other"]),
+                shape_method([0, 1], 0, 1, ["s", "other"], Some("old holds")),
+                Visibility::Public,
+            ),
+            (
+                default_sig("sides", Some("old sides"), 3),
+                shape_method([0, 1], 0, 1, ["self", "unused"], Some("old sides")),
+                Visibility::Public,
+            ),
+        ],
+    )
+}
+
+fn trait_record<'a>(table: &'a SymbolTable, name: &str) -> &'a TraitRecord {
+    match &table.get(name).unwrap().declaration {
+        Decl::Trait(record) => record,
+        other => panic!("expected a trait record, got {other:?}"),
+    }
+}
+
+// spec: repl/spec.md §18.6, spec §7.1.6 — an equivalent re-declaration
+//   updates documentation and default bodies
+#[test]
+fn an_equivalent_staged_trait_replaces_the_live_one_whole() {
+    let mut live = live_shape_trait();
+    // Differs in docstrings, parameter names, variable numbers, quantifier
+    // order and a default body; each method's language type is unchanged.
+    let staged = shape_trait_table(
+        Visibility::Public,
+        Some("new trait"),
+        vec![
+            (
+                required_sig("holds", Some("new holds"), &["shape", "thing"]),
+                shape_method([31, 30], 30, 31, ["shape", "thing"], Some("new holds")),
+                Visibility::Public,
+            ),
+            (
+                default_sig("sides", Some("new sides"), 4),
+                shape_method([41, 40], 40, 41, ["self", "ignored"], Some("new sides")),
+                Visibility::Public,
+            ),
+        ],
+    );
+
+    live.publish_staged(staged, &[]).unwrap();
+
+    let record = trait_record(&live, "Shape");
+    assert_eq!(record.docstring.as_deref(), Some("new trait"));
+    assert_eq!(
+        record.info.methods[0].docstring.as_deref(),
+        Some("new holds")
+    );
+    assert!(matches!(
+        &record.info.methods[1].kind,
+        crate::TraitMethodKind::Default {
+            body: Expr::IntLit { value: 4, .. },
+            ..
+        }
+    ));
+    let holds = live.get("Shape.holds").unwrap().trait_method().unwrap();
+    assert_eq!(holds.docstring.as_deref(), Some("new holds"));
+    assert_eq!(
+        holds.param_names,
+        vec![Symbol::from("shape"), Symbol::from("thing")]
+    );
+    assert_eq!(holds.scheme.type_vars, vec![31, 30]);
+    assert_eq!(holds.receiver(), 30);
+    for method in ["holds", "sides"] {
+        assert_eq!(
+            live.name_candidates(&Symbol::from(method)).len(),
+            1,
+            "{method}"
+        );
+    }
+    live.validate_lifecycle().unwrap();
+}
+
+#[test]
+fn an_identical_staged_trait_publishes() {
+    let mut live = live_shape_trait();
+    let before = refusal_snapshot(&live);
+    live.publish_staged(live_shape_trait(), &[]).unwrap();
+    assert_eq!(refusal_snapshot(&live), before);
+    live.validate_lifecycle().unwrap();
+}
+
+/// The live trait's `holds` method replaced by `record`, staged alone.
+fn staged_holds(record: TraitMethodRecord, visibility: Visibility) -> SymbolTable {
+    let mut staged = SymbolTable::new(ModuleFullPath::from("traits"));
+    staged
+        .install_trait_method(Symbol::from("holds"), record, visibility)
+        .unwrap();
+    staged
+}
+
+fn shape_method_of(scheme: Scheme, receiver: TypeId) -> TraitMethodRecord {
+    TraitMethodRecord::new(
+        scheme,
+        receiver,
+        vec![Symbol::from("s"), Symbol::from("other")],
+        Some("old holds".into()),
+        fq_trait("traits", "Shape"),
+    )
+    .unwrap()
+}
+
+// spec: repl/spec.md §18.6 — a published method's language type does not
+//   change in place
+#[test]
+fn a_staged_method_of_another_language_type_is_refused_and_changes_nothing() {
+    let shape = fq_trait("traits", "Shape");
+    let base = || shape_method([0, 1], 0, 1, ["s", "other"], Some("old holds")).scheme;
+    let mut changed_parameter = base();
+    changed_parameter.ty = Type::Fn(vec![Type::Var(0), Type::Int], Box::new(Type::Int));
+    let mut changed_result = base();
+    changed_result.ty = Type::Fn(vec![Type::Var(0), Type::Var(1)], Box::new(Type::Bool));
+    // Both variables bounded by the trait, so either may be the receiver.
+    let mut both_bounded = base();
+    both_bounded
+        .constraints
+        .insert(1, vec![bound(&shape, None)]);
+    let mut added_bound = base();
+    added_bound
+        .constraints
+        .insert(1, vec![bound(&fq_trait("traits", "Other"), None)]);
+    let mut added_binding = base();
+    added_binding
+        .constraints
+        .insert(0, vec![bound(&shape, Some(Type::Var(1)))]);
+
+    let cases: Vec<(&str, TraitMethodRecord, Visibility)> = vec![
+        (
+            "a changed parameter type",
+            shape_method_of(changed_parameter, 0),
+            Visibility::Public,
+        ),
+        (
+            "a changed result type",
+            shape_method_of(changed_result, 0),
+            Visibility::Public,
+        ),
+        (
+            "a changed bound",
+            shape_method_of(added_bound, 0),
+            Visibility::Public,
+        ),
+        (
+            "a changed binding",
+            shape_method_of(added_binding, 0),
+            Visibility::Public,
+        ),
+        (
+            "a changed visibility",
+            shape_method_of(base(), 0),
+            Visibility::Private,
+        ),
+    ];
+    for (case, record, visibility) in cases {
+        let mut live = live_shape_trait();
+        let before = refusal_snapshot(&live);
+        assert!(
+            matches!(
+                live.publish_staged(staged_holds(record, visibility), &[]),
+                Err(LifecycleError::WrongState { .. })
+            ),
+            "{case}"
+        );
+        assert_eq!(refusal_snapshot(&live), before, "{case}");
+    }
+
+    // A receiver moved to another variable: the live method bounds both, so
+    // the two records differ in nothing but which variable is `self`.
+    let mut live = SymbolTable::new(ModuleFullPath::from("traits"));
+    live.install_trait_method(
+        Symbol::from("holds"),
+        shape_method_of(both_bounded.clone(), 0),
+        Visibility::Public,
+    )
+    .unwrap();
+    let before = refusal_snapshot(&live);
+    assert!(matches!(
+        live.publish_staged(
+            staged_holds(shape_method_of(both_bounded.clone(), 1), Visibility::Public),
+            &[]
+        ),
+        Err(LifecycleError::WrongState { .. })
+    ));
+    assert_eq!(refusal_snapshot(&live), before);
+    // Control: the same receiver under other variable numbers is admitted.
+    let mut renumbered = both_bounded;
+    renumbered.type_vars = vec![9, 8];
+    renumbered.ty = Type::Fn(vec![Type::Var(8), Type::Var(9)], Box::new(Type::Int));
+    renumbered.constraints = HashMap::from([
+        (8, vec![bound(&shape, None)]),
+        (9, vec![bound(&shape, None)]),
+    ]);
+    live.publish_staged(
+        staged_holds(shape_method_of(renumbered, 8), Visibility::Public),
+        &[],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_staged_trait_record_of_another_shape_is_refused_and_changes_nothing() {
+    let holds = || {
+        (
+            required_sig("holds", Some("old holds"), &["s", "other"]),
+            shape_method([0, 1], 0, 1, ["s", "other"], Some("old holds")),
+            Visibility::Public,
+        )
+    };
+    let sides = |name: &str| {
+        (
+            default_sig(name, Some("old sides"), 3),
+            shape_method([0, 1], 0, 1, ["self", "unused"], Some("old sides")),
+            Visibility::Public,
+        )
+    };
+    let cases: Vec<(&str, SymbolTable)> = vec![
+        (
+            "a changed visibility on the trait",
+            shape_trait_table(
+                Visibility::Private,
+                Some("old trait"),
+                vec![holds(), sides("sides")],
+            ),
+        ),
+        (
+            "a method added",
+            shape_trait_table(
+                Visibility::Public,
+                Some("old trait"),
+                vec![holds(), sides("sides"), sides("corners")],
+            ),
+        ),
+        (
+            "a method removed",
+            shape_trait_table(Visibility::Public, Some("old trait"), vec![holds()]),
+        ),
+        (
+            "a method renamed",
+            shape_trait_table(
+                Visibility::Public,
+                Some("old trait"),
+                vec![holds(), sides("edges")],
+            ),
+        ),
+    ];
+    for (case, staged) in cases {
+        let mut live = live_shape_trait();
+        let before = refusal_snapshot(&live);
+        assert!(
+            matches!(
+                live.publish_staged(staged, &[]),
+                Err(LifecycleError::WrongState { .. })
+            ),
+            "{case}"
+        );
+        assert_eq!(refusal_snapshot(&live), before, "{case}");
+    }
+
+    // A trait record over a callable.
+    let mut live = SymbolTable::new(ModuleFullPath::from("traits"));
+    declare(&mut live, "Shape", concrete_scheme(), CallableOrigin::Plain);
+    live.settle_concrete(&Symbol::from("Shape"), body(), Some(ast()), Vec::new())
+        .unwrap();
+    let before = refusal_snapshot(&live);
+    assert!(
+        live.publish_staged(shape_trait_table(Visibility::Public, None, Vec::new()), &[])
+            .is_err()
+    );
+    assert_eq!(refusal_snapshot(&live), before);
+}
+
+// Row RT-1: a bounded variable reached only through another's binding, or
+// through nothing, is compared under the same renaming.
+
+/// `(Fn [receiver] Int)` with `receiver: (Lookup element)`, `element: Eq` and
+/// `spare: Show`. The type reaches only the receiver; the receiver's binding
+/// reaches `element`; nothing reaches `spare`.
+fn binding_reached_method(
+    receiver: TypeId,
+    element: TypeId,
+    spare: TypeId,
+    element_bound: &str,
+) -> TraitMethodRecord {
+    let lookup = fq_trait("traits", "Lookup");
+    TraitMethodRecord::new(
+        Scheme {
+            type_vars: vec![element, receiver, spare],
+            constraints: HashMap::from([
+                (receiver, vec![bound(&lookup, Some(Type::Var(element)))]),
+                (
+                    element,
+                    vec![bound(&fq_trait("traits", element_bound), None)],
+                ),
+                (spare, vec![bound(&fq_trait("traits", "Show"), None)]),
+            ]),
+            ty: Type::Fn(vec![Type::Var(receiver)], Box::new(Type::Int)),
+        },
+        receiver,
+        vec![Symbol::from("table")],
+        None,
+        lookup,
+    )
+    .unwrap()
+}
+
+fn lookup_table(record: TraitMethodRecord) -> SymbolTable {
+    let mut table = SymbolTable::new(ModuleFullPath::from("traits"));
+    table
+        .install_trait_method(Symbol::from("find"), record, Visibility::Public)
+        .unwrap();
+    table
+}
+
+#[test]
+fn a_variable_reached_only_through_a_binding_is_compared_under_the_renaming() {
+    // The receiver is numbered above the variable its binding reaches, so a
+    // comparison in key order meets the unreached variable first.
+    let live = || lookup_table(binding_reached_method(1, 0, 2, "Eq"));
+
+    // Control: the identical record.
+    let mut table = live();
+    table
+        .publish_staged(live(), &[])
+        .expect("an identical record publishes");
+
+    // Control: the same type under other numbers, in both key orders.
+    for (receiver, element, spare) in [(20, 30, 10), (30, 20, 40), (5, 9, 7)] {
+        let mut table = live();
+        table
+            .publish_staged(
+                lookup_table(binding_reached_method(receiver, element, spare, "Eq")),
+                &[],
+            )
+            .unwrap_or_else(|error| {
+                panic!("renumbered ({receiver}, {element}, {spare}): {error:?}")
+            });
+        let published = table.get("Lookup.find").unwrap().trait_method().unwrap();
+        assert_eq!(published.receiver(), receiver);
+    }
+
+    // A changed bound on the variable the binding reaches is another type.
+    let mut table = live();
+    let before = refusal_snapshot(&table);
+    assert!(matches!(
+        table.publish_staged(lookup_table(binding_reached_method(1, 0, 2, "Ord")), &[]),
+        Err(LifecycleError::WrongState { .. })
+    ));
+    assert_eq!(refusal_snapshot(&table), before);
+}
+
+fn two_signature_family(docstring: Option<&str>) -> SymbolTable<(), ()> {
+    let mut table = SymbolTable::new(ModuleFullPath::from("m"));
+    table
+        .install_overloaded(
+            Symbol::from("f"),
+            docstring.map(str::to_owned),
+            7,
+            vec![
+                CallableArmDraft::concrete_body(
+                    concrete_scheme(),
+                    Vec::new(),
+                    ast(),
+                    view(),
+                    Vec::new(),
+                ),
+                CallableArmDraft::concrete_body(
+                    concrete_scheme(),
+                    Vec::new(),
+                    ast(),
+                    {
+                        let mut second = view();
+                        second.name = Symbol::from("f$second");
+                        second
+                    },
+                    Vec::new(),
+                ),
+            ],
+            Visibility::Public,
+        )
+        .unwrap();
+    table
+}
+
+/// Row DS-1: the docstring of a function written with several signatures is
+/// the declaration's, and replacing it changes nothing else.
+#[test]
+fn function_docstring_replaces_an_overloaded_declarations() {
+    for prior in [Some("old"), None] {
+        let mut table = two_signature_family(prior);
+        let name = Symbol::from("f");
+        let mut expected = table.get("f").unwrap().clone();
+        let Decl::Overloaded(declaration) = &mut expected.declaration else {
+            panic!("the fixture installs one overloaded declaration")
+        };
+        declaration.docstring = Some("new".to_owned());
+        let revision = table.symbol_revision(&name);
+        let candidates = table.name_candidates(&name);
+        let tombstones = table.retired_slots().to_vec();
+
+        table
+            .set_function_docstring(&name, "new".to_owned())
+            .unwrap();
+
+        assert_eq!(
+            format!("{:?}", table.get("f").unwrap()),
+            format!("{expected:?}"),
+            "prior docstring {prior:?}: only the declaration's docstring changes"
+        );
+        assert_eq!(table.symbol_revision(&name), revision.wrapping_add(1));
+        assert_eq!(table.name_candidates(&name), candidates);
+        assert_eq!(table.retired_slots(), tombstones);
+        assert_eq!(table.all_symbols().count(), 1);
+    }
+}
+
+/// Row DS-1: a trait method is no written function, and is refused with
+/// nothing changed.
+#[test]
+fn function_docstring_refuses_a_trait_method() {
+    let mut table = SymbolTable::<(), ()>::new(ModuleFullPath::from("traits"));
+    let name = crate::member_key("Display", "display");
+    table
+        .install_trait_method(
+            Symbol::from("display"),
+            method_record(
+                Type::Int,
+                vec![Symbol::from("self")],
+                Some("original".into()),
+                trait_name(),
+            ),
+            Visibility::Public,
+        )
+        .unwrap();
+    let binding = format!("{:?}", table.get(name.as_ref()).unwrap());
+    let revision = table.symbol_revision(&name);
+
+    assert_eq!(
+        table.set_function_docstring(&name, "new".into()),
+        Err(LifecycleError::NotCallable {
+            symbol: name.clone(),
+        })
+    );
+    assert_eq!(format!("{:?}", table.get(name.as_ref()).unwrap()), binding);
+    assert_eq!(table.symbol_revision(&name), revision);
+}
+
+/// Row IN-1: an instance is private whatever its template is, so no wildcard
+/// carries it.
+#[test]
+fn an_instance_of_a_public_template_is_private() {
+    let mut table = SymbolTable::new(ModuleFullPath::from("consumer"));
+    table
+        .install_template(
+            Symbol::from("generic"),
+            template_scheme(),
+            Vec::new(),
+            None,
+            0,
+            CallableOrigin::Plain,
+            TemplateBody::Ast(ast()),
+            TemplateKind::Parametric,
+            Vec::new(),
+            Visibility::Public,
+        )
+        .unwrap();
+    let link = InstanceLink::from_type_args(
+        CallableTarget::Binding(FQSymbol {
+            module: ModuleFullPath::from("consumer"),
+            symbol: Symbol::from("generic"),
+        }),
+        vec![ConcreteType::Int],
+    );
+    let (key, _) = table
+        .install_instance(
+            link,
+            scheme(Type::Fn(vec![Type::Int], Box::new(Type::Int))),
+            Vec::new(),
+            None,
+            1,
+            CallableOrigin::Plain,
+            body(),
+            Some(ast()),
+            Vec::new(),
+        )
+        .unwrap();
+
+    assert!(!table.get(key.as_ref()).unwrap().is_public());
+    let public = table
+        .public_symbols()
+        .map(|(name, _)| name.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(public, vec![Symbol::from("generic")]);
+}
+
+// spec: design/arch/interfaces.md row WI-1 — a record written before each
+// method carried its source must not be read as "none inherited".
+#[test]
+fn written_impl_record_of_the_old_method_shape_does_not_decode() {
+    let record = labelled_written_impl("writer", "display", "fmt/Display.t/Thing");
+    let mut json = serde_json::to_value(&record).unwrap();
+    json.as_object_mut()
+        .unwrap()
+        .insert("methods".into(), serde_json::json!(["display"]));
+    assert!(serde_json::from_value::<WrittenTraitImpl>(json).is_err());
+}
+
+// spec: repl/spec/18-redefinition.md §18.6; design/arch/interfaces.md row WI-1
+// — a restored record still says which methods it inherits.
+#[test]
+fn written_impl_record_keeps_each_methods_source_through_serialisation() {
+    let mut record = labelled_written_impl("writer", "display", "Display.Thing");
+    record.methods.push(inherited_method("describe"));
+    let decoded: WrittenTraitImpl =
+        serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
+    assert_eq!(decoded, record);
+    assert_eq!(
+        decoded.methods,
+        vec![written_method("display"), inherited_method("describe")]
+    );
+}
+
+// spec: design/arch/interfaces.md row WI-1 — a method's source is part of
+// the record and no part of its discovery shell.
+#[test]
+fn a_methods_source_distinguishes_records_and_not_their_shells() {
+    let written = labelled_written_impl("writer", "display", "Display.Thing");
+    let mut inherited = written.clone();
+    inherited.methods[0].source = ImplMethodSource::Inherited;
+    assert_ne!(written, inherited);
+
+    let mut first = SymbolTable::<(), ()>::new(ModuleFullPath::from("traits"));
+    let mut second = SymbolTable::<(), ()>::new(ModuleFullPath::from("traits"));
+    assert_eq!(
+        enrol_written_trait_impl(&mut first, &written).unwrap(),
+        EnrolOutcome::Enrolled
+    );
+    assert_eq!(
+        enrol_written_trait_impl(&mut second, &inherited).unwrap(),
+        EnrolOutcome::Enrolled
+    );
+    let key = crate::trait_impl_key(&written.impl_type, &written.trait_name);
+    assert_eq!(
+        format!("{:?}", first.get(key.as_ref()).unwrap()),
+        format!("{:?}", second.get(key.as_ref()).unwrap())
+    );
+    // The shell one record enrolled is the shell the other expects.
+    assert_eq!(
+        enrol_written_trait_impl(&mut first, &inherited).unwrap(),
+        EnrolOutcome::AlreadyEnrolled
+    );
 }

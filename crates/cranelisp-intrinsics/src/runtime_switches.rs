@@ -52,7 +52,6 @@ switches! {
     SparkBudget => "CRANELISP_SPARK_BUDGET",
     SparkMaxDepth => "CRANELISP_SPARK_MAX_DEPTH",
     HierDecline => "CRANELISP_HIER_DECLINE",
-    DriveMode => "CRANELISP_DRIVE_MODE",
     ReactorBackstopMs => "CRANELISP_REACTOR_BACKSTOP_MS",
     Degree => "CRANELISP_DEGREE",
 }

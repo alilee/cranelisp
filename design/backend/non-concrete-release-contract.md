@@ -9,8 +9,8 @@ backend work that completes it. It absorbed the S121 C4 visit design; that
 visit's delivered bundles are recorded here as current mechanism and its open
 bundles as §7. Source was re-verified on 2026-11-15, for §7 on 2026-11-16,
 for §5.3 on 2026-11-17 at `1a3ab46e`, for §4, §7.1 and §7.3 on 2026-11-18
-at `152a0def`, and for §3.5, §7.2, §7.4, §7.7 and §9 on 2026-11-18 at
-`441e31ea`. *When* a reference is
+at `152a0def`, for §3.5, §7.2, §7.4, §7.7 and §9 on 2026-11-18 at
+`441e31ea`, and for §3.1 and §7.4's fixtures on 2026-12-16. *When* a reference is
 moved, duplicated or dropped is [uniform counting](uniform-counting.md), built
 at S123 W2; this contract governs whether an RC operation may be emitted on a
 value at all. §6 and §7.6 are retired with the provenance classification and
@@ -125,8 +125,8 @@ narrowing is not landable alone (§8 reject 4).
 > a **concrete** sum type's constructor set; a residual type variable is not
 > `Mixed`, it is the absence of a category.
 
-`signature_heap_category`'s `Err(_) => HeapCategory::Mixed` arm
-(`compiler/rc_emission.rs`) still violates R-1; retiring it is §7.4.
+The RC entry points take a `ConcreteType`, so no arm supplies a category for a
+type that has none (§7.4 step 2).
 
 ### 3.2 Rule R-2 — no fabricated concreteness
 
@@ -136,8 +136,7 @@ narrowing is not landable alone (§8 reject 4).
 > never a licence to invent the missing fact.
 
 This is Principle 25 (Narrowing carries its check) applied to the type channel.
-The backend fabrications still in source are listed with their dispositions in
-§7.4.
+The backend fabrications it removed are listed with their dispositions in §7.4.
 
 ### 3.3 Rule R-3 — a non-concrete frame is not a legal codegen target
 
@@ -436,7 +435,7 @@ cannot lower is a compile error in this crate.
 | State | Backend lowers | Refusal |
 |---|---|---|
 | `Concrete { Body { view } }` | the view, into the claimed slot. This projection **is** `defined_symbols()` | — |
-| `Concrete { ExternShim }` | nothing; call sites dispatch through the shim's slot and consume every heap argument. The unproduced `borrowed_sibling` field leaves with S124 packet row D6, and with it the cache loader's sibling-slot validation arm and its `CacheStale` variant (row D9) | — |
+| `Concrete { ExternShim }` | nothing; call sites dispatch through the shim's slot and consume every heap argument | — |
 | `Concrete { Dll }` | nothing; call sites are GOT-indirect against the manifest-order slot | — |
 | `Concrete { FacadeOf { abi_name } }` | nothing per instance; the slot is the one hand-written body named by `abi_name`; no per-instance body or glue identity | — |
 | `Inline` | inline lowering at concrete call sites; value position emits a span-keyed unit-local wrapper selected by `is_inline_primitive_at`, below the table | located error when the wrapper body has no arm for the name |
@@ -465,8 +464,8 @@ already-qualified symbol (Rule 3); and a module-only failure as
 `ModuleFailed` (row B15). The backend supplies the subject as correct data.
 Presenting it as the name the user wrote (`__expr` → the entered form,
 `f$T1+T2` → `f`) is the binary's, at [int.md](../int/int.md) §9.1. That needs
-the subject to reach the binary's formatter as data, a carrier `arch` decides
-(FIXME 0915).
+the subject to reach the binary as data. `arch`'s row CE-1 is that carrier,
+designed and carried on FIXME 0915's trigger (§7.2.2).
 
 The audience is the program author, so the permitted nouns are source-level.
 Mangles, `__expr`, doubled modules and `0..0` are the wrong nouns for that
@@ -478,7 +477,9 @@ reader, not redaction candidates; nothing is suppressed for confidentiality.
 three rows in `module_assembly_tests.rs`. *Unattributed* is `arch`'s public row
 B15 ([interfaces](../arch/interfaces.md#the-unattributed-codegen-failure-row-b15)),
 built at `9bee5930`. Rules 1–3 changed no public item; B15 did. No persisted
-shape changed.
+shape changed. This section is the as-built frame. If row CE-1 is built,
+§7.2.2 replaces its carrier and every rendering it describes; extraction
+(Rule 1's `cause` and `location`), Rule 2 and B15's variant stand.
 
 **What the carrier holds stays as it is.** `CodegenFailed.module` is the
 module being compiled. `symbol` is the failing target's executable label, from
@@ -608,6 +609,83 @@ always names a failing target.
 Rules 1–3 landed with these rows green and the attribution cells unchanged;
 B15 landed alone after them.
 
+#### 7.2.2 The outward conversion leaves (row CE-1; designed, carried on FIXME 0915)
+
+**Status.** `arch` approved row CE-1, amended in Phase 3 on this design's
+return ([interfaces](../arch/interfaces.md#approved-changes-not-yet-in-source-s124);
+[S130 review §3.4](../../sprints/s130-architecture-review.md#34-row-ce-1-the-codegen-subject)).
+It is designed and not built in S130: the user ruled Q-0007 B on
+2026-12-13, carrying the build on
+[FIXME 0915's trigger](../arch/fixmes/0915-codegen-diagnostic-exposes-mangled-doubled-internal-subjects.md#where-this-stands-carried-not-built-in-s130-user-ruling-2026-12-13),
+a user-visible codegen message whose subject is `__expr` or a compiled
+instance's key. Until that sighting, §7.2.1 is the as-built frame. This
+section is the backend's half. The binary's half,
+one conversion of its own at which the subject is projected, is
+[int §9.1](../int/int.md)'s.
+
+**The shape.** `CompilationError` is data, and the backend renders none of
+it.
+
+- `impl From<CompilationError> for CranelispError`, and `CompilationError`'s
+  `impl Display` and `impl Error`, leave the backend. The backend keeps no
+  conversion, public or crate-private: no production backend site used the
+  `From` impl at `cacc2f7a`, only test code. With neither path, the binary's
+  conversion is the only way from a codegen failure to text other than
+  `Debug`, so a call site that skips the projection does not compile. A
+  `{:?}` in a user-facing message is `review`'s to refuse.
+- `CodegenFailed { module, symbol, cause, location }` becomes
+  `CodegenFailed { target: CallableTarget, cause, location }`. The target's
+  owner names the module, so nothing repeats it, and the reader never has to
+  work out whether a symbol is a table key, an arm label or a clause label
+  ([Principle 20](../arch/principles/20-model-invariants-by-representation.md)).
+  The `$` label `callable_target_label` (`lib.rs`) builds stays the
+  function's internal name and never reaches the error.
+- **Unchanged:** `SymbolNotCompilable`, `ModuleFailed`, `LinkerError` and its
+  rendering, `#[non_exhaustive]`, `EntryFailure`, and the two crate-private
+  constructors with their shared extraction (Rule 1's `cause` and
+  `location`).
+
+**Where the target comes from.** Each construction stores a target it
+already holds; none builds one from a name.
+
+- The body loop attributes a failure to the `CallableTarget` of the
+  `CodegenTarget` it is compiling, in place of the `Defn`'s name.
+  `codegen_failed` takes that target in place of `(module, symbol)`. The
+  attribution point of [compile-to-module](compile-to-module.md) §15 is
+  unchanged.
+- `produce_disasm`'s disassembler failure stores the artefact's own target.
+
+**Rendering leaves with `Display`.** Rule 3 then holds by construction:
+nothing in the backend composes a module with a symbol. Rule 1's one
+located prefix and Rule 3's sentence are written by the binary's
+conversion. For an instance, that conversion reads the template through the
+published `CallableArm::template_owner()`, keyed by the error's own target
+in the tables the failed compile ran against. `arch` states the four
+conditions that make the read admissible under int §9.1 statement 1, and the
+binary carries the wildcard arm `#[non_exhaustive]` requires.
+
+**Baselines and versions.** Backend only, as row CE-1 states; types +0. No
+`CACHE_SCHEMA_VERSION` or `ABI_VERSION` step: nothing emitted or persisted
+changes.
+
+**Order.** All six of the binary's compile call sites stop compiling: three
+convert through `From` and three render through `Display` (review §3.4 names
+them). The backend step and the binary's conversion land in one change-set,
+and the broken build is the checklist of sites.
+
+**Rows that move.** Each backend row that reads a rendering or either
+removed field changes seam; the rendering assertions move to the binary's
+rows. All are in `module_assembly_tests.rs` unless named.
+
+| Row | After CE-1 |
+|---|---|
+| `a_codegen_failure_renders_one_category_prefix` | `CodegenFailed`'s `cause` holds no `codegen error at`, and its `location.span` is the inner 801..809 |
+| `a_failing_subject_is_named_once_with_its_module_apart` | `target` is the failing instance's own binding target, and the control's is its plain binding; nothing is rendered to double |
+| `a_failure_outside_any_target_is_the_modules` | `ModuleFailed` names the module, and its `cause` holds no `codegen error at` |
+| `sprint56_compile_to_module_ast_none_errors` | reads `ModuleFailed`'s `cause` for the offending target and the `ast: None` invariant, not the error's rendering |
+| `a_target_passed_twice_fails`, `s117_assert_attributed_body_failure`, `s117_attribution_helper_preserves_cause_and_full_location`, and the two registry-location rows | compare `target` with the `CallableTarget` the row compiled |
+| `test_support.rs`'s fixture runner (`test_compile_program_and_run`) | maps the typed error to its `CranelispError` explicitly, in test code; no `From` impl returns |
+
 ### 7.3 The category census, armed (open)
 
 **Status: built.** The heading's "(open)" stays only because other documents
@@ -676,7 +754,9 @@ captured occurrence, otherwise the scrutinee node's type. Both are
   has a residual parameter (*What has no record point*), and a
   residual-parameter constructor or accessor is a slotless `Template`. In
   production, absent-class traffic therefore means a view node carrying the
-  placeholder, which is typecheck's R-2 correction.
+  placeholder, which no production build can make (row R18-1): every
+  synthesised body is stamped and built by the strict builder, so the
+  placeholder remains only in module tests that use the `test-support` walk.
 
 **Key.** Each record carries the requesting frame's `CallableOrigin`
 partition (`Ctor`, `Accessor`, `TraitMethod` or `Plain`), the point, the shape
@@ -913,7 +993,8 @@ refusal a suite program reaches.
 
 **What the representation cannot see.** A concrete but wrong type: the
 lenient builders' `Int` placeholder on synthetic-body nodes (safety register
-R18, instance 3) or a defaulted *constrained* parameter. That is a fabrication
+R18, instance 3; test-only since row R18-1) or a defaulted
+*constrained* parameter. That is a fabrication
 by the producer (R-2), typecheck's to correct; no backend instrument observes
 it.
 
@@ -924,6 +1005,33 @@ producer's shape and keeps its assertion. B4 gave
 CEN-4's one absent-arm record, a function-typed `Lambda` node. Step 1's
 short-declaration negative keeps its record: it is a refusal fixture, and its
 record is the refusal's census line.
+
+**Fixtures after row R18-1** (designed; not built). Production builds a
+synthesised body stamped and strict. Three backend module-test fixtures do
+not yet: they build their bodies through
+`cranelisp_types::test_support::lenient_from_expr`.
+
+- **As-built narrower than designed, 2026-12-16.** When row R18-1 removed
+  `MonoExpr::synthetic_local_from_expr`, the three calls were moved to the
+  lenient walk instead of to the producer's shape. Each fixture's assertion
+  still runs, on a shape no producer emits. No production build is affected.
+- **Widens when** the fixtures are next edited, or when the lenient walk
+  leaves `test_support`
+  ([concrete boundary §3.1.1](../arch/concrete-boundary-type.md#311-signature-driven-targets)).
+
+Under the rule above, each fixture takes its
+producer's shape. The body is stamped with its
+declaration's types, as types and typecheck stamp a synthesised body. It
+is built by `MonoExpr::from_expr` with the fixture's `pattern_ctors` and
+empty `var_refs` and `apply_refs`. Every node is `Span::SYNTHETIC`, so each
+reference takes the all-local verdict. A refusal is a fixture defect and
+fails the test. No fixture here then calls the lenient walk.
+
+| Call | Destination |
+|---|---|
+| `compiler/census/tests.rs`, `compile_to_module_attributes_records_to_the_targets_partition` | The accessor body of `(Bx Int)` is stamped: the scrutinee `self` at `(Bx Int)`, and the field occurrence `v` and the match at `Int`. The assertion is unchanged |
+| `compiler/census/tests.rs`, `install_target` | The bodies it receives are already stamped: an `IntLit` at `Int`, and a `Lambda` at a nullary function type returning `Int`. Only the builder changes |
+| `compiler/match_codegen/synthetic_scrutinee_tests.rs`, `product_with_accessor` | The accessor body is stamped: the scrutinee at the product type, and the field occurrence and the match at the field's type. The `typed_scrutinee` flag and its retype of the scrutinee leave, so the cells run on one shape ([uniform counting §3.4](uniform-counting.md#34-typing-obligations-of-a-planned-body)) |
 
 **Grade:** structural for the three arms and the field channel. No RC entry point accepts a value without a concrete type, a
 `Concrete` entry requires a witness-checked concrete scheme, and no fallback
@@ -984,6 +1092,9 @@ In addition to [transitive-drop-glue.md](transitive-drop-glue.md) §11:
    at any RC, glue or category seam**, including a per-arm default on the
    `vec-len` value-position arm.
 7. **A refusal at span `0..0` or against a `$`-mangled subject** once §7.2 lands.
+   Once row CE-1 is built, also a `From`, `Display` or `Error` impl for
+   `CompilationError`, or a name or label stored where the typed target goes
+   (§7.2.2).
 8. **`#[ignore]` on a leak this contract knowingly leaves.**
 9. **A `_ =>` arm in the lifecycle disposition** (§7.1).
 10. **A backend write to, read of, or call through the `Pure` glue word outside

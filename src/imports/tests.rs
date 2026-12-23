@@ -73,7 +73,7 @@ fn install_import_specs(
     specs: &[ImportSpec],
 ) -> Result<(), CranelispError> {
     let module = ModuleFullPath::from(module);
-    let declared = DeclaredChildren::of(&module, std::iter::empty());
+    let declared = SpecResolver::of(std::iter::empty(), &[], &[]);
     let resolved: Vec<_> = specs
         .iter()
         .map(|spec| declared.resolve_import(spec))
@@ -90,17 +90,17 @@ fn install_export_specs(
     specs: &[ExportSpec],
 ) -> Result<(), CranelispError> {
     let module = ModuleFullPath::from(module);
-    let declared = DeclaredChildren::of(&module, std::iter::empty());
+    let declared = SpecResolver::of(std::iter::empty(), &[], &[]);
     let resolved: Vec<_> = specs
         .iter()
         .map(|spec| declared.resolve_export(spec))
         .collect();
-    install_exports(tables, &module, &no_pf(), None, &resolved)
+    install_exports(tables, &module, None, &no_pf(), None, &resolved)
 }
 
 fn glob_spec(module: &str) -> ImportSpec {
     ImportSpec {
-        module_path: ModuleFullPath::from(module),
+        module: cranelisp_types::ModuleReference::Path(ModuleFullPath::from(module)),
         alias: None,
         names: ImportNames::Glob,
         span: Span::SYNTHETIC,
@@ -109,7 +109,7 @@ fn glob_spec(module: &str) -> ImportSpec {
 
 fn glob_export(module: &str) -> ExportSpec {
     ExportSpec {
-        module_path: ModuleFullPath::from(module),
+        module: cranelisp_types::ModuleReference::Path(ModuleFullPath::from(module)),
         alias: None,
         names: ImportNames::Glob,
         span: Span::SYNTHETIC,
@@ -201,7 +201,7 @@ fn glob_picks_up_re_exported_public_names() {
 
 fn specific_spec(module: &str, name: &str) -> ImportSpec {
     ImportSpec {
-        module_path: ModuleFullPath::from(module),
+        module: cranelisp_types::ModuleReference::Path(ModuleFullPath::from(module)),
         alias: None,
         names: ImportNames::Specific(vec![plain_entry(name)]),
         span: Span::SYNTHETIC,
@@ -210,7 +210,7 @@ fn specific_spec(module: &str, name: &str) -> ImportSpec {
 
 fn specific_export(module: &str, name: &str) -> ExportSpec {
     ExportSpec {
-        module_path: ModuleFullPath::from(module),
+        module: cranelisp_types::ModuleReference::Path(ModuleFullPath::from(module)),
         alias: None,
         names: ImportNames::Specific(vec![plain_entry(name)]),
         span: Span::SYNTHETIC,
@@ -402,34 +402,180 @@ fn import_of_an_overlapping_terminal_is_refused_at_the_installer() {
     }
 }
 
-// spec: 08-modules.md §8.11.2 item 1, §8.11.2.1 — a bare module name inside `a`
-// names the child `a.q` only when `a` declares `(mod q)` or `(mod- q)`; an
-// undeclared name, a dotted name and a name inside the root module are absolute.
+// spec: 08-modules.md §8.11.2.1 — under ruling "D" a `mod` declaration installs
+// no short name: inside `a`, a bare declared name and a dotted path under it
+// name top-level modules, whichever form declared the child (int §6.9.8 row 1).
 #[test]
-fn resolver_names_a_child_only_for_a_declared_bare_name() {
-    let a = ModuleFullPath::from("a");
-    let public = DeclaredChildren::of(&a, &[mod_decl("q")]);
+fn resolver_reads_a_declared_childs_name_from_the_top_level() {
+    let public = SpecResolver::of(&[mod_decl("q")], &[], &[]);
     let private_decl = cranelisp_types::ModDecl {
         visibility: Visibility::Private,
         ..mod_decl("q")
     };
-    let private = DeclaredChildren::of(&a, &[private_decl]);
-    let root = ModuleFullPath::from("");
-    let root_declared = DeclaredChildren::of(&root, &[mod_decl("q")]);
+    let private = SpecResolver::of(&[private_decl], &[], &[]);
+    let undeclared = SpecResolver::of(std::iter::empty(), &[], &[]);
     let cases = [
-        ("(mod q)", &public, "q", "a.q"),
-        ("(mod- q)", &private, "q", "a.q"),
-        ("undeclared", &public, "r", "r"),
-        ("dotted, first segment declared", &public, "q.r", "q.r"),
-        ("root-level referrer", &root_declared, "q", "q"),
+        ("(mod q)", &public, "q", "q"),
+        ("(mod- q)", &private, "q", "q"),
+        ("dotted under a declared child", &public, "q.r", "q.r"),
+        ("undeclared control", &undeclared, "q", "q"),
+        ("the child's full path", &public, "a.q", "a.q"),
     ];
     for (case, declared, spelling, expected) in cases {
-        assert_eq!(
-            declared.resolve(&ModuleFullPath::from(spelling)).as_ref(),
-            expected,
-            "{case}"
-        );
+        let spec = specific_spec(spelling, "g");
+        let resolved = declared.resolve_import(&spec);
+        assert_eq!(resolved.module().as_ref(), expected, "{case}");
     }
+}
+
+fn parent_import_alias(parent: &str, alias: &str) -> ImportSpec {
+    ImportSpec {
+        module: cranelisp_types::ModuleReference::Parent(ModuleFullPath::from(parent)),
+        ..import_alias("unused", alias)
+    }
+}
+
+fn spans(mut specs: Vec<ImportSpec>) -> Vec<ImportSpec> {
+    for (i, spec) in (0u32..).zip(specs.iter_mut()) {
+        spec.span = Span::new(i * 10, i * 10 + 5);
+    }
+    specs
+}
+
+fn resolved_import(resolver: &SpecResolver, spec: &ImportSpec) -> String {
+    resolver.resolve_import(spec).module().to_string()
+}
+
+// spec: 08-modules.md §8.11.2.1, §8.3.4, §8.4.4 — inside `a`, a path led by
+// one of `a`'s own routes substitutes that segment once with the route's
+// target, for an import alias and a mount; a path led by no route, and the
+// route's own target, are unchanged (int §6.9.8 row 6).
+#[test]
+fn alias_row_substitutes_a_routes_leading_segment_once() {
+    let by_import = SpecResolver::of(std::iter::empty(), &[import_alias("a.q", "p")], &[]);
+    let by_mount = SpecResolver::of(
+        std::iter::empty(),
+        &[],
+        &[mount("a.q", "p", ImportNames::None)],
+    );
+    for (case, resolver) in [("import alias", &by_import), ("mount", &by_mount)] {
+        let read = |path: &str| resolved_import(resolver, &specific_spec(path, "h"));
+        assert_eq!(read("p.r"), "a.q.r", "{case}: p.r");
+        assert_eq!(read("p"), "a.q", "{case}: p");
+        assert_eq!(read("pp.r"), "pp.r", "{case}: led by no route");
+        assert_eq!(read("x.p"), "x.p", "{case}: a later segment is not a route");
+    }
+    let export = specific_export("p.r", "h");
+    assert_eq!(
+        by_import.resolve_export(&export).module().as_ref(),
+        "a.q.r",
+        "an export led by an alias"
+    );
+}
+
+// spec: 08-modules.md §8.11.2.1 — a route's target reads through the routes
+// declared before it only, so no route resolves through itself or a later one.
+#[test]
+fn alias_row_reads_a_routes_target_through_earlier_routes_only() {
+    let p = import_alias("a.q", "p");
+    let s = import_alias("p.r", "s");
+    let earlier_first = spans(vec![p.clone(), s.clone()]);
+    let later_first = spans(vec![s.clone(), p.clone()]);
+    let read_s = |specs: &[ImportSpec]| {
+        let resolver = SpecResolver::of(std::iter::empty(), specs, &[]);
+        let own = specs
+            .iter()
+            .find(|spec| spec.alias.as_ref().unwrap().as_ref() == "s");
+        resolved_import(&resolver, own.unwrap())
+    };
+    assert_eq!(read_s(&earlier_first), "a.q.r", "through the earlier `p`");
+    assert_eq!(read_s(&later_first), "p.r", "a later `p` is not read");
+    let self_led = spans(vec![import_alias("p.x", "p")]);
+    let resolver = SpecResolver::of(std::iter::empty(), &self_led, &[]);
+    assert_eq!(
+        resolved_import(&resolver, &self_led[0]),
+        "p.x",
+        "not through itself"
+    );
+    assert_eq!(
+        resolved_import(&resolver, &specific_spec("p.r", "h")),
+        "p.x.r",
+        "a spec without an alias reads the route"
+    );
+}
+
+// spec: 08-modules.md §8.11.2.1 — routes are ordered imports, then mounts
+// (int §6.9.7, ruled 2026-12-15): an import alias whose target is led by a
+// mount written before it names the top-level path, and a mount whose target
+// is led by an import alias written after it reads through the alias.
+#[test]
+fn alias_row_orders_import_aliases_before_mounts() {
+    let mount_first = mount("a.q", "m", ImportNames::None);
+    let import_led_by_mount = ImportSpec {
+        span: Span::new(60, 70),
+        ..import_alias("m.r", "s")
+    };
+    let resolver = SpecResolver::of(
+        std::iter::empty(),
+        std::slice::from_ref(&import_led_by_mount),
+        std::slice::from_ref(&mount_first),
+    );
+    assert_eq!(
+        resolved_import(&resolver, &import_led_by_mount),
+        "m.r",
+        "an import alias does not read a mount"
+    );
+
+    let mount_led_by_import = ExportSpec {
+        span: Span::new(0, 5),
+        ..mount("p.r", "n", ImportNames::None)
+    };
+    let import_after = ImportSpec {
+        span: Span::new(60, 70),
+        ..import_alias("a.q", "p")
+    };
+    let resolver = SpecResolver::of(
+        std::iter::empty(),
+        std::slice::from_ref(&import_after),
+        std::slice::from_ref(&mount_led_by_import),
+    );
+    assert_eq!(
+        resolver
+            .resolve_export(&mount_led_by_import)
+            .module()
+            .as_ref(),
+        "a.q.r",
+        "a mount reads an import alias written after it"
+    );
+}
+
+// spec: 08-modules.md §8.3.8, §8.11.2.1 — `super` is the parent and reads
+// through no route, also beside an alias named like the parent's leading
+// segment, both as a spec and as a route's target.
+#[test]
+fn alias_row_never_reads_super_through_an_alias() {
+    let aliases = spans(vec![import_alias("x", "a"), parent_import_alias("a", "s")]);
+    let resolver = SpecResolver::of(std::iter::empty(), &aliases, &[]);
+    let super_spec = ImportSpec {
+        alias: None,
+        ..parent_import_alias("a", "unused")
+    };
+    assert_eq!(resolved_import(&resolver, &super_spec), "a", "as a spec");
+    assert_eq!(
+        resolved_import(&resolver, &aliases[1]),
+        "a",
+        "as a route's target"
+    );
+    assert_eq!(
+        resolved_import(&resolver, &specific_spec("s.t", "h")),
+        "a.t",
+        "a path led by that route"
+    );
+    assert_eq!(
+        resolved_import(&resolver, &specific_spec("a", "h")),
+        "x",
+        "control: the written path `a` reads the alias"
+    );
 }
 
 /// Tables for both the root `q` and the child `a.q`, each defining a public
@@ -455,16 +601,16 @@ fn aliased_spec(module: &str, alias: &str) -> ImportSpec {
     }
 }
 
-// spec: 08-modules.md §8.11.2 item 1, §8.3.4 — with tables for both `q` and
-// `a.q`, an import installs from, and its alias targets, the module its spec
-// was resolved to; neither table's existence redirects it.
+// spec: 08-modules.md §8.11.2.1, §8.3.4 — with tables for both `q` and `a.q`,
+// an import of `q` installs from, and its alias targets, the top-level `q`
+// whether or not `a` declares `(mod q)`.
 #[test]
 fn import_installs_from_its_resolved_module() {
     let a = ModuleFullPath::from("a");
-    for (declarations, expected) in [(vec![mod_decl("q")], "a.q"), (vec![], "q")] {
+    for (declarations, expected) in [(vec![mod_decl("q")], "q"), (vec![], "q")] {
         let tables = root_and_child_q();
         let aliases = ModuleAliases::default();
-        let declared = DeclaredChildren::of(&a, &declarations);
+        let declared = SpecResolver::of(&declarations, &[], &[]);
         let spec = aliased_spec("q", "qq");
         install_imports(
             &tables,
@@ -482,18 +628,19 @@ fn import_installs_from_its_resolved_module() {
     }
 }
 
-// spec: 08-modules.md §8.11.2 item 1, §8.4 — a re-export installs from the
-// module its spec was resolved to.
+// spec: 08-modules.md §8.11.2.1, §8.4 — a re-export of `q` installs from the
+// top-level `q` whether or not `a` declares `(mod q)`.
 #[test]
 fn export_installs_from_its_resolved_module() {
     let a = ModuleFullPath::from("a");
-    for (declarations, expected) in [(vec![mod_decl("q")], "a.q"), (vec![], "q")] {
+    for (declarations, expected) in [(vec![mod_decl("q")], "q"), (vec![], "q")] {
         let tables = root_and_child_q();
-        let declared = DeclaredChildren::of(&a, &declarations);
+        let declared = SpecResolver::of(&declarations, &[], &[]);
         let spec = specific_export("q", "g");
         install_exports(
             &tables,
             &a,
+            None,
             &no_pf(),
             None,
             &[declared.resolve_export(&spec)],
@@ -504,15 +651,15 @@ fn export_installs_from_its_resolved_module() {
     }
 }
 
-// spec: 08-modules.md §8.11.2 item 1, §8.5.4 edge 2 — a spec resolved to the
-// declared child `a.q` whose table is missing is an error naming `a.q`; the root
-// `q` table does not stand in for it.
+// spec: 08-modules.md §8.11.2.1, §8.5.4 edge 2 — inside `a` declaring `(mod q)`,
+// a spec of `q` whose top-level table is missing is an error naming `q`; the
+// child `a.q` does not stand in for it.
 #[test]
 fn missing_resolved_module_is_an_error_naming_it() {
     let a = ModuleFullPath::from("a");
     let tables = root_and_child_q();
-    tables.remove(&ModuleFullPath::from("a.q"));
-    let declared = DeclaredChildren::of(&a, &[mod_decl("q")]);
+    tables.remove(&ModuleFullPath::from("q"));
+    let declared = SpecResolver::of(&[mod_decl("q")], &[], &[]);
     let import = specific_spec("q", "g");
     let export = specific_export("q", "g");
     let outcomes = [
@@ -527,6 +674,7 @@ fn missing_resolved_module_is_an_error_naming_it() {
         install_exports(
             &tables,
             &a,
+            None,
             &no_pf(),
             None,
             &[declared.resolve_export(&export)],
@@ -535,9 +683,9 @@ fn missing_resolved_module_is_an_error_naming_it() {
     for outcome in outcomes {
         match outcome {
             Err(CranelispError::TypeError { message, .. }) => {
-                assert!(message.contains("unknown module 'a.q'"), "{message}")
+                assert!(message.contains("unknown module 'q'"), "{message}")
             }
-            other => panic!("expected an error naming `a.q`, got {other:?}"),
+            other => panic!("expected an error naming `q`, got {other:?}"),
         }
     }
     assert!(
@@ -546,7 +694,7 @@ fn missing_resolved_module_is_an_error_naming_it() {
             .unwrap()
             .name_candidates(&Symbol::from("g"))
             .is_empty(),
-        "nothing is installed from the root `q`"
+        "nothing is installed from the child `a.q`"
     );
 }
 
@@ -628,7 +776,7 @@ fn session_env_reregisters_import_alias() {
     let tables = tables();
     ensure(&tables, "m");
     let aliased = ImportSpec {
-        module_path: ModuleFullPath::from("util"),
+        module: cranelisp_types::ModuleReference::Path(ModuleFullPath::from("util")),
         alias: Some(cranelisp_types::ModuleName::from("u")),
         names: ImportNames::Glob,
         span: Span::SYNTHETIC,
@@ -648,9 +796,8 @@ fn session_env_reregisters_import_alias() {
     );
 }
 
-// spec: spec/08-modules.md §8.3.4, §8.11.2 item 1 — a restored table's import
-// alias targets the module its spec names: the declared child `a.q` under
-// `(mod q)`, the root `q` otherwise.
+// spec: spec/08-modules.md §8.3.4, §8.11.2.1 — a restored table's import alias
+// of `q` targets the top-level `q`, with or without `(mod q)`.
 #[test]
 fn session_env_import_alias_targets_the_resolved_module() {
     let alias_target = |declared: bool| {
@@ -659,7 +806,7 @@ fn session_env_import_alias_targets_the_resolved_module() {
         {
             let mut table = tables.get_mut(&ModuleFullPath::from("a")).unwrap();
             table.imports = vec![ImportSpec {
-                module_path: ModuleFullPath::from("q"),
+                module: cranelisp_types::ModuleReference::Path(ModuleFullPath::from("q")),
                 alias: Some(cranelisp_types::ModuleName::from("qq")),
                 names: ImportNames::None,
                 span: Span::SYNTHETIC,
@@ -675,7 +822,7 @@ fn session_env_import_alias_targets_the_resolved_module() {
             .get(&ModuleFullPath::from("a.qq"))
             .map(|entry| entry.target.to_string())
     };
-    assert_eq!(alias_target(true).as_deref(), Some("a.q"), "declared");
+    assert_eq!(alias_target(true).as_deref(), Some("q"), "declared");
     assert_eq!(alias_target(false).as_deref(), Some("q"), "undeclared");
 }
 
@@ -688,34 +835,37 @@ fn mod_decl(name: &str) -> cranelisp_types::ModDecl {
     }
 }
 
-// Submodule short-name aliases are re-registered under their declaring-module
-// scope → `<module>.<name>` — mirror of `register_submodule_alias`.
+// spec: spec/08-modules.md §8.11.2.1 — a restored table with a declared child
+// writes no entry under the child's name; its import alias and mount are
+// written (int §6.9.8 row 2).
 #[test]
-fn session_env_reregisters_submodule_alias() {
+fn session_env_writes_no_entry_under_a_declared_childs_name() {
     let tables = tables();
     ensure(&tables, "shell");
     {
         let mut g = tables.get_mut(&ModuleFullPath::from("shell")).unwrap();
-        g.submodules = vec![cranelisp_types::ModDecl {
-            name: cranelisp_types::ModuleName::from("child"),
-            visibility: Visibility::Private,
-            inline_body: None,
-            span: Span::SYNTHETIC,
-        }];
+        g.submodules = vec![mod_decl("child")];
+        g.imports = vec![import_alias("util", "u")];
+        g.exports = vec![mount("lib", "m", ImportNames::None)];
     }
     let (aliases, fallback) = env_maps();
     install_module_session_env(&tables, &ModuleFullPath::from("shell"), &aliases, &fallback)
         .unwrap();
-    let entry = aliases.get(&ModuleFullPath::from("shell.child"));
     assert!(
-        entry.is_some(),
-        "module-scoped submodule alias `shell.child` must be registered"
+        aliases.get(&ModuleFullPath::from("shell.child")).is_none(),
+        "no entry under the declared child's name"
     );
+    let target = |key: &str| {
+        aliases
+            .get(&ModuleFullPath::from(key))
+            .map(|entry| entry.target.to_string())
+    };
     assert_eq!(
-        entry.unwrap().target.as_ref(),
-        "shell.child",
-        "the short-name alias must point at the full submodule path",
+        target("shell.u").as_deref(),
+        Some("util"),
+        "the import alias"
     );
+    assert_eq!(target("shell.m").as_deref(), Some("lib"), "the mount");
 }
 
 // Idempotent: re-running yields the same bit (a cache-restore install
@@ -840,7 +990,7 @@ fn trait_decl(name: &str) -> Binding<Code> {
         Decl::Trait(TraitRecord::new(
             cranelisp_types::TraitDeclInfo {
                 name: cranelisp_types::TraitName::from(name),
-                type_params: vec![],
+                head: cranelisp_types::TraitHead::Plain,
                 methods: vec![],
             },
             None,
@@ -1169,7 +1319,7 @@ fn entry_tables() -> SessionTables {
 
 fn entries_spec(module: &str, entries: Vec<ImportEntry>) -> ImportSpec {
     ImportSpec {
-        module_path: ModuleFullPath::from(module),
+        module: cranelisp_types::ModuleReference::Path(ModuleFullPath::from(module)),
         alias: None,
         names: ImportNames::Specific(entries),
         span: Span::SYNTHETIC,
@@ -1255,7 +1405,7 @@ fn renamed_entry_binds_local_only() {
     assert!(bound_sources(&tables, "square").is_empty());
 
     let export = ExportSpec {
-        module_path: ModuleFullPath::from("lib"),
+        module: cranelisp_types::ModuleReference::Path(ModuleFullPath::from("lib")),
         alias: None,
         names: ImportNames::Specific(vec![named("Shade.Red", "Crimson")]),
         span: Span::SYNTHETIC,
@@ -1285,7 +1435,7 @@ fn name_less_export_loads_nothing_and_mounts_nothing() {
     ensure(&tables, "user");
     let user = ModuleFullPath::from("user");
     let spec = ExportSpec {
-        module_path: ModuleFullPath::from("absent"),
+        module: cranelisp_types::ModuleReference::Path(ModuleFullPath::from("absent")),
         alias: None,
         names: ImportNames::None,
         span: Span::SYNTHETIC,
@@ -1294,16 +1444,25 @@ fn name_less_export_loads_nothing_and_mounts_nothing() {
     install_export_specs(&tables, "user", std::slice::from_ref(&spec))
         .expect("a name-less export reads no table");
     let aliases = ModuleAliases::default();
-    let declared = DeclaredChildren::of(&user, std::iter::empty());
-    ModuleRoutes::declared(declared.clone(), &[], &[])
-        .install_export_mount(&user, &aliases, &declared.resolve_export(&spec))
-        .unwrap();
+    let declared = SpecResolver::of(std::iter::empty(), &[], &[]);
+    install_exports(
+        &tables,
+        &user,
+        Some((
+            &mut ModuleRoutes::declared(declared.clone(), &[], &[]),
+            &aliases,
+        )),
+        &no_pf(),
+        None,
+        &[declared.resolve_export(&spec)],
+    )
+    .unwrap();
     assert!(aliases.is_empty(), "no alias, no mount");
 }
 
 fn mount(module: &str, alias: &str, names: ImportNames) -> ExportSpec {
     ExportSpec {
-        module_path: ModuleFullPath::from(module),
+        module: cranelisp_types::ModuleReference::Path(ModuleFullPath::from(module)),
         alias: Some(ModuleName::from(alias)),
         names,
         span: Span::new(40, 50),
@@ -1312,7 +1471,7 @@ fn mount(module: &str, alias: &str, names: ImportNames) -> ExportSpec {
 
 fn import_alias(module: &str, alias: &str) -> ImportSpec {
     ImportSpec {
-        module_path: ModuleFullPath::from(module),
+        module: cranelisp_types::ModuleReference::Path(ModuleFullPath::from(module)),
         alias: Some(ModuleName::from(alias)),
         names: ImportNames::None,
         span: Span::new(10, 20),
@@ -1333,18 +1492,26 @@ fn fresh_routes(
     declarations: &[Declared],
 ) -> Result<(), CranelispError> {
     let p = ModuleFullPath::from("p");
-    let declared = DeclaredChildren::of(&p, children);
+    let declared = SpecResolver::of(children, &[], &[]);
     let mut imports = Vec::new();
     let mut exports = Vec::new();
     for declaration in declarations {
         let mut routes = ModuleRoutes::declared(declared.clone(), &imports, &exports);
         match declaration {
             Declared::Import(spec) => {
-                routes.install_import_alias(&p, aliases, &declared.resolve_import(spec))?;
+                if let Some(alias) =
+                    routes.check_import_alias(&p, &declared.resolve_import(spec))?
+                {
+                    alias.write(aliases);
+                }
                 imports.push(spec.clone());
             }
             Declared::Export(spec) => {
-                routes.install_export_mount(&p, aliases, &declared.resolve_export(spec))?;
+                if let Some(mount) =
+                    routes.check_export_mount(&p, &declared.resolve_export(spec))?
+                {
+                    mount.write(aliases);
+                }
                 exports.push(spec.clone());
             }
         }
@@ -1626,8 +1793,8 @@ fn installer_refuses_a_private_submodule_outside_its_parent_subtree() {
     for (importer, spec, allowed) in cases {
         let tables = private_child_tables();
         ensure(&tables, "user");
-        let label = format!("{importer} <- {}", spec.module_path);
-        let name = Symbol::from(if spec.module_path.as_ref() == "host.internal.deep" {
+        let label = format!("{importer} <- {}", written_module(&spec.module));
+        let name = Symbol::from(if written_module(&spec.module) == "host.internal.deep" {
             "g"
         } else {
             "f"
@@ -1647,4 +1814,75 @@ fn installer_refuses_a_private_submodule_outside_its_parent_subtree() {
             assert!(!bound, "{label}: the refused import binds nothing");
         }
     }
+}
+
+/// A spec's module as written: its path, or `super`.
+fn written_module(reference: &cranelisp_types::ModuleReference) -> &str {
+    match reference {
+        cranelisp_types::ModuleReference::Path(path) => path.as_ref(),
+        cranelisp_types::ModuleReference::Parent(_) => "super",
+    }
+}
+
+// spec: spec/08-modules.md §8.8.1 — the implicit prelude import is turned off
+// by a spec spelled `prelude`: a `Path(prelude)` does, a `Parent` whose path
+// is `prelude` does not, and a `Path(prelude)` beside an import alias named
+// `prelude` still does, because the test reads the spelling, not the alias's
+// target (int §6.9.8 row 8).
+#[test]
+fn prelude_fallback_reads_the_spelling_of_a_path() {
+    let module = ModuleFullPath::from("prelude.m");
+    let spelled = specific_spec("prelude", "f");
+    let parent = ImportSpec {
+        module: cranelisp_types::ModuleReference::Parent(ModuleFullPath::from("prelude")),
+        ..specific_spec("unused", "f")
+    };
+    let alias = import_alias("other", "prelude");
+    assert!(!gets_prelude_fallback(
+        &module,
+        std::slice::from_ref(&spelled),
+        &[]
+    ));
+    assert!(gets_prelude_fallback(
+        &module,
+        std::slice::from_ref(&parent),
+        &[]
+    ));
+    assert!(!gets_prelude_fallback(
+        &module,
+        &[alias.clone(), spelled],
+        &[]
+    ));
+    assert!(
+        gets_prelude_fallback(&module, &[alias], &[]),
+        "control: the alias alone"
+    );
+}
+
+// spec: spec/08-modules.md §8.5.4 edge 5; design/int/s130-src-defects.md §24
+// row 9 — the installer called with two modules at once, as the index worker
+// calls it, writes no name, no alias and no lookup dependency when the second
+// is refused; and the same call put right writes both.
+#[test]
+fn a_refused_import_batch_writes_nothing() {
+    let user = ModuleFullPath::from("user");
+    let tables = root_and_child_q();
+    ensure(&tables, "user");
+    let aliases = ModuleAliases::default();
+    let first = aliased_spec("q", "qq");
+    let written = |tables: &SessionTables| {
+        let table = tables.get(&user).unwrap();
+        (
+            table.name_candidates(&Symbol::from("g")).len(),
+            table.lookup_dependencies().count(),
+        )
+    };
+    let refused = [first.clone(), specific_spec("a.q", "nosuch")];
+    install_import_specs(&tables, "user", &aliases, &refused).expect_err("no such name");
+    assert_eq!(written(&tables), (0, 0));
+    assert!(aliases.is_empty());
+
+    install_import_specs(&tables, "user", &aliases, &[first]).unwrap();
+    assert_eq!(written(&tables), (1, 1));
+    assert_eq!(aliases.len(), 1);
 }

@@ -309,25 +309,37 @@ where
             MonoExpr::BoolLit { value, .. } => self.compile_bool_lit(*value),
             MonoExpr::StringLit { value, span, .. } => self.compile_string_lit(value, *span),
             MonoExpr::Var {
-                name,
                 span,
                 resolved_call,
                 resolution,
                 ty,
                 ..
-            } => {
-                if let Some(occurrence) = self.plan.occurrence(expr) {
-                    return self.compile_occurrence(name, occurrence, *span);
+            } => match resolution {
+                VarRef::Local {
+                    binder,
+                    binding_span,
+                } => {
+                    // Typecheck bound this reference to a local, so a binder the
+                    // plan does not know is a producer or backend contract breach.
+                    let occurrence =
+                        self.plan
+                            .occurrence(expr)
+                            .ok_or_else(|| CranelispError::CodegenError {
+                                message: format!(
+                                    "internal invariant violation (VarRef::Local): binder \
+                                 '{binder}' is absent from the backend scope stack \
+                                 (binding-form span {}..{})",
+                                    binding_span.start, binding_span.end
+                                ),
+                                location: cranelisp_types::ErrorLocation::from_span(*span),
+                            })?;
+                    self.compile_occurrence(binder, occurrence, *span)
                 }
-                let inferred = ty.to_type();
-                self.compile_var(
-                    name,
-                    *span,
-                    resolved_call.as_deref(),
-                    Some(&inferred),
-                    resolution,
-                )
-            }
+                VarRef::Global(fq) => {
+                    let inferred = ty.to_type();
+                    self.compile_var(fq, *span, resolved_call.as_deref(), Some(&inferred))
+                }
+            },
             MonoExpr::Let {
                 bindings,
                 body,
@@ -451,9 +463,13 @@ where
             (Some(Occurrence::Owned { binder, .. }), _) => {
                 self.binders.get(&binder).map(|store| &store.ty)
             }
-            (Some(Occurrence::Capture), MonoExpr::Var { name, .. }) => {
-                self.captures.get(name).map(|capture| capture.ty())
-            }
+            (
+                Some(Occurrence::Capture),
+                MonoExpr::Var {
+                    resolution: VarRef::Local { binder, .. },
+                    ..
+                },
+            ) => self.captures.get(binder).map(|capture| capture.ty()),
             _ => None,
         };
         match recorded {
@@ -893,7 +909,6 @@ mod self_call_tests {
         // No carrier ⇒ a `VarRef::Local` (a scope-stack/shadow reference); the
         // is_self_call carrier arm never matches a `Local`.
         MonoExpr::Var {
-            name: Symbol::from(name),
             span: Span::new(0, 1),
             resolved_call: None,
             ty: int(),
@@ -904,9 +919,8 @@ mod self_call_tests {
         }
     }
     /// A `Var` carrying a `VarRef::Global` storage FQ — the fp1 carrier shape.
-    fn var_with_target(name: &str, module: &str, symbol: &str) -> MonoExpr {
+    fn var_with_target(module: &str, symbol: &str) -> MonoExpr {
         MonoExpr::Var {
-            name: Symbol::from(name),
             span: Span::new(0, 1),
             resolved_call: None,
             ty: int(),
@@ -917,14 +931,14 @@ mod self_call_tests {
         }
     }
     // spec: design/backend/backend.md §2.7.1 — a callee whose storage carrier is
-    // the current fn's identity is a self-call whatever its written name; a
-    // carrier in another module is not.
+    // the current fn's identity is a self-call; a carrier in another module is
+    // not, and a local reference never is.
     #[test]
     fn self_call_is_decided_by_the_carrier_module_and_symbol() {
         let f = Symbol::from("s1");
-        let callee = var_with_target("qloop", "user", "s1");
+        let callee = var_with_target("user", "s1");
         assert!(is_self_call(&callee, None, &m(), Some(&f)));
-        let foreign = var_with_target("qloop", "other", "s1");
+        let foreign = var_with_target("other", "s1");
         assert!(!is_self_call(&foreign, None, &m(), Some(&f)));
         assert!(!is_self_call(&var("s1"), None, &m(), Some(&f)));
     }

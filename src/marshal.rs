@@ -5,15 +5,15 @@
 //! child transfers its owner to the parent, and reading uses a borrow tied to
 //! the live root.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use cranelisp_intrinsics::alloc::HeapAdt;
 use cranelisp_intrinsics::handle::{Borrowed, Owned};
 
 use cranelisp_types::{
-    SLIST_REPR, Sexp, Span, SumRepr, SumWord, TAG_SCONS, TAG_SEXP_ANNOTATED, TAG_SEXP_BOOL,
-    TAG_SEXP_BRACKET, TAG_SEXP_FLOAT, TAG_SEXP_INT, TAG_SEXP_LIST, TAG_SEXP_STR, TAG_SEXP_SYM,
-    TAG_SNIL,
+    ModuleFullPath, ReferenceScope, SLIST_REPR, Sexp, Span, SumRepr, SumWord, TAG_SCONS,
+    TAG_SEXP_ANNOTATED, TAG_SEXP_BOOL, TAG_SEXP_BRACKET, TAG_SEXP_FLOAT, TAG_SEXP_INT,
+    TAG_SEXP_LIST, TAG_SEXP_STR, TAG_SEXP_SYM, TAG_SNIL,
 };
 
 // Sexp and SList cells are data-constructor values; their layout is
@@ -32,12 +32,12 @@ const FIELD1_OFFSET: usize = HeapAdt::field_offset(1) as usize;
 /// transferred into their parent, so the returned root owns the complete tree.
 #[cfg(test)]
 pub fn sexp_to_runtime(sexp: &Sexp) -> Owned {
-    marshal(sexp, &mut |_| {})
+    marshal(sexp, &mut |_, _, _| {})
 }
 
 /// One macro call's marshalled argument list, and a held reference on the
 /// name string of every argument symbol
-/// (`design/int/expansion-qualification-scope.md` §2.7).
+/// (`design/int/expansion-qualification-scope.md` §2.7, §5.2).
 pub(crate) struct ClauseCall {
     pub(crate) args: Owned,
     pub(crate) held: HeldSymbolNames,
@@ -46,16 +46,27 @@ pub(crate) struct ClauseCall {
 /// References the host holds on argument symbol names for one clause call. A
 /// held string's count is never one, so it is neither freed nor rewritten in
 /// place, and its address names it alone while the call lasts. It is released
-/// only by [`take_clause_result`].
-pub(crate) struct HeldSymbolNames(Vec<Owned>);
+/// only by [`take_clause_result`]. Each name is kept with its argument
+/// symbol's span and scope.
+pub(crate) struct HeldSymbolNames(Vec<(Owned, HeldArgument)>);
+
+/// The argument symbol a held name string came from.
+#[derive(Clone)]
+struct HeldArgument {
+    span: Span,
+    scope: ReferenceScope,
+}
 
 impl HeldSymbolNames {
-    fn identities(&self) -> HashSet<i64> {
-        self.0.iter().map(Owned::raw_for_read).collect()
+    fn identities(&self) -> HashMap<i64, HeldArgument> {
+        self.0
+            .iter()
+            .map(|(name, argument)| (name.raw_for_read(), argument.clone()))
+            .collect()
     }
 
     fn release(self) {
-        for name in self.0 {
+        for (name, _) in self.0 {
             cranelisp_intrinsics::rc::consume_shallow(name);
         }
     }
@@ -65,7 +76,15 @@ impl HeldSymbolNames {
 /// reference on each argument symbol's name.
 pub(crate) fn marshal_clause_call(args: &[Sexp]) -> ClauseCall {
     let mut held = Vec::new();
-    let mut hold = |name: Borrowed<'_>| held.push(name.to_owned());
+    let mut hold = |name: Borrowed<'_>, span: Span, scope: &ReferenceScope| {
+        held.push((
+            name.to_owned(),
+            HeldArgument {
+                span,
+                scope: scope.clone(),
+            },
+        ))
+    };
     let marshalled = args.iter().map(|arg| marshal(arg, &mut hold)).collect();
     ClauseCall {
         args: build_runtime_slist(marshalled),
@@ -73,12 +92,16 @@ pub(crate) fn marshal_clause_call(args: &[Sexp]) -> ClauseCall {
     }
 }
 
-/// A clause's result copied to a compiler `Sexp`, with fresh synthetic spans.
-/// `caller_text` holds the span of every symbol whose name is one of the call's
-/// held argument strings.
+/// A clause's result copied to a compiler `Sexp`, with fresh synthetic spans
+/// and each symbol's scope (`design/int/expansion-qualification-scope.md`
+/// §5.2): a symbol whose name is one of the call's held argument strings
+/// takes its argument symbol's scope, and every other symbol is the
+/// template's, `Module` of the macro's defining module. `caller_text` maps the
+/// span of each argument's symbol to the span of the argument symbol it came
+/// from.
 pub(crate) struct Expansion {
     pub(crate) sexp: Sexp,
-    pub(crate) caller_text: HashSet<Span>,
+    pub(crate) caller_text: HashMap<Span, Span>,
 }
 
 /// Why a clause's result is refused.
@@ -95,13 +118,15 @@ pub(crate) enum InvalidClauseResult {
 pub(crate) fn take_clause_result(
     result_word: i64,
     held: HeldSymbolNames,
+    defining_module: &ModuleFullPath,
 ) -> Result<Expansion, InvalidClauseResult> {
     // SAFETY: the macro-clause ABI transfers one owned `Sexp` result word to
     // the host. Every `Sexp` constructor has a field, so the word is a block.
     let result = unsafe { Owned::from_abi(result_word) };
     let mut reader = Unmarshal {
         caller_names: held.identities(),
-        caller_text: HashSet::new(),
+        caller_text: HashMap::new(),
+        template_scope: ReferenceScope::Module(defining_module.clone()),
         span: cranelisp_frontend::next_synthetic_span,
         level: 0,
         too_deep: false,
@@ -123,9 +148,9 @@ pub(crate) fn take_clause_result(
     outcome
 }
 
-/// Marshal `sexp`, offering each symbol's name string to `hold` before the
-/// string is stored in its cell.
-fn marshal(sexp: &Sexp, hold: &mut dyn FnMut(Borrowed<'_>)) -> Owned {
+/// Marshal `sexp`, offering each symbol's name string and span to `hold`
+/// before the string is stored in its cell.
+fn marshal(sexp: &Sexp, hold: &mut dyn FnMut(Borrowed<'_>, Span, &ReferenceScope)) -> Owned {
     match sexp {
         Sexp::Int(n, _) => alloc_sexp_cell(TAG_SEXP_INT, StoredField::Scalar(*n)),
         Sexp::Float(f, _) => {
@@ -137,9 +162,9 @@ fn marshal(sexp: &Sexp, hold: &mut dyn FnMut(Borrowed<'_>)) -> Owned {
         Sexp::Str(s, _) => {
             alloc_sexp_cell(TAG_SEXP_STR, StoredField::Owned(alloc_runtime_string(s)))
         }
-        Sexp::Symbol(s, _) => {
+        Sexp::Symbol(s, span, scope) => {
             let name = alloc_runtime_string(s);
-            hold(name.as_borrowed());
+            hold(name.as_borrowed(), *span, scope);
             alloc_sexp_cell(TAG_SEXP_SYM, StoredField::Owned(name))
         }
         Sexp::List(children, _) => {
@@ -179,8 +204,9 @@ fn marshal(sexp: &Sexp, hold: &mut dyn FnMut(Borrowed<'_>)) -> Owned {
 #[cfg(test)]
 pub fn runtime_to_sexp(val: Borrowed<'_>) -> Sexp {
     Unmarshal {
-        caller_names: HashSet::new(),
-        caller_text: HashSet::new(),
+        caller_names: HashMap::new(),
+        caller_text: HashMap::new(),
+        template_scope: ReferenceScope::Enclosing,
         span: || Span::SYNTHETIC,
         level: 0,
         too_deep: false,
@@ -189,11 +215,13 @@ pub fn runtime_to_sexp(val: Borrowed<'_>) -> Sexp {
 }
 
 /// One copy of a runtime Sexp tree. Each node takes a span from `span`; a
-/// symbol whose name string is one of `caller_names` records its span in
-/// `caller_text`.
+/// symbol whose name string is one of `caller_names` takes its argument's
+/// scope and records its span, with its argument's, in `caller_text`, and
+/// every other symbol takes `template_scope`.
 struct Unmarshal {
-    caller_names: HashSet<i64>,
-    caller_text: HashSet<Span>,
+    caller_names: HashMap<i64, HeldArgument>,
+    caller_text: HashMap<Span, Span>,
+    template_scope: ReferenceScope,
     span: fn() -> Span,
     /// The nesting level of the innermost list, vector or annotated form
     /// being read; a root list is level 1.
@@ -251,10 +279,14 @@ impl Unmarshal {
             TAG_SEXP_SYM => {
                 let name = unsafe { val.field(FIELD0_OFFSET) };
                 let span = (self.span)();
-                if self.caller_names.contains(&name.raw_for_read()) {
-                    self.caller_text.insert(span);
-                }
-                Sexp::Symbol(read_runtime_string(name), span)
+                let scope = match self.caller_names.get(&name.raw_for_read()) {
+                    Some(argument) => {
+                        self.caller_text.insert(span, argument.span);
+                        argument.scope.clone()
+                    }
+                    None => self.template_scope.clone(),
+                };
+                Sexp::Symbol(read_runtime_string(name), span, scope)
             }
             TAG_SEXP_LIST => {
                 let children = self.read_slist(unsafe { val.field(FIELD0_OFFSET) });
@@ -326,7 +358,10 @@ fn empty_slist(repr: SumRepr) -> Owned {
 }
 
 /// Marshal a slice of compiler Sexps into a runtime SList.
-fn marshal_children_to_slist(children: &[Sexp], hold: &mut dyn FnMut(Borrowed<'_>)) -> Owned {
+fn marshal_children_to_slist(
+    children: &[Sexp],
+    hold: &mut dyn FnMut(Borrowed<'_>, Span, &ReferenceScope),
+) -> Owned {
     let marshalled = children.iter().map(|child| marshal(child, hold)).collect();
     build_runtime_slist(marshalled)
 }
@@ -389,7 +424,7 @@ fn alloc_scons(head: Owned, tail: Owned) -> Owned {
 // ---------------------------------------------------------------------------
 
 /// Allocate a runtime string from a Rust &str.
-fn alloc_runtime_string(s: &str) -> Owned {
+pub(crate) fn alloc_runtime_string(s: &str) -> Owned {
     let bytes = s.as_bytes();
     cranelisp_intrinsics::heap_string::heap_alloc_string(bytes.as_ptr(), bytes.len())
 }
@@ -435,8 +470,9 @@ mod tests {
 
     fn read_slist_to_vec(slist: Borrowed<'_>) -> Vec<Sexp> {
         Unmarshal {
-            caller_names: HashSet::new(),
-            caller_text: HashSet::new(),
+            caller_names: HashMap::new(),
+            caller_text: HashMap::new(),
+            template_scope: ReferenceScope::Enclosing,
             span: || Span::SYNTHETIC,
             level: 0,
             too_deep: false,
@@ -589,11 +625,15 @@ mod tests {
     // spec: 09-macros.md section 9.7 — marshal round-trip for Symbol
     #[test]
     fn roundtrip_sym() {
-        let sexp = Sexp::Symbol("foo".to_string(), Span::SYNTHETIC);
+        let sexp = Sexp::Symbol(
+            "foo".to_string(),
+            Span::SYNTHETIC,
+            cranelisp_types::ReferenceScope::Enclosing,
+        );
         let rt = sexp_to_runtime(&sexp);
         let back = runtime_to_sexp(rt.as_borrowed());
         cranelisp_intrinsics::drop::consume_sexp(rt);
-        assert!(matches!(back, Sexp::Symbol(s, _) if s == "foo"));
+        assert!(matches!(back, Sexp::Symbol(s, _, _) if s == "foo"));
     }
 
     // spec: 09-macros.md section 9.7 — marshal round-trip for List
@@ -602,7 +642,11 @@ mod tests {
         let sexp = Sexp::List(
             vec![
                 Sexp::Int(1, Span::SYNTHETIC),
-                Sexp::Symbol("x".to_string(), Span::SYNTHETIC),
+                Sexp::Symbol(
+                    "x".to_string(),
+                    Span::SYNTHETIC,
+                    cranelisp_types::ReferenceScope::Enclosing,
+                ),
             ],
             Span::SYNTHETIC,
         );
@@ -612,7 +656,7 @@ mod tests {
         if let Sexp::List(children, _) = &back {
             assert_eq!(children.len(), 2);
             assert!(matches!(&children[0], Sexp::Int(1, _)));
-            assert!(matches!(&children[1], Sexp::Symbol(s, _) if s == "x"));
+            assert!(matches!(&children[1], Sexp::Symbol(s, _, _) if s == "x"));
         } else {
             panic!("expected List, got {:?}", back);
         }
@@ -637,8 +681,16 @@ mod tests {
     fn roundtrip_bracket() {
         let sexp = Sexp::Bracket(
             vec![
-                Sexp::Symbol("a".to_string(), Span::SYNTHETIC),
-                Sexp::Symbol("b".to_string(), Span::SYNTHETIC),
+                Sexp::Symbol(
+                    "a".to_string(),
+                    Span::SYNTHETIC,
+                    cranelisp_types::ReferenceScope::Enclosing,
+                ),
+                Sexp::Symbol(
+                    "b".to_string(),
+                    Span::SYNTHETIC,
+                    cranelisp_types::ReferenceScope::Enclosing,
+                ),
             ],
             Span::SYNTHETIC,
         );
@@ -647,8 +699,8 @@ mod tests {
         cranelisp_intrinsics::drop::consume_sexp(rt);
         if let Sexp::Bracket(children, _) = &back {
             assert_eq!(children.len(), 2);
-            assert!(matches!(&children[0], Sexp::Symbol(s, _) if s == "a"));
-            assert!(matches!(&children[1], Sexp::Symbol(s, _) if s == "b"));
+            assert!(matches!(&children[0], Sexp::Symbol(s, _, _) if s == "a"));
+            assert!(matches!(&children[1], Sexp::Symbol(s, _, _) if s == "b"));
         } else {
             panic!("expected Bracket");
         }
@@ -772,10 +824,18 @@ mod tests {
         // (SexpList [a (SexpList [b 1]) "d"]).
         let arg = Sexp::List(
             vec![
-                Sexp::Symbol("a".to_string(), Span::SYNTHETIC),
+                Sexp::Symbol(
+                    "a".to_string(),
+                    Span::SYNTHETIC,
+                    cranelisp_types::ReferenceScope::Enclosing,
+                ),
                 Sexp::List(
                     vec![
-                        Sexp::Symbol("b".to_string(), Span::SYNTHETIC),
+                        Sexp::Symbol(
+                            "b".to_string(),
+                            Span::SYNTHETIC,
+                            cranelisp_types::ReferenceScope::Enclosing,
+                        ),
                         Sexp::Int(1, Span::SYNTHETIC),
                     ],
                     Span::SYNTHETIC,
@@ -809,14 +869,26 @@ mod tests {
             Sexp::Float(1.5, Span::SYNTHETIC),
             Sexp::Bool(true, Span::SYNTHETIC),
             Sexp::Str("s".to_string(), Span::SYNTHETIC),
-            Sexp::Symbol("y".to_string(), Span::SYNTHETIC),
+            Sexp::Symbol(
+                "y".to_string(),
+                Span::SYNTHETIC,
+                cranelisp_types::ReferenceScope::Enclosing,
+            ),
             Sexp::List(vec![Sexp::Int(2, Span::SYNTHETIC)], Span::SYNTHETIC),
             Sexp::Bracket(
-                vec![Sexp::Symbol("z".to_string(), Span::SYNTHETIC)],
+                vec![Sexp::Symbol(
+                    "z".to_string(),
+                    Span::SYNTHETIC,
+                    cranelisp_types::ReferenceScope::Enclosing,
+                )],
                 Span::SYNTHETIC,
             ),
             Sexp::Annotated {
-                annotation: Box::new(Sexp::Symbol("tag".to_string(), Span::SYNTHETIC)),
+                annotation: Box::new(Sexp::Symbol(
+                    "tag".to_string(),
+                    Span::SYNTHETIC,
+                    cranelisp_types::ReferenceScope::Enclosing,
+                )),
                 subject: Box::new(Sexp::Str("value".to_string(), Span::SYNTHETIC)),
                 span: Span::SYNTHETIC,
             },
@@ -905,22 +977,38 @@ mod tests {
     // --- E6: the held argument names (expansion-qualification-scope.md §2.7) ---
 
     fn sym(name: &str) -> Sexp {
-        Sexp::Symbol(name.to_string(), Span::SYNTHETIC)
+        Sexp::Symbol(
+            name.to_string(),
+            Span::SYNTHETIC,
+            cranelisp_types::ReferenceScope::Enclosing,
+        )
     }
+
+    /// The span of the argument symbol `x` in [`held_call`].
+    const X_SPAN: Span = Span { start: 3, end: 4 };
 
     /// Marshal `(x)` and `(y 1)`-shaped arguments, take a probe reference on
     /// each held name so it stays observable after the turn, and return the
     /// call, the names and their probes.
     fn held_call() -> (ClauseCall, Vec<i64>, Vec<Owned>) {
         let args = [
-            sym("x"),
+            Sexp::Symbol(
+                "x".to_string(),
+                X_SPAN,
+                cranelisp_types::ReferenceScope::Enclosing,
+            ),
             Sexp::List(
                 vec![sym("y"), Sexp::Int(1, Span::SYNTHETIC)],
                 Span::SYNTHETIC,
             ),
         ];
         let call = marshal_clause_call(&args);
-        let names: Vec<i64> = call.held.0.iter().map(Owned::raw_for_read).collect();
+        let names: Vec<i64> = call
+            .held
+            .0
+            .iter()
+            .map(|(name, _)| name.raw_for_read())
+            .collect();
         // SAFETY: each name is live: the argument tree and the hold own it.
         let probes = names
             .iter()
@@ -952,13 +1040,14 @@ mod tests {
         // SAFETY: `call.args` is a live SCons whose head is the first argument.
         let first = unsafe { call.args.as_borrowed().field(FIELD0_OFFSET) }.to_owned();
         cranelisp_intrinsics::drop::consume_slist(call.args);
-        let expansion = take_clause_result(first.into_raw(), call.held).unwrap();
+        let expansion = take_clause_result(first.into_raw(), call.held, &home()).unwrap();
 
-        assert!(matches!(&expansion.sexp, Sexp::Symbol(name, _) if name == "x"));
-        let Sexp::Symbol(_, span) = &expansion.sexp else {
+        assert!(matches!(&expansion.sexp, Sexp::Symbol(name, _, _) if name == "x"));
+        let Sexp::Symbol(_, span, _) = &expansion.sexp else {
             unreachable!("invariant: checked above")
         };
-        assert_eq!(expansion.caller_text, HashSet::from([*span]));
+        // The returned name maps to the span of the argument it came from.
+        assert_eq!(expansion.caller_text, HashMap::from([(*span, X_SPAN)]));
         assert_eq!(
             names.iter().map(|&n| cell_rc(n)).collect::<Vec<_>>(),
             [1, 1]
@@ -975,7 +1064,7 @@ mod tests {
         let limit = cranelisp_frontend::COMPILATION_NESTING_LIMIT;
         let word = sexp_to_runtime(&nested_list(limit + 1)).into_raw();
 
-        let outcome = take_clause_result(word, call.held);
+        let outcome = take_clause_result(word, call.held, &home());
 
         assert!(matches!(outcome, Err(InvalidClauseResult::TooDeep)));
         assert_eq!(
@@ -1007,7 +1096,7 @@ mod tests {
         }
         let held = marshal_clause_call(&[]);
         cranelisp_intrinsics::drop::consume_slist(held.args);
-        let outcome = take_clause_result(word.into_raw(), held.held);
+        let outcome = take_clause_result(word.into_raw(), held.held, &home());
         assert!(matches!(outcome, Err(InvalidClauseResult::TooDeep)));
     }
 
@@ -1021,7 +1110,7 @@ mod tests {
         let result = (1..limit).fold(leaf, |inner, _| Sexp::List(vec![inner], Span::SYNTHETIC));
         let held = marshal_clause_call(&[]);
         cranelisp_intrinsics::drop::consume_slist(held.args);
-        let outcome = take_clause_result(sexp_to_runtime(&result).into_raw(), held.held);
+        let outcome = take_clause_result(sexp_to_runtime(&result).into_raw(), held.held, &home());
         assert!(outcome.is_ok(), "an atom at the limit is admitted");
     }
 
@@ -1032,12 +1121,98 @@ mod tests {
             let held = marshal_clause_call(&[]);
             cranelisp_intrinsics::drop::consume_slist(held.args);
             let word = sexp_to_runtime(&nested_list(depth)).into_raw();
-            let outcome = take_clause_result(word, held.held);
+            let outcome = take_clause_result(word, held.held, &home());
             assert_eq!(
                 matches!(outcome, Err(InvalidClauseResult::TooDeep)),
                 refused,
                 "depth {depth}"
             );
         }
+    }
+
+    fn home() -> ModuleFullPath {
+        ModuleFullPath::from("h")
+    }
+
+    fn symbol(name: &str, scope: ReferenceScope) -> Sexp {
+        Sexp::Symbol(name.to_string(), Span::SYNTHETIC, scope)
+    }
+
+    fn scopes(sexp: &Sexp, out: &mut Vec<(String, ReferenceScope)>) {
+        match sexp {
+            Sexp::Symbol(name, _, scope) => out.push((name.clone(), scope.clone())),
+            Sexp::List(children, _) | Sexp::Bracket(children, _) => {
+                children.iter().for_each(|child| scopes(child, out))
+            }
+            _ => {}
+        }
+    }
+
+    /// Run a clause over `args` that returns `(f <first argument> <second
+    /// argument> x)`: `f` and `x` are the clause's own symbols, built fresh;
+    /// the two middle ones are the arguments' own name strings.
+    fn pass_through(args: &[Sexp], defining: &ModuleFullPath) -> Vec<(String, ReferenceScope)> {
+        let call = marshal_clause_call(args);
+        // SAFETY: `call.args` is a live two-element SList of argument cells.
+        let first = unsafe { call.args.as_borrowed().field(FIELD0_OFFSET) }.to_owned();
+        let rest = unsafe { call.args.as_borrowed().field(FIELD1_OFFSET) };
+        let second = unsafe { rest.field(FIELD0_OFFSET) }.to_owned();
+        cranelisp_intrinsics::drop::consume_slist(call.args);
+        let built = |name: &str| sexp_to_runtime(&symbol(name, ReferenceScope::Enclosing));
+        let list = build_runtime_slist(vec![built("f"), first, second, built("x")]);
+        let result = alloc_sexp_cell(TAG_SEXP_LIST, StoredField::Owned(list));
+        let expansion = take_clause_result(result.into_raw(), call.held, defining).unwrap();
+        let mut out = Vec::new();
+        scopes(&expansion.sexp, &mut out);
+        out
+    }
+
+    // spec: design/int/expansion-qualification-scope.md §5.9 row 1 — a clause
+    // result's own symbols carry `Module(defining)`; an argument's own symbol
+    // comes back with its argument's scope, `Enclosing` and `Module` both; a
+    // symbol the clause builds with an argument's spelling carries `Module`.
+    #[test]
+    fn a_clause_results_symbols_carry_the_defining_module_and_arguments_keep_theirs() {
+        let inner = ReferenceScope::Module(ModuleFullPath::from("g"));
+        let defining = ReferenceScope::Module(home());
+        let got = pass_through(
+            &[
+                symbol("x", ReferenceScope::Enclosing),
+                symbol("y", inner.clone()),
+            ],
+            &home(),
+        );
+        assert_eq!(
+            got,
+            vec![
+                ("f".to_string(), defining.clone()),
+                ("x".to_string(), ReferenceScope::Enclosing),
+                ("y".to_string(), inner),
+                // Built by the clause, spelled as the first argument.
+                ("x".to_string(), defining),
+            ]
+        );
+    }
+
+    // spec: design/int/expansion-qualification-scope.md §5.9 row 2 — the same
+    // for a macro of the module being compiled: its own symbols are
+    // `Module(current)`, so a caller's local of the spelling does not bind
+    // them (§9.8).
+    #[test]
+    fn a_current_module_macros_symbols_carry_its_module_too() {
+        let user = ModuleFullPath::from("user");
+        let got = pass_through(
+            &[
+                symbol("a", ReferenceScope::Enclosing),
+                symbol("b", ReferenceScope::Enclosing),
+            ],
+            &user,
+        );
+        assert_eq!(
+            got[0],
+            ("f".to_string(), ReferenceScope::Module(user.clone()))
+        );
+        assert_eq!(got[1].1, ReferenceScope::Enclosing);
+        assert_eq!(got[3], ("x".to_string(), ReferenceScope::Module(user)));
     }
 }

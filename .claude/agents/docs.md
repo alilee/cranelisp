@@ -1,8 +1,8 @@
 ---
 name: docs
 description: Own user/ so a reader can understand the language from prose
-provider: codex
-model: gpt-6.1-sol
+provider: claude
+model: claude-opus-5-6
 effort: medium
 ---
 

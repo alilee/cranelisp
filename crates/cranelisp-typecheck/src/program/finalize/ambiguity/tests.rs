@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::program::test_support::*;
+use cranelisp_types::ReferenceScope;
 
 // spec: spec/03-types.md §3.11.1 — a CODEGEN-REACHING unpinned polymorphic
 //       value is an ambiguity error. A `let`-bound `None` whose type stays
@@ -27,7 +28,11 @@ fn ambiguity_check_rejects_codegen_reaching_unpinned_let_binding() {
             arms: vec![
                 cranelisp_types::MatchArm {
                     pattern: cranelisp_types::Pattern::Constructor {
-                        name: cranelisp_types::SymbolRef::new(None, Symbol::from("None")),
+                        name: cranelisp_types::SymbolRef::new(
+                            None,
+                            Symbol::from("None"),
+                            ReferenceScope::Enclosing,
+                        ),
                         bindings: vec![],
                         span: span(73, 77),
                     },
@@ -40,7 +45,11 @@ fn ambiguity_check_rejects_codegen_reaching_unpinned_let_binding() {
                 },
                 cranelisp_types::MatchArm {
                     pattern: cranelisp_types::Pattern::Constructor {
-                        name: cranelisp_types::SymbolRef::new(None, Symbol::from("Some")),
+                        name: cranelisp_types::SymbolRef::new(
+                            None,
+                            Symbol::from("Some"),
+                            ReferenceScope::Enclosing,
+                        ),
                         bindings: vec![Symbol::from("_")],
                         span: span(82, 87),
                     },
@@ -141,7 +150,11 @@ fn mixed_adt_free_var_in_match_scrutinee_is_ambiguous() {
         arms: vec![
             cranelisp_types::MatchArm {
                 pattern: cranelisp_types::Pattern::Constructor {
-                    name: cranelisp_types::SymbolRef::new(None, Symbol::from("None")),
+                    name: cranelisp_types::SymbolRef::new(
+                        None,
+                        Symbol::from("None"),
+                        ReferenceScope::Enclosing,
+                    ),
                     bindings: vec![],
                     span: span(126, 130),
                 },
@@ -154,7 +167,11 @@ fn mixed_adt_free_var_in_match_scrutinee_is_ambiguous() {
             },
             cranelisp_types::MatchArm {
                 pattern: cranelisp_types::Pattern::Constructor {
-                    name: cranelisp_types::SymbolRef::new(None, Symbol::from("Some")),
+                    name: cranelisp_types::SymbolRef::new(
+                        None,
+                        Symbol::from("Some"),
+                        ReferenceScope::Enclosing,
+                    ),
                     bindings: vec![Symbol::from("_")],
                     span: span(135, 140),
                 },
@@ -382,8 +399,16 @@ fn default_method_body_resolves_in_trait_defining_module() {
 
     let impl_ = TraitImpl {
         head_con_var: None,
-        trait_name: cranelisp_types::TraitRef::new(None, TraitName::from("Foo")),
-        target: TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from("Int"))),
+        trait_name: cranelisp_types::TraitRef::new(
+            None,
+            TraitName::from("Foo"),
+            ReferenceScope::Enclosing,
+        ),
+        target: TypeExpr::Named(cranelisp_types::TypeRef::new(
+            None,
+            TypeName::from("Int"),
+            ReferenceScope::Enclosing,
+        )),
         type_constraints: vec![],
         methods: vec![Defn {
             name: Symbol::from("req"),

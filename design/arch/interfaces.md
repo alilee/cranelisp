@@ -33,7 +33,9 @@ compiler-synthesised nodes; span-keyed carriers treat it as outside their transp
   name), `ModuleName` (one path component), `ModuleFullPath` (dotted path), `TypeName`,
   `TraitName`, `JitSymbol` (mangled JIT name) and `LinkerSymbol` (linker-level name).
 - Syntactic-stage references keep as-written qualification: `SymbolRef`, `TypeRef` and
-  `TraitRef`. Resolved-stage references are fully qualified: `FQSymbol`, `FQTypeName` and
+  `TraitRef`. Each carries a `ReferenceScope`, as `Expr::Var` and `Sexp::Symbol` do: the
+  module at whose top level the name is read, or `Enclosing`
+  ([row MH-1](#a-macro-templates-references-row-mh-1)). Resolved-stage references are fully qualified: `FQSymbol`, `FQTypeName` and
   `FQTraitName`. [Type System](#type-system) states where the lift happens.
 - Plain strings remain for messages, documentation, source text and descriptions.
 
@@ -232,6 +234,9 @@ not a backend input and no function converts it into one. The backend's input is
   binder absent from it is a producer breach that fails hard naming the binder.
   `ApplyRef::ViaCallee` is a positive verdict that no dispatch was selected at the
   application: the identity rides the callee expression.
+- **A view variable has no name** (row MH-1b). `MonoExpr::Var` holds its `VarRef` and no
+  spelling, so a reader of a monomorphic body cannot ask whether a spelling is a binder in
+  scope.
 - `MonoExpr::from_expr` transports them onto the typed view as non-optional fields. A
   real-span reference with no verdict is `ViewBuildError::Unresolved`, read before the node
   type so it cannot degrade into the type error. `VarRef` and `ApplyRef` are closed sums with
@@ -240,8 +245,9 @@ not a backend input and no function converts it into one. The backend's input is
 - `Span::SYNTHETIC` is one shared key, so the sidecars cannot address synthetic nodes
   individually. In both builders a synthetic-span node with no entry takes the all-local
   verdict (`VarRef::Local` at the synthetic span, `ApplyRef::ViaCallee`); an entry recorded
-  under that key still wins. Compiler-synthesised all-local bodies enter through
-  `MonoExpr::synthetic_local_from_expr`, which asserts every node is synthetic. The standing
+  under that key still wins. A compiler-synthesised constructor or accessor body carries
+  its declaration's types and is built by `MonoExpr::from_expr` with empty maps (row
+  R18-1); `MonoExpr::synthetic_local_from_expr` has left the surface. The standing
   invariant this rests on, and its falsifier, are in
   [backend keyed consumption §4](backend-keyed-consumer.md#4-view-production--typecheck-is-the-sole-producer-w0b).
 - The `FQSymbol` inside `Global` and `Dispatch` is the storage identity: the module plus the
@@ -257,6 +263,28 @@ not a backend input and no function converts it into one. The backend's input is
   [constructor keys](dotted-ctor-canonical-keys.md) and
   [Principle 24](principles/24-resolve-once.md). Exact promises: the rustdoc in
   `crates/cranelisp-types/src/mono_expr.rs` and `crates/cranelisp-types/src/check.rs`.
+
+**`var_refs` stays a public field** (sized 2026-12-19 for `qa`,
+[S130 evidence delta §13.203](../../tests/plan/s130-evidence-delta.md); by reading,
+nothing run). The claim it bears on is typecheck's: no route records a
+`VarRef::Global` without its dependency edge
+([typecheck design §12](../typecheck/typecheck.md)).
+
+- *Privacy in `cranelisp-types` does not make that claim structural.* Typecheck is
+  another crate, so it would write through a public method, which any caller may use
+  as it uses the field now. The edge is recorded in typecheck's own check state, which
+  `cranelisp-types` cannot see.
+- *What it would cost:* types −1 (the field) and +3 (a reader giving
+  `&HashMap<Span, VarRef>`, a writer, a merge). No production code outside typecheck
+  touches the field. Tests that build the value do: about 33 lines in the backend,
+  28 of them in `test_support.rs`, and one in `src/worker/tests.rs`. A read-only view
+  serves every reader, which all hand the map to `MonoExpr::from_expr`.
+- *Where the structural form is.* Inside typecheck, with no public line: the check
+  state holds its accumulating resolutions behind a private type of its own module,
+  whose only way to add a `Global` also records the edge, and which gives up a
+  `MethodResolutions` when the check ends. Typecheck has three production writers
+  today (`checker.rs`, `infer.rs`, and the merge in `program/register.rs`). It is
+  `design`(typecheck)'s to size. Not approved or scheduled here.
 
 ### Ownership-inference carriers
 
@@ -356,6 +384,11 @@ rebuilt. Contract: [trait-implementation persistence](trait-impl-cache-carrier.m
 - **Producer.** Typecheck alone: value position's qualified walk
   (`resolve_qualified`, `SymbolTypechecked`), type position (`Type`) and
   `instantiate_demands` (`SymbolTypechecked` on a demand owner's absent home).
+- **Meaning, both variants alike** (row RG-1). A gap names a qualified reference into
+  another module that is either not loaded or present without the member. Typecheck does
+  not tell the two apart; the binary's verdict from live state does (`gap_verdict`): a
+  module loaded before the attempt gives spec §8.5.4 edge 4's "module *X* has no member
+  *Y*", any other is loaded or parked on and the cluster retried.
 - **Consumer.** The binary alone. It reads the gap's module to choose what to load or park
   on, and the module and member to word and place the diagnostic (`gap_target_module`,
   `gap_member`, the gap arm of cluster finalization, the macro checkpoint, and
@@ -593,10 +626,15 @@ symbol-table data; nothing scans.
 - A bare `/` operator is not a qualified name
   ([Principle 16](principles/16-punctuation-symbols-are-not-special.md)); the split guards
   live inside the resolver.
-- `substitute_module_alias` takes the alias table, the referring module and the path. The
-  leading segment may use the referring module's alias at either visibility; later segments
-  traverse public mounts only. Every step is a keyed probe under the shared chain-depth cap.
-  `module_alias_key` is the one alias-key mint.
+- `substitute_module_alias` takes the alias table, the referring module and the path, and
+  answers `Option<ModuleFullPath>`. `super` is the referring module's parent with no alias
+  applied, and `None` in a top-level module; `ModuleReference::read` is the one reader of
+  that spelling. For any other path the leading segment may use the referring module's
+  alias at either visibility, and later segments traverse public mounts only. Every step is
+  a keyed probe under the shared chain-depth cap. `module_alias_key` is the one alias-key
+  mint.
+- `resolve` answers `ResolveError::NoParentModule` for a `super` qualifier with no parent.
+  It is not `QualifiedModuleUnknown`, which the binary reads as "load and retry".
 - Contracts: [prelude and explicit imports](prelude-import-convergence.md),
   [scoped module aliases](module-alias-scoped-lookup.md) and
   [resolve home before enumeration](resolve-home-enumeration.md).
@@ -611,17 +649,11 @@ symbol-table data; nothing scans.
 
 ---
 
-## Macro execution callback — `MacroExpander`
+## Macro execution
 
-- `MacroExpander` and `MacroInvokeError` are the capability through which one compiled macro
-  invocation is executed: (identity, argument `Sexp`s, call span) in, one raw `Sexp` out.
-- Recognition is the types resolution query (`resolve_macro_head`); execution — marshalling
-  and the signal-protected call — is the binary's, behind the trait. The binary's expand loop
-  calls both and re-classifies the result before `check_forms` runs; typecheck holds no
-  expander.
-- The trait lives in `cranelisp-types` as the named boundary contract, and it adds no
-  dependency edge. It is `Send + Sync` because workers may expand concurrently. There is no
-  frontend macro trait.
+- Recognition is public: the types resolution query, `resolve_macro_head`.
+- Execution is not. The binary calls it from its own expand loop, so it has no boundary
+  type; typecheck and the frontend run no macro.
 - Contract: [macro expansion ownership](macro-expansion-ownership.md).
 
 ---
@@ -829,88 +861,150 @@ A reported row's contract is the source rustdoc and its baseline line, and it le
 record once the user confirms the report. A design that needs a public change outside
 these rows stops and returns to `arch`.
 
-- **S128 and S127 rows: reported, and out of the record.** The
-  [S128](#s128-phase-5-checkpoint-2026-12-11) and
-  [S127](#s127-phase-5-checkpoint-2026-12-10) checkpoint reports went to the user, who
-  approved S128 Phase 5 → 6a on 2026-12-12. Each checkpoint section names its rows and
-  where each contract now lives.
-- **S126 rows: reported, awaiting confirmation.** At the
-  [S126 Phase 5 checkpoint](#s126-phase-5-checkpoint-2026-12-03) the baselines were
-  regenerated and every S126 row was reported against them: B18, TR-1, TR-2, TR-3, SL-1,
-  the String read edge, SP-1, SD-1, PR-1, RP-1, DQ-1 as amended, DQ-2, PN-1, TM-1 and
-  WO-1, with the withdrawn row TG-1. Row PF-1 was decided after that regeneration and
-  amended at review; it was reported at the same checkpoint against the backend
-  baseline regenerated from the amended build.
+- **Reported and confirmed rows are out of the record.** The
+  [S130](#s130-phase-5-checkpoint-2026-12-16),
+  [S129](#s129-phase-5-checkpoint-2026-12-12),
+  [S128](#s128-phase-5-checkpoint-2026-12-11),
+  [S127](#s127-phase-5-checkpoint-2026-12-10) and
+  [S126](#s126-phase-5-checkpoint-2026-12-03) checkpoint sections each name their rows,
+  the user's confirmation and where each contract now lives.
+- **Row CE-1: approved, not built.** By the user's ruling of 2026-12-13 ("Q7 B") it
+  stays below for the sprint that builds
+  [FIXME 0915](fixmes/0915-codegen-diagnostic-exposes-mangled-doubled-internal-subjects.md)'s
+  projection.
+- **Built, and in the report of the
+  [S130 closing checkpoint](#s130-closing-checkpoint-2026-12-23):** rows EL-2, GS-1,
+  UV-1, DS-1, WI-1, IN-1, TK-1, XN-1, RC-1, GM-2 and ME-1, with
+  [the compiler's own references](#the-compilers-own-references). They leave
+  the record when the user confirms it.
+- **Row IB-1: approved for answer A of Q-0093, not built.** It waits for that answer.
 - **Two built rows no checkpoint has reported:** the ADT layout edge, built in S126
-  Phase 5 Wave 3, and row PF-2, decided and built in S126 Phase 6b. The backend
+  Phase 5 Wave 3, and row PF-2, decided and built in S126 Phase 6b. The S126 Phase 5
+  report did not name the edge, and row PF-2 was decided after the user approved that
+  checkpoint; no later report names either. Both are in source as their rows state
+  (read 2026-12-16). They go to the user with the S130 closing checkpoint's report. The backend
   baseline was regenerated for PF-2 on 2026-12-03; the diff is in
   [the row's section](#disassembly-by-artifact-row-pf-2).
-- **S129 rows SR-1 to SR-8 and UI-1.** The
-  [S129 architecture review](../../sprints/s129-architecture-review.md#3-the-rows) states
-  each delta of rows SR-1 to SR-4 and UI-1, its three answers, its consumers and its
-  expected baseline. The user approved the review's representation contract and
-  decisions D1 to D4 on 2026-12-12.
-  Every row except the declined SR-8 is in source, uncommitted. The baselines were
-  regenerated once and compared with the rows at the
-  [S129 Phase 5 checkpoint](#s129-phase-5-checkpoint-2026-12-12); the rows await the
-  user's confirmation of that report.
-  Rows SR-3a to SR-3c are `arch`'s Phase 3 answers to `design`(platform), within row
-  SR-3 as the user approved it. Rows SR-5 and SR-6 carry the exact lines
-  `design`(intrinsics) returned; row SR-7 is added and row SR-8 declined, both by
-  `arch` in Phase 3
-  ([the intrinsics reader and mints](#the-intrinsics-reader-and-mints-rows-sr-5-to-sr-8)).
-  The same section records a change to primitives' trusted base, which has no public
-  line. Row SR-4a is the one backend line `design`(backend) returned beyond row SR-4,
-  approved by `arch` in Phase 3
-  ([the backend's classifier](#the-backends-classifier-row-sr-4a)).
-- **Row IV-1 is carried by the user** to a later sprint. It is recorded so that it can
-  be scheduled, and is not approved.
 - **Retired packets.** The S123 and S124 approval packets and architecture reviews are
   in Git at commit `d4e930a7`, in the `sprints` directory; the S127 architecture review
   is at `7f59af95`, and the S128 architecture review at `43a34ad3`.
 
 | Row | Change | Owning surface | Other surfaces that change | Baseline | Decided | Contract |
 |---|---|---|---|---|---|---|
-| SR-1 | **One representation for each sum type** (ACT-1141). Add `SumRepr { Tags, Blocks, TagOrBlock }` with `classify`, `fieldless_is_tag`, `tag_bound`, `code` and `from_code`; `SumWord { Tag(u64), Block }`; `sum_repr(table, type) -> Option<SumRepr>`; `SLIST_REPR`. The word and the bound are `u64`, the code is `u8`, and the methods are `const fn` | types | none until row SR-2 | types +15 | `arch`, 2026-12-12: approved on three yes answers; the user approved its substance the same day. There is one policy and no policy identity (decision D2). **Built** in S129 Phase 3 (`crates/cranelisp-types/src/sum_repr.rs`). **Reported at the S129 Phase 5 checkpoint (2026-12-12)**: types +15 | [S129 review §3](../../sprints/s129-architecture-review.md#3-the-rows) |
-| SR-2 | `NULLARY_TAG_THRESHOLD` and its assertion against `GOT_TABLE_SIZE` leave the surface. Built first in Phase 5; each consumer that names it stops compiling until it asks row SR-1 | types | platform, intrinsics, primitives, backend and the binary, in that order | types −1 | `arch`, 2026-12-12: approved, with row SR-1. **Built** in S129 Phase 5. **Reported at the S129 Phase 5 checkpoint (2026-12-12)**: types −1 | [S129 review §3](../../sprints/s129-architecture-review.md#3-the-rows) |
-| SR-3 | **The platform wrapper decides from the type.** `CLAdt::view`, `read_tag`, `construct` and the count operations read the type's case from the embedded schema; the schema text carries the case's code in each type entry; `construct` with no fields builds a block for a type held as blocks. No signature changes; `ABI_VERSION` 13 → 14 | platform | backend's schema generator; every in-repo platform rebuilds, and each embedded schema is regenerated | platform +0 | **Escalated by `arch`, 2026-12-12:** it changes what a platform author compiles against. The user approved it the same day (the review's decision D3). **Built** in S129 Phase 5. **Reported at the S129 Phase 5 checkpoint (2026-12-12)**: platform +0; `ABI_VERSION` reads 14 | [S129 review §3](../../sprints/s129-architecture-review.md#3-the-rows) |
-| SR-3a | **`construct` builds only a value of its type.** `CLAdt::construct(tag, fields)` refuses, with a panic naming the tag, the count and the type, unless `tag` names a constructor of `T` in the embedded schema whose field count is `fields.len()`. One check on both paths; it replaces row SR-3's refusal on the path with no fields. A stricter precondition; no signature changes | platform | none expected. Not measured: `design`(platform) searches the in-repo `construct` calls for one that names no constructor or another count | platform +0 | `arch`, 2026-12-12: approved on three yes answers, as an amendment inside row SR-3. **Built** in S129 Phase 5. **Reported at the S129 Phase 5 checkpoint (2026-12-12)**: platform +0 | [the platform wrapper at ABI 14](#the-platform-wrapper-at-abi-14-rows-sr-3a-to-sr-3c) |
-| SR-3b | **The block floor and the case's numbering are ABI-governed.** A change to the word below which no block's base lies (`cranelisp-types`' private floor, read through `SumRepr::classify` and `tag_bound`), or to the numbers `SumRepr::code` writes, steps `ABI_VERSION` and `CACHE_SCHEMA_VERSION`. The inline limit steps `CACHE_SCHEMA_VERSION` only. The `ABI_VERSION` bump rules name both in place of `NULLARY_TAG_THRESHOLD`. No item changes | types (the values), platform (the rule) | the platform crate's tests pin the floor's value beside the version | every baseline +0 | `arch`, 2026-12-12: approved. An obligation under the existing rule, not a new one. **Built** in S129 Phase 5. **Reported at the S129 Phase 5 checkpoint (2026-12-12)**: every baseline +0 | [the platform wrapper at ABI 14](#the-platform-wrapper-at-abi-14-rows-sr-3a-to-sr-3c) |
-| SR-3c | **An embedded schema that does not parse is not installed.** The entry `declare_platform!` writes installs the schema when it parses and otherwise installs none and continues; it no longer ends the process. The layout hash is then the one judge of a stale artifact, in every mode. A change of meaning of the macro's expansion; `set_global_schema` and `Schema::parse` are unchanged | platform | none in source. The three in-repo schemas are regenerated at the REPL through `/platform-schema`, with no hand edit | platform +0 | `arch`, 2026-12-12: approved on three yes answers. It restores the [load rule](bounded-contexts.md#5-platform-cratescranelisp-platform) that the REPL loads a platform whose schema is stale. **Built** in S129 Phase 5. **Reported at the S129 Phase 5 checkpoint (2026-12-12)**: platform +0 | [the platform wrapper at ABI 14](#the-platform-wrapper-at-abi-14-rows-sr-3a-to-sr-3c) |
-| SR-4 | The backend writes the case into the schema text and into a descriptor's constructor table, and reads `sum_repr` in place of its three derivations. `CACHE_SCHEMA_VERSION` +1 | backend | intrinsics reads the descriptor; platform reads the schema | backend +0 | `arch`, 2026-12-12: approved, with row SR-1. No policy-identity lines (decision D2). **Built** in S129 Phase 5. **Reported at the S129 Phase 5 checkpoint (2026-12-12)**: backend +0 beyond row SR-4a; `CACHE_SCHEMA_VERSION` reads 44 | [S129 review §3](../../sprints/s129-architecture-review.md#3-the-rows) |
-| SR-4a | **The classifier refuses a miss.** `HeapCategory::classify` takes the tables by reference, with no table-less mode, and returns `Option<HeapCategory>`: `None` when `sum_repr` refuses the type's case. `Mixed` means a `TagOrBlock` type and nothing else. Changes of meaning on the same line: `primitives/Vec` and `primitives/IO` are `AlwaysHeap` by fully qualified identity, so `IO` leaves `Mixed` and a type named `Vec` in another module takes its own case | backend | the binary's two callers in `src/result_owner.rs` report the refusal through the error they already return | backend −1, +1 | `arch`, 2026-12-12: approved on three yes answers, as `design`(backend) recommended; the alternative at +0 is declined. **Built** in S129 Phase 5. **Reported at the S129 Phase 5 checkpoint (2026-12-12)**: backend −1, +1 | [the backend's classifier](#the-backends-classifier-row-sr-4a) |
-| SR-5 | **The reader of a sum-type word.** `Owned::is_nullary_tag` removed; `Borrowed<'a>::classify(self, SumRepr) -> SumWord` added; the descriptor's constructor table gains the case's code after `single_match`, a layout stated on `DisplayDescriptor`'s rustdoc | intrinsics | primitives and the binary call `classify` with `SLIST_REPR`, `OPTION_REPR` or a `sum_repr` answer; backend writes the table word (row SR-4) | intrinsics −1, +1 | `arch`, 2026-12-12: the removal and the table word approved at Phase 2; the reader's line approved in Phase 3 as `design`(intrinsics) stated it, on three yes answers. **Built** in S129 Phase 5. **Reported at the S129 Phase 5 checkpoint (2026-12-12)**: intrinsics −1, +1 | [the intrinsics reader and mints](#the-intrinsics-reader-and-mints-rows-sr-5-to-sr-8) |
-| SR-6 | **Retain and release by what the caller knows** (ACT-1141 tranche B). `rc::rc_inc` leaves the surface and stays crate-private, for a block only; `Borrowed<'a>::to_owned_as(self, SumRepr) -> Owned` added, the one mint for a word that may be a tag. Changes of meaning with no line: `Borrowed::to_owned`, `rc::consume_shallow`, `drop::{consume_sexp, consume_vec_with, consume_vec_of_string, consume_io_tree, consume_closure, dec_shallow_io}` and `trace::consume_trace_call` require a block; a `Pure` node's witness is stamped for the value, so `Owned(glue)` means a block | intrinsics | primitives and the binary decide each `to_owned` site; backend stamps the witness per value at its two `Pure` sites in the change-set that steps `CACHE_SCHEMA_VERSION`, and its tests mint through `Borrowed`. Platform: none, no node layout changes | intrinsics −1, +1; no `ABI_VERSION` step beyond row SR-3's | `arch`, 2026-12-12: approved on three yes answers, with the conditions in the row's section. The Phase 2 hold is released. **Built** in S129 Phase 5. **Reported at the S129 Phase 5 checkpoint (2026-12-12)**: intrinsics −1, +1 | [the intrinsics reader and mints](#the-intrinsics-reader-and-mints-rows-sr-5-to-sr-8) |
-| SR-7 | **`primitives/Option` for Rust code that builds it.** Add `OPTION_REPR: SumRepr`, `TAG_NONE: i64` and `TAG_SOME: i64`, in `crates/cranelisp-types/src/sum_repr.rs`, derived by the function that derives `SLIST_REPR` | types | primitives' `int.rs::option_int` asks `OPTION_REPR.fieldless_is_tag()` and deletes its private `SOME_TAG`; the binary's test runner may read a result through it; the binary's bootstrap tests pin its `Option` registration to the three | types +3 | `arch`, 2026-12-12: approved on three yes answers, as a second instance of the review's §2.4, which the user approved. **Built** in S129 Phase 3; additive, so it landed before row SR-2. **Reported at the S129 Phase 5 checkpoint (2026-12-12)**: types +3 | [the intrinsics reader and mints](#the-intrinsics-reader-and-mints-rows-sr-5-to-sr-8) |
-| SR-8 | **Declined: a stamp between the compiler and the runtime archive.** The linked start would refuse a `libcranelisp_exe_bundle.a` built from another revision than the compiler that emitted the objects. No item changes | the binary and `cranelisp-exe-bundle` | none | +0 | `arch`, 2026-12-12: declined for S129; carried by [ACT-1143](../../sprints/actions/ACT-1143-linked-runtime-archive-not-stamped-against-the-compiler.md). Reopens at Phase H release scoping, on a second policy selectable in one build, or on a `--link` failure attributed to an archive older than its compiler | [the intrinsics reader and mints](#the-intrinsics-reader-and-mints-rows-sr-5-to-sr-8) |
-| UI-1 | `Type::unwrap_io` returns the argument only of `primitives/IO` with a non-empty argument list, and any other type as itself, as its rustdoc says. A change of meaning; no signature changes | types | none: both callers in the binary test `is_io` first | +0 | `arch`, 2026-12-12: approved. The contract stands and the code changes. **Built** in S129 Phase 5. **Reported at the S129 Phase 5 checkpoint (2026-12-12)**: types +0 | [S129 review §7](../../sprints/s129-architecture-review.md#7-audit-r4-typeunwrap_io) |
-| IV-1 | **The impl-fixed trait variable** (spec appendix D S127-Q2). Not drafted. It changes the trait head's representation, the bound a scheme states and the record an impl publishes | types | frontend, typecheck and the binary; `CACHE_SCHEMA_VERSION` +1 | not stated | **Carried by the user, 2026-12-07:** S127 lands the specification and failing tests only. `arch` states the delta when a sprint schedules it and expects to escalate it | [the impl-fixed trait variable](#the-impl-fixed-trait-variable-row-iv-1-carried) |
+| CE-1 | **The binary reads the typed codegen error** (FIXME 0915). `impl From<CompilationError> for CranelispError`, `impl Display` and `impl Error` for `CompilationError` leave the surface, and the backend keeps no conversion. `CodegenFailed { module, symbol, .. }` becomes `CodegenFailed { target: CallableTarget, .. }` | backend | the binary renders at one function of its own, which takes the error and the tables the failed compile ran against; all six compile call sites use it. A new consumer edge: the binary reads `CallableArm::template_owner()` (row B16) by the error's own target. No schema or ABI change | backend: 5 items removed, 2 fields replaced by 1 (the generated file lists the type under two paths: 14 lines removed, 2 added); types +0 | `arch`, 2026-12-13: approved on three yes answers; a subject field on `CranelispError` is declined. **Amended by `arch`, 2026-12-13, in Phase 3** on `design`(backend)'s return: no backend site used the conversion, three binary sites rendered through `Display`, and a label is not a typed subject. The keyed `template_owner()` read is admissible under int §9.1 statement 1, on the section's four conditions. **Not built in S130** (user ruling, 2026-12-13, verbatim: "Q7 B"): no program produces the fault, and [FIXME 0915](fixmes/0915-codegen-diagnostic-exposes-mangled-doubled-internal-subjects.md) carries it with its trigger. The row stays approved for the sprint that builds the projection; S130's backend baseline shows none of it | [S130 review §3.4](../../sprints/s130-architecture-review.md#34-row-ce-1-the-codegen-subject) |
+| EL-2 | **An error's position is fixed in its text** (Q-0062 B). `CranelispError::locate_in(&mut self, file: Option<&Path>, text: &str)` added; `ErrorLocation::set_line_col` removed. Changes of meaning: `CranelispError`'s `Display` prints the span in Unicode scalar values once the position is fixed; `MacroInvokeError`'s `Display` prints no span | types | the binary is the one caller of `locate_in` and drops its one `set_line_col` call (`src/process_form.rs`); `src/main.rs::format_error` reads `line_col()` and no file. No schema, ABI or `CACHE_SCHEMA_VERSION` effect: no persisted type holds an error or a location | types +1, −1; every other baseline +0 | `arch`, 2026-12-16: approved on three yes answers, **amended**: `design`(int) proposed the name `resolve_in`. Not escalated: no bounded-contexts statement changes its meaning. **Built in every crate** (read 2026-12-23), uncommitted. Not confirmed | [an error's position is fixed in its text](#an-errors-position-is-fixed-in-its-text-row-el-2) |
+| GS-1 | **A table names its own GOT symbol** (spec §8.9.3, user ruling 2026-11-15). `SymbolTable::got_data_symbol(&self) -> LinkerSymbol` added; the free function `got_data_symbol_name(&ModuleFullPath)` removed; `GotTable::with_static_backing` takes the exported symbol as a second argument. Change of meaning: a table over an exported slab answers that export's symbol, and every other table the escape of its path, which no longer begins `platform_` | types | backend's codegen, JIT and object emission ask the table; primitives passes its export literal; the binary passes the symbol it loaded a platform's table by and asks the table at its two sites. `CACHE_SCHEMA_VERSION` +1. No `ABI_VERSION` step and no platform rebuild | types +1, −1, 1 changed; every other baseline +0 | `arch`, 2026-12-16: approved on three yes answers. Not escalated: no bounded-contexts statement changes its meaning and the platform crate is untouched. **Confirmed unchanged after Q-0065** (user, 2026-12-16). **In source** in types, primitives, backend and the binary (read 2026-12-17), uncommitted; `CACHE_SCHEMA_VERSION` stepped with it. Not reported | [a table names its own GOT symbol](#a-table-names-its-own-got-symbol-row-gs-1) |
+| UV-1 | **The value an evaluated turn cannot decide.** `CheckResult::undecided_value: Option<Span>` added. For the REPL's wrapped expression it is the span of a value whose type holds a variable and which typecheck did not refuse, because a query may still show its type. No other item changes | typecheck | the binary's evaluated turn (`src/eval.rs`) refuses it before code generation as the spec §3.11 ambiguous type; `/type` does not read it. No schema, ABI or `CACHE_SCHEMA_VERSION` effect: the wrapper is never stored | typecheck +1; every other baseline +0 | `arch`, 2026-12-17: approved on three yes answers, **amended**: `design`(typecheck) proposed the name `undecided_call`. Not escalated: no bounded-contexts statement changes its meaning. **Built in every crate** (read 2026-12-23), uncommitted. Not confirmed. Returns to `arch` after Q-0072 if the query half needs a second field | [the value an evaluated turn cannot decide](#the-value-an-evaluated-turn-cannot-decide-row-uv-1) |
+| DS-1 | **A written function's docstring.** `SymbolTable::set_plain_callable_docstring` is renamed `set_function_docstring`, with the same signature. Change of meaning: it also accepts the canonical local binding of a function written with several signatures, and sets that declaration's docstring | types | the binary's document edit (`src/save/document_edit.rs`) calls the one setter, and `src/save.rs::is_written_function` admits a family. No schema, ABI or `CACHE_SCHEMA_VERSION` effect: `OverloadedCallable::docstring` is already stored | types +1, −1; every other baseline +0 | `arch`, 2026-12-17: approved on three yes answers. Not escalated: no bounded-contexts statement changes its meaning. **Built in every crate** (read 2026-12-23), uncommitted. Not confirmed | [a written function's docstring](#a-written-functions-docstring-row-ds-1) |
+| WI-1 | **An implementation's record says which methods it inherits** (REPL §18.6, user ruling Q-0068 A, 2026-12-17). `WrittenTraitImpl::methods` becomes `Vec<ImplMethod>`, and `WrittenTraitImpl::new` takes that list; `ImplMethod { name, source }` and `ImplMethodSource { Written, Inherited }` added | types | typecheck's one producer, `prepare_trait_impl`, states each method's source, and its trait re-entry check reads it; the binary and backend change only where they construct the record, which is tests and fixtures. The stored record changes: covered by `CACHE_SCHEMA_VERSION` 50 while that step is uncommitted, else +1. No `ABI_VERSION` step | types +6, 2 changed; every other baseline +0 | `arch`, 2026-12-17: approved on three yes answers. Not escalated: no bounded-contexts statement changes its meaning. **Built in every crate** (read 2026-12-23), uncommitted. Not confirmed | [an implementation's record says which methods it inherits](#an-implementations-record-says-which-methods-it-inherits-row-wi-1) |
+| IN-1 | **An instance is private.** `SymbolTable::install_instance` loses its last argument, `visibility: Visibility`, and installs every instance as `Visibility::Private`. No other item changes | types | typecheck's `register_mono_entry` and the binary's two producers (`src/worker.rs`, `src/process_form/macro_clause.rs`) drop the argument; eleven test fixtures in types, backend and the binary. A stored table holds public instances: covered by `CACHE_SCHEMA_VERSION` 50 while that step is uncommitted, else +1. No `ABI_VERSION` step | types 1 changed; every other baseline +0 | `arch`, 2026-12-17: approved on three yes answers, with two rows required. Not escalated: no bounded-contexts statement changes its meaning. **Built in every crate** (read 2026-12-23), uncommitted. Not confirmed | [an instance is private](#an-instance-is-private-row-in-1) |
+| TK-1 | **An implementation method's key names its trait's module** (language §7.3). The stored key and `ResolvedCall::TraitMethod`'s `mangled_name` change from `Trait.method$module/Type` to `Trait.method$module/Type$trait-module`. No item changes: a change of meaning the baseline cannot represent | typecheck, the one mint | backend and binary read the key as given; their readers split at the first `.` or `$` and are unaffected. Every implementation method's linker name changes. A stored table and object hold old keys: covered by `CACHE_SCHEMA_VERSION` 50 while that step is uncommitted, else +1. No `ABI_VERSION` step | every baseline +0 | `arch`, 2026-12-17: approved on three yes answers, with two corrections to the design's census. Not escalated under the gate: no bounded-contexts statement changes its meaning. Language §7.4.2 states the old form and goes to `spec`. **Built in every crate** (read 2026-12-23), uncommitted. Not confirmed | [an implementation method's key names its trait's module](#an-implementation-methods-key-names-its-traits-module-row-tk-1) |
+| XN-1 | **The compiler's own names cannot be written in source.** Added: `EXPRESSION_WRAPPER: &str` (`(expression)`), `macro_clause_name(macro, index) -> Symbol` (`(macro m 0)`) and `is_macro_clause_name(name) -> bool`. They replace the literals `__expr` and `__macro_{m}_clause_{i}` in three crates. How a clause gets its name in the frontend is row GM-2 | types | the binary makes a clause's name by the mint and passes it to the frontend; typecheck (six sites) and the binary (about ten) read the constant and the test. Both names are stored: covered by `CACHE_SCHEMA_VERSION` 50 while that step is uncommitted, else +1. No `ABI_VERSION` step | types +3; the frontend's two changed lines are counted in row GM-2; every other baseline +0 | `arch`, 2026-12-17: approved on three yes answers, the third qualified: a name held as text is accepted as the key and not as the marker, which is carried. Not escalated: no bounded-contexts statement changes its meaning, and the residual is already before the user as Q-0084. **In source in every crate** (read 2026-12-22), uncommitted. Not reported | [the compiler's own names and the entry's stored imports](#the-compilers-own-names-and-the-entrys-preload-rows-xn-1-and-rc-1) |
+| RC-1 | **The decoded-table release leaves.** Removed: `SymbolTable::<(), ()>::release_callable`, with its tests. Its one consumer is the entry module's slot preload, which the binary deletes | types | the binary deletes `preload_entry_slot_assignments` and its two release functions first; nothing else calls the operation. No schema, ABI or `CACHE_SCHEMA_VERSION` effect | types −1; every other baseline +0 | `arch`, 2026-12-17: approved on three yes answers, built after the binary's deletion was in source. It replaces row CO-1, withdrawn the same day before any build. Not escalated. **Built 2026-12-17**, after the binary's deletion | [the compiler's own names and the entry's preload](#the-compilers-own-names-and-the-entrys-preload-rows-xn-1-and-rc-1) |
+| GM-1 | **Superseded by row GM-2**, 2026-12-22, on the user's answer D to Q-0091 and Q-0096. The mark, its reader `gensym_mark_stem` and the binary's renaming step are gone from source (read 2026-12-22); no baseline or commit ever held them | frontend | — | +0 | `arch`, 2026-12-17; withdrawn by `arch`, 2026-12-22 | [row GM-2](#a-generated-name-is-made-in-the-macros-own-clause-row-gm-2) |
+| GM-2 | **A generated `x#` name is made in the macro's own clause** (Q-0091 D, Q-0096 D). `synthesize_macro_clause_defn(Symbol, &MacroClause, Span) -> Result<Defn, CranelispError>`: the lowered, built and named clause. `expand_quasiquotes` becomes crate-private; `gensym_mark_stem` is removed. Changes of meaning: `build_form` and `build_forms` refuse an `x#` that is not directly in a macro clause; every clause has the type `(Fn [(SList Sexp) String] Sexp)`, whose `String` is the call's identity | frontend | the binary passes each clause's name, declares the new clause type, supplies the identity at each invocation, and drops its naming step and its renaming step. `CACHE_SCHEMA_VERSION` 50 covers it while that step is uncommitted, else +1. No `ABI_VERSION` step | frontend 2 changed, 2 removed (two functions, each at two paths); every other baseline +0 | `arch`, 2026-12-22: approved on three yes answers, **amended**: `design`(frontend) proposed the lowered clause as a `Result<Sexp, _>`. Not escalated: no bounded-contexts statement changes its meaning. **Built** 2026-12-22 as approved, uncommitted. Not reported | [a generated name is made in the macro's own clause](#a-generated-name-is-made-in-the-macros-own-clause-row-gm-2) |
+| ME-1 | **The macro-execution trait leaves.** Removed: `MacroExpander` and `MacroInvokeError`, the whole of `macro_expander.rs`. The error becomes a crate-private type of the binary, which is its one maker and one reader | types | the binary calls its executor directly, as every production path already does. No schema, ABI or `CACHE_SCHEMA_VERSION` effect | types −14; every other baseline +0 | `arch`, 2026-12-22: approved on three yes answers. Not escalated: which context recognises a macro and which executes it does not change. **Built** 2026-12-22 in both crates, uncommitted. Not reported | [the macro-execution trait leaves](#the-macro-execution-trait-leaves-row-me-1) |
+| IB-1 | **A check is told its module's import closure** (language §8.6.7; **waits for Q-0093**, answer A). `check_forms` and `instantiate_demands` each take one more required argument, `&ImportClosure`. Added in `cranelisp-typecheck`: `ImportClosure`, with `new` over the closure's modules and `holds(&ModuleFullPath) -> bool` | typecheck | the binary makes the value for the module it checks, at each call site, by a walk over the one edge rule that also gives the module's dependency record. No schema or ABI effect; no `CACHE_SCHEMA_VERSION` step beyond S130's own | typecheck +3, 2 changed; every other baseline +0 | `arch`, 2026-12-17: approved for answer A on three yes answers, **amended**: binary `design` proposed a question answered on demand. Amended again the same day on typecheck `design`'s finding: `instantiate_demands` takes the set too. Not escalated under the gate; the language rule is the user's, in Q-0093. **Not built, and not to be built before that answer** | [a check is told its module's import closure](#a-check-is-told-its-modules-import-closure-row-ib-1) |
 | ADT layout edge | Primitives reads the ADT size, tag offset and field offsets from `cranelisp_intrinsics::alloc::HeapAdt` in place of its own constants, in its one ADT node module (`crates/cranelisp-primitives/src/adt.rs`), which marshalling and `int.rs::option_int` use. A new consumer edge; no item changes | intrinsics (producer) | primitives | +0 | the user, 2026-11-17, as part of S124 packet row R10-9; the rest of that row is in source. **Built** in S126 Phase 5 Wave 3: `adt.rs` reads `HeapAdt::payload_size` and `HeapAdt::TAG_OFFSET`. Baseline +0: primitives and intrinsics unchanged at the Phase 5 and Phase 6b regenerations. Waits for the next checkpoint's report | [BC §4b invariant 2](bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics) |
-| B18 | **The typed intrinsics batch** (ACT-1111 parts 1 to 3, the Vec entries, most of part 4, and the unanchored borrows). Every emitted-call entry outside allocation and teardown states its parameters' meanings; the catalog states each one's register class; no public function returns a `'static` borrow of a runtime value | intrinsics | backend reads the catalog's classes and selects entries by static type; primitives and the binary take the typed Rust-path functions and delete their wrappers; `CACHE_SCHEMA_VERSION` +1 | intrinsics: 12 lines removed, 29 added, 20 changed; every other baseline +0 | Drafted by `arch`, 2026-11-29. **Approved by the user, 2026-11-29: "approve b18 as drafted"**, bounded-contexts changes included; separate entries kept over a single entry with an enum parameter. In source, S126 Phase 5 Wave 1. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: intrinsics as expected, with rows TR-1, TR-2, TR-3, SL-1, PN-1 and SD-1 | [the typed intrinsics batch](#the-typed-intrinsics-batch-row-b18) |
-| String read edge | `crates/cranelisp-primitives/src/string.rs` reads a String through `heap_string::read_string_as_str` as row B18 anchors it, and stops reading `HeapString::LEN_OFFSET` and `DATA_OFFSET`. A removed consumer edge; no item changes in this row, and row SL-1 narrows what it leaves unread | intrinsics (producer) | primitives deletes its three local readers | +0 | `arch`, 2026-12-01: approved. Not covered by row B18 as the user approved it. In source, S126 Phase 5 Wave 1. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: primitives +0 | [the String read edge](#the-string-read-edge) |
-| SL-1 | The String layout leaves the public surface: `heap_string::HeapString`, its fields `header` and `len`, `LEN_OFFSET`, `DATA_OFFSET` and `payload_size` become `pub(crate)`. Items removed; no layout change | intrinsics | none: after the String read edge no other crate names them | intrinsics −7, counted after row B18; every other baseline +0 | `arch`, 2026-12-01: approved. Built after `dev`(primitives)'s step of row B18's cascade. In source, S126 Phase 5 Wave 1. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: intrinsics −7 | [the String layout made private](#the-string-layout-made-private-row-sl-1) |
-| TR-1 | `DescriptorKind::Io` added; a trace renders a nested `IO` value as `#io` and a function value as `#closure` | intrinsics | backend bakes `Io` for an `IO` type; `CACHE_SCHEMA_VERSION` +1 | intrinsics +2; every other baseline +0 | `arch`, 2026-11-26; deferred by the user the same day until the built-ins and primitives are the focus module; scheduled for S126 at its Phase 1 (2026-11-28). In source, S126 Phase 5 Wave 1, on the bump rows B18, TR-2 and TR-3 share. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: intrinsics +2 | [display markers in a trace](#display-markers-in-a-trace-row-tr-1) |
-| TR-2 | A trace form's start: `cranelisp_trace_begin() -> TraceForm` added, and the swap entry and the four collect entries of row B18 take the form. A form entered while a trace is active returns an unrecorded `::untraced::` root and raises nothing | intrinsics | backend emits the begin call first in every form and passes its result; `CACHE_SCHEMA_VERSION` +1 | intrinsics, counted after row B18: 2 added, 5 changed; every other baseline +0 | Drafted by `arch`, 2026-12-01, for user ruling S126-Q4 (2026-11-30). **Approved by the user, 2026-12-01: "approve TR-2 handle version, keep S124-Q18"**, with its amendment of five row B18 entries and its bounded-contexts changes. In source, S126 Phase 5 Wave 1. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: intrinsics +2, and the five entries carry the form | [the form's start](#the-forms-start-row-tr-2) |
-| TR-3 | The swap entry takes the site's `originals` buffer and, for a recording form only, fills it from the table it saves; it leaves an empty slot empty. Emitted code stops writing either buffer, and the `wrappers` buffer becomes read-only data. A signature change and a change of meaning of `cranelisp_trace_swap_got` | intrinsics | backend deletes the emitted load and stores and emits `wrappers` as relocated read-only data; the `CACHE_SCHEMA_VERSION` bump of rows B18 and TR-2 serves it in the same change-set | intrinsics, counted after row TR-2: +0 (the swap line is already counted as changed); every other baseline +0 | Drafted by `arch`, 2026-12-01, on `design`(backend)'s return. **Approved by the user, 2026-12-01: "approve tr3"**, with its amendment of the swap entry approved in rows B18 and TR-2. Its load-path condition is disposed (`arch`, 2026-12-01): the cache-hit loader applies data relocations, no row change. In source, S126 Phase 5 Wave 1. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: the swap line carries `originals` | [the swap owns the site's buffers](#the-swap-owns-the-sites-buffers-row-tr-3) |
-| TG-1 | Intrinsics would publish its trap guard for the binary's macro-clause call. No item changes now | intrinsics | binary | +0 | `arch`, 2026-11-28: approved, then **withdrawn the same day.** The binary installs no trap handler, so the item has no consumer. **Closed by spec S125-Q12 (user, 2026-11-28):** a trap in a macro clause may end the process on its signal, so nothing reopens the row. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: +0 | [one trap guard](#one-trap-guard-row-tg-1) |
-| RP-1 | The schemes of `primitives/div-i64`, `primitives/vec-get` and `primitives/vec-set` change so that each reports its failure in its result type and raises nothing. A change of meaning; no Rust item changes | primitives (the declaration rows and their ownership facts) | backend lowers the new result; typecheck's fixture seed follows; the binary, stdlib, examples, exemplar, `user/`, demos and tests migrate | +0 | `arch`, 2026-11-28: approved in shape. The result types and names are the user's (S126-Q1 and Q2, 2026-11-29): names kept, each returns `Option`, and `checked-quot` is retired. In source, S126 Phase 5 Wave 3, with `CACHE_SCHEMA_VERSION` at 40. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: +0 | [robust primitive schemes](#robust-primitive-schemes-row-rp-1) |
-| PN-1 | `panic::runtime_panic` (export `runtime/panic`), its catalog row, `panic::PANIC_REPORT_PREFIX` and `panic::PANIC_EXIT_STATUS` are removed | intrinsics | backend deletes its raise module and bumps `CACHE_SCHEMA_VERSION`; primitives and the binary's test runner stop naming the items; `platforms/poll-pool` drops its import | intrinsics −3; every other baseline +0 | `arch`, 2026-11-28: approved, built last, once no raiser was left. In source, S126 Phase 5 Wave 4. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: intrinsics −3 | [the panic entry removed](#the-panic-entry-removed-row-pn-1) |
-| SD-1 | The intrinsics trap handler reports stack exhaustion in one line and is installed before the first language frame in every process. One Rust-path function, `panic::install_trap_handlers()`, added for the compiler process. Allocation failure needs no item | intrinsics | the binary calls it first in `main`; the linked startup already calls the runtime first | intrinsics +1; every other baseline +0 | `arch`, 2026-11-28 (owner and constraints) and 2026-11-29 (the item): approved. In source, S126 Phase 5 Wave 2, with the binary's call. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: intrinsics +1 | [the exhaustion diagnostic](#the-exhaustion-diagnostic-row-sd-1) |
-| SP-1 | Emitted code carries inline stack probes, in every mode. A change of meaning of `cranelisp_backend::build_isa`: every ISA it returns probes. No item changes | backend | the binary's three `build_isa` callers (`src/exe.rs`, `src/session_v4/nice_worker.rs`) take the probing ISA with no source change; `CACHE_SCHEMA_VERSION` +1 | every baseline +0 | **Decided by the user, 2026-12-01: "yes"**, on `arch`'s brief. In source, S126 Phase 5 Wave 1: `CACHE_SCHEMA_VERSION` 38, the rustdoc promise, and the bounded-contexts texts applied. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: backend +0; the `build_isa` lines are unchanged | [stack probes in emitted code](#stack-probes-in-emitted-code-row-sp-1) |
-| PR-1 | A force of a poll-shape leaf starts from the leaf's constructed state, and what a force writes is that force's alone. A change of meaning; `PollFn`, the state layout and `ABI_VERSION` do not change | intrinsics (the force) | platform authors' leaves need no source change; the backend is unchanged | +0 | `arch`, 2026-11-28: approved. In source, S126 Phase 5 Wave 2. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: +0 | [per-force poll-leaf state](#per-force-poll-leaf-state-row-pr-1) |
-| DQ-1 | `panic::cranelisp_run_program` returns only when no spark task is live in the process, and it must be entered from a host thread, never from a spark task or a `rayon` worker. **Amended 2026-12-02:** a second caller obligation, that no other host thread runs compiled code while the call runs. A change of meaning; signature, symbol and ABI unchanged | intrinsics (the driver and the spark task's life) | the binary's callers (`src/pipeline.rs`, `src/session_v4/lifecycle.rs`, the linked stub emitted by `src/exe.rs`, and the test runner's `run_one` by row DQ-2) add no wait of their own; the REPL and the test child meet the second obligation through row DQ-2 | +0 | `arch`, 2026-12-02: approved as proposed, on `design`(int)'s request and `design`(intrinsics)'s design. In source, S126 Phase 5 Wave 3, with its bounded-contexts texts applied (BC §4b scope, §6 "One program driver"). The amendment, by `arch` the same day on `design`(int)'s refutation, is in source as the driver's second caller obligation in `crates/cranelisp-intrinsics/src/panic.rs` and in bounded contexts. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: +0; the driver's line is unchanged | [the driver returns quiescent](#the-driver-returns-quiescent-row-dq-1) |
-| DQ-2 | The root crate's `scheduler::ExecutionReadiness` changes meaning: from "no cached-object load is in flight" to "no load is in flight that can still run compiled code". Its one constructor, `CompileScheduler::wait_cached_loads_settled`, is renamed `wait_execution_ready` with the same signature and waits for both; crate-private `ModulePool::is_in_flight` added. The test runner's `run_one` calls each test through `cranelisp_run_program(code, false)` | the binary (`src/scheduler.rs`) | the binary: `src/eval.rs` and the test runner's `run_tests` by the rename; `pipeline::execute_compiled_expr` and the runner's `prepare` already take the value, so neither can reach the driver without the wait | no baseline (root crate); no schema or ABI change | `arch`, 2026-12-02: approved in shape, then **the exact delta approved the same day** ([int §7.1](../int/int.md#71-cache-hit-flow-inside-register_module), *No load in flight*), with the conditions in [the row's section](#the-driver-returns-quiescent-row-dq-1). In source, S126 Phase 5 Wave 3; `qa` judged it adequate ([evidence delta §23](../../tests/plan/s126-evidence-delta.md)). **Reported at the S126 Phase 5 checkpoint (2026-12-03)** from the source diff: no baseline | [the driver returns quiescent](#the-driver-returns-quiescent-row-dq-1) |
-| TM-1 | `Expr::Trace.modules` and `MonoExpr::Trace.modules` removed: the field is always empty and no code reads it | types | frontend stops writing the empty list and its builder test stops reading it; the conversion in types stops copying it; the binary's `src/bind_chain_analysis.rs` rebuild and backend's trace codegen unit fixtures drop the field; `CACHE_SCHEMA_VERSION` +1 | types −2; every other baseline +0 | Proposed by `arch`, 2026-12-01; scheduled by `sprint` into S126 Phase 5 Wave 5. **Approved by `arch`, 2026-12-02**, after re-reading source the same day: each of the three answers is yes and no module's intent changes. In source, S126 Phase 5 Wave 5. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: types −2 | [the trace node's module list](#the-trace-nodes-module-list-row-tm-1) |
-| WO-1 | Each module's `SymbolTable` carries the written origin of every definition read from its file, and persists it. A private field and two methods, `record_written_origin` and `written_origin`, added; the binary's session-wide origin map is retired | types | backend steps `CACHE_SCHEMA_VERSION`; the binary records origins into the table and its two batch gates read them there | types +2; every other baseline +0 | `arch`, 2026-12-02: approved on T-1036 (`tests/spec_09_macros.rs::s125_1036_cached_written_location`). Not escalated: each answer is yes and no bounded-contexts statement changes. In source, S126 Phase 5 Wave 5, on the schema step it shares with row TM-1. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: types +2 | [each definition's written origin](#each-definitions-written-origin-row-wo-1) |
-| PF-1 | `CompilationArtifacts` returns each compiled target's CLIF, code size and JIT address in `functions`, keyed by the `CallableTarget` passed, and loses its joined `clif_ir` and summed `code_size`. `FunctionArtifacts` becomes public with private fields and three read accessors (amended 2026-12-03). `produce_disasm` takes the target's `&FunctionArtifacts` in place of a size, and refuses unless the target's live slot holds that artifact's address | backend | the binary records each target's own artifacts (`src/worker.rs`, the one writer of [binary design §6.2](../int/s125-binary-clean.md#62-1087-the-owed-trace-recompile)) and passes the record's artifacts to `produce_disasm` (`src/repl/commands.rs`); no schema or ABI change | backend −2, +6, 1 changed; every other baseline +0 | `arch`, 2026-12-03: approved on condition 45 ([evidence delta §27.10](../../tests/plan/s126-evidence-delta.md#2710-addendum-introspection-of-a-multi-function-compile-and-qualified-disasm-2026-12-03)). Not escalated: each answer is yes and no bounded-contexts statement changes. Built as first approved in S126 Phase 5. **Amended by `arch`, 2026-12-03, on `review`'s blocking finding**: public fields let safe code pair one compile's address with another's size. Amended shape built in S126 Phase 5. **Reported at the S126 Phase 5 checkpoint (2026-12-03)**: backend −2/+6/1 changed | [per-function compile artifacts](#per-function-compile-artifacts-row-pf-1) |
 | PF-2 | `produce_disasm` disassembles the body its artifact was compiled for. Its `fq` parameter is removed: each `FunctionArtifacts` holds its own `CallableTarget` in a private field, and the slot check reads that target's own GOT slot, so an overload arm is read through the arm's slot. No item is added | backend | the binary's `/disasm` stops refusing an overload arm before the call (`src/repl/commands.rs::handle_disasm`); no schema or ABI change | backend: 1 changed (the `produce_disasm` line); every other baseline +0 | `arch`, 2026-12-03: approved on REPL §3.10 ("Introspection selection", user, 2026-12-03). Not escalated: each answer is yes and no bounded-contexts statement changes. **Built** in S126 Phase 6b. Backend baseline regenerated 2026-12-03 with cargo-public-api 0.52.0: 1 changed, the `produce_disasm` line, as expected; every other baseline +0. Waits for the next checkpoint's report | [disassembly by artifact](#disassembly-by-artifact-row-pf-2) |
+
+### S130 closing checkpoint (2026-12-23)
+
+**Awaits the user's confirmation.** The baselines were regenerated once, with
+cargo-public-api 0.52.0 and the
+[canonical command](AGENTS.md#baseline-diff-discipline-sprint-67-close), on `cacc2f7a`
+plus the working tree, uncommitted. The diff is against the baselines of the
+[Phase 5 checkpoint](#s130-phase-5-checkpoint-2026-12-16). Every changed line traces to a
+row, and no line is outside one. The guard
+`public_api_check_runs_against_every_baselined_crate` passes on the regenerated files.
+
+| Crate | Diff | Rows |
+|---|---|---|
+| types | +16, −22 | EL-2 (+1, −1); GS-1 (+1, −1, 1 changed); DS-1 (+1, −1); WI-1 (+6, 2 changed); IN-1 (1 changed); XN-1 (+3); RC-1 (−1); ME-1 (−14) |
+| frontend | +2, −4 | GM-2 (2 changed, 2 removed: two functions, each at two paths) |
+| typecheck | +1 | UV-1 |
+| backend, primitives, intrinsics, platform, exe-bundle | +0 | — |
+
+A changed line counts once in each column. Rows with no line: TK-1 and
+[the compiler's own references](#the-compilers-own-references), which change
+meaning only, and the ADT layout edge and PF-2, whose lines earlier baselines hold. CE-1
+and IB-1 are not built, and no baseline shows them.
+
+### S130 Phase 5 checkpoint (2026-12-16)
+
+**Reported to the user, who confirmed it on 2026-12-16; the rows have left the
+record, except the unbuilt CE-1.** The baselines were regenerated once, with cargo-public-api 0.52.0 (the version of the previous baselines) and
+the [canonical command](AGENTS.md#baseline-diff-discipline-sprint-67-close), on
+`cacc2f7a` plus the working tree, uncommitted. Every changed line traces to an
+S130 row, and no line is outside one. The guard
+`public_api_check_runs_against_every_baselined_crate` passes on the
+regenerated files.
+
+| Crate | Diff | Rows |
+|---|---|---|
+| types | +63, −25 | IV-1 (19 added, 4 removed, 7 changed); MH-1 (7 added, 4 changed); EL-1 (4 fields removed; 4 readers and 4 setters added, each setter with a production writer); MC-1 (+4); MP-1a (−1); MP-1b (+2); MP-1c (3 added, 2 changed); MP-1d (4 added, 1 changed); MH-1b (−1); R18-1 (−1); SH-2 (+2) |
+| typecheck | +1 | MC-1 (`CheckError::ModuleCapacity`) |
+| frontend, backend, primitives, intrinsics, platform, exe-bundle | +0 | — |
+
+A changed line counts once in each column: 49 added and 11 removed lines, and
+14 changed. Rows with no line, as recorded: LH-1, DG-1, TS-1, RT-1 and RG-1,
+which change meaning only, and CE-1, not built in S130. `Type`'s derived `Eq`,
+recorded with the types step, is an auto-derived impl the canonical command
+omits.
+
+Each delta, its consumers and its three answers are in the
+[S130 architecture review](../../sprints/s130-architecture-review.md#3-the-rows). Where
+each built row's statement is kept, beside its source rustdoc:
+
+- Rows [IV-1](#the-impl-fixed-trait-variable-row-iv-1),
+  [TS-1](#a-retired-slot-is-not-persisted-row-ts-1),
+  [RT-1](#a-re-established-trait-publishes-row-rt-1),
+  [MP-1 and MP-1a](#module-path-ambiguity-row-mp-1),
+  [MP-1b](#super-in-a-module-name-command-row-mp-1b),
+  [MP-1c](#a-specs-module-is-a-typed-reference-row-mp-1c),
+  [MP-1d](#super-in-a-qualified-reference-row-mp-1d),
+  [MH-1](#a-macro-templates-references-row-mh-1) and
+  [MH-1b](#a-resolved-variable-has-no-second-name-row-mh-1b) have their own sections.
+  Row MH-1a is withdrawn.
+- Row EL-1, the error location: [bounded contexts §7](bounded-contexts.md#7-cross-crate-types-cratescranelisp-types).
+- Row LH-1, the layout-hash header:
+  [platform interface §5.5.4](platform-interface.md#554-the-layout-hash--bind-the-artifact-to-the-live-tables).
+- Row DG-1, the release drain: the conventions table and invariant 16 of
+  [bounded contexts §4b](bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics).
+- Row R18-1, synthesised bodies carry their types:
+  [concrete boundary §3.1.1](concrete-boundary-type.md#311-signature-driven-targets) and
+  [register row R18](safety-invariants.md#4-the-foundational-invariant-register).
+- Row MC-1, the capacity refusal, and row SH-2, a deferred rollback:
+  [symbol-table lifecycle](symbol-table-lifecycle.md), the slot rules and §5.7.
+- Row RG-1, the type gap for an absent member: [resolution gaps](#resolution-gaps).
+  Reusing `SymbolTypechecked` was declined: it also changes a meaning, and it drops
+  the kind.
 
 ### S129 Phase 5 checkpoint (2026-12-12)
 
-**Reported; awaiting the user's confirmation.** Each row's delta, consumers and three
-answers are in the row table above and its sections; the contract is source rustdoc,
-[sum-type representation](#sum-type-representation), the
-[platform interface](platform-interface.md) and [bounded contexts](bounded-contexts.md).
+**Reported to the user, who accepted it at S129 Phase 5 → 6a on 2026-12-12 ("baselines
+equal the approved rows"; [sprint record](../../sprints/archive/sprint-129.md#phase-approvals));
+the rows have left the record.** Each row's delta, consumers and three answers are in
+the [S129 architecture review](../../sprints/s129-architecture-review.md#3-the-rows); the
+contract is source rustdoc, the [platform interface](platform-interface.md) and
+[bounded contexts](bounded-contexts.md). Where each row's statement is kept:
+
+- Rows SR-1, SR-2 and SR-7, the one representation and its `Option` constants:
+  [sum-type representation](#sum-type-representation).
+- Rows SR-3 and [SR-3a to SR-3c](#the-platform-wrapper-at-abi-14-rows-sr-3a-to-sr-3c),
+  the platform wrapper at ABI 14. Row SR-3 was escalated by `arch` and approved by
+  the user on 2026-12-12 (the review's decision D3).
+- Rows SR-4 and [SR-4a](#the-backends-classifier-row-sr-4a), the backend's writer and
+  classifier.
+- Rows [SR-5 to SR-7](#the-intrinsics-reader-and-mints-rows-sr-5-to-sr-8), the
+  intrinsics reader and mints, with the change to primitives' trusted base.
+- Row UI-1, `Type::unwrap_io`:
+  [S129 review §7](../../sprints/s129-architecture-review.md#7-audit-r4-typeunwrap_io).
+- **Row SR-8 is declined**, in
+  [its section](#the-intrinsics-reader-and-mints-rows-sr-5-to-sr-8), and carried by
+  [ACT-1143](../../sprints/actions/ACT-1143-linked-runtime-archive-not-stamped-against-the-compiler.md).
+  It reopens at Phase H release scoping, on a second policy selectable in one build,
+  or on a `--link` failure attributed to an archive older than its compiler.
 
 The baselines were regenerated once, with cargo-public-api 0.52.0 and the
 [canonical command](AGENTS.md#baseline-diff-discipline-sprint-67-close), on `43a34ad3`
@@ -1007,6 +1101,14 @@ Where each row's statement is kept:
   [typecheck traits, step 2](../typecheck/traits.md#registration-pipeline).
 
 ### S126 Phase 5 checkpoint (2026-12-03)
+
+**Reported to the user, who approved S126 Phase 5 → 6a on 2026-12-03 ("PF-1 amended
+and reported … API guard green"; [sprint record](../../sprints/archive/sprint-126.md#phase-approvals));
+the rows have left the record.** The approval covers the rows in the table below and
+row PF-1. It does not cover the ADT layout edge or row PF-2, which stay in
+[the record](#approved-changes-not-yet-in-source-s124). Each row's statement is kept
+in its own section, beside its source rustdoc; rows DQ-1 and DQ-2 share
+[one](#the-driver-returns-quiescent-row-dq-1).
 
 Every baseline was regenerated from the working tree with cargo-public-api 0.52.0 and the
 [canonical command](AGENTS.md#baseline-diff-discipline-sprint-67-close). Two baselines
@@ -1113,6 +1215,1048 @@ checkpoint.
 **Phase 7 checkpoint (2026-11-22, read at `d4e930a7`).** No baseline line and no file
 under `crates/*/src` or `src/` changed after the Phase 6b checkpoint. Two rows stay in
 the record: the gap-module row, not scheduled, and row B18, carried.
+
+### An error's position is fixed in its text (row EL-2)
+
+**Approved by `arch`, 2026-12-16, as amended. Built in types and the binary,
+uncommitted.** The need is user ruling
+Q-0062 B: a presented span counts Unicode scalar values (REPL §5.1). The design, its
+source census and the rejected alternatives are
+[the S130 binary band §17](../int/s130-src-defects.md#17-a-presented-span-counts-unicode-scalar-values-q-0062-b).
+`arch` read `crates/cranelisp-types/src/error.rs`, the source of `MacroInvokeError`, the
+types baseline and the callers named below on 2026-12-16.
+
+**The delta, in `cranelisp-types`.**
+
+- **Added:** `CranelispError::locate_in(&mut self, file: Option<&Path>, text: &str)`.
+  It fixes the error's position against the text its span counts from.
+  - It changes nothing when the span is `Span::SYNTHETIC`, or when the position is
+    already fixed: the first text wins.
+  - Otherwise it records together the 1-based line and column range and the span in
+    scalar values, and sets the location's file to `file`, replacing or clearing the
+    one it held. Lines, columns and the scalar span count scalar values; the end is
+    exclusive.
+  - The conversion is total. An offset inside a character rounds outward, the start
+    down and the end up; an offset past the text takes its end.
+  - It reaches the location of every variant, `PlatformError`'s included, by a match
+    with no wildcard arm.
+- **Removed:** `ErrorLocation::set_line_col`. `line_col()` then answers `Some` exactly
+  when the position is fixed.
+- **Changed meaning:** each arm of `CranelispError`'s `Display` that prints a span
+  prints the scalar span of a fixed position, and the byte span otherwise.
+  `MacroInvokeError`'s `Display` prints no span; its `span` fields stay.
+  ([Row ME-1](#the-macro-execution-trait-leaves-row-me-1) moved that type, with this
+  rule, to the binary.)
+- **Interior, with no line.** The location's private detail holds the line and column
+  range and the scalar span as one optional value, so neither exists without the
+  other. The scalar span is a private type of its own, not a `Span`: `Span` stays a
+  byte range in every public position
+  ([Principle 20](principles/20-model-invariants-by-representation.md)).
+
+**The amendment.** `design`(int) proposed `resolve_in`. In this crate and its consumers
+"resolve" means name resolution: `ResolutionGap` is in the same file, and typecheck has
+`scope_resolve_in`. The operation locates an error in a text, so it is `locate_in`.
+Nothing else in §17.6 changes.
+
+**Producers and consumers.**
+
+- The binary is the one caller of `locate_in`, through the private text value of band
+  §17.3. Frontend, typecheck, backend and platform construct errors and do not call it.
+- `set_line_col` has one production caller, `src/process_form.rs` in
+  `reanchor_expansion_diagnostic`, which clears a value no production code sets. Its
+  other callers are the types crate's own tests.
+- `MacroInvokeError`'s text is embedded by the binary's expander in a `MacroError`
+  located at the same span. No test outside the types crate matches the removed words.
+
+**The three questions, for `cranelisp-types`.**
+
+- *Bounded context: yes.* The crate owns the error, its location, its `Display` and
+  `Span`. The operation sits beside the enum it matches over, and both parameters are
+  data the error cannot reach. No dependency is added
+  ([Principle 15](principles/15-facade-types-live-with-behavior.md)).
+- *Simple API: yes.* One operation fixes a position, and it replaces the binary's
+  `derive_line_col` and its file read at presentation. No second path remains:
+  `set_line_col` goes in the same row.
+- *Strongly typed: yes, with one residual.* Line, column and scalar span are set
+  together or not at all, by representation.
+  - *Residual: `ErrorLocation::span` is a public field*, so code can write the byte
+    span of a fixed location and leave its scalar span stale. Three sites write it
+    (`src/process_form.rs`, and two in typecheck's `traits/default_copy.rs`), each
+    before any text is applied. Grade: asserted. Falsifier: a presented span that
+    disagrees with its line and column. Closing it by making the field private touches
+    about a hundred readers and is not in this row.
+  - *Residual: an error presented before its position is fixed prints bytes.* The band
+    grades it asserted and names its falsifier (§17.5).
+
+**No schema, ABI or cache step.** No persisted type holds a `CranelispError` or an
+`ErrorLocation` (searched 2026-12-16), and no cached artifact holds an error's text.
+
+**Baseline and report.** Expected: types +1 (the `locate_in` line), −1 (the
+`set_line_col` line); every other baseline +0.
+
+- The S130 Phase 5 baselines were regenerated and confirmed on 2026-12-16, before this
+  row. They are not regenerated in the implementing change-set.
+- From the types step landing, [the guard](AGENTS.md#baseline-diff-discipline-sprint-67-close)
+  reports the types baseline's drift: exactly those two lines. It is an expected
+  maintenance red until the regeneration, and `qa` lists it as one.
+- The types baseline is regenerated once, at the checkpoint where the user accepts the
+  late wave that builds this row. `arch` compares the diff with this row and reports it
+  to the user there, with the ADT layout edge and row PF-2. The row leaves the record
+  when the user confirms that report.
+
+**Build order.**
+
+1. The types step, with band §17.7 rows 1 to 3, read with this section: the name is
+   `locate_in`; row 2 also holds that `line_col()` is `None` before and `Some` after,
+   that a `None` file clears a held one, and that a synthetic span leaves the file
+   alone. The crate's two tests of `set_line_col` are rewritten over `locate_in`.
+2. The binary step, as one change-set (rows 4 to 10).
+
+- The binary's one `set_line_col` call stops compiling at the types step. Deleting it
+  changes no behaviour, so it lands first or with the types step, as `sprint`
+  sequences; the workspace then builds between the two steps, and `Display` prints
+  bytes as today until the binary step.
+- With the types step, `ErrorLocation`'s rustdoc and
+  [bounded contexts §7](bounded-contexts.md#7-cross-crate-types-cratescranelisp-types)
+  state the fixed position.
+- **Module evidence, types step.** Twelve rows in
+  `crates/cranelisp-types/src/error/tests.rs` and one for `MacroInvokeError`, now in
+  `src/expander.rs`. Ten of
+  the thirteen were red against a no-op `locate_in` and the old macro text. Five planted faults were
+  each caught and reverted: `Display` printing bytes, a later text moving a fixed
+  position, a synthetic span located, the start rounding up, and the file not taken
+  from the text. The ASCII twin stays green under each.
+
+### A table names its own GOT symbol (row GS-1)
+
+**Approved by `arch`, 2026-12-16. In source in types, primitives, backend and the
+binary, uncommitted; not reported.** `arch` read the backend and binary steps in
+source on 2026-12-17 and ran no build: every site asks the table, the backend's
+forward is gone, and no caller names the removed function.
+
+**After Q-0065 (user, 2026-12-16, verbatim: "platform is an illegal name for a
+module").** No source module lies under `platform.`, so the measured collision below
+is now a refused program, and the row is finished as approved.
+
+- **What the row still closes.** A root module may be named `platform-x` or
+  `platform_x`. Under the old mint `platform-x` took `__cranelisp_got_platform_hx`,
+  the export of a platform named `hx`, and `platform_x` took the export of one named
+  `_x`. Language §8.9.3's ruling of 2026-11-15 requires these kept apart with no name
+  restriction. The escape's `platform` rule does that for every platform name.
+- **Nothing becomes simpler.** A path test would again tell a platform from a source
+  module, but only while the refusal holds on every route by which a module gets its
+  name. The table's answer does not depend on it: an exported slab's symbol comes
+  from its export, at the one place the slab is wrapped. Returning to a function over
+  the path would also undo two built steps for no surface saved. The battery keeps
+  its rows over paths under `platform`: the mint is total, and they hold whether or
+  not a program can spell such a module.
+- **The cache step stands.** A root module named `platform-x` or `platform_x`, and
+  its importers, change symbol.
+
+**The fault.** `got_data_symbol_name` decided from the path's `platform.` prefix that a
+module is a loaded platform, and joined such a path with `_`. A source file under a
+`platform` directory is an ordinary module (language §8.1.2), so `platform/a_b.cl` and
+`platform/a/b.cl` take one symbol, `__cranelisp_got_platform_a_b`. Binary `design`
+measured it on 2026-12-16
+([binary band §7.4](../int/s130-src-defects.md#74-follow-up-a-platform-is-recognised-by-the-session-px1)):
+their results sum to 6 for 43 under `--run`, and `--link` stops on a duplicate symbol.
+Language §8.9.3 carries the user's ruling of 2026-11-15: colliding encodings are kept
+apart, with no new restriction on a source name. A path cannot say which kind of
+module it names; the table can.
+
+**The mechanism.** A module's GOT symbol is a fact of its table.
+
+- **A table built over an exported slab answers that export's symbol.** These are the
+  `primitives` table and each loaded platform's table. `GotTable::with_static_backing`
+  takes the symbol with the slab, so a static backing cannot exist without one. The
+  caller passes the name it exported or loaded the slab by: primitives the literal
+  beside its `export_name`, the binary the name it looked up in the library.
+- **Every other table answers the escape of its path.** The escape is the present one,
+  with no carve-out, and one more rule: a path that begins `platform` followed by a
+  character that is not ASCII alphanumeric writes its first character as `_u000070`.
+  - No escaped path then begins `platform_`, and every platform export does. The two
+    sets are disjoint for every platform name.
+  - The escape stays decodable, so it stays injective. A purely alphanumeric path is
+    still a fixed point.
+  - `platform/a_b.cl` and `platform/a/b.cl` take `_u000070latform_da__b` and
+    `_u000070latform_da_db`.
+
+**The delta, in `cranelisp-types`.**
+
+- **Added:** `SymbolTable<C, L>::got_data_symbol(&self) -> LinkerSymbol`.
+- **Removed:** `got_data_symbol_name(&ModuleFullPath) -> String`.
+- **Changed:** `GotTable::with_static_backing(&'static [AtomicPtr<u8>; GOT_TABLE_SIZE],
+  LinkerSymbol) -> Self`.
+- **Interior, with no line.** The static case of the table's backing holds the slab
+  and the symbol together.
+
+**Producers and consumers.**
+
+- **Backend:** seven production sites name a GOT symbol, and each holds the table or
+  the map it is in ([per-module GOT §5.1](../backend/per-module-got.md#51-the-sites),
+  read in source by `design`(backend) on 2026-12-16). Five are in codegen: the
+  selected overload arm's call, the direct call, the poll effect's load, the function
+  value and the trace swap. The other two are the JIT's registration and the
+  definition of a module's own symbol in its object. An extern primitive has no site
+  of its own. A missing table is a codegen error. The crate's private forwarding
+  function goes.
+- **The cache linker reads the prefix.** `crates/cranelisp-backend/src/cache/linker.rs`
+  recognises a GOT atom by `__cranelisp_got_`, so an object's own slab never shadows
+  the live one. Every symbol this row mints keeps the prefix, and a static backing's
+  symbol must carry it: `with_static_backing`'s rustdoc states that as a caller
+  obligation, and both callers pass a name that has it.
+- **Primitives:** passes `__cranelisp_got_primitives` to `with_static_backing`.
+- **The binary:** passes the looked-up name at `src/platform.rs`, and asks the table in
+  `src/worker.rs::session_linker` and `src/exe.rs`.
+- **Platform crate and platform authors:** nothing changes. The exported name,
+  `ABI_VERSION` and every built platform library stand.
+
+**The three questions, for `cranelisp-types`.**
+
+- *Bounded context: yes.* The table owns its path and its backing, and the method
+  takes no parameter. The naming scheme stays in the one crate its two consumers
+  share. No dependency is added.
+- *Simple API: yes.* One path to a table's symbol replaces a function a caller could
+  give any path. No caller decides whether a module is a platform
+  ([Principle 24](principles/24-resolve-once.md),
+  [Principle 19](principles/19-no-module-privileged-by-name.md)).
+- *Strongly typed: yes.* A source module cannot take a platform's symbol, because the
+  symbol comes from the backing. The result is a `LinkerSymbol`, as
+  [the identifier vocabulary](#string-newtypes) requires.
+
+**Effects.**
+
+- **Cache: `CACHE_SCHEMA_VERSION` +1**, in backend's step. The symbol changes for every module whose
+  path begins `platform` followed by a character that is not ASCII alphanumeric: a
+  module under `platform`, and a root module such as `platform_x` or `platform-x`.
+  A cached object of one, or of its importer, holds the old symbol. No other module's
+  symbol changes. Binary band §7.4 shares this step if it is built in this row's binary step:
+  the workspace does not build between the types step and the binary step, so no
+  compiler exists that writes a cache at the new version without both changes. Built
+  as a separate change-set, §7.4 takes its own step.
+- **Platform ABI: none.**
+- **Linked executables:** a platform's symbol is unchanged and still resolves against
+  the platform library. A module whose symbol changes defines and imports its new
+  symbol in the same link. An executable is relinked from source, so none is stale.
+
+**Register row R4.** The recorded residual closes with the build: a platform name that
+begins `d`, `h`, `u` or `_` can no longer meet a source module's image. Its recorded
+close, loader-side validation of platform names, is withdrawn: the ruling of 2026-11-15
+forbids a new name restriction.
+
+**A platform beside a source file of its path.** A loaded platform `x` and a source
+file `platform/x.cl` would name one module path. Q-0065 decides it: the source file is
+refused, so one path has one table.
+
+**Baseline and report.** Expected: types +1, −1 and 1 changed; every other baseline +0.
+It is regenerated and reported with [row EL-2](#an-errors-position-is-fixed-in-its-text-row-el-2),
+at the checkpoint where the user accepts the late wave, or at the Phase 5 checkpoint of
+the sprint that builds it.
+
+**Build order.** Types, then primitives, backend with the cache step, and the binary.
+The workspace does not build until the binary step.
+
+- **The battery comes back first.** The types crate has no test of the mint: its
+  round-trip battery left `crates/cranelisp-types/src/module/tests.rs` at `992cb595`
+  (S121 close), and four backend cells that reach the mint through the forward are
+  its only direct tests. This row deletes those four. So the types step first
+  restores the battery against the present function, in the types crate, and runs it
+  green: a decoder that inverts the escape, the round trip over a path corpus, the
+  `a.b` against `a_b` pair, the alphanumeric fixed points with the `primitives`
+  literal, the `_entry` sentinel, and the `__cranelisp_got_` prefix on every answer.
+  Two rows over paths under `platform` are red there, and they are the row's
+  red-first evidence. The mint changes only after that.
+- **Types rows, with the change:** two paths under `platform` that differ only in `_`
+  against `.` take different symbols; no escaped path begins `platform_`, over the
+  battery's corpus with `platform`, `platform.x`, `platform_x`, `platform-x` and
+  `platformx`; a static-backed table answers the symbol it was given whatever its
+  path; the `primitives` table answers its export literal.
+- **Detection proofs:** restoring the carve-out fails the first row; dropping the new
+  escape rule fails the second; a planted non-injective escape fails the round trip.
+- **Module evidence, types step.** Eleven rows in
+  `crates/cranelisp-types/src/module/got_symbol_tests.rs`. The battery of seven ran
+  against the old function first: five green, and the two `platform` rows red. Four
+  planted faults were each caught and reverted: the carve-out restored, the new
+  escape rule dropped, a non-injective escape, and a table that ignores its export.
+- **Primitives step built** (2026-12-16): it passes its export literal to
+  `with_static_backing`.
+- **What stopped compiling at the types step, as predicted.** Primitives: its
+  `with_static_backing` call.
+  Backend: the forward in `compiler/resolution.rs`, through which its five codegen
+  sites and its object definition reach the mint, the JIT's import, and the four
+  cells that test the mint. The binary: `src/platform.rs`, `src/worker.rs` and
+  `src/exe.rs`. Frontend, typecheck, intrinsics and platform build.
+
+### The value an evaluated turn cannot decide (row UV-1)
+
+**Approved by `arch`, 2026-12-17, as amended. Built, uncommitted.** The need and the design are
+[typecheck traits §7.0.9, "A call entered at the prompt"](../typecheck/traits.md#a-call-entered-at-the-prompt),
+with row EX1: `(e 3)` at the prompt, for `(defn e [x] [])`, gives an internal compiler
+error and must be the spec §3.11 ambiguous type. `arch` read
+`crates/cranelisp-typecheck/src/result.rs`, the typecheck baseline and the binary's
+readers of `unresolved_dispatch` on 2026-12-17. No build was run.
+
+**The delta, in `cranelisp-typecheck`.**
+
+- **Added:** the field `CheckResult::undecided_value: Option<Span>`.
+  - *Meaning.* `Some(span)`: the wrapped expression holds, at `span`, a value whose
+    type holds a variable, and typecheck did not refuse it, because a query may still
+    show its type. An evaluated turn must refuse it as the §3.11 ambiguous type.
+    `None` for every other check, a module's and a definition's included.
+  - *Producer today.* The application at the wrapper's root whose recorded type is not
+    concrete, with the two exceptions the design names: a constructor callee, and an
+    unresolved return dispatch, which has its own record.
+- No other item changes.
+
+**The amendment.** `design`(typecheck) proposed `undecided_call`. The design already
+says the field's meaning would widen to "the undecided value" under Q-0072 A, where
+the scan records its verdict in it. A field named for its first producer would then be
+renamed, which is a removed and an added line. Under the meaning above, either ruling
+changes which values the producer records and not what the field says. Nothing else in
+the design changes.
+
+**Whether the existing carrier should hold it: no.**
+`CheckResult::unresolved_dispatch` is a list of `UnresolvedDispatchSite`, and each
+site requires the trait method's name and the reason its dispatch is unresolved. The
+call `(e 3)` is no dispatch, and a call whose head is an expression has no name. It
+would enter that record only through a placeholder.
+
+- *The better shape is larger and is not in this row:* one list of undecided sites as
+  a sum over both facts. It renames a field the binary threads through about forty
+  sites. It reopens if a third such fact appears, or if Q-0072's ruling needs the
+  type to travel in the result.
+
+**Producers and consumers.**
+
+- **Typecheck** is the one producer, in the check of the REPL's wrapper.
+- **The binary** is the one consumer. It constructs `CheckResult` by name in
+  `src/eval.rs`, so the new field stops that site compiling until it is carried. The
+  evaluated turn refuses a recorded value before code generation, beside its read of
+  `unresolved_dispatch`. `/type` does not read the field. The batch `main` gate does
+  not either: a definition's body is scanned and refused in typecheck.
+
+**The three questions, for `cranelisp-typecheck`.**
+
+- *Bounded context: yes.* Typecheck cannot know whether an expression is evaluated or
+  queried, so it records the fact and the binary applies it, as for an unresolved
+  dispatch ([Principle 19](principles/19-no-module-privileged-by-name.md);
+  [bounded contexts §2](bounded-contexts.md#2-typecheck--cratescranelisp-typecheck)).
+- *Simple API: yes.* The field replaces no path and duplicates none: the dispatch
+  record cannot state this fact. The binary uses the span as given.
+- *Strongly typed: yes.* At most one value is recorded for one wrapper, and the type
+  says so. The field has one meaning from its one producer.
+
+**No schema, ABI or cache step.** `CheckResult` is not persisted and the wrapper is
+never stored.
+
+**Baseline and report.** Expected: typecheck +1,
+`pub cranelisp_typecheck::CheckResult::undecided_value: core::option::Option<cranelisp_types::span::Span>`;
+every other baseline +0. It is regenerated once and reported with rows
+[EL-2](#an-errors-position-is-fixed-in-its-text-row-el-2) and
+[GS-1](#a-table-names-its-own-got-symbol-row-gs-1), at the checkpoint where the user
+accepts the late wave.
+
+**After Q-0072.** Under B nothing here changes: the query refuses a recorded value.
+Under A the producer also records the scan's verdict, within the meaning above. A
+second field, for a type that the table cannot hold, returns to `arch`.
+
+### A written function's docstring (row DS-1)
+
+**Approved by `arch`, 2026-12-17. Built in types and the binary, uncommitted.** The need is cell AG4's several-signature
+leg, red, in `tests/agent.rs`
+([S130 evidence delta §13.45](../../tests/plan/s130-evidence-delta.md)): `set-doc` on
+`(defn idf "Old." ([:primitives/Int x] x) ([:primitives/Bool x] x))` is refused.
+Grade C, older than S130. `arch` read the setter, `OverloadedCallable`, the binary's
+`docstring_target` and `src/save/document_edit.rs` on 2026-12-17. No build was run.
+
+**Why types must change.** A function written with several signatures is one
+`Decl::Overloaded` binding under its base name, and its record already holds the
+declaration's docstring. The table gives no mutable access to a binding, by design,
+and its one docstring operation refuses every binding that is not a plain callable.
+The binary cannot set the field by any other path.
+
+**The delta, in `cranelisp-types`.**
+
+- **Renamed:** `SymbolTable::set_plain_callable_docstring` to
+  `SymbolTable::set_function_docstring`, signature unchanged:
+  `(&mut self, &Symbol, String) -> Result<(), LifecycleError>`.
+- **Change of meaning:** `name` must be the canonical local binding of a written
+  function, which is a plain callable or an overloaded declaration.
+  - For an overloaded declaration it replaces `OverloadedCallable::docstring` and
+    records one symbol mutation. No arm, slot, candidate or lifecycle state changes.
+  - Every present refusal stands: a missing binding, a candidate-only spelling, a
+    binding that is not a function, and a callable of any other origin.
+  - As built, the refusal of a callable of another origin names what was expected as
+    "written function", where it said "plain callable".
+- No other item changes.
+
+**One operation, not a second setter.** The caller holds a name and a text. Which
+record shape lies under the name is the table's knowledge. A second setter would
+make the binary choose between two by reading the declaration, which is the decision
+the table already makes.
+
+**Producers and consumers.** The binary is the one consumer.
+
+- `DocumentEdit::apply` in `src/save/document_edit.rs` calls the setter. Three unit
+  tests in `src/save.rs` name it.
+- `src/save.rs::is_written_function` admits `PersistedKind::Family`, so
+  `docstring_target` in `src/agent/pull.rs` stops refusing.
+- The file edit finds the docstring by the form's shape, the string after the name.
+  A several-signature form has that shape. This is read from source and not run;
+  AG4's leg decides it.
+
+**The three questions, for `cranelisp-types`.**
+
+- *Bounded context: yes.* The table owns each binding and admits each mutation by a
+  named operation
+  ([symbol-table lifecycle](symbol-table-lifecycle.md)). Documentation of a
+  declaration it holds is within that.
+- *Simple API: yes.* One operation states "the docstring of this written function".
+  The count of public operations does not change.
+- *Strongly typed: yes.* The docstring is the declaration's own field in both
+  shapes. No access to a binding is opened, and a name that is no written function
+  is refused with the existing error.
+
+**No schema, ABI or cache step.** The field is already in the stored record. Changing
+a docstring already changes no cached artifact for a plain function, and the same
+holds here.
+
+**Evidence for the types step,** in `crates/cranelisp-types/src/module/tests.rs`,
+2026-12-17:
+
+- `function_docstring_replaces_an_overloaded_declarations`, with and without a prior
+  docstring: red against the old setter (`NotCallable`), then green. The binding, its
+  candidates and the table's retired slots are otherwise unchanged, and one revision
+  is recorded.
+- `function_docstring_refuses_a_trait_method`: green before and after, as a refusal
+  that stands. The four present rows for a plain callable pass under the new name.
+- Three planted faults were each caught and reverted: no revision recorded, any
+  callable accepted, an overloaded declaration refused.
+- A constructor's refusal has no row of its own: the present row refuses a primitive,
+  which takes the same arm.
+
+**Baseline and report.** Expected: types +1, −1, the setter's line under each name;
+every other baseline +0. It belongs in the one regeneration, reported with rows
+[EL-2](#an-errors-position-is-fixed-in-its-text-row-el-2),
+[GS-1](#a-table-names-its-own-got-symbol-row-gs-1) and
+[UV-1](#the-value-an-evaluated-turn-cannot-decide-row-uv-1).
+
+**When built,** [symbol-table lifecycle](symbol-table-lifecycle.md) names the setter
+and its two accepted shapes; `arch` updates it with the types step.
+
+### An implementation's record says which methods it inherits (row WI-1)
+
+**Approved by `arch`, 2026-12-17. Built in types and typecheck, uncommitted.** The need and the design are
+[typecheck traits §3.10](../typecheck/traits.md#310-a-new-default-is-refused-when-a-live-implementation-could-not-inherit-it),
+with cell RT2: a re-entered trait must be refused when a loaded implementation that
+inherits a changed default could not inherit the new one. `arch` read
+`WrittenTraitImpl`, its constructor, its readers and the types baseline on
+2026-12-17. No build was run.
+
+**Why a stored fact.** `WrittenTraitImpl::methods` and the shell's list name written
+and inherited methods alike. The record is what a restart restores, so a fact held
+only in a session would be absent for the implementations the ruling names. Typecheck
+decides the fact once, in `prepare_trait_impl`, and it travels with the record.
+
+**The delta, in `cranelisp-types`.**
+
+- **Added:**
+  - `pub struct ImplMethod { pub name: Symbol, pub source: ImplMethodSource }`
+  - `pub enum ImplMethodSource { Written, Inherited }`
+  - Both derive `Debug`, `Clone`, `PartialEq`, `Eq`, `Serialize` and `Deserialize`;
+    the enum is also `Copy`. Neither is `#[non_exhaustive]`: a third source must stop
+    its readers compiling.
+- **Changed:** the field `WrittenTraitImpl::methods`, from `Vec<Symbol>` to
+  `Vec<ImplMethod>`, in the same order.
+- **Changed:** the fourth argument of `WrittenTraitImpl::new`, likewise.
+- *Meaning.* `Inherited`: the method's body is a copy of the trait's default, made
+  because the `impl` form did not write the method. `Written`: the form wrote it, a
+  macro-written method included.
+- No other item changes. `ImplShell::methods` stays a list of names; the crate compares
+  and copies names through a private reading of the record.
+
+**One list, not a second.** A second list `inherited: Vec<Symbol>` can name a method
+the record does not have, and a record decoded without it would read as "none
+inherited". With one list neither state can be written, and a record of the old shape
+does not decode.
+
+**Producers and consumers.**
+
+- **Typecheck** is the one producer, in `prepare_trait_impl`, and the one reader of
+  `source`, in §3.10's check.
+- **Types** reads names only: record validation, shell staging and enrolment.
+- **The binary** reads only whether the list is empty
+  (`src/process_form/cache_restore.rs`). It, the backend and typecheck construct the
+  record in tests and fixtures, which change with the constructor: about twenty sites.
+
+**The three questions, for `cranelisp-types`.**
+
+- *Bounded context: yes.* The record is already the one published and persisted
+  carrier of what an `impl` settled, its binding included
+  ([trait-impl cache carrier](trait-impl-cache-carrier.md)). This is one more such
+  fact, from the same producer.
+- *Simple API: yes.* No item is added to the record and none to the table. The
+  alternative asked the binary for the authored form, which makes typecheck depend on
+  text for a fact it decided.
+- *Strongly typed: yes.* Each method has exactly one source, a source cannot name a
+  method outside the list, and the source is a two-case type and not a flag.
+
+**Schema.** The stored record's shape changes. `CACHE_SCHEMA_VERSION` 50 covers it
+only while that step is uncommitted and the types step lands in the same commit;
+otherwise it steps again. A cache written earlier in this build at 50 holds the old
+shape, which fails to decode and is not misread. In-repo schema fixtures that hold a
+written implementation are regenerated by `test`. No `ABI_VERSION` step.
+
+**Evidence for the types step,** in `crates/cranelisp-types/src/module/tests.rs`,
+2026-12-17:
+
+- `written_impl_record_of_the_old_method_shape_does_not_decode`: red against the old
+  record, then green.
+- `written_impl_record_keeps_each_methods_source_through_serialisation` and
+  `a_methods_source_distinguishes_records_and_not_their_shells`: new with the types,
+  so they had no red run. The second enrols a written and an inherited record and
+  finds one shell.
+- A planted fault, a shell's method names never compared, is caught by the present
+  row `restore_refuses_another_module_and_keeps_the_stale_error_for_its_own`.
+- *Sites left,* by a workspace check: the producer at
+  `crates/cranelisp-typecheck/src/traits/impl_check.rs:511`; typecheck's tests at
+  `checker/tests.rs:1109`, `infer/tests.rs:296` and `traits/dispatch/tests.rs:118`
+  and `:693`; the backend's at `cache/serialize/tests.rs:671`. The binary was not
+  reached by the check; by search its four are `src/session_v4/types.rs:822`,
+  `src/repl/mod.rs:1373` and `src/save.rs:2361` and `:2546`.
+
+**Whether a restored fact is ever read** (asked by `qa`,
+[S130 evidence delta §13.198](../../tests/plan/s130-evidence-delta.md); answered by
+`arch` on 2026-12-19, by reading, nothing run).
+
+- *The reader.* The trial reads the writer's live table
+  (`crates/cranelisp-typecheck/src/traits/inheritance.rs::live_inheritors`). A cache
+  hit installs that table as stored. So the question is whether a writer can be
+  restored and stay unrebuilt until a cluster of the trait's home is checked.
+- *Why the two tried routes rebuild.* `/mod` rebuilds a cache-installed target with
+  its dependents (`src/repl/commands.rs::recompile_cache_installed_module`), and a
+  writer always depends on the home. A reference to the writer from the home is a
+  cycle.
+- *A route that does not, by reading.* `/exports <module>` and `/doc <module>` load a
+  module named as an argument through `module_argument`, and do not rebuild it or
+  change the current module. So: the home `t.cl` is the entry and holds the trait with
+  a default; `w.cl` imports `t` and its `impl` inherits. Session 1: `/exports w`,
+  quit. Session 2: `/exports w`, which restores `w`; then the forbidden edit of the
+  trait. The trial then reads `w`'s restored record. The same holds for a home that
+  is not the entry: `/mod t`, then `/exports w` for a `w` not loaded before.
+  **Asserted until `test` runs it:** the leg must show the cache hit for `w` and no
+  compile of `w` before the edit, and the plant "the fact not restored" must turn it
+  red. The index worker checks against a private copy and writes no live record, by
+  its own test (`src/session_v4/index_worker.rs`).
+- *The field stays in the stored form whatever that leg shows.* A restored table is
+  installed as the live table, and the record's type gives every method a source. A
+  form that did not store the fact would have to invent one at restore, and `Written`
+  is the answer that wrongly accepts an edit. If the leg shows that no restored
+  record can reach the trial, the claim stays asserted with that leg as its
+  falsifier, and nothing is struck: striking is a change of the stored shape and one
+  more step of `CACHE_SCHEMA_VERSION`, for no gain.
+
+**Baseline and report.** Expected: types +6 (the struct, its two fields, the enum,
+its two variants) and 2 changed (the field and the constructor); every other baseline
++0. It belongs in the one regeneration, reported with rows
+[EL-2](#an-errors-position-is-fixed-in-its-text-row-el-2),
+[GS-1](#a-table-names-its-own-got-symbol-row-gs-1),
+[UV-1](#the-value-an-evaluated-turn-cannot-decide-row-uv-1) and
+[DS-1](#a-written-functions-docstring-row-ds-1).
+
+### An instance is private (row IN-1)
+
+**Approved by `arch`, 2026-12-17. Built in every crate, uncommitted.** The need and the design are
+[typecheck monomorphisation §3.6.1](../typecheck/monomorphisation.md#361-an-instance-is-not-a-name),
+with cell IM1, grade B: two modules that use one generic at one type cannot both be
+imported by wildcard. `arch` read `install_instance`, its ten call sites and the types
+baseline on 2026-12-17. No build was run.
+
+**The delta, in `cranelisp-types`.**
+
+- **Changed:** `SymbolTable::install_instance` loses its tenth argument,
+  `visibility: Visibility`. Every instance is installed `Visibility::Private`.
+- No other item changes, and nothing is added.
+
+**Producers and consumers.**
+
+- **Typecheck:** `register_mono_entry` in `traits/monomorphise.rs`.
+- **The binary:** the settled family in `src/worker.rs:946`, and a macro clause's
+  instance in `src/process_form/macro_clause.rs:350`.
+- **Test fixtures:** four in the types crate and one in its facade test, changed with
+  the types step. Left: two in the backend (`cache/serialize/tests.rs:63`,
+  `compiler/trace_codegen/tests.rs:364`) and four in the binary
+  (`src/redefine.rs:982`, `src/process_form/macro_clause.rs:645`,
+  `src/worker/tests.rs:753`, `src/cache/dependency_record/tests.rs:1139`).
+- **The family producer is to be removed, 2026-12-17.** By typecheck `design`'s
+  reading
+  ([monomorphisation §3.6.1](../typecheck/monomorphisation.md#361-an-instance-is-not-a-name)),
+  no program reaches the install that `materialize_settled_overload_demands` made in `src/worker.rs`;
+  one hand-built module test does. `arch` ruled that binary `dev` delete the install
+  and that test in S130, in place of editing them for this row, and that a demand which
+  would have reached it be refused as an internal state. Grade: asserted, with that
+  refusal and the full run as the falsifier. The binary then has one producer, the
+  macro clause's.
+- **Readers of an instance's visibility** are listed in the design. `arch` did not
+  check them and relies on the two rows below.
+
+**The three questions, for `cranelisp-types`.**
+
+- *Bounded context: yes.* The table owns each binding's visibility. An instance is no
+  module's name
+  ([symbol-table lifecycle §5.2](symbol-table-lifecycle.md#52-templates-and-instances)),
+  and the funnel that already fixes its key now fixes this too.
+- *Simple API: yes.* One argument fewer, and three producers stop restating a fact
+  that has one value.
+- *Strongly typed: yes.* A public instance cannot be constructed. The alternative,
+  each producer passing `Private`, leaves it constructable.
+
+**Evidence for the types step,** 2026-12-17:
+`crates/cranelisp-types/src/module/tests.rs::an_instance_of_a_public_template_is_private`
+was red while the
+funnel took `Public` from its caller, and is green. A planted `Public` in the funnel
+is caught. The public names of a table that holds a public template and its instance
+are the template alone.
+
+**Two rows the approval requires,** beyond the design's, each in three modes where
+the mode applies:
+
+- a public macro with a generic clause, used from a second module, fresh and from the
+  cache: the one instance that another module's turn reaches in its home table;
+- cell IM1's program and one of the design's other four under `--link`, which `qa`
+  did not probe.
+
+**Schema.** A stored table holds instances as public, and the redefinition guard
+refuses a changed visibility. `CACHE_SCHEMA_VERSION` 50 covers it only while that
+step is uncommitted; otherwise it steps again. No `ABI_VERSION` step.
+
+**It does not stand against one instance held by no module.** The row removes an
+argument and records no holder. Under that direction the funnel moves to another
+owner, where visibility has no meaning at all.
+
+**Baseline and report.** Expected: types 1 changed, the method's line without its
+last argument; every other baseline +0. It belongs in the one regeneration, with rows
+[DS-1](#a-written-functions-docstring-row-ds-1) and
+[WI-1](#an-implementations-record-says-which-methods-it-inherits-row-wi-1).
+
+### An implementation method's key names its trait's module (row TK-1)
+
+**Approved by `arch`, 2026-12-17. Built, uncommitted.** The need and the design are
+[typecheck traits §3.1, "The key names the trait's module"](../typecheck/traits.md#the-key-names-the-traits-module),
+with cell TK1, grade B: `a/Z` and `b/Z` cannot both be implemented for `Int` in one
+module, because both methods take the key `Z.zz$primitives/Int`. `arch` read the mint,
+its callers and every reader of `$` outside typecheck on 2026-12-17. No build was run.
+
+**The change of meaning.** The key becomes
+`{Trait}.{method}${module/Type}${trait's module}`, for example
+`Z.zz$primitives/Int$a`. `mangle_trait_method`, private to typecheck, takes the
+`FQTraitName` in place of the trait's short name. No public item changes.
+
+**The design's census, checked.**
+
+- *Callers:* eight outside tests, not seven: `impl_check.rs` has five. One more is in
+  `program/dispatch_test_support.rs`. The changed parameter type finds each.
+- *Readers outside typecheck,* each unaffected:
+  - `src/redefine.rs:800` and `src/worker.rs:3014` split at, or look for, the first `$`;
+  - `src/repl/commands.rs:2582` looks for any `$`;
+  - the backend's `bare_name` (`compiler/control_flow/utilization.rs`), which the
+    design lists by name only, takes what follows the last `/` and then what precedes
+    the first `$`. For such a key that is the type's short name, before and after. A
+    module path holds no `/`.
+- *No new character follows the first `$`.* The type's qualified name already brings
+  `/` and `.` there, so a reader that copes today copes with a module path.
+- *Displays.* `/clif`, the code generation dump and any message that prints a key show
+  the longer text.
+
+**The three questions.**
+
+- *Bounded context: yes.* Typecheck owns the one mint, and other crates take the key as
+  an identity ([backend keyed consumer](backend-keyed-consumer.md)).
+- *Simple API: yes.* One key now belongs to one trait, type and method, so the
+  narrower repair of §3.5 is not needed.
+- *Strongly typed: yes.* The mint takes the trait's identity, so a caller cannot give a
+  short name. The key divides in one way
+  ([register row R4](safety-invariants.md)):
+  - a written trait, method or type name holds no `$`, and a trait name no `.`
+    (`crates/cranelisp-frontend/src/reader.rs`, the symbol and operator characters), so
+    the first `.` and the first `$` end the trait and the method;
+  - a module path holds no `/`, and the type's name neither `/` nor `$`, so what
+    remains has one `/`, which ends the type's module, and the next `$` ends the type.
+  - A module path may hold `$`: an entry file `a$b.cl` runs as module `a$b`. The
+    division does not need otherwise. `arch` first recorded that it did, which was
+    wrong.
+  - *A name that holds `$`.* A macro can give a definition one today. Typecheck
+    `design` observed the result on `cranelisp-c36`, 2026-12-17: two keys can then
+    meet, before this change and after it, and the second definition is refused; no
+    wrong method is called, because the lifecycle compares trait and type in full.
+    Language §1.4.9 (Q-0084 A) refuses such a name at every definition head
+    ([frontend binder-head reject §7](../frontend/binder-head-reject.md#7-a-definitions-name-is-one-that-source-can-spell)),
+    which makes the division structural once it is built.
+  - *Reviewed again 2026-12-17,* against
+    [traits §3.1](../typecheck/traits.md#the-key-names-the-traits-module) as it now
+    stands and [the higher-kinded design](../typecheck/hkt.md), before typecheck's
+    step 3: the row stands unchanged. The design now counts eight callers and gives
+    this division. A higher-kinded method's key takes the same mint, so it gains the
+    trait's module with no case of its own.
+
+**Schema.** A stored table holds old keys and its object old names.
+`CACHE_SCHEMA_VERSION` 50 covers it only while that step is uncommitted; otherwise it
+steps again. No `ABI_VERSION` step.
+
+**With one instance held by no module
+([symbol-table lifecycle §5.2](symbol-table-lifecycle.md#52-templates-and-instances)).**
+It helps and does not obstruct. An instance's identity is its template and types, and a
+method template's identity must tell `a/Z` from `b/Z` before instances of both can
+share one table. The added module is the trait's home and records no holder.
+
+**For `spec`.** Language §7.4.2 states the form `Trait.method$Type`, which source
+already departs from by qualifying the type. Whether the specification states an
+internal key at all is the user's question, through `spec`.
+
+### The compiler's own names and the entry's preload (rows XN-1 and RC-1)
+
+**Approved by `arch`, 2026-12-17. Both rows are in source, uncommitted; outside tests no
+reader of the old literals is left (read 2026-12-22).** The needs and designs are
+[binary design §31](../int/s130-src-defects.md#31-the-compilers-own-names-can-be-typed-xn1)
+(cell XN1, grade A) and
+[§29, "The preload goes"](../int/s130-src-defects.md#the-preload-goes), which cures
+cell CO1 of §30. `arch` searched the three crates for both literals and read the
+preload and `release_callable` on 2026-12-17. No build was run.
+
+**Row XN-1, the delta in `cranelisp-types`,** beside the other key mints in
+`resolve.rs`:
+
+- `pub const EXPRESSION_WRAPPER: &str`, the text `(expression)`;
+- `pub fn macro_clause_name(macro_name: &str, index: usize) -> Symbol`, giving
+  `(macro m 0)`;
+- `pub fn is_macro_clause_name(name: &str) -> bool`, true exactly for what the mint
+  gives.
+
+**How a clause gets its name.** Language §1.4.9 (Q-0084 A) refuses, at every definition
+head, a name source cannot spell, so `(macro m 0)` cannot stand in a form. The binary
+passes the name and the frontend sets it on the built `Defn`
+([row GM-2](#a-generated-name-is-made-in-the-macros-own-clause-row-gm-2)). A clause that
+keeps a name source can write cannot be made.
+
+**The census, checked.** The design's sites are right. Outside tests the literals are
+in `crates/cranelisp-frontend/src/defmacro.rs` (one writer), typecheck's
+`program/finalize.rs` (two), `finalize/ambiguity.rs` (two), `mono_collect.rs` (one) and
+`support.rs` (one test of the clause shape), and in the binary at the places the design
+lists. Typecheck's `program/test_driver.rs` holds two more, in test code. Unit tests in
+`src/redefine.rs`, `src/save.rs` and `src/process_form/macro_clause.rs` hold the rest.
+
+**Is text the right carrier.** *As the key, yes; as the marker, no.*
+
+- A table is keyed by `Symbol`, so each of these functions needs a key, and the key
+  must be one no source name can equal. The row gives that. It is needed whatever
+  marks the function.
+- What marks a function as the compiler's is still its spelling:
+  `is_internal_listing_name` and the redefinition guard ask the name. The typed form
+  is a fact on the definition and on its binding, as `minted_from` is for an
+  instance: a role on `Defn`, which typecheck reads before any binding exists, and a
+  `CallableOrigin` for each. Every reader then asks the binding.
+- *Its cost:* two origin variants and one `Defn` field, each a stored shape; every
+  exhaustive match of `CallableOrigin` in four crates; about the same sites again.
+  It is not a repair of XN1, which the key alone cures.
+- *Carried to S131,* beside
+  [one instance held by no module](symbol-table-lifecycle.md#52-templates-and-instances),
+  which reworks the same listing test and the same keys.
+
+**The three questions, for `cranelisp-types`, row XN-1.**
+
+- *Bounded context: yes.* Types already owns each key's mint
+  ([Principle 07](principles/07-single-source-of-truth.md)), and three crates hold
+  these two by literal today.
+- *Simple API: yes.* One constant, one mint and its one test, in place of about
+  twenty literals.
+- *Strongly typed: yes, qualified.* No source text reads as either name, so the
+  collision cannot be written. A macro can still build any symbol; that residual is
+  the subject of Q-0084 and is before the user there. The marker stays a spelling,
+  as above.
+
+**Row RC-1, the delta:** `SymbolTable::<(), ()>::release_callable` is removed.
+
+- *Why the preload can go,* checked in `src/session_v4/lifecycle.rs`. It kept the
+  entry's slot numbers so that an importer's stored object stayed good. It now runs
+  only when the cache was made from the text being read, and compiling that text
+  again numbers the slots alike. If it ever did not, an importer's record holds the
+  entry's slot layout (`src/cache/dependency_record.rs::AuthoredSlotLayout`), so the
+  importer is compiled again: time, and no wrong answer. That the numbering repeats is
+  read and not run; the binary design's row 3 measures it.
+- *Row CO-1 is withdrawn.* `release_foreign_exposures` repaired what the preload
+  carried. With no preload there is nothing to repair, and it was never built.
+- *The three questions.* Bounded context: yes, an operation with no caller is no part
+  of the table's intent. Simple API: yes, one line fewer. Strongly typed: yes, nothing
+  is weakened.
+- *Order.* The binary deletes its caller first, or `src/` does not compile.
+  [Symbol-table lifecycle](symbol-table-lifecycle.md) and the crate's `AGENTS.md`
+  name the operation; `arch` corrects both with the build.
+
+**Evidence for the types steps,** 2026-12-17. In
+`crates/cranelisp-types/src/resolve/tests.rs`:
+`macro_clause_name_is_recognised_exactly`,
+`macro_clause_names_are_distinct_by_macro_and_index` and
+`the_compilers_names_hold_what_no_source_symbol_holds`. Two planted faults were each
+caught: the test not asking the mint, and the mint leaving out the index. That the
+reader refuses each name as one symbol is the frontend's row. `release_callable` and
+its three tests are removed; the binary's preload was already gone, and nothing else
+called it.
+
+**Schema.** XN-1 changes stored names: `CACHE_SCHEMA_VERSION` 50 covers it only while
+that step is uncommitted, else it steps again. RC-1 changes no stored shape.
+
+**Baseline and report.** Expected: types +3 and −1; every other baseline +0. Both
+belong in the one regeneration.
+
+### A generated name is made in the macro's own clause (row GM-2)
+
+**Approved by `arch`, 2026-12-22, as amended. Built the same day, uncommitted; not
+reported.** The need is the user's answer D to
+[Q-0091](../../sprints/questions/ruled/Q-0091-one-generated-name-per-macro-call.md) and
+[Q-0096](../../sprints/questions/ruled/Q-0096-a-symbol-shaped-like-a-generated-name.md).
+The design is
+[frontend quasiquote fold §9](../frontend/quasiquote-fold.md#9-auto-gensym-names).
+
+**What was built is this delta,** read by `arch` on 2026-12-22 in `defmacro.rs`,
+`quasiquote.rs`, `ast_builder.rs`, the frontend's exports, `macro_clause.rs`,
+`src/expander.rs` and `src/expander/template_scope.rs`. The signature, the narrowed and
+the removed function, the two changes of meaning and the three conditions are as stated
+below, and the frontend exports nothing else new. The binary's identity is 12 hex digits,
+`_` and a count, which meets condition 2. One change came with it that this row did not
+state: [the compiler's own references](#the-compilers-own-references) are now scoped.
+
+**The delta, in `cranelisp-frontend`.**
+
+- **Changed:** `synthesize_macro_clause_defn`, at its two public paths, becomes
+
+  ```text
+  pub fn synthesize_macro_clause_defn(
+      name: Symbol, clause: &MacroClause, span: Span,
+  ) -> Result<Defn, CranelispError>
+  ```
+
+  It lowers the clause's templates, builds the function and gives it `name`.
+- **Narrowed:** `expand_quasiquotes` becomes `pub(crate)`. The change above took its one
+  caller outside the crate.
+- **Removed:** `gensym_mark_stem`.
+- **Change of meaning, `build_form` and `build_forms`:** each refuses, at the symbol,
+  an `x#` at the outer level of a template that is not directly in a macro clause.
+  Signatures are unchanged.
+- **Change of meaning, the clause:** its type goes from `(Fn [(SList Sexp)] Sexp)` to
+  `(Fn [(SList Sexp) String] Sexp)`. Every clause has both parameters, whether or not
+  it holds an `x#`, and takes both as owned values.
+
+**The amendment: a built `Defn`, not a lowered `Sexp`.** The design answered
+`Result<Sexp, _>`, which left the caller to build the form, set each name by position,
+and check that every form is a function and has its name. With a `Defn` that carries
+its name:
+
+- the binary needs no naming step and no check of one: a clause without its key cannot
+  be made;
+- the placeholder `macro-clause` stays inside the frontend. The name is set after the
+  build, so no definition head holds a text source cannot spell;
+- a lowered clause no longer passes through `build_forms`, the entry that refuses `x#`.
+
+The form-level synthesis stays as a private function, which the module's tests read.
+
+**Conditions.**
+
+1. *`build_form` answers a `defmacro` with its clause bodies as written.* It folds them
+   to refuse what a clause would refuse, and does not hand on the lowered body. A
+   lowered body names the clause's hidden parameter, and `synthesize_macro_clause_defn`
+   would then choose another prefix for it and leave that name unbound. No caller
+   does this today; the condition keeps one meaning for `DefmacroInfo`, whichever
+   function made it.
+2. *The identity's contract is in the function's rustdoc:* the binary passes, at each
+   invocation, a string of symbol characters that starts with a letter or digit and
+   never holds `__auto_`. It differs between two invocations made for one written form
+   and between different written calls, and is the same when one written call is
+   expanded again. The last `__auto_` in a name is then always the one the fold wrote,
+   so a name reads back to one stem, one template and one call. The first character
+   matters because a `_` stands before the string: with `_auto_5_c`, `x#` in template 0
+   would give the text of `x__auto_0#` in template 5 of a call `c`.
+3. *The executor's typed entry changes with the type.* `MacroClauseAbi` in the binary
+   names the exact machine signature, so its one variant is replaced and not reused.
+
+**Producers and consumers.**
+
+- The binary's checkpoint is the one consumer of `synthesize_macro_clause_defn`; its
+  executor is the one supplier of the identity. `macro_clause_scheme` is the one
+  statement of the clause type there, and the check of a built clause and of a cached
+  one both read it.
+- Typecheck and the backend see an ordinary function of two parameters: no change.
+- `build_forms` has callers that pass a form before its macros are expanded, against
+  its documented contract: `src/save.rs::entry_keys`, the index worker, and the
+  binder-rich pre-check in `form_walk.rs`. A form there with `x#` in a macro call's
+  argument would be refused, though its expansion builds. The binary's
+  [§6.6](../int/expansion-qualification-scope.md#66-a-form-read-before-its-macros-are-expanded)
+  disposes of it: the first and the third read a declaration without its bodies, and
+  the index worker needs no change.
+
+**The three questions, for `cranelisp-frontend`.**
+
+- *Bounded context: yes.* The frontend owns the template's lowering and the clause's
+  synthesis. It now makes the whole name, and learns nothing of a call: the identity
+  is a value its emitted code receives.
+- *Simple API: yes.* One call gives a finished clause, where there were a synthesis, a
+  lowering, a build, a naming and a check. Two functions leave the surface.
+- *Strongly typed: yes.* A clause that is not lowered, not a function or not named
+  cannot be handed on, and no text has to be recognised as a mark. *Qualified for the
+  clause's type:* it is stated twice, by the frontend's annotations and by the
+  binary's scheme. The binary compares the two at every `defmacro`
+  (`same_macro_abi`), so it is measured.
+
+**Cache: the step to 50 covers this change while it is uncommitted.** `HEAD` holds 44
+and the working tree 50 (read 2026-12-22).
+
+- *A step is needed.* No stored shape changes, but a stored function that holds `x#`
+  gives an old shared name, or a mark that nothing renames, and a stored module may hold
+  an `x#` that is now refused. A stored clause is also refused by its old type
+  (`cached_clauses_keep_the_abi`), which does not cover either case.
+- *Falsifier of the coverage:* any commit that holds 50 without this change. The
+  change then steps to 51.
+- *The build id does not separate two uncommitted builds.* A cache written by an
+  earlier S130 build at 50 is accepted, so each is deleted once before the new binary
+  is measured. No fixture under `tests/fixtures/` is at 50; `s130-bn1-cache` is at 48.
+
+**Baseline.** Expected against the committed file: frontend 2 changed, the
+`synthesize_macro_clause_defn` lines; and 2
+removed, the `expand_quasiquotes` lines. `gensym_mark_stem` shows no line, because no
+baseline held it. Each stands at the root and under its module. The changed line reads,
+at the root:
+
+```text
+pub fn cranelisp_frontend::synthesize_macro_clause_defn(cranelisp_types::newtype::Symbol, &cranelisp_types::parsed::MacroClause, cranelisp_types::span::Span) -> core::result::Result<cranelisp_types::ast::Defn, cranelisp_types::error::CranelispError>
+```
+
+**At the checkpoint.** The baselines are regenerated and the row is reported to the user.
+The language text is `spec`'s, for the user's approval.
+
+### The macro-execution trait leaves (row ME-1)
+
+**Approved by `arch`, 2026-12-22. Built the same day in both crates, uncommitted; not
+reported.** Row GM-2 gives each invocation an identity, and `MacroExpander::invoke` had
+no place for one. `arch` searched every crate and the root tests before the change: no
+`dyn MacroExpander` existed, the binary was the one implementor, and the one call
+through the trait was a binary unit test
+(`jit_macro_expander_absent_clause_code_is_clear_abort`). Production called the
+binary's own `invoke_expansion`, which also answers more than the trait could.
+
+**The delta, in `cranelisp-types`:** `MacroExpander` and `MacroInvokeError` are removed
+with their file. In the binary, `invoke_expansion` is the one entry, the test calls it,
+and the error becomes a crate-private type with its three `Display` tests. Row EL-2's
+rule, that its text holds no span, goes with it.
+
+**Rejected.**
+
+- *Extended:* a fourth parameter on an interface nobody calls through.
+- *Left:* its implementation would have to invent an identity, so two calls through it
+  could share a name, against its own documentation.
+- *The trait removed and the error left:* a shared type that one crate makes and reads.
+
+**The three questions, for `cranelisp-types`.** *Bounded context: yes.* The crate holds
+what crosses a boundary, and this crosses none. *Simple API: yes.* One path to
+execution, not two. *Strongly typed: yes.* Nothing is weakened; the error keeps its
+variants.
+
+**Not escalated, and shown to the user at the checkpoint.** The model the user approved
+on 2026-06-03 named this callback as its mechanism. What that ruling decides stands:
+the loop and the execution are the binary's, typecheck never sees a macro invocation,
+and there is no bridge crate.
+
+**Where the contract now lives:**
+[macro expansion ownership §2](macro-expansion-ownership.md#2-execution-is-private-to-the-binary).
+Outside the binary only a test's defect record names either item (read 2026-12-22).
+
+**Evidence,** 2026-12-22, after the types step: `cargo check --workspace --all-targets`
+is clean and the types lib tests pass.
+
+**Baseline.** Expected: types −14, the trait's 2 lines and the error's 12; every other
+baseline +0. No schema, ABI or cache step.
+
+### A check is told its module's import closure (row IB-1)
+
+**Approved by `arch`, 2026-12-17, for answer A of Q-0093, as amended; not built. It
+waits for that answer.** The need and the design are
+[binary design §37](../int/s130-src-defects.md#37-a-call-sees-every-implementation-that-is-loaded-ib1),
+with cell IB1, grade B: a trait call finds whatever implementation is loaded, so the
+order of imports decides a program's verdict. `arch` read the design, `check_forms`'
+signature and its callers on 2026-12-17. No build was run.
+
+**The delta, in `cranelisp-typecheck`.**
+
+- **Added:** `pub struct ImportClosure`, its field private;
+  `ImportClosure::new(modules: impl IntoIterator<Item = ModuleFullPath>) -> Self`;
+  `ImportClosure::holds(&self, module: &ModuleFullPath) -> bool`.
+- **Changed:** `check_forms` and `instantiate_demands` each take `&ImportClosure` as
+  a last, required argument: the set of the module whose check or whose instances
+  they serve.
+- *Meaning.* The modules in the transitive import closure of the module being
+  checked, by the rule of §37: each `import` and `export` that names something, and
+  the implicit prelude. Typecheck itself admits the asking module, the trait's home
+  and the type's home, which need no walk.
+- *An instance's body is not judged, with one exception*
+  ([typecheck traits §3.12](../typecheck/traits.md#312-an-implementation-counts-only-where-its-writer-is-imported)):
+  a bound on a value that only an instance decides, as in
+  `(defn f [z] (let [a :T z] 5))` at `(f 3)`. No use judges it, so it is judged by the
+  set of the module that demands the instance. `arch` first left
+  `instantiate_demands` without the argument; a redefined generic that gains such a
+  bound would then be accepted for a saved use and refused at the next start. With the
+  argument on both, typecheck needs no case that admits every writer.
+
+**The amendment: a value, not a question.** The design hands `check_forms` a question
+that the binary answers on demand. `arch` approves a set made before the check:
+
+- *One rule serves the verdict and the cache.* A cached and a fresh start agree only
+  if the module's dependency record covers every module whose implementations the
+  verdict could rest on. The set is not stored a second time in the record
+  ([Principle 07](principles/07-single-source-of-truth.md)). The set's walk and the
+  record's walk both take their edges from the binary's one function,
+  `import_edges`, and a test holds that the record covers the set, proven against
+  an edge kind planted in one walk and not the other.
+- *The answer cannot change during a check,* and a test states it as data.
+- *Its cost* is one walk of the import graph for each check. A lazy walk saves it
+  where no implementation stands apart from its trait and type; the binary may keep
+  that inside the value's construction if a measurement asks for it.
+
+**Whose the closure is: the binary's, today.** A table stores each import as written.
+Which module a written import means is the binary's `SpecResolver`, so typecheck
+cannot walk the tables it holds. The other form is a stored fact: each table records
+the modules its imports resolved to, and typecheck walks them. It is a field in
+`cranelisp-types` and a cache step, and it would give the rule of which imports load a
+single stored source. It is not needed for this repair, and is not approved here.
+
+**The three questions, for `cranelisp-typecheck`.**
+
+- *Bounded context: yes.* Typecheck judges which implementation a use may see; the
+  binary knows what a module imports
+  ([bounded contexts §2](bounded-contexts.md#2-typecheck--cratescranelisp-typecheck)).
+- *Simple API: yes.* One required argument, so no caller can leave the judgement out.
+  No permissive constructor is public: a test builds the set it means.
+- *Strongly typed: yes.* A named set of module paths, where the present neighbour
+  `PreludeFallback` is a bare map.
+
+**What the cache must record,** for the binary's design:
+
+- the source key of every module of the passed set, so an import removed in the
+  middle compiles the module again (probed by `design`);
+- every module reached by a written path and by no import, such as a type's home,
+  whose implementation the verdict may rest on. A row: the writer is the type's home,
+  reached by a path; its implementation is removed; the cached start refuses as the
+  fresh one does.
+- A module accepted under the old fault is covered by S130's step of
+  `CACHE_SCHEMA_VERSION`.
+
+**With one instance held by no module**
+([symbol-table lifecycle §5.2](symbol-table-lifecycle.md#52-templates-and-instances)).
+Coherence allows one implementation for a trait and type, so every module that may
+demand an instance gets the same body. The exception above is a verdict on the
+demanding module and not on the body. A second module that reuses the instance must
+still be judged, so that design keeps each such bound as a fact of the template, read
+at every use.
+
+**Baseline and report.** Expected: typecheck +3 and 2 changed; every other baseline
++0. It belongs in the one regeneration if Q-0093 is answered A in S130.
 
 ### The platform wrapper at ABI 14 (rows SR-3a to SR-3c)
 
@@ -1571,8 +2715,10 @@ defect 1073. The binary's commit and discard points are
   - **A rollback whose home table is held is deferred, not waited for**
     (accepted by `arch`, 2026-12-09, as the built answer to the guard-order
     return below). Until the session's next drain site the refused cluster's
-    shell stays live and staged, so a second staging of that key is refused in
-    that window. The drain sites and their order are the staging owner's.
+    shell stays live. Its rollback is parked with its home, and the next writer
+    of its key applies it first, so a second staging is not refused (row SH-2,
+    [symbol-table lifecycle §5.7](symbol-table-lifecycle.md#57-trait-declarations-and-implementations)).
+    The drain sites and their order are the staging owner's.
 - **Producers and consumers.** Producer: types. Consumers: typecheck's cluster frame
   and the binary's six callers. The index worker commits into its private tables.
 - **Schema, ABI and baseline.** None for schema and ABI: the holder is not
@@ -1840,7 +2986,8 @@ and their four divergences are read in
     answers a dotted spelling behind any qualifier, in value and pattern position,
     and typecheck deletes `OwnDotted`, `DottedMember`'s parent scope and
     `ParentScope` ([typecheck §3.7](../typecheck/typecheck.md#37-own-module-qualified-names)).
-    This closes ACT-1123's inside face in types. A local `T` still wins over an
+    A dotted member through a re-exporting module therefore resolves inside that
+    module. A local `T` still wins over an
     imported one.
 - **Ancestors are inputs to an acceptance, and the binary derives them.** An
   ancestor outside the accessor's line decides reach (rule 1), and every ancestor
@@ -1923,9 +3070,8 @@ and their four divergences are read in
 - **What changes for a user.** Leads for `qa`'s cells.
   - Accepted where refused today: a private type's bare member written qualified
     from the subtree (D1); a re-exported private name written qualified through its
-    exporter; a dotted member written through a re-exporting module
-    ([ACT-1123](../../sprints/actions/ACT-1123-dotted-member-through-a-re-exporting-module.md),
-    the outside face).
+    exporter; a dotted member written through a re-exporting module from outside
+    it (`spec_08_modules::s127_dotted_reexport_*`).
   - Refused where accepted today: a qualified reference, an `export` or a glob
     through a private submodule from outside its declaring subtree (D3); a child's
     import of a name its parent only imported.
@@ -2371,58 +3517,1012 @@ Returned by `design`(int) and `dev`(`src/`) with the opener token of
   §7.7 that shell staging needs no home token.
 - **Build order.** `dev`(types), then the warm-restore run.
 
-### The impl-fixed trait variable (row IV-1, carried)
+### The impl-fixed trait variable (row IV-1)
 
-**Not drafted, not approved. Carried by the user, 2026-12-07:** the language rule
-is settled (spec appendix D S127-Q2, decisions 1 to 3) and S127 lands its
-specification and failing tests only. This section is what a later sprint needs to
-schedule it. `arch` states the exact delta when it is scheduled; nothing here
-authorises a change.
+`arch`, 2026-12-13, S130 Phase 3: the exact lines, fixed from `design`(typecheck)'s
+design ([traits §3.3](../typecheck/traits.md#33-the-impl-fixed-binding-and-bounds-with-an-argument-row-iv-1))
+under the user's decision to build (2026-12-13) and the ruling that a trait method
+may bound a caller-chosen variable (language §3.9.2). In source; reported at the
+[S130 checkpoint](#s130-phase-5-checkpoint-2026-12-16). The
+[S130 review §3.1](../../sprints/s130-architecture-review.md#31-row-iv-1-the-impl-fixed-trait-variable)
+holds the answers to typecheck's questions, the three answers for each module and
+what differs from the shape the user saw.
 
 - **The feature.** `(deftrait (Lookup [a]) …)` declares a conventional trait with
   one impl-fixed variable beside the constructor binder of `(Functor f)`. Each
   implementing type fixes one binding, inferred from its impl. A bound is written
   applied, `(Lookup Int)`, or bare and inferred (spec §7.1, §7.3.6, §3.3.2; REPL
   §1.4, §18.6, §18.7).
-- **Seams it crosses, as read in source on 2026-12-07.**
+- **Read for the lines.** `crates/cranelisp-types/src/ast.rs`, `check.rs`, `types.rs`,
+  `lifecycle.rs`, `module.rs` and the types baseline; the frontend's
+  `ast_builder.rs`; typecheck's `traits/dispatch.rs`, `traits/impl_check.rs` and
+  `program/finalize.rs`; `src/process_form.rs` and `src/repl/mod.rs`; a search
+  of every crate for each changed name. Three REPL probes ran against the built
+  compiler; the review states them.
 
-  | Seam | Today | What the rule needs |
-  |---|---|---|
-  | Frontend to typecheck: `cranelisp_types::TraitDecl.type_params`, a list of symbols | One list holds a head's variables; nothing tells a constructor binder from an impl-fixed one | The head's kind and its one binder, told apart by representation ([Principle 20](principles/20-model-invariants-by-representation.md)) |
-  | Published trait: `TraitDeclInfo.type_params` inside `TraitRecord`, persisted | The same list | The same distinction, read by impl checking, redefinition equivalence and display |
-  | Every scheme: `Scheme.constraints`, a map from a variable to trait names | A bound is a trait name on a variable | An applied bound, and the equation between a receiver's binding and the other types of a signature, kept through generalisation and instantiation |
-  | Published impl: `ImplShell` in the trait's home and `WrittenTraitImpl` in the writer's table, persisted | Trait, implementing type, writer module and method keys | The impl's binding, so that agreement between overlapping impls, a call's satisfaction and a re-established impl are decided from published state ([trait-implementation persistence](trait-impl-cache-carrier.md)) |
-  | Typecheck to the binary: type rendering and the redefinition comparison | Renders a bound as a trait name; compares interfaces without a binder | The pasteable lines of REPL §1.4, and equivalence that includes the binder and the binding |
+**The types lines.** Every path is under `cranelisp_types`.
 
-- **Contexts.**
-  - *Frontend:* the bracketed head in `deftrait`, refused in an impl's echoed head;
-    the trailing-element rule of spec §7.1 reads the declared variable.
-  - *Types:* the four carriers above. `Scheme` is read by every compiling context,
-    so its constraint representation is the wide part of the change.
-  - *Typecheck:* determination and conflict of a binding, overlap agreement, bound
-    inference and propagation, the definition-time contradiction and the call-time
-    check before specialisation.
-  - *The binary:* display, `/sig` and `/info`, the redefinition comparison, and
-    `.cl` regeneration of a trait head.
-  - *Backend:* no change expected. A binding is resolved before monomorphisation
-    and the concrete boundary carries no trait variable
-    ([concrete codegen boundary](concrete-boundary-type.md)). Asserted; the exact
-    delta confirms it, an instance's key included, since one implementing type
-    has one binding.
-  - *Primitives, intrinsics, platform, exe-bundle:* none. A platform signature
-    carries no trait bound.
-- **Schema and ABI.** `CACHE_SCHEMA_VERSION` steps: three persisted shapes change.
-  No ABI effect.
-- **Expected gate outcome.** A change to how every scheme states a bound alters a
-  type each context reads, so `arch` expects to take the batch to the user.
-- **Depends on.**
-  [ACT-0985](../../sprints/actions/ACT-0985-typecheck-forward-reference-and-hkt-intake.md)'s
-  open question, a bound on a caller-chosen method variable, touches the same
-  constraint representation. The two are drafted together or the representation
-  is revised twice.
-- **Order when scheduled.** `arch` for the exact delta; `dev`(types); `dev`(frontend);
-  `dev`(typecheck); `dev`(int). The failing tests of S127 are the evidence it turns
-  green.
+| Baseline line | Effect |
+|---|---|
+| `pub enum TraitHead` with `Plain`, `Constructor(Symbol)`, `ImplFixed(Symbol)` | added, 4 lines |
+| `pub TraitDecl::type_params: Vec<Symbol>` | becomes `pub TraitDecl::head: TraitHead` |
+| `pub TraitDeclInfo::type_params: Vec<Symbol>` | becomes `pub TraitDeclInfo::head: TraitHead` |
+| `pub struct BoundRef` with `pub trait_ref: TraitRef` and `pub args: Vec<TypeExpr>` | added, 3 lines |
+| `pub TypeExpr::Bounds(Vec<TraitRef>)` | becomes `Bounds(Vec<BoundRef>)` |
+| `pub TypeExpr::BoundedVar(Vec<BoundRef>, Symbol)` | added |
+| `pub TraitImpl::type_constraints: Vec<(Symbol, TraitRef)>` | becomes `Vec<(Symbol, BoundRef)>` |
+| `pub struct TraitBound` with `pub trait_name: FQTraitName` and `pub binding: Option<Type>` | added, 3 lines |
+| `pub Scheme::constraints: HashMap<TypeId, Vec<FQTraitName>>` | becomes `HashMap<TypeId, Vec<TraitBound>>` |
+| `pub struct ImplBinding`, its `impl` line, `pub fn new(Vec<Type>, Type) -> Option<Self>`, `pub fn target_args(&self) -> &[Type]`, `pub fn binding(&self) -> &Type` | added, 5 lines |
+| `pub WrittenTraitImpl::binding: Option<ImplBinding>` | added |
+| `pub fn SymbolTable<C, L>::written_trait_impl(&self, &FQTypeName, &FQTraitName) -> Option<&WrittenTraitImpl>` | added |
+| `pub fn TraitMethodRecord::receiver(&self) -> TypeId` | added; the field is private |
+| `pub fn TraitMethodRecord::new(Scheme, Vec<Symbol>, Option<String>, FQTraitName) -> Self` | takes `TypeId` as its second parameter and returns `Option<Self>` |
+| `pub struct ConstrainedMeta`, its `constraints` field, its `impl` line and `new` | removed, 4 lines |
+| `pub TemplateKind::Constrained(Box<ConstrainedMeta>)` | becomes `Constrained` |
+
+- **Expected baseline.** Types: 19 lines added, 4 removed, 7 changed; the
+  generated diff reads 26 added and 11 removed. Every other baseline +0.
+- **Unchanged on purpose.** `ImplShell`, `WrittenTraitImpl::new`,
+  `stage_trait_impl_shell`, `upsert_written_trait_impl`, `enrol_written_trait_impl`,
+  `TraitRef`, `TraitImpl::head_con_var`, `TraitMethodSig`.
+
+**What each carrier means.** Rustdoc states each rule on its item.
+
+- *`TraitHead`* is closed and not `#[non_exhaustive]`: a new head breaks every
+  match. It derives no `PartialEq`. A binder's spelling is what was written and
+  is not part of a trait's interface (language §7.1.6, REPL §18.6), so `==` on
+  two heads would answer a question the language does not ask, and it does not
+  compile. A reader matches the variant for the head's role. Derived impls are
+  outside the baseline, so no line changes.
+- *`BoundRef`* is a bound as written: the trait reference and its arguments, none
+  for `:Display`, one for `:(Lookup Int)`. The frontend keeps what was written.
+  Typecheck alone judges the count and whether the trait's head takes an argument,
+  as it does for the single annotation that arrives as `TypeExpr::Applied`.
+- *`TypeExpr::Bounds`* is a parameter's stacked run, whose subject is the parameter
+  and has no written type. *`TypeExpr::BoundedVar`* is a bound type variable in a
+  type position, `:(user/Lookup a) b` inside `(Fn […] …)` or an applied type's
+  arguments. Its subject is a bare type variable by construction, so a bound on a
+  named or applied type cannot be carried.
+- *`TraitImpl::type_constraints`* holds the same `BoundRef`, so the frontend has one
+  conversion from an annotation to a bound and no site drops a written argument.
+- *`TraitBound::binding`* is present exactly when the trait's head is `ImplFixed`.
+  The rule spans the bound and the trait's record; it is stated, not represented.
+  A binding shares type variables with the scheme's type.
+- *`ImplBinding`* is an impl's binding over its target's type arguments. `new`
+  returns `None` when the binding holds a variable no target argument holds, and
+  numbers the variables in order of first occurrence in the target arguments.
+  Deserialisation goes through `new`. The numbering is the record's own: a reader
+  renames the variables before either type meets a substitution.
+- *`WrittenTraitImpl::binding`* is the one published carrier of an impl's binding;
+  `ImplShell` holds none. `new` leaves it `None`. Typecheck sets it on its own
+  record at the settlement point, before the one upsert, so a published record is
+  built from settled state
+  ([Principle 26](principles/26-record-from-settled-state.md)). The shell is staged
+  earlier from the same record, and staging reads only the shell's four fields.
+  Presence follows the rule stated for `TraitBound`.
+- *`SymbolTable::written_trait_impl`* is the keyed read of a writer's record, by the
+  key `trait_impl_key` mints. `written_trait_impls` stays the list for a consumer
+  that enumerates.
+- *`TraitMethodRecord::receiver()`* is the variable of the method's scheme that
+  stands for the implementing type, or for the constructor under a `Constructor`
+  head. Registration sets it once; dispatch reads it and derives nothing from the
+  bounds. `new` returns `None` unless the scheme quantifies the receiver and
+  bounds it by the record's own trait, and deserialisation goes through `new`.
+  The other three fields stay public
+  ([the receiver is recorded](#the-receiver-is-recorded-not-derived-at-each-call)).
+- *`TemplateKind::Constrained`* carries no copy of the scheme's bounds. A reader
+  reads the scheme.
+
+**Changes of meaning with no line.**
+
+- `cranelisp_frontend::parse_type_expr` accepts a bound type variable.
+- `cranelisp_typecheck::check_type_expr` refuses one, by name: it returns a `Type`,
+  which holds no bound. A platform signature therefore still carries none.
+- `TypeExpr::head_ref` returns `None` for `BoundedVar`.
+
+**The frontend's part.** `design`(frontend) designs it; frontend baseline +0.
+
+1. *The `deftrait` head* is built as a `TraitHead`: a bare name is `Plain`,
+   `(X f)` is `Constructor`, `(X [a])` is `ImplFixed`. The bracket holds exactly
+   one bare lowercase symbol under the binder rules the constructor variable takes.
+   An empty bracket, a second symbol and a head with both a constructor variable
+   and a bracket are located parse errors.
+2. *An `impl`'s slot 1* refuses the bracketed shape with a located parse error: the
+   impl grammar has no such head, and `head_con_var` cannot hold one.
+3. *`hkt_param_index`* is computed for a `Constructor` head only.
+4. *One conversion* from an annotation's type expression to a `BoundRef` replaces
+   `type_expr_to_trait_ref`: a name gives no arguments, an application keeps its
+   arguments as written. `design`(frontend) decides whether any other annotation
+   in a bound's place is refused at the parser; `arch` recommends that it is.
+5. *A parameter's run* of two or more annotations is `Bounds` of `BoundRef`s. A run
+   of one stays the type expression it is today.
+6. *A type position* accepts an annotated form whose innermost subject is a bare
+   lowercase symbol, and builds `BoundedVar` from the whole run, a run of one
+   included. Any other subject is a located parse error. `build_type_expr` is the
+   one place, so the rule holds in an `Fn` parameter list and result, in an applied
+   type's arguments and through `parse_type_expr`.
+7. *An impl target's bound variable* keeps its shape: the target holds the
+   variable and `type_constraints` holds its `BoundRef`.
+
+**The other consumers.**
+
+| Surface | Change |
+|---|---|
+| typecheck | Registration reads the head's variant and sets each method's receiver through `new`, whose `None` no declaration reaches and `design`(typecheck) reports as an internal error; bound resolution takes a `BoundRef`, for a parameter, a bound type variable and an impl target's variable alike; inference, generalisation and settlement carry `TraitBound`; the binding reader uses `written_trait_impl`; the three `ConstrainedMeta` writes go. The same-name `deftrait` comparison is typecheck's interior, stated below. Baseline +0 for this row |
+| backend | Its one production site builds an empty map and compiles unchanged. Two test files stop building `ConstrainedMeta`. It steps `CACHE_SCHEMA_VERSION` |
+| the binary | Display and `.cl` regeneration of the three heads, an applied bound and a bound type variable; the redefinition comparison includes a bound's binding; the written-reference walk visits a bound's arguments |
+| primitives, intrinsics, platform, exe-bundle | None |
+
+**A same-name `deftrait` is compared by typecheck** (`arch`, 2026-12-13, on
+`design`(int)'s return). No types line carries the comparison.
+
+- *What is compared* is the interface of REPL §18.6: the head's role, which is
+  the `TraitHead` variant with its payload ignored, and each method's scheme up
+  to one renaming of variables, bindings included.
+- *The binder's relationships need no name.* Under an `ImplFixed` head every
+  method's scheme gives the receiver the bound `TraitBound { binding: Some(α) }`,
+  so where the binder stands in each method type is in the scheme. Renaming
+  `[a]` to `[b]` changes no scheme; moving the binder to another parameter
+  changes one.
+- *The same holds for a `Constructor` head's variable and for method-level
+  variables.* `(deftrait (Functor g) …)` after `(deftrait (Functor f) …)` is the
+  same interface.
+- *The binary has no comparison site.* Its guard reads a trait's declaration
+  class and visibility; a head reaches no `redefine` comparand
+  ([binary band §9.4](../int/s130-src-defects.md#94-the-redefinition-comparand)).
+- *No types item is added for it.* The types crate's scheme comparison up to
+  renaming is private and pairs overload arms. `install_trait_method` accepts a
+  second record only when it is identical, variable numbers, parameter names
+  and docstring included, so it is not this comparison.
+- *An accepted redeclaration is written by publication*, not by a second
+  install into the table that holds the trait
+  ([row RT-1](#a-re-established-trait-publishes-row-rt-1)).
+
+**Persistence and ABI.** `CACHE_SCHEMA_VERSION` +1, once, in the backend's step of
+the migration: `TraitDecl`, `TraitDeclInfo`, `TypeExpr`, `TraitImpl`, `Scheme`,
+`TemplateKind`, `TraitMethodRecord` and `WrittenTraitImpl` change shape. No
+`ABI_VERSION` step. No platform schema is regenerated.
+
+**The types step.** `arch` builds it, with rows EL-1, MC-1, TS-1 and R18-1.
+
+- Scheme equivalence in `module.rs` compares bindings under the renaming it builds
+  for the type, and trait-method record equality includes the receiver.
+- `TraitMethodRecord::new` lands with module tests in the same change-set. It
+  refuses a receiver the scheme does not quantify, and one the scheme does not
+  bound by the record's trait. It accepts a scheme with two variables bounded
+  by that trait and keeps the one it was given. A serialised record with a
+  foreign receiver fails to decode.
+- `ImplBinding::new` lands with module tests in the same change-set: a free
+  variable is refused, and two bindings equal up to renaming compare equal.
+  `written_trait_impl` lands with a test of a hit and a miss.
+- `WrittenTraitImpl` keeps `PartialEq`. It keeps `Eq` only if `Type` can derive it;
+  derived impls are outside the baseline.
+- `TraitHead` derives `Debug`, `Clone`, `Serialize` and `Deserialize` only. No
+  type that holds one derives `PartialEq` today (`TraitDecl`, `TraitDeclInfo`).
+  A test reads a head with `matches!`.
+- Row TS-1's attribute and tests land here
+  ([a retired slot is not persisted](#a-retired-slot-is-not-persisted-row-ts-1)).
+
+#### The receiver is recorded, not derived at each call
+
+`arch`, 2026-12-13, under the [public-API gate](AGENTS.md#public-api-discipline).
+
+- **The language fact.** A trait method's type says which position is the
+  implementing type: a bare parameter or `self` (language §7.1.1). Every other
+  variable is the caller's and is instantiated at each call (language §3.9.2).
+  For `(holds? [s :Shape other] primitives/Bool)` the type is
+  `(Fn [self :Shape other] primitives/Bool)`: the call selects the
+  implementation by `s`, and one instance of that implementation is made for
+  each type of `other`
+  ([recursion through dispatch](../typecheck/monomorphisation.md#3103-recursion-through-dispatch):
+  such a member is minted once per instantiation).
+- **Why a carrier is needed.** A `Scheme` holds quantified variables and
+  bounds. `s` and `other` are both variables bounded by `Shape`, so the scheme
+  alone no longer says which is `self`. The record holds the scheme and the
+  receiver, and together they are the method's type.
+- **Declined: derive it at each call** from the declaration's written
+  signature, walked in step with the scheme. It adds no types line. It is a
+  second derivation of a fact registration resolved, by a second stage
+  ([Principle 24](principles/24-resolve-once.md)), and it rests on the written
+  signature and the resolved type keeping the same shape.
+- **The three answers, for the lifecycle records.**
+  - *Bounded context:* yes. The receiver is declaration metadata on the
+    declaration's own record. Typecheck produces it and is its one reader; the
+    record is the persisted carrier, and typecheck keeps none across sessions.
+  - *Simple API:* yes. One accessor replaces the search of the bounds in
+    `self_binding`, and no second path reaches the fact.
+  - *Strongly typed:* yes. A record whose receiver its scheme does not
+    quantify and bound by the record's trait is not built or restored
+    ([Principle 20](principles/20-model-invariants-by-representation.md),
+    accessor enforcement). Which bounded variable is `self` is the
+    declaration's datum, as a parameter's type is;
+    [evidence cell A3](../../tests/plan/s130-evidence-delta.md#67-condition-79-c-method-variable-bound-ruling-1-act-0985)
+    measures the producer.
+- **Grade.** *A record's receiver is a variable its scheme bounds by its own
+  trait:* **structural** at construction and restoration. The residual is a
+  holder of an owned record assigning its public `scheme` or `trait_name`
+  afterwards. No production site assigns either (searched at `cacc2f7a`), and
+  the table hands out shared references only.
+- **Not widened.** Private `scheme`, `param_names`, `docstring` and
+  `trait_name` with accessors would close the residual. It changes four lines
+  and every reader of a method's scheme in typecheck and the binary.
+
+**Noted, not adopted.**
+
+- An impl target could carry its bound variables as `BoundedVar` and lose
+  `type_constraints`. It adds an arm to every typecheck reader of a target's
+  arguments; the row is not widened.
+- `TemplateKind` restates whether the scheme has a bound. Its two production
+  readers match the variant, so only the copy leaves.
+- `TraitMethodSig::hkt_param_index` locates a higher-kinded receiver by position.
+  It stays; the receiver field does not replace it in this row.
+
+### A retired slot is not persisted (row TS-1)
+
+`arch`, 2026-12-13, S130 Phase 3, on the user's decision to build. In source; reported at the
+[S130 checkpoint](#s130-phase-5-checkpoint-2026-12-16).
+The measurement, the three answers and the grade are in the
+[S130 review §2.2](../../sprints/s130-architecture-review.md#22-act-1128-the-module-definition-cap);
+the binary's consequences are in the
+[binary band §10](../int/s130-src-defects.md#10-a-retired-slot-lasts-for-its-table-row-ts-1).
+
+- **The change.** `#[serde(skip)]` on `SymbolTable`'s private `retired_slots`
+  field (`crates/cranelisp-types/src/module.rs`). A decoded table holds an empty
+  list.
+- **Public API: +0, confirmed.** The field is private. `retired_slots()`,
+  `RetiredSlot` and `RetireReason` keep their lines. The two types keep their
+  serde derives, which the baseline does not hold and nothing else reads.
+- **Persistence.** A persisted shape changes, so `CACHE_SCHEMA_VERSION` steps, in
+  the backend step that rows IV-1 and R18-1 already take. No ABI step.
+
+**The types step's tests** (`crates/cranelisp-types/src/module/tests.rs`).
+
+- *A refusal's atomicity is observed on the retirements directly.* Nine tests
+  compare a table's serialised form before and after a refused operation. That
+  form stops holding the retirements, so a refusal that wrongly retired or
+  dropped a slot would pass. Each of the thirteen comparisons goes through one test-local
+  snapshot that pairs the serialised form with `retired_slots().to_vec()`. One
+  helper applies to every site, so no site is judged alone. Tests that already
+  compare the list stay as they are.
+- *The module row `qa` allocated* (S130 evidence delta, types, TS-1): a table
+  holding a live claim and a retirement, serialised and decoded, holds no
+  retirement, keeps the claim at its slot and passes `validate_lifecycle`; the
+  next mint takes the formerly retired index. The negative leg is the live
+  table, which does not reissue it; `concrete_to_template_conserves_and_never_reissues_prior_slot`
+  already observes that.
+- *One committed test asserted a retirement restored by decoding*
+  (corrected 2026-12-15; the Phase 3 search at `cacc2f7a` missed it).
+  `released_callable_slot_is_reissued_and_tombstones_are_kept` retired a
+  slot, decoded the table and expected the retirement to survive. The types
+  step moved its retirement after the decode, so it still shows that a
+  release keeps a tombstone the table holds. The load-validation tests push
+  a retirement onto an in-memory table and are unchanged.
+
+**Documents that change with the source.**
+
+- The [types memory](../../crates/cranelisp-types/AGENTS.md) lists
+  `retired_slots` among the `#[serde(skip)]` fields.
+- [Symbol-table lifecycle](symbol-table-lifecycle.md) loses the statement that an
+  entry module restores its retirements at startup. Its decoded-table release
+  says that a decoded table starts with no tombstone and keeps one made on it
+  afterwards. Both applied 2026-12-15.
+
+### A re-established trait publishes (row RT-1)
+
+`arch`, 2026-12-13, S130 Phase 3, on `design`(typecheck)'s return
+([traits §2](../typecheck/traits.md#interface-identity), *Not designed*) and
+`qa`'s cells W4 and W5
+([S130 evidence delta §3.17](../../tests/plan/s130-evidence-delta.md#317-a-same-name-deftrait-is-compared-by-method-names-and-arities-only)).
+In source; reported at the
+[S130 checkpoint](#s130-phase-5-checkpoint-2026-12-16). The three answers and the declined alternatives are in the
+[S130 review §3.9](../../sprints/s130-architecture-review.md#39-row-rt-1-a-re-established-trait-publishes).
+
+- **Need.** An equivalent same-name `deftrait` updates the trait's and its
+  methods' documentation and the template of each default method, for impls
+  made afterwards (REPL §18.6; language §7.1.6).
+- **Read in source at `cacc2f7a`** (`crates/cranelisp-types/src/module.rs`,
+  `crates/cranelisp-typecheck/src/checker.rs` and `traits/registry.rs`,
+  `traits/impl_check.rs`, `src/worker.rs`).
+  - A turn's cluster is checked into a staging table that holds only what the
+    cluster authors; the committed trait is in the live table. Typecheck's
+    identity probe reads staging first, then live.
+  - The default template is `TraitDeclInfo::methods[..].kind`, on the trait's
+    record. An impl clones it when the impl registers, so replacing the record
+    reaches later impls only.
+  - `publish_staged` is the one write from staging to live. Its collision rule
+    admits a staged trait-method record over a live one only when
+    `trait_method_records_equal`, and refuses a staged trait record over a live
+    one whose methods are projected.
+- **The change**, private to `validate_publication_collision`:
+  - *A trait-method record over a live one* is admitted when the visibility
+    and `trait_name` are equal and the two schemes are equal up to one
+    renaming of variables that takes receiver to receiver, bindings included.
+    The comparison does not depend on the order of `type_vars`. Docstring,
+    parameter names and variable numbers may differ. The staged record
+    replaces the live one whole.
+  - *A trait record over a live one that owns method projections* is admitted
+    when the visibility is equal and the two records name the same methods.
+    The staged record replaces the live one whole: head as written, written
+    signatures, docstrings and default bodies.
+  - Every other pairing is refused as today, and a refusal leaves the live
+    table unchanged.
+- **What the table judges, and what it does not.** The table refuses a change
+  of a published method's language type in place, as it does for a
+  synthesised constructor or accessor. Whether two declarations are one
+  interface is typecheck's judgement over the whole trait (row IV-1, *a
+  same-name `deftrait` is compared by typecheck*). The table's rule is implied
+  by that judgement, so a declaration typecheck accepts is never refused
+  here. Agreement between a trait record's written signatures and its method
+  records' schemes is the producer's, as at a first declaration.
+- **Unchanged on purpose.** `install_trait_method`'s retry rule and
+  `install_binding`'s refusal to displace a trait with projected methods. A
+  second declaration inside one unpublished table still writes nothing.
+- **Public API: +0, every baseline.** No item, signature or error variant
+  changes; the refusals use `LifecycleError::WrongState`.
+- **Persistence and ABI.** No shape changes and no cached artifact becomes
+  wrong to serve by this row. The accepted-program change is typecheck's
+  comparison, which rides row IV-1's `CACHE_SCHEMA_VERSION` step. No
+  `ABI_VERSION` step.
+
+**Consumers.**
+
+| Surface | Change |
+|---|---|
+| typecheck | On a probe hit in the live table, an equivalent declaration is authored into staging by steps 2 to 5 of registration: `install_trait_method` for each method, then `install_binding`. On a hit in staging it writes nothing. A different declaration is refused before either. Baseline +0 |
+| the binary | `commit_staging_to_live` publishes the staged trait and method keys. `design`(int) confirms the guard admits them, the backing form is the new declaration and the confirmation line is unchanged |
+| frontend, backend, primitives, intrinsics, platform, exe-bundle | None |
+
+**The types step's tests** (`crates/cranelisp-types/src/module/tests.rs`),
+in the change-set that changes the rule.
+
+- *Admitted:* a staged trait and its method records over a live trait with
+  projected methods, differing in docstrings, parameter names, variable
+  numbers, quantifier order and a default body. After publication the live
+  records are the staged ones, each bare method spelling has one projection,
+  and `validate_lifecycle` passes.
+- *Refused, each with the live table's serialised form unchanged:* a changed
+  parameter type; a changed result type; a receiver moved to another
+  variable; a changed bound or binding; a changed visibility on the trait and
+  on a method; a method added, removed or renamed; a trait record over a
+  callable.
+- *Control:* an identical staged record publishes as it does today.
+
+**Grade.** *A published trait method's language type does not change in
+place:* **measured** by the refused legs above. *An equivalent
+re-declaration's documentation and templates reach the live table:*
+**measured** by cells W4 and W5, which also execute the types rule through
+its consumer.
+
+**Documents that change with the source.** The rustdoc of `publish_staged`
+states the two admissions.
+
+**Returns to `arch` if** typecheck needs the write inside one unpublished
+table, or the binary needs a table operation other than `publish_staged` to
+commit the staged trait.
+
+### Module-path ambiguity (row MP-1)
+
+`arch`, 2026-12-14, S130 Phase 3, on the user's ruling "D", which replaces
+"Q51 C": a child declaration installs no short name, and every written
+module path starts at the top level. In source, and reported at the
+[S130 checkpoint](#s130-phase-5-checkpoint-2026-12-16): the binary writes no
+child entry, and its spec resolver reads a written path from the top level. The source reading, the
+probes and the fit are in the
+[S130 review §3.10](../../sprints/s130-architecture-review.md#310-row-mp-1-module-path-ambiguity).
+
+- **Row MP-1: no public line.** The binary stops writing a declared child's
+  entry into the alias map, and its spec resolver returns the spelling.
+  - `substitute_module_alias` is unchanged by this row; a full path
+    resolves without the child's entry.
+    [Row MP-1d](#super-in-a-qualified-reference-row-mp-1d) changes its
+    result.
+  - `ModuleAliasEntry` and `ResolveError` keep their shapes.
+  - Typecheck changes only by
+    [row MP-1d](#super-in-a-qualified-reference-row-mp-1d), at its two
+    calls of the walk. The frontend changes only by
+    [row MP-1c](#a-specs-module-is-a-typed-reference-row-mp-1c), where its
+    parser builds the typed reference.
+- **Expected baseline.** Every crate +0 for row MP-1.
+- **Persistence and ABI.** `CACHE_SCHEMA_VERSION` +1, because accepted
+  programs change meaning and a cached module holds its imports' bindings.
+  No record fact is added. No ABI step.
+- **Row MP-1a: `cranelisp_types::resolve_module_by_name_chain` is removed.**
+  - It read a bare module name as the current module's child first, which
+    the rule forbids.
+  - The function and its facade re-export are out of source: types −1, no
+    schema or ABI effect. No consumer remains: `/exports`, like `/mod` and
+    `/doc`, reads its module argument through
+    `src/repl/commands.rs::module_argument`, which reads the written path
+    from the top level through the current module's aliases and `super` by
+    the one walk, `substitute_module_alias`.
+- **Rustdoc, no line.** `module_alias_key` and `ModuleAliases` stop
+  describing a `(mod util)` short name.
+
+**Documents that change with the source.**
+
+- [Scoped module aliases](module-alias-scoped-lookup.md): §2.1 and §2.2
+  lose the submodule short name; §3 loses its two writers; "an alias
+  declared by the referring module shadows a same-named real module" then
+  speaks of import aliases only.
+- [Resolution](#resolution) and
+  [BC 7](bounded-contexts.md#7-cross-crate-types-cratescranelisp-types), where
+  either names the short name.
+
+#### `super` in a module-name command (row MP-1b)
+
+`arch`, 2026-12-14, S130 Phase 3, on the return in
+[int §6.9.2](../int/int.md#692-module-names-at-the-prompt). Approved on three
+yes answers. **Amended twice the same day:**
+[row MP-1c](#a-specs-module-is-a-typed-reference-row-mp-1c) made the result
+type types-owned, and
+[row MP-1d](#super-in-a-qualified-reference-row-mp-1d) moved the reading to
+types, because the alias walk needs it and types does not depend on the
+frontend. **The frontend publishes nothing for this row.** In source; reported at the
+[S130 checkpoint](#s130-phase-5-checkpoint-2026-12-16).
+The source reading and the probes are in the
+[S130 review §3.10](../../sprints/s130-architecture-review.md#310-row-mp-1-module-path-ambiguity).
+
+- **Need.** REPL §3.9 admits `super` as the name in `/mod`, `/exports` and
+  `/doc <module>`. Today the one reading of `super` is private to the
+  frontend's import and export specifier parser, and `/mod super` reports
+  `Module 'super' not found`.
+- **Decision.** The spelling `super` and the parent rule have one reader,
+  in types, beside the type it answers
+  ([Principle 07](principles/07-single-source-of-truth.md),
+  [Principle 15](principles/15-facade-types-live-with-behavior.md),
+  [Principle 24](principles/24-resolve-once.md)).
+- **Contract, types (`module`).**
+
+  ```rust
+  impl ModuleReference {
+      /// How one written module path reads, before any alias (spec §8.3.8,
+      /// §8.11.2.1). `None` when `written` is `super` and
+      /// `containing_module` is a top-level module: the spelling then
+      /// names no module.
+      pub fn read(
+          containing_module: &ModuleFullPath,
+          written: &str,
+      ) -> Option<ModuleReference>
+  }
+  ```
+
+  - `super` is recognised as the whole spelling only, as the grammar's
+    `module_spec` gives it. `super.x` is `Path`.
+  - The function is total and reports nothing. The frontend's specifier
+    parser words its own refusal of `None`, the located
+    `'super' <noun> used in top-level module` error.
+- **Consumers.**
+  - The frontend's `parse_module_spec`, which builds each spec's
+    `ModuleReference` with it. This is the consumer in another crate.
+  - `substitute_module_alias`, inside types (row MP-1d).
+  - **The commands call neither.** `/mod`, `/exports` and `/doc <module>`
+    read the typed name through the alias walk, as
+    [int §6.9.2](../int/int.md#692-module-names-at-the-prompt) already
+    designs, and the walk answers the parent. In a top-level module the
+    walk answers no module, and the command reports REPL §3.9's
+    unknown-module error naming `super`.
+- **The three questions, for types `module`.**
+  - *Bounded context: yes.* Types already owns the reading of a module
+    path: the alias walk, the alias key and the subtree test. The
+    frontend's private copy of the parent rule was the one reading outside
+    it. No dependency is added.
+  - *Simple API: yes.* One constructor for the type, used by every site
+    that reads a spelling.
+  - *Strongly typed: yes.* The result's arm says whether a path is subject
+    to aliases, and the top-level case has no path to misuse.
+- **Persistence and ABI.** None of its own.
+- **Expected baseline.** Types +2: the inherent `impl` and the function.
+  Frontend +0.
+- **Build order.** In the migration's types step, with rows MP-1c and
+  MP-1d, and unit rows for both arms, `None` and `super.x`. The frontend's
+  parser moves onto it in the frontend step and keeps its two `super` rows.
+- **Assurance.**
+  - *Measured:* the types unit rows; the frontend's parser rows; `qa`'s
+    cells for `super` in each command.
+  - *Asserted, with a named falsifier:* `ModuleReference::read` is the only
+    reader of the spelling. *Falsifier:* a search of `src/` and of every
+    crate's non-test source for the literal `"super"` used as a module path
+    outside that function.
+
+#### A spec's module is a typed reference (row MP-1c)
+
+`arch`, 2026-12-14, S130 Phase 3. Approved on three yes answers. In source; reported at the
+[S130 checkpoint](#s130-phase-5-checkpoint-2026-12-16). The source reading and the probes are in the
+[S130 review §3.10](../../sprints/s130-architecture-review.md#310-row-mp-1-module-path-ambiguity).
+
+- **Need.** A parsed `ImportSpec` or `ExportSpec` holds the expanded path
+  only, so `(import [super [f]])` inside `a.b` and `(import [a [f]])` are
+  one value. Two readers need them apart.
+  - *The alias row* of
+    [int §6.9.7](../int/int.md#697-the-c6-hang-two-keys-for-one-import)
+    substitutes a path's leading segment through the module's own
+    aliases. With `(import [(x a) []])` and no typed reference it would read
+    the `super` import as `x`. Language §8.3.8 makes `super` the parent.
+  - *Regeneration* writes the spec's path. Probed at the checkpoint build:
+    a save of `a.b` rewrites `(import [super [f]])` as `(import [a [f]])`,
+    which under the same alias names `x` when the file is next read.
+- **Decision.** A spec carries the reference as written and read, not a
+  bare path. One field of each spec changes type.
+- **Contract, types (`module`, at the crate root).**
+
+  ```rust
+  /// The module a written module path names, before any alias
+  /// (spec §8.3.8, §8.11.2.1).
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  pub enum ModuleReference {
+      /// Written `super`: the containing module's parent, by full path.
+      /// It names that module itself and is never read through an alias.
+      Parent(ModuleFullPath),
+      /// Any other spelling: a path from the top level, subject to the
+      /// aliases the containing module declares.
+      Path(ModuleFullPath),
+  }
+  ```
+
+  - `ImportSpec::module_path: ModuleFullPath` becomes
+    `ImportSpec::module: ModuleReference`. `ExportSpec` changes the same
+    way. The old field is removed, not kept beside the new one, so every
+    reader stops compiling until it decides both arms.
+  - The enum is closed and not `#[non_exhaustive]`, as `ImportNames` is:
+    its arms are the grammar's alternatives.
+  - It has no accessor that answers a path for either arm. Such a reader
+    would be the erasure this row removes.
+- **Producers.** The frontend's specifier parser, through
+  `ModuleReference::read` (row MP-1b). The binary builds `Path` where it builds a spec itself: the
+  implicit prelude import on restore (`src/process_form/cache_restore.rs`)
+  and the index worker's specs.
+- **Consumers, all in the binary.** Typecheck and the backend read no
+  spec's module.
+  - The spec resolver (`src/imports.rs`) is the one reader that names a
+    module from a spec: `Parent(p)` is `p`, and the alias row applies to
+    `Path` only. The cluster's dependencies, the record's edges, the reload
+    edges and test selection already ask the resolver.
+  - Regeneration (`src/save.rs`) writes `super` for `Parent`.
+  - The prelude test by spelling (`gets_prelude_fallback`, and the save
+    filter) reads `Path` only.
+- **The three questions.**
+  - *Bounded context, types `module`: yes.* A spec is the record of what
+    the user wrote; which of the grammar's two specifier forms was written
+    is part of it. No datum changes owner and no dependency is added.
+  - *Simple API: yes.* One field replaces one, and the sum is the one row
+    MP-1b's reading answers.
+  - *Strongly typed: yes.* Whether a spec's module is subject to aliases is
+    carried by the arm. `super` with no parent is not a value a spec can
+    hold.
+- **Declined.**
+  - *A flag beside the path.* Every existing reader would keep compiling
+    and keep reading the path.
+  - *The alias row told to skip the parent's path.* `(import [a [f]])`
+    written in `a.b` is that same path and must read through the alias.
+  - *Refusing an alias named like an ancestor.* It is behaviour the
+    specification does not require, and regeneration would still not write
+    `super`.
+- **Persistence and ABI.** Both specs are persisted in a module's table, so
+  the cached shape changes: `CACHE_SCHEMA_VERSION` steps in the same
+  migration, on the step row IV-1 takes. Older caches are discarded; no
+  restore code reads the old shape. No `ABI_VERSION` step and no platform
+  schema.
+- **Expected baseline.** Types +3 (the enum and its two variants) and 2
+  changed (each spec's field). Every other crate +0.
+- **Build order.** Types, by `arch`, in the migration's types step with a
+  round-trip row for each arm. Frontend next. The binary last: its readers
+  are the consumers that make the lines land.
+- **Assurance.**
+  - *Structural:* a reader of a spec's module does not compile until it
+    handles `Parent`; a spec cannot hold an unexpanded or parentless
+    `super`.
+  - *Measured:* the frontend row that `(import [a [f]])` in `a.b` is `Path`
+    and `(import [super [f]])` is `Parent` of the same path; the binary's
+    resolver and regeneration rows; `qa`'s cells.
+- **Documents that change with the source.**
+  [BC 1](bounded-contexts.md#1-frontend--cratescranelisp-frontend) invariant 3
+  names the new field: a spec's `Parent` holds the resolved parent path, and
+  no spec holds the spelling `super`.
+
+#### `super` in a qualified reference (row MP-1d)
+
+`arch`, 2026-12-14, S130 Phase 3. Approved on three yes answers, and
+**revised the same day: the walk is fallible.** In source; reported at the
+[S130 checkpoint](#s130-phase-5-checkpoint-2026-12-16).
+
+- **Authority.** Language §8.6.6 step 3, §8.3.8 and §8.11.2.1 admit `super`
+  as a qualified reference's module: inside `a.b`, `(super/f)` addresses
+  `a/f`. In a top-level module `super/f` and `/mod super` MUST be an error,
+  and a top-level `super.cl` does not supply the missing parent
+  ([Appendix D, parent-reference readings](../../spec/appendix-d-open-questions.md#s130-q11-dotted-import-under-a-declared-child)).
+  Today the first is refused as an unknown module `super`, and the second
+  reaches the file; `qa` grades both.
+- **Decision.** The alias walk reads `super`, and answers no module where
+  there is no parent. `substitute_module_alias` is already the one reading
+  of a written qualifier, for typecheck, for the qualified resolver in
+  types and for the binary's nine callers, and each passes the referring
+  module.
+- **Contract, types (`resolve`).**
+
+  ```rust
+  /// `None` when `module_path` is `super` and `referring_module` is a
+  /// top-level module: the path names no module (spec §8.3.8).
+  pub fn substitute_module_alias(
+      module_aliases: &ModuleAliases,
+      referring_module: &ModuleFullPath,
+      module_path: &ModuleFullPath,
+  ) -> Option<ModuleFullPath>
+  ```
+
+  It first reads `module_path` through `ModuleReference::read`.
+  - `Parent(p)`: `Some(p)`, with no alias applied.
+  - `Path`: `Some` of the walk as it is, the unchanged path at the chain
+    limit included.
+  - no reference: `None`.
+
+  ```rust
+  // ResolveError, a new variant
+  /// `super` written as a qualifier in a top-level module (spec §8.3.8).
+  NoParentModule {
+      from_module: ModuleFullPath,
+      name: Symbol,
+      span: Span,
+  },
+  ```
+
+  - `resolve_qualified` answers it when the walk answers `None`. It is
+    apart from `QualifiedModuleUnknown` because that variant is the signal
+    to load the named module, and nothing is to be loaded here.
+  - Its message names `super`, the top-level module and the missing
+    parent, as the frontend's import refusal does.
+  - **A macro head is refused at expansion.**
+    `ResolutionScope::resolve_macro_head` answers `Err(NoParentModule)`
+    for a head `(super/m …)` in a top-level module, with its hard
+    failures. `Ok(None)` there means a head that may yet prove to be a
+    macro, and this one cannot. Answered as not-a-macro, the form's
+    arguments would be read as expressions first, and their errors would
+    precede the real one. Typecheck raises the same variant for every
+    other position, so the message is one wherever it is caught. No line
+    changes: the function's signature stands and its hard class gains the
+    variant.
+- **Consumers. Each handles `None` with no path in hand, so none can ask
+  for a module named `super`.**
+  - *Types:* `resolve_qualified`, as above.
+  - *Typecheck* (`crates/cranelisp-typecheck/src/checker.rs`):
+    `normalize_self_qualified` keeps the written spelling, so resolution
+    reports it; the resolution-gap arm raises no gap; `NoParentModule` is
+    carried as a located compile-time error with the hard errors.
+  - *The binary, a reference in source:* the load-on-reference boundary,
+    the qualifier scans of the static closure and the drive's mount route
+    name no module, load nothing and add no edge. The binary adds no
+    refusal: a macro head is refused by `resolve_macro_head` during
+    expansion, and every other position by typecheck.
+  - *The binary, at the prompt:* `resolve_symbol_arg` and the module-name
+    commands of row MP-1b report REPL §3.9's unknown-module error naming
+    `super`, and load nothing.
+  - The frontend reads no qualifier and does not change for this row.
+- **The three questions, for types `resolve`.**
+  - *Bounded context: yes.* The walk is the reading of a written module
+    path from a referring module, and `super` is such a path.
+  - *Simple API: yes.* One function still answers every qualifier. The new
+    variant is not a second path to an existing outcome: the existing one
+    means "load and retry".
+  - *Strongly typed: yes.* "Names no module" is a value with no path in
+    it, in place of a spelling that a later lookup could match to a file.
+- **Persistence and ABI.** `CACHE_SCHEMA_VERSION` steps, because the
+  accepted programs change both ways: `super/f` in a child is accepted, and
+  `super/f` in a top-level module beside a `super.cl` is refused. It is the
+  step row MP-1 takes. No persisted shape, no `ABI_VERSION` step.
+- **Expected baseline.** Types +4 (the variant and its three fields) and 1
+  changed (the walk's result). Every other crate +0.
+- **Build order.** In the migration's types step, by `arch`, with rows
+  MP-1b and MP-1c, a walk row for each of the three readings (the `Parent`
+  one under an alias named as the parent's leading segment), a
+  `resolve_qualified` row for the new variant and a `resolve_macro_head`
+  row that answers it as an error. Typecheck and the binary
+  stop compiling at each call until their steps.
+- **Assurance.**
+  - *Structural:* every reader of a qualifier calls the walk, and `None`
+    carries no path, so no reader can look up or load `super`.
+  - *Measured:* the unit rows above and `qa`'s cells.
+- **A template's `super`** is read with the macro's defining module as
+  referring: each caller passes the module of the symbol's scope
+  ([row MH-1](#a-macro-templates-references-row-mh-1)).
+- **Leads, unclassified.**
+  - *For `spec`, not blocking:* whether a top-level module may be named
+    `super` at all. This row needs no answer: such a module is not
+    reachable through the spelling `super` from anywhere.
+
+### A macro template's references (row MH-1)
+
+`arch`, 2026-12-14, S130 Phase 3. The user ruled "Q57. B": names a macro's
+author writes in a template bind where the macro is defined
+([language §9.8](../../spec/09-macros.md#98-hygiene)). The user then ruled
+"B" on the carrier: a template symbol carries its referring module through
+`Sexp`, the syntax tree, typecheck's name reads, marshalling and the cached
+forms. This row is that carrier. Approved on three yes answers for each
+module. Every step is in source, with the gate on the binary's step met;
+reported at the [S130 checkpoint](#s130-phase-5-checkpoint-2026-12-16). The source reading, the probes and the
+sizes are in
+the
+[S130 review §3.11](../../sprints/s130-architecture-review.md#311-row-mh-1-a-macro-templates-references).
+
+#### The carrier
+
+```rust
+// cranelisp-types
+/// Where a symbol's reference is read.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ReferenceScope {
+    /// The enclosing form's lexical scope, then the module the form is
+    /// compiled in. Every symbol the reader produces.
+    #[default]
+    Enclosing,
+    /// That module's top-level scope: its definitions, imports, aliases,
+    /// parent and prelude fallback. No local binding binds the reference.
+    Module(ModuleFullPath),
+}
+```
+
+| Item | Change |
+|---|---|
+| `Sexp::Symbol(String, Span)` | becomes `Sexp::Symbol(String, Span, ReferenceScope)` |
+| `Expr::Var` | gains `scope: ReferenceScope` |
+| `SymbolRef`, `TypeRef`, `TraitRef` | each gains `pub scope: ReferenceScope`; each `new(module, name)` becomes `new(module, name, scope)` |
+| `Expr::var(name, span)` | unchanged, and documented as `Enclosing`: it is the compiler's own synthesis. A reference built from a source symbol names the symbol's scope |
+| `MacroExpander::invoke` | signature unchanged; its result's meaning changes, below. The trait has since left ([row ME-1](#the-macro-execution-trait-leaves-row-me-1)) |
+
+- **One meaning.** `Module(m)` on a reference says: resolve this name as
+  written at `m`'s top level. A bare name, an alias-led path and `super` are
+  read by the one resolver with `m` as the referring module. Access is still
+  judged from the module being compiled (language §9.3.4).
+- **A scope is read only where a symbol is a reference.** A binder, a
+  declaration name, a syntax head, a type variable and quoted data ignore
+  it. `Sexp` cannot say which positions those are, since a macro handles a
+  form as data; the syntax tree can, and only its reference nodes have the
+  field.
+- **A type variable is always `Enclosing`,** an applied lowercase head such
+  as the `f` of `(f a)` included. Read at a module's top level it would
+  miss its own signature's binding
+  ([frontend §3.1](../frontend/reference-scope.md#31-a-type-variable-is-decided-by-spelling-once)).
+- **The removed field forces each site.** A tuple field on the one variant,
+  and a required argument on each `new`, stop every construction compiling
+  until it names a scope. A second symbol variant was declined: every site
+  that recognises a head by matching `Sexp::Symbol` would silently miss it.
+- **The heap form is unchanged.** A macro's clause sees and builds symbols
+  as strings, as now. Scopes are written when a result is read back.
+
+#### Which context does what
+
+- **The binary, as an expansion returns.** Every symbol of the result that is not an argument's own
+  symbol carries `Module(defining module)`. An argument's symbol comes back
+  with the scope it went in with, so a caller's argument stays the
+  caller's and a template symbol passed through an inner macro stays its
+  template's.
+- **The binary, when a form is fully expanded.** It sets `Enclosing` on
+  each template symbol that a binder of the same expansion binds, and on
+  each reference to a name the same expansion declares: those take ordinary
+  lexical scope and the caller's module (language §9.8, §4.3). It holds the
+  binder model and the expansion's identity for this, privately. It
+  resolves nothing but a macro head, which it must recognise before
+  calling: a scoped head is asked of the resolver with its module as
+  referring. It writes no path: the read-back stamps
+  (`src/marshal.rs::take_clause_result`, from
+  `src/expander.rs::invoke_recognized`), and the pass is
+  `src/expander/template_scope.rs`.
+- **The binary, for a module-phase declaration in a macro's output.** It
+  refuses it. Language §2.1 and §8.12.1 forbid a `mod`, `import`, `export`
+  or `platform` form after the module phase (`spec`, 2026-12-14), so no
+  template specifier is ever read. Probed at the checkpoint build, a macro
+  that emits `(import [h [seven]])` is refused only by accident: at the
+  prompt as `undefined variable: import`, and in a file as a top-level
+  expression. The dedicated refusal exists for a written `begin` alone
+  (`src/process_form.rs::begin_members`).
+- **The frontend.** It copies a symbol's scope onto the reference node it
+  builds from it and reads it nowhere else. It writes `Module(m)` on the
+  references that are its own ([below](#the-compilers-own-references)). Its
+  signatures do not change.
+- **Typecheck.** At every name read from a reference node: `Enclosing` as
+  today; `Module(m)` skips the local environment and asks the resolver
+  with `m` as referring, through the seam it already has for a named
+  module (`with_scope`). It then judges access to the answer from the
+  current module, by `exposed_terminals` at the answer's home. A miss is
+  the resolver's error, located at the call; the current module is not
+  tried. A module to load is the one the walk answers from `m`. Several
+  candidates are filtered by types as for any name.
+- **Typecheck and the backend, after resolution.** A variable is local or
+  global by its recorded `VarRef`, never by its spelling against the
+  binders in scope. [Row MH-1b](#a-resolved-variable-has-no-second-name-row-mh-1b)
+  makes that the only reading available. The backend reads no scope.
+
+#### The compiler's own references
+
+**Added 2026-12-22 with the `x#` change; reviewed by `arch` after it was built, and
+approved.** The quote lowering and the clause synthesis refer to definitions of
+`macros` and `primitives`. Each such reference keeps its qualified spelling and now
+carries `Module(macros)` or `Module(primitives)`
+([frontend reference scope §3.2](../frontend/reference-scope.md#32-quoted-data-and-macro-synthesis)).
+As `Enclosing`, it was redirected by a program's own import alias of that name.
+
+- *The three questions: yes to each.* The frontend knows which module its own
+  reference means, so it states the fact it owns. No item is added, and `Module(m)`
+  keeps its one meaning: typecheck reads these as it reads a template's. One private
+  function makes the spelling and the scope from one module name, so they agree.
+- *Effect.* Every baseline +0. No schema or ABI step: the stored shape is unchanged, and
+  a stored function resolved its names when it was compiled.
+- *Rustdoc.* `ReferenceScope` in `crates/cranelisp-types/src/newtype.rs` names the
+  frontend as a writer of `Module`, beside the reader and an expansion.
+
+#### What this closes, and what it does not
+
+- *Closed:* the caller's alias redirecting a template path; a template name
+  with several candidates; a type or trait name in a template's type
+  position. No path is written, so none is read back, and the read-back
+  refusal is not built.
+- *Withdrawn:* the refusal of a caller binder between a template's binder
+  and its reference. `spec` reads language §9.8 and §4.3 as ordinary
+  lexical scope.
+- *Not closed by the carrier:* a template that refers to a name another
+  macro in the same output declares, where the declaring form is kept
+  after the referring one. The reference still carries its module when it
+  is built, and typecheck refuses it as absent there. It is a limit of the
+  order in which the binary keeps forms. `design`(int) may close it by
+  holding a spliced group's forms until the group is fully expanded; no
+  public line depends on the choice.
+
+#### Gate
+
+- **Types `sexp`, `ast`, `newtype` (the scope and its four carriers).**
+  - *Bounded context: yes.* `Sexp` is already what crosses from expansion
+    to the builders, and the three reference types and `Expr::Var` are the
+    as-written references typecheck resolves. No datum changes owner and
+    no dependency is added.
+  - *Simple API: yes.* One type with one meaning, in place of the binary's
+    rewriting of names and its own lookup.
+  - *Strongly typed: yes.* The scope is an enum, not a flag or an optional
+    path, and in the tree it exists only on references. On a `Sexp` symbol
+    in a position that is not a reference it is carried and unread; `Sexp`
+    has no narrower place for it.
+- **Types `MacroExpander`.** *Yes* to all three: the result already is the
+  expansion's output; the contract adds what each symbol's scope is.
+- **Frontend, typecheck, backend:** no public item changes.
+- **Not escalated.** The user ruled this carrier by name on 2026-12-14.
+
+#### Effects
+
+- **Expected baseline.** Types +7 and 4 changed: the enum and its two
+  variants, `Expr::Var::scope` and the three `scope` fields; changed,
+  `Sexp::Symbol` and the three `new`. Row MH-1b is types −1. Every other
+  crate +0.
+- **Persistence.** `Sexp` and the tree are cached, so
+  `CACHE_SCHEMA_VERSION` steps for the shape, on the step row IV-1 takes.
+  The change of accepted programs is in the same step.
+- **ABI.** None. The runtime form of a symbol and the platform surface do
+  not change.
+- **Build order.** One migration, the one rows IV-1 and MP-1a to MP-1d
+  ride.
+  1. *Types*, by `arch`: every line above with the other rows' lines.
+  2. *Frontend:* each symbol site names its scope, and reference nodes
+     carry it.
+  3. *Typecheck:* the scoped read; its readers after resolution moved to
+     the verdict, the ownership walkers by row MH-1b's removal; module rows
+     that build scoped nodes by hand.
+  4. *Backend:* its readers moved to the verdict by row MH-1b's removal,
+     with its rows; the cache step.
+  5. *The binary*, last: the census, then stamping, the fixed-point pass
+     and the removal of the rewrite in one change-set.
+
+  Steps 1 to 4 change no current program: no producer writes `Module`, and
+  a verdict agrees with the spelling wherever the rewrite has run. The
+  carrier's behaviour changes at step 5 and nowhere earlier.
+- **The refusal of an emitted module-phase declaration is outside this
+  order and outside the gate.** It tests a head's spelling and reads no
+  scope, so it does not depend on the carrier
+  ([expansion qualification §5.5](../int/expansion-qualification-scope.md#55-a-module-phase-declaration-in-a-macros-output-is-refused)).
+  It lands in the binary before stamping, as its own change-set with its
+  cells, and it stays if the gate leaves the carrier unwritten. It is
+  private to the binary: every baseline +0. It changes which programs are
+  accepted only in the message of a refusal, so it takes no cache step.
+- **The gate on step 5, met (2026-12-16).** Stamping was to land only when
+  typecheck's and the backend's rows were green with their detection
+  proofs, and `qa`'s cells for a template name under a same-spelled caller
+  local balanced the heap on a build that stamps
+  ([evidence delta §7.6](../../tests/plan/s130-evidence-delta.md#76-a-templates-scope-module-rows-and-the-gate-on-stamping)).
+  Step 5 landed in Wave 3e.
+- **Measured before it binds.** A template name absent from its defining
+  module becomes an error. The binary counts those first, over the suite,
+  `stdlib/`, `examples/` and `exemplar/`; stamping lands with the count at
+  zero or with the counted macros respelled in the same change-set.
+- **Assurance.**
+  - *Structural:* no site builds a symbol or a reference node without
+    naming its scope; a scoped reference cannot be bound by a local or
+    read through the caller's aliases, because typecheck is not given the
+    caller's scope for it.
+  - *Measured:* the census; typecheck's module rows; `qa`'s cells in every
+    mode and from a cache.
+  - *Structural, from row MH-1b:* nothing that reads a monomorphic body
+    can ask whether a variable's spelling is a binder in scope.
+  - *Asserted, with a named falsifier:* before monomorphisation, typecheck
+    reads a resolved `Expr::Var` by its verdict. Its name stays public, as
+    the written input. *Falsifier:* a scoped reference under a caller local
+    of its spelling whose dispatch, dependency order or self-call test
+    takes the local
+    ([typecheck §3.10](../typecheck/typecheck.md#310-a-reference-read-at-a-named-module-row-mh-1),
+    rows S3, S9 and S10).
+- **Found in the types step (2026-12-15), and part of this row.**
+  - `free_vars_expr` never counts a `Module`-scoped variable as free: it is
+    read at a module's top level, so no enclosing binder supplies it.
+  - A scope is part of `Sexp`'s and each reference type's equality, and no
+    part of `format_flat` or `Display`. Two forms that print alike may
+    differ. A comparison that must ignore scope compares the spelling.
+    What `/expand` prints for a scoped symbol is REPL §11.1's (user ruling
+    "Q58 C").
+- **Documents that change with the source.**
+  [Macro expansion ownership](macro-expansion-ownership.md) §1 and §2: the
+  binary's obligation and the callback's result (applied 2026-12-15).
+  [BC 7](bounded-contexts.md#7-cross-crate-types-cratescranelisp-types),
+  where it describes `Sexp` and the reference types.
+- **For the close.**
+  [Principle 17](principles/17-module-locality-in-typecheck.md) names a
+  short name's lookup as the current module's. A scoped read is the same
+  lookup at a named module; whether the principle's text should say so is
+  a Phase 7 question.
+
+#### A resolved variable has no second name (row MH-1b)
+
+`arch`, 2026-12-14, S130 Phase 3, on the returns of `design`(typecheck) and
+`design`(backend) against row MH-1's fit condition. Approved on three yes
+answers. The field is out of source, and its readers in typecheck and the
+backend read the verdict; reported at the
+[S130 checkpoint](#s130-phase-5-checkpoint-2026-12-16).
+
+- **Need.** After typecheck, twelve or more readers decide what a variable
+  is from its spelling: typecheck's ownership walkers, and the backend's
+  ownership plan, free-variable analysis, variable and call compilation and
+  utilisation. They agree with typecheck today because typecheck reads the
+  same spelling the same way. The rewrite leaves a template's name bare
+  under a caller binder of its spelling, and typecheck then binds it to the
+  local: probed by `qa` and reproduced, a template's `(word)` under the
+  caller's `(let [word (fn [] 2)] …)` answers 2 and not 8, with the heap
+  balanced. That is the capture ruling "Q57. B" ends. Under row MH-1
+  typecheck binds the template's `word` to the definition, and a reader by
+  spelling still takes the local: for the first time the verdict and the
+  spelling disagree, with reference counts and ownership facts of the
+  wrong value.
+- **Weight.** The failure is silent and bears on memory safety, and the
+  trigger is ordinary: a caller local named as a function a library macro
+  calls. The two designs found the readers by reading. A search for the
+  pattern finds two more that neither names
+  (`crates/cranelisp-typecheck/src/ownership/classify.rs` and
+  `crates/cranelisp-backend/src/compiler/control_flow/sparkability.rs`), so
+  a census by reading is not the control.
+- **Contract, types (`mono_expr`).** `MonoExpr::Var::name` is removed. The
+  node's `resolution: VarRef` already holds what a reader needs:
+  `Local { binder, .. }` for a local and `Global(FQSymbol)` for a
+  definition. A reader matches it, so the local-or-global question has one
+  answer, typecheck's
+  ([Principle 24](principles/24-resolve-once.md), the corollary;
+  [Principle 20](principles/20-model-invariants-by-representation.md)).
+- **Producers and consumers.** Producer: `MonoExpr::from_expr` in types.
+  Consumers: 13 patterns that bind the name outside tests, 7 in typecheck's
+  `ownership/` and 6 in the backend, and the constructions in both crates'
+  tests. Each stops compiling until it reads the verdict.
+- **The three questions, for types `mono_expr`.**
+  - *Bounded context: yes.* The name is a second copy of what the verdict
+    says.
+  - *Simple API: yes.* One way to know what a variable refers to.
+  - *Strongly typed: yes.* A global has no bare spelling to look up among
+    binders.
+- **Persistence and ABI.** The monomorphic view is cached, so the shape
+  change is in the step row IV-1 takes. No ABI step.
+- **Expected baseline.** Types −1.
+- **Build order.** In the migration's types step. It is what moves the
+  readers in steps 3 and 4 of row MH-1.
+- **Returns to `arch` if** a reader needs a global's written spelling, for
+  a diagnostic or a trace name.
+- **Grade.** [Safety register row R26](safety-invariants.md#4-the-foundational-invariant-register).
+
+#### The syntax-head predicate (row MH-1a): withdrawn
+
+Withdrawn 2026-12-14, the day it was approved, with no line in source. The
+binary no longer decides which symbols are syntax: it scopes every template
+symbol, and the frontend ignores a scope on a head it reads as syntax.
 
 ### The host free callback (row HF-1)
 

@@ -118,7 +118,15 @@ fn run_repl_in_with_test_prelude(dir: &std::path::Path, input: &str) -> Output {
             .write_all(input.as_bytes())
             .expect("failed to write input");
     }
-    child.wait_with_output().expect("failed to read output")
+    child
+        .wait_with_output()
+        .inspect(|out| {
+            e2e::assert_no_concrete_instance_demand(
+                &String::from_utf8_lossy(&out.stdout),
+                &String::from_utf8_lossy(&out.stderr),
+            )
+        })
+        .expect("failed to read output")
 }
 
 // =============================================================================
@@ -298,7 +306,7 @@ fn heisenbug_race_reduced_concurrent_import_pairs() {
                             .map_err(|e| format!("t{thread_id} i{iter} s1: write: {e}"))?;
                     }
                     let out1 = child1
-                        .wait_with_output()
+                        .wait_with_output().inspect(|out| e2e::assert_no_concrete_instance_demand(&String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr)))
                         .map_err(|e| format!("t{thread_id} i{iter} s1: wait: {e}"))?;
                     let stdout1 = String::from_utf8_lossy(&out1.stdout);
                     let stderr1 = String::from_utf8_lossy(&out1.stderr);
@@ -336,7 +344,7 @@ fn heisenbug_race_reduced_concurrent_import_pairs() {
                             .map_err(|e| format!("t{thread_id} i{iter} s2: write: {e}"))?;
                     }
                     let out2 = child2
-                        .wait_with_output()
+                        .wait_with_output().inspect(|out| e2e::assert_no_concrete_instance_demand(&String::from_utf8_lossy(&out.stdout), &String::from_utf8_lossy(&out.stderr)))
                         .map_err(|e| format!("t{thread_id} i{iter} s2: wait: {e}"))?;
                     let stdout2 = String::from_utf8_lossy(&out2.stdout);
                     let stderr2 = String::from_utf8_lossy(&out2.stderr);
@@ -602,7 +610,15 @@ fn repl_dep_load_no_race_with_persistent_workers() {
             .write_all(repl_input.as_bytes())
             .expect("failed to write input");
     }
-    let out = child.wait_with_output().expect("failed to read output");
+    let out = child
+        .wait_with_output()
+        .inspect(|out| {
+            e2e::assert_no_concrete_instance_demand(
+                &String::from_utf8_lossy(&out.stdout),
+                &String::from_utf8_lossy(&out.stderr),
+            )
+        })
+        .expect("failed to read output");
 
     let stdout = stdout_str(&out);
     let stderr = stderr_str(&out);
@@ -685,7 +701,15 @@ fn run_repl_with_entry(dir: &std::path::Path, entry: &str, input: &str) -> Outpu
             .write_all(input.as_bytes())
             .expect("failed to write input");
     }
-    child.wait_with_output().expect("failed to read output")
+    child
+        .wait_with_output()
+        .inspect(|out| {
+            e2e::assert_no_concrete_instance_demand(
+                &String::from_utf8_lossy(&out.stdout),
+                &String::from_utf8_lossy(&out.stderr),
+            )
+        })
+        .expect("failed to read output")
 }
 
 // spec: design/int/int.md §6.5 — entry-module single-orchestration.

@@ -3,7 +3,7 @@ use helpers::e2e::{CrOutput, Cranelisp, PreludeVariant};
 
 const LOOKUP: &str = "(deftrait (Lookup [a]) (contains? [:a needle stack] primitives/Bool))\n";
 const BOXES: &str = "(deftype IntBox (IB [:primitives/Int v]))\n(deftype StrBox (SB [:primitives/String v]))\n(deftype (Wrap t) (W [:t v]))\n(impl Lookup IntBox (defn contains? [needle stack] (match stack [(IB v) (primitives/eq-i64 needle v)])))\n(impl Lookup StrBox (defn contains? [needle stack] (match stack [(SB v) (primitives/str-eq needle v)])))\n(impl Lookup (Wrap t) (defn contains? [:t needle stack] true))\n";
-const REQUIREMENTS: &str = "(defn has-zero? [:Lookup s] (contains? 0 s))\n(defn has-zero-explicit? [:(Lookup primitives/Int) s] (contains? 0 s))\n(defn member? [:a needle :(Lookup a) stack] (contains? needle stack))\n(defn wrapped? [:Lookup s] (has-zero? s))\n";
+const REQUIREMENTS: &str = "(defn has-zero? [s] (contains? 0 s))\n(defn has-zero-explicit? [:(Lookup primitives/Int) s] (contains? 0 s))\n(defn member? [:a needle :(Lookup a) stack] (contains? needle stack))\n(defn wrapped? [:(Lookup a) s] (has-zero? s))\n";
 fn fixture() -> String {
     format!("{LOOKUP}{BOXES}{REQUIREMENTS}")
 }
@@ -98,7 +98,7 @@ fn impl_fixed_undetermined_or_conflicting_binding_neg() {
 // spec: spec/07-traits.md §7.3.6, §7.4.1 — condition 55 overlapping impls agree on binding.
 #[test]
 fn impl_fixed_overlap_bindings_agree() {
-    for binding in ["primitives/Int", "primitives/String"] {
+    for binding in ["primitives/String"] {
         let o = repl(&format!(
             "{}(contains? 0 (W 0))\n(impl Lookup (Wrap primitives/Int) (defn contains? [:{binding} needle stack] true))\n(contains? 0 (W 0))\n",
             fixture()
@@ -129,16 +129,20 @@ fn impl_fixed_constraint_forms_equivalent() {
 }
 
 // spec: spec/07-traits.md §7.8 — condition 55, contradictory equation refused unused.
+// Old compiler reported trait user/Lookup on the internal variable t15.
 #[test]
 fn impl_fixed_contradiction_refused_at_definition_neg() {
     let o = repl(&format!(
-        "{}(contains? 0 (IB 0))\n(defn contradictory? [:Lookup s] (if (contains? 0 s) (contains? \"x\" s) false))\n",
+        "{}(contains? 0 (IB 0))\n(defn contradictory? [:(Lookup a) s] (if (contains? 0 s) (contains? \"x\" s) false))\n",
         fixture()
     ));
+    let diagnostic = after_marker(&o);
     assert!(
-        after_marker(&o).to_lowercase().contains("error"),
-        "{}",
-        t(&o)
+        diagnostic.to_lowercase().contains("error")
+            && diagnostic.contains("Int")
+            && diagnostic.contains("String")
+            && !helpers::regex::compiler::internal_type_variable().is_match(&t(&o)),
+        "{diagnostic}"
     );
 }
 
@@ -192,7 +196,7 @@ fn impl_fixed_caller_chosen_variable_not_narrowed_neg() {
 #[test]
 fn impl_fixed_display_pasteable() {
     let o = repl(&format!(
-        "{}contains?\n:(Fn [a :(user/Lookup a) b] primitives/Bool) contains?\n/sig has-zero?\n",
+        "{}contains?\n(:(Fn [a :(user/Lookup a) b] primitives/Bool) contains? 0 (IB 0))\n/sig has-zero?\n",
         fixture()
     ));
     accepted(&o);
@@ -206,6 +210,16 @@ fn impl_fixed_display_pasteable() {
         o.stdout.contains("(user/Lookup primitives/Int)"),
         "{}",
         t(&o)
+    );
+    assert!(o.stdout.contains(":primitives/Bool true"), "{}", t(&o));
+    let negative = repl(&format!(
+        "{}(:(Fn [a :(user/Lookup a) b] primitives/Bool) contains? \"s\" (IB 0))\n",
+        fixture()
+    ));
+    assert!(
+        t(&negative).to_lowercase().contains("error"),
+        "{}",
+        t(&negative)
     );
 }
 

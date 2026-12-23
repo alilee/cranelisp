@@ -15,12 +15,15 @@ function %main() -> i64 system_v {
     sig1 = (i64, i64) -> i64 system_v
     sig2 = (i64, i64) -> i64 system_v
     sig3 = (i64) system_v
-    sig4 = (i64) -> i64 system_v
+    sig4 = (i64, i64) system_v
     sig5 = (i64) -> i64 system_v
+    sig6 = (i64) -> i64 system_v
     fn0 = u0:0 sig0
-    fn1 = colocated u0:48 sig1
-    fn2 = u0:1 sig4
-    fn3 = u0:0 sig5
+    fn1 = colocated u0:49 sig1
+    fn2 = colocated u0:50 sig3
+    fn3 = u0:13 sig4
+    fn4 = u0:1 sig5
+    fn5 = u0:0 sig6
 
 block0:
     jump block1
@@ -53,21 +56,22 @@ block3:
     brif v15, block4, block5
 
 block4:
-    call_indirect.i64 sig3, v13(v3)
-    jump block5
+    v16 = func_addr.i64 fn2
+    call fn3(v3, v16)
+    jump block2
 
 block5:
-    v16 = call fn2(v3)
+    v17 = call fn4(v3)
     jump block2
 
 block2:
-    v17 = iconst.i64 0
-    v18 = iconst.i64 24
-    v19 = call fn3(v18)  ; v18 = 24
-    v20 = iconst.i64 0
-    store notrap aligned v20, v19+16  ; v20 = 0
-    store.i64 notrap aligned v8, v19+24
-    store notrap aligned v17, v19+32  ; v17 = 0
-    return v19
+    v18 = iconst.i64 0
+    v19 = iconst.i64 24
+    v20 = call fn5(v19)  ; v19 = 24
+    v21 = iconst.i64 0
+    store notrap aligned v21, v20+16  ; v21 = 0
+    store.i64 notrap aligned v8, v20+24
+    store notrap aligned v18, v20+32  ; v18 = 0
+    return v20
 }
 ; === end CLIF user::main ===

@@ -18,7 +18,7 @@ fn m(path: &str) -> ModuleFullPath {
 
 fn import(target: &str, alias: Option<&str>, names: ImportNames) -> ImportSpec {
     ImportSpec {
-        module_path: m(target),
+        module: cranelisp_types::ModuleReference::Path(m(target)),
         alias: alias.map(ModuleName::from),
         names,
         span: Span::SYNTHETIC,
@@ -35,7 +35,7 @@ fn named_import(target: &str) -> ImportSpec {
 
 fn reexport(target: &str) -> ExportSpec {
     ExportSpec {
-        module_path: m(target),
+        module: cranelisp_types::ModuleReference::Path(m(target)),
         alias: None,
         names: ImportNames::Glob,
         span: Span::SYNTHETIC,
@@ -57,7 +57,7 @@ fn edges_of(
     children: &[ModDecl],
     fallback: bool,
 ) -> Vec<String> {
-    let ModuleEdges(edges) =
+    let ModuleEdges(edges, _) =
         ModuleEdges::of_declarations(&m("m"), imports, exports, children, fallback);
     edges.into_iter().map(|edge| edge.to_string()).collect()
 }
@@ -78,29 +78,16 @@ fn record_of(outcome: RecordOutcome) -> Vec<(String, String)> {
 
 #[test]
 fn every_edge_kind_is_a_member() {
-    let alias_only = [import("d", Some("dd"), ImportNames::None)];
-    let null = [import("d", None, ImportNames::None)];
-    let cases: [(&str, Vec<String>, &str); 6] = [
+    let cases: [(&str, Vec<String>, &str); 3] = [
         (
             "named import",
             edges_of(&[named_import("d")], &[], &[], false),
             "d",
         ),
         (
-            "alias-only import",
-            edges_of(&alias_only, &[], &[], false),
-            "d",
-        ),
-        ("null import", edges_of(&null, &[], &[], false), "d"),
-        (
             "re-export target",
             edges_of(&[], &[reexport("d")], &[], false),
             "d",
-        ),
-        (
-            "declared child",
-            edges_of(&[], &[], &[child("kid")], false),
-            "m.kid",
         ),
         (
             "prelude with the fallback bit",
@@ -113,12 +100,25 @@ fn every_edge_kind_is_a_member() {
     }
 }
 
-// spec: spec/08-modules.md §8.11.2 item 1 — a bare import or re-export target
-// names the declared child `m.q`, never the root `q`; undeclared, it names `q`.
+// spec: spec/08-modules.md §8.11.2.1; design/int/s130-src-defects.md §29 — a
+// declared child is no edge by its declaration, and is one by an import.
 #[test]
-fn bare_target_is_an_edge_to_the_declared_child_only() {
+fn a_declared_child_is_an_edge_by_its_use_alone() {
+    let kid = [child("kid")];
+    assert_eq!(edges_of(&[], &[], &kid, false), [""; 0]);
+    assert_eq!(
+        edges_of(&[named_import("m.kid")], &[], &kid, false),
+        ["m.kid"]
+    );
+}
+
+// spec: spec/08-modules.md §8.11.2.1 — a bare import or re-export target
+// names the top-level `q` beside `(mod q)`; undeclared, the target is the
+// same `q`.
+#[test]
+fn bare_target_is_an_edge_to_the_top_level_module() {
     let declared = edges_of(&[named_import("q")], &[reexport("q")], &[child("q")], false);
-    assert_eq!(declared, ["m.q"], "declared `(mod q)`");
+    assert_eq!(declared, ["q"], "declared `(mod q)`");
     let undeclared = edges_of(&[named_import("q")], &[reexport("q")], &[], false);
     assert_eq!(undeclared, ["q"], "no `(mod q)`");
 }
@@ -169,7 +169,7 @@ impl Session {
         );
         let shared = crate::session_v4::SharedState {
             this: std::sync::Weak::new(),
-            pending_shell_rollbacks: Default::default(),
+            parked_shell_homes: Default::default(),
             scheduler: crate::scheduler::CompileScheduler::new(),
             project_root: PathBuf::new(),
             lib_dirs: Mutex::new(Vec::new()),
@@ -186,6 +186,7 @@ impl Session {
             typecheck_products: dashmap::DashMap::new(),
             kept_dlls: Mutex::new(Vec::new()),
             owed_platform_releases: Default::default(),
+            platform_interfaces: Default::default(),
             introspection: None,
             importable_indices: crate::session_v4::ImportableIndices::default(),
             retained_code: Mutex::new(Vec::new()),
@@ -275,6 +276,110 @@ fn fresh_chain_records_the_transitive_member() {
         record_of(session.build("m", &["d"])),
         pairs(&[("d", &key("hash-d")), ("e", &key("hash-e"))])
     );
+}
+
+// spec: design/int/s130-src-defects.md §7.2 — the builder records a platform
+// a fresh member declares, keyed by its published interface, with the
+// platform's signature module; a platform with no published interface leaves
+// the record unsettled.
+#[test]
+fn a_platform_member_is_keyed_by_its_published_interface() {
+    let session = Session::new();
+    session.fresh("sig", "hash-sig", &[]);
+    session.fresh("a", "hash-a", &[]);
+    session
+        .shared
+        .symbol_tables
+        .get_mut(&m("a"))
+        .unwrap()
+        .platforms
+        .push(cranelisp_types::PlatformSpec {
+            name: "p".to_string(),
+            span: cranelisp_types::Span::SYNTHETIC,
+        });
+    assert_eq!(
+        session.build("m", &["a"]),
+        RecordOutcome::Unsettled {
+            member: m("platform.p")
+        },
+        "a platform with no published interface"
+    );
+    session.shared.platform_interfaces.publish_for_test(
+        m("platform.p"),
+        "platform:k",
+        vec![m("sig")],
+    );
+    assert_eq!(
+        record_of(session.build("m", &["a"])),
+        pairs(&[
+            ("a", &key("hash-a")),
+            ("platform.p", "platform:k"),
+            ("sig", &key("hash-sig")),
+        ])
+    );
+}
+
+// spec: design/int/s130-src-defects.md §7.1, §7.2 — a platform member's
+// current key is the interface the session published for it, read before any
+// file resolution: equal to the same key, different from another, and none
+// when the session holds no platform of that name.
+#[test]
+fn a_platform_members_current_key_is_its_published_interface() {
+    let root = tempfile::tempdir().unwrap();
+    let tables = dashmap::DashMap::new();
+    let cache = ObjectCache::new(None, None);
+    let platforms = crate::platform::PlatformInterfaces::default();
+    let manifest = cranelisp_backend::cache::manifest::CacheManifest::new_for_host();
+    let current = |platforms: &crate::platform::PlatformInterfaces| {
+        let sources = ModuleSources::new(root.path(), &[], &tables, &cache, platforms);
+        ValidityQuery::new(&manifest, &sources).current_key(&m("platform.p"))
+    };
+    assert_eq!(current(&platforms), None, "no platform published");
+    platforms.publish_for_test(m("platform.p"), "platform:one", Vec::new());
+    assert_eq!(current(&platforms).as_deref(), Some("platform:one"));
+    platforms.publish_for_test(m("platform.p"), "platform:two", Vec::new());
+    assert_eq!(
+        current(&platforms).as_deref(),
+        Some("platform:two"),
+        "a reload replaces the key"
+    );
+}
+
+// spec: design/int/s130-src-defects.md §19.3 — a record that names
+// `platform.x` by a source key misses: the path names no source module, so
+// the member has no key. The same record over `plat.x` validates.
+#[test]
+fn a_record_naming_a_source_module_under_platform_misses() {
+    const SOURCE: &str = "(defn f [] 5)";
+    let root = tempfile::tempdir().unwrap();
+    let tables = dashmap::DashMap::new();
+    let cache = ObjectCache::new(None, None);
+    let platforms = crate::platform::PlatformInterfaces::default();
+    for (directory, validates) in [("platform", false), ("plat", true)] {
+        std::fs::create_dir(root.path().join(directory)).unwrap();
+        std::fs::write(root.path().join(directory).join("x.cl"), SOURCE).unwrap();
+        let member = m(&format!("{directory}.x"));
+        tables.insert(
+            member.clone(),
+            SessionSymbolTable::new_with_params(member.clone()),
+        );
+        let hash = cranelisp_backend::cache::manifest::hash_source(SOURCE);
+        let key = AuthoredSlotLayout::of(&tables.get(&member).unwrap()).derivation_key(&hash);
+        let mut manifest = cranelisp_backend::cache::manifest::CacheManifest::new_for_host();
+        manifest.upsert_module(
+            &m("a"),
+            "hash-a".to_string(),
+            std::collections::HashMap::from([(member.to_string(), key)]),
+        );
+        let sources = ModuleSources::new(root.path(), &[], &tables, &cache, &platforms);
+        assert_eq!(
+            ValidityQuery::new(&manifest, &sources)
+                .validate_entry(&m("a"), "hash-a")
+                .is_some(),
+            validates,
+            "{directory}.x"
+        );
+    }
 }
 
 #[test]
@@ -624,7 +729,7 @@ mod callee_modules {
     ];
 
     fn table_edges(table: &SessionSymbolTable) -> Vec<String> {
-        let ModuleEdges(edges) = ModuleEdges::of_table(&m("m"), table, false);
+        let ModuleEdges(edges, _) = ModuleEdges::of_table(&m("m"), table, false);
         edges.into_iter().map(|edge| edge.to_string()).collect()
     }
 
@@ -737,7 +842,7 @@ mod lookup_dependencies {
     fn recorded_edges_are_the_union_of_callee_modules_and_lookup_dependencies() {
         let mut table = SessionSymbolTable::new_with_params(m("m"));
         record_both(&mut table);
-        let ModuleEdges(edges) = ModuleEdges::of_table(&m("m"), &table, false);
+        let ModuleEdges(edges, _) = ModuleEdges::of_table(&m("m"), &table, false);
         let edges: Vec<String> = edges.iter().map(ToString::to_string).collect();
         assert_eq!(edges, UNION);
     }
@@ -754,7 +859,7 @@ mod lookup_dependencies {
         let names = |edges: &BTreeSet<ModuleFullPath>| -> Vec<String> {
             edges.iter().map(ToString::to_string).collect()
         };
-        let ModuleEdges(closure) = ModuleEdges::of_table(&m("m"), &table, false);
+        let ModuleEdges(closure, _) = ModuleEdges::of_table(&m("m"), &table, false);
         assert_eq!(names(&closure), ["m.c", "p", "p.d"]);
         assert_eq!(names(&recorded_edges(&m("m"), &table)), ["m.c", "p.d"]);
         assert_eq!(names(&reload_edges(&m("m"), &table, false)), ["m.c", "p.d"]);
@@ -862,18 +967,71 @@ fn a_null_import_is_no_reload_edge_and_a_named_prelude_import_is_one() {
     );
 }
 
-// spec: design/int/int.md §7.6 — the cache-validity edge set keeps a null
-// import, which the reload predicate drops.
+fn null_export(target: &str) -> ExportSpec {
+    ExportSpec {
+        names: ImportNames::None,
+        ..reexport(target)
+    }
+}
+
+/// `(import [o []])`, `(import [(o2 p) []])` and `(export [o3 []])`.
+fn name_less_specs() -> (Vec<ImportSpec>, Vec<ExportSpec>) {
+    (
+        vec![
+            import("o", None, ImportNames::None),
+            import("o2", Some("p"), ImportNames::None),
+        ],
+        vec![null_export("o3")],
+    )
+}
+
+// spec: spec/08-modules.md §8.3.7; design/int/s130-src-defects.md §18 row 1 —
+// a name-less import or export, plain or aliased, is no edge of the record; a
+// named import of the same target is one.
 #[test]
-fn the_cache_validity_edges_keep_a_null_import() {
+fn a_name_less_import_or_export_is_no_edge() {
+    let (imports, exports) = name_less_specs();
+    let mut table = SessionSymbolTable::new_with_params(m("m"));
+    table.imports = imports;
+    table.exports = exports;
+    let ModuleEdges(edges, _) = ModuleEdges::of_table(&m("m"), &table, false);
+    assert!(edges.is_empty(), "{edges:?}");
+    table.imports = vec![named_import("o")];
+    let ModuleEdges(edges, _) = ModuleEdges::of_table(&m("m"), &table, false);
+    assert_eq!(edges, BTreeSet::from([m("o")]));
+}
+
+// spec: §18 row 2 — with `o` never loaded, the record of a module that
+// null-imports it settles, and its manifest entry is written, not deferred.
+#[test]
+fn a_null_import_of_an_unloaded_module_settles_and_writes_the_entry() {
+    let session = Session::new();
+    let (imports, exports) = name_less_specs();
+    let edges = ModuleEdges::of_declarations(&m("a"), &imports, &exports, &[], false);
     assert_eq!(
-        edges_of(
-            &[import("prelude", None, ImportNames::None)],
-            &[],
-            &[],
-            false
-        ),
-        ["prelude"]
+        build_dependency_record(&session.shared, &m("a"), edges.clone()),
+        RecordOutcome::Settled(DependencyRecord(BTreeMap::new()))
+    );
+    record_manifest_entry(&session.shared, &m("a"), 1, "hash-a".to_string(), edges);
+    assert_eq!(persisted_record(&session, "a"), Some(Vec::new()));
+}
+
+// spec: §18 row 3 — a qualified use through an alias-only spec is recorded
+// where it is read: a lookup dependency on the loaded `o2` puts it in the
+// record, keyed by its source.
+#[test]
+fn a_lookup_through_an_alias_only_spec_is_recorded_by_its_source() {
+    let session = Session::new();
+    session.fresh("o2", "hash-o2", &[]);
+    let (imports, exports) = name_less_specs();
+    let mut table = SessionSymbolTable::new_with_params(m("a"));
+    table.imports = imports;
+    table.exports = exports;
+    table.record_lookup_dependency(m("o2"));
+    let edges = ModuleEdges::of_table(&m("a"), &table, false);
+    assert_eq!(
+        record_of(build_dependency_record(&session.shared, &m("a"), edges)),
+        pairs(&[("o2", &key("hash-o2"))])
     );
 }
 
@@ -914,7 +1072,9 @@ mod slot_layout {
         /// `dep`'s current key in a query over a manifest with no entries.
         fn current_key(&self) -> Option<String> {
             let cache = ObjectCache::new(Some(self.cache_dir.path().to_path_buf()), None);
-            let sources = ModuleSources::new(self.root.path(), &[], &self.tables, &cache);
+            let platforms = crate::platform::PlatformInterfaces::default();
+            let sources =
+                ModuleSources::new(self.root.path(), &[], &self.tables, &cache, &platforms);
             let manifest = cranelisp_backend::cache::manifest::CacheManifest::new_for_host();
             ValidityQuery::new(&manifest, &sources).current_key(&m("dep"))
         }
@@ -944,9 +1104,9 @@ mod slot_layout {
         table
     }
 
-    /// Install a minted `(id Int)` instance and the synthetic `__expr`.
+    /// Install a minted `(id Int)` instance and the synthetic `(expression)`.
     fn add_restaged_slots(table: &mut SessionSymbolTable) {
-        concrete(table, crate::worker::SYNTHETIC_EXPR_WRAPPER, &[]);
+        concrete(table, cranelisp_types::EXPRESSION_WRAPPER, &[]);
         let template = FQSymbol {
             module: m("dep"),
             symbol: Symbol::from("id"),
@@ -997,7 +1157,6 @@ mod slot_layout {
                 Realization::Body { view, code: None },
                 Some(ast),
                 Vec::new(),
-                Visibility::Public,
             )
             .unwrap();
     }
@@ -1111,7 +1270,7 @@ mod slot_layout {
         assert!(cache.take_restorable(&m("dep")).is_none());
     }
 
-    // spec: design/int/int.md §7.6.3 — minted instances and `__expr` are
+    // spec: design/int/int.md §7.6.3 — minted instances and `(expression)` are
     // restaged by every recompile, so their slots are not part of the layout.
     #[test]
     fn minted_instances_and_the_expression_wrapper_are_not_layout() {
@@ -1311,7 +1470,9 @@ mod restore_verdict {
             manifest::write_manifest(self.cache_dir.path(), &self.manifest).unwrap();
             let dir = self.cache_dir.path().to_path_buf();
             let cache = ObjectCache::new(Some(dir.clone()), Some(CacheState::new(dir)));
-            let sources = ModuleSources::new(self.root.path(), &[], &self.tables, &cache);
+            let platforms = crate::platform::PlatformInterfaces::default();
+            let sources =
+                ModuleSources::new(self.root.path(), &[], &self.tables, &cache, &platforms);
             cache.validate(&m(module), &plain_hash(module), &sources)
         }
 
@@ -1435,15 +1596,15 @@ mod reference_edges {
         assert_eq!(edges(&table, PreludeEdge::Absent), ["n"], "qualified use");
     }
 
-    // spec: spec/08-modules.md §8.11.2 item 1 — an import named through a
-    // declared child is an edge to the child; the declaration alone is none.
+    // spec: spec/08-modules.md §8.11.2.1 — an import spelled like a declared
+    // child is an edge to the top-level module; the declaration alone is none.
     #[test]
-    fn an_import_named_through_a_declared_child_is_an_edge_to_the_child() {
+    fn an_import_spelled_like_a_declared_child_is_an_edge_to_the_top_level_module() {
         let mut table = SessionSymbolTable::new_with_params(m("m"));
         table.submodules = vec![child("q"), child("unused")];
         table.imports = vec![named_import("q")];
         table.exports = vec![reexport("r")];
-        assert_eq!(edges(&table, PreludeEdge::Absent), ["m.q", "r"]);
+        assert_eq!(edges(&table, PreludeEdge::Absent), ["q", "r"]);
     }
 
     // spec: design/int/int.md §7.6 *Prelude edge* — the fallback bit and a

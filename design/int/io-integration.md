@@ -709,10 +709,10 @@ those probes, not a measurement. *Falsifier:* a run that enters
 needs the gate; a measurement that it is never entered with a platform means
 the leg can be removed.
 
-A platform library rebuilt without a source edit does not invalidate the
-cache ([int §7.6](int.md#76-dependency-record-and-validity), *Known gaps* 5;
-[ACT-1139](../../sprints/actions/ACT-1139-platform-rebuild-does-not-invalidate-the-cache.md)).
-The gate on the entry's fresh form bounds that gap for layout.
+The gate binds a library to its type modules, not to a cached importer. An
+importer's cache record holds the platform's interface, so a library rebuilt
+with another interface and no source edit invalidates the importer
+([int §7.6.6](int.md#766-platform-members-act-1139)).
 
 ### 2.6 Retention and cache
 
@@ -1113,8 +1113,7 @@ int-private and add no line.
 - **The restore's platform leg runs no layout-hash gate (§2.5).** It is
   believed unreached with a platform: the entry's form runs the gate on a
   warm run, and a dependency recording a platform is a miss. The falsifier and
-  the remedy are in §2.5. A platform rebuilt without a source edit leaving the
-  cache valid is int §7.6 *Known gaps* 5, carried by ACT-1139.
+  the remedy are in §2.5.
 
 The S126 gap that refuted the REPL leg of §1.3 is closed by row DQ-2
 ([int §7.1](int.md#71-cache-hit-flow-inside-register_module), *No load in

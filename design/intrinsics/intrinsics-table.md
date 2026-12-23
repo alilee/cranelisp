@@ -5,13 +5,7 @@ published flat catalog of backend-emitted-call targets
 ([intrinsics bounded context](../arch/bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics), invariant 11). Implemented at
 `crates/cranelisp-intrinsics/src/catalog.rs`.
 
-**Status.** §2's register classes are row
-[B18](../arch/interfaces.md#the-typed-intrinsics-batch-row-b18)'s part 3 and,
-with rows B18 and TR-2's row-set changes and
-[row TR-3](../arch/interfaces.md#the-swap-owns-the-sites-buffers-row-tr-3)'s
-sixth swap parameter, are in the uncommitted tree (read 2026-12-01). Not yet
-built: [row PN-1](../arch/interfaces.md#the-panic-entry-removed-row-pn-1)'s
-removal of `runtime/panic` (§3).
+**Status.** Built: the catalog is in source as described here.
 
 ## 1. Purpose
 
@@ -64,8 +58,9 @@ does not read.
 - **A crate-private trait gives each admitted parameter type its class**, and
   a type with no implementation does not compile in a row:
   - `Word`: `i64`, `usize`, raw pointers, `NonNull<T>`, function pointers such
-    as `ElemFn`, and the crate's `#[repr(transparent)]` word types — `Owned`,
-    `Borrowed<'_>`, `SavedGot` and `TraceForm`;
+    as `ElemFn` and the drain's discharge, and the crate's
+    `#[repr(transparent)]` word types — `Owned`, `Borrowed<'_>`, `SavedGot`
+    and `TraceForm`;
   - `Float`: `f64`;
   - `Bool`: `bool`.
 
@@ -73,9 +68,8 @@ does not read.
 - **The result** is `None` for `()` and `!`, and the parameter class of any
   admitted type otherwise.
 - **The derivation is implemented once per arity** up to the largest in the
-  catalog, which row TR-3 makes six (the swap entry, with `originals`). The
-  classes are
-  associated constants, so the table stays a promoted `'static` slice.
+  catalog, six (the trace swap entry). The classes are associated constants,
+  so the table stays a promoted `'static` slice.
 - **A row whose function takes a borrow** casts to the pointer type with the
   borrow's lifetime written `'static`, for example
   `extern "C" fn(Borrowed<'static>, NonNull<DisplayDescriptor>)`. A function
@@ -134,18 +128,13 @@ in-crate Rust path. **The inventory lives in source, pinned by the closed-set
 guard `crates/cranelisp-intrinsics/src/catalog/tests.rs::name_set_is_exactly_the_expected_names`**
 — do not keep a second copy here.
 
-The S126 rows change the set in the change-set that changes each entry, with
-the guard's expected list in the same change-set:
-
-- **Row PN-1:** `runtime/panic` leaves, built last.
-- **Row B18:** the trace family becomes the begin, swap and restore bracket,
-  `cranelisp_trace_enter`, four param, four exit and four collect entries, and
-  the five field readers; `cranelisp_trace_format` and the untyped exit and
-  collect leave. The Vec copy and drop entries split into scalar and counted
-  entries under new export names.
-- **Row TR-2:** `cranelisp_trace_begin` joins.
-- **Row TR-3:** no name changes; the swap row's type gains `*mut *const u8`
-  for `originals`.
+A change to the set lands with the guard's expected list in the same
+change-set. `runtime/drain_discharge`, the per-thread release drain
+([ownership and disposal §4.1](ownership-and-disposal.md#41-the-release-drain-row-dg-1)),
+takes a word and a typed discharge pointer, so both classes are `Word`. Its
+emitting sites are the backend's deferring glue and closure free path; the
+release callback's and the IO walk's Rust calls are not emitting sites and do
+not count toward the admission rule below.
 
 Deliberately excluded:
 
@@ -203,7 +192,7 @@ recurring error:
 | Half | What it holds | Home | Closure |
 |---|---|---|---|
 | **Runtime targets** | this catalog's rows, emitted as `Linkage::Import` | `cranelisp-intrinsics` | **measured**: the §3 closed-set guard fails on a silent addition |
-| **Slot-less generic user callables** | `bind`, `race`, `select` — host-promised, mounted in the synthetic `primitives` module by `src/bootstrap.rs`, backend-intercepted by name | `src/` | **measured**: `src/bootstrap.rs::bootstrap_generic_uniform_body_roster_is_closed` fails on an added or reclassified member |
+| **Slot-less generic user callables** | `bind`, `pure`, `select` — host-promised, mounted in the synthetic `primitives` module by `src/bootstrap.rs`, backend-intercepted by name | `src/` | **measured**: `src/bootstrap.rs::bootstrap_generic_uniform_body_roster_is_closed` fails on an added or reclassified member |
 
 Each catalog row also carries **declared representation dependencies**: facts
 about the layouts it reads (the uniform value word, the IO node tag

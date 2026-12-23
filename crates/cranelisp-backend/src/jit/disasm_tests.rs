@@ -191,6 +191,7 @@ fn overloaded_tables() -> DashMap<ModuleFullPath, SymbolTable> {
             DefnVariant {
                 params: vec![(Symbol::from("x"), None)],
                 body: Expr::Var {
+                    scope: cranelisp_types::ReferenceScope::Enclosing,
                     name: Symbol::from("x"),
                     span: Span::new(5, 6),
                     resolved_call: None,

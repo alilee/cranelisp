@@ -270,7 +270,14 @@ where
                 closure_ptr,
                 HeapClosure::capture_offset(*cap_idx),
             );
-            emit_capture_dec_into(&mut builder, self.module, *release, cap_val, dealloc_id);
+            emit_capture_dec_into(
+                &mut builder,
+                self.module,
+                *release,
+                cap_val,
+                dealloc_id,
+                span,
+            )?;
         }
 
         builder.ins().return_(&[]);
@@ -459,6 +466,7 @@ mod tests {
                     params: vec![(Symbol::from("x"), None)],
                     body: Box::new(Expr::Apply {
                         callee: Box::new(Expr::Var {
+                            scope: cranelisp_types::ReferenceScope::Enclosing,
                             name: Symbol::from("+"),
                             span: Span::new(31, 32),
                             resolved_call: None,
@@ -466,12 +474,14 @@ mod tests {
                         }),
                         args: vec![
                             Expr::Var {
+                                scope: cranelisp_types::ReferenceScope::Enclosing,
                                 name: Symbol::from("n"),
                                 span: Span::new(33, 34),
                                 resolved_call: None,
                                 inferred_type: None,
                             },
                             Expr::Var {
+                                scope: cranelisp_types::ReferenceScope::Enclosing,
                                 name: Symbol::from("x"),
                                 span: Span::new(35, 36),
                                 resolved_call: None,
@@ -544,6 +554,7 @@ mod tests {
                 callee: Box::new(Expr::Lambda {
                     params: vec![(Symbol::from("_"), None)],
                     body: Box::new(Expr::Var {
+                        scope: cranelisp_types::ReferenceScope::Enclosing,
                         name: Symbol::from("s"),
                         span: lam_body_span,
                         resolved_call: None,

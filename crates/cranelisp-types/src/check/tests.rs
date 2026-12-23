@@ -150,8 +150,16 @@ fn unresolved_annotated_tail_round_trips_exact_spans() {
         docstring: None,
         params: vec![],
         tail: crate::Sexp::Annotated {
-            annotation: Box::new(crate::Sexp::Symbol("Int".into(), Span::new(1, 4))),
-            subject: Box::new(crate::Sexp::Symbol("value".into(), Span::new(5, 10))),
+            annotation: Box::new(crate::Sexp::Symbol(
+                "Int".into(),
+                Span::new(1, 4),
+                crate::ReferenceScope::Enclosing,
+            )),
+            subject: Box::new(crate::Sexp::Symbol(
+                "value".into(),
+                Span::new(5, 10),
+                crate::ReferenceScope::Enclosing,
+            )),
             span: Span::new(0, 10),
         },
         span: Span::new(0, 11),
@@ -215,4 +223,24 @@ fn classified_method_closed_sum_round_trips() {
 fn legacy_parallel_trait_method_shape_is_rejected() {
     let legacy = r#"{"name":"m","docstring":null,"params":[],"ret_type":"SelfType","span":{"start":0,"end":1},"hkt_param_index":null,"default_body":null}"#;
     assert!(serde_json::from_str::<crate::TraitMethodSig>(legacy).is_err());
+}
+
+// Row IV-1: the trait's record carries its head as written.
+#[test]
+fn trait_decl_info_round_trips_its_head() {
+    let info = TraitDeclInfo {
+        name: TraitName::from("Lookup"),
+        head: crate::TraitHead::ImplFixed(Symbol::from("a")),
+        methods: Vec::new(),
+    };
+    let decoded: TraitDeclInfo =
+        serde_json::from_value(serde_json::to_value(&info).unwrap()).unwrap();
+    assert!(matches!(
+        decoded.head,
+        crate::TraitHead::ImplFixed(binder) if binder == "a"
+    ));
+    // A record persisted without its head is refused, not read as `Plain`.
+    let mut without = serde_json::to_value(&info).unwrap();
+    without.as_object_mut().unwrap().remove("head").unwrap();
+    assert!(serde_json::from_value::<TraitDeclInfo>(without).is_err());
 }

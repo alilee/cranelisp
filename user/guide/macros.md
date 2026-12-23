@@ -100,8 +100,8 @@ The location contract is [spec §9.2.1](../../spec/09-macros.md#921-syntax).
 ## Introduce temporary names carefully
 
 When a template needs a private temporary binding, use an auto-gensym name
-ending in `#`. Within one template, repeated occurrences get the same generated
-name; another expansion gets a different one:
+ending in `#`. Every `value#` in one written template stands for the same
+generated name:
 
 <!-- sample: {"kind":"definition","group":"macros"} -->
 ```clojure
@@ -110,10 +110,77 @@ name; another expansion gets a different one:
 (let [value 100] (once 4))                    ; => 8
 ```
 
-The generated binding does not capture the caller's `value`. Ordinary names
-introduced by templates can still capture names; auto-gensym is not full macro
-hygiene. Use canonical module qualification for external functions, as these
-examples do. See [spec §9.8](../../spec/09-macros.md#98-hygiene).
+The generated binding does not capture the caller's `value`. Each call makes its
+own name, so a call nested in another's argument, as in `(once (once 4))`, does
+not clash with it. A `value#` in a second template of the same macro is a
+different name. To use one name in several templates, bind it with `let` and
+insert it with `~`, as `twice-of` does below.
+
+Write `x#` only in a template directly in the body of a `defmacro`. It is an
+error in a template in a `defn`, in a `fn` that the macro's body runs, or
+entered on its own. A `fn` that is part of the template's text is allowed, as
+in `` `(fn [x#] x#) ``. A helper function that needs a generated name takes it
+as an argument from the macro. Here `bind-to` is in its own file, `binders.cl`,
+because the macro calls it [during expansion](#put-expansion-helpers-in-dependencies):
+
+<!-- sample: {"kind":"definition"} -->
+```clojure
+;; binders.cl
+(defn bind-to [name value body] `(let [~name ~value] ~body))
+```
+
+<!-- sample: {"kind":"repl","files":{"binders.cl":"(defn bind-to [name value body] `(let [~name ~value] ~body))\n"}} -->
+```
+user> (defn own-name [value] `(let [v# ~value] v#))
+Error: parse error at 30..32: generated name `v#` is allowed only in a template directly in the body of a `defmacro`, not in a `fn` there or in any other form — a function that needs the name takes it as an argument from the macro
+user> (import [binders [bind-to]])
+user> (defmacro twice-of [x] (let [n `v#] (bind-to n x `(primitives/add-i64 ~n ~n))))
+:(Fn [macros/Sexp] macros/Sexp) user/twice-of ; defmacro
+user> (twice-of 4)
+:primitives/Int 8
+```
+
+One `x#` gives one name in a call, however often the macro inserts it. To give
+each item of a list its own name, let the macro call itself once for each item.
+This macro evaluates its arguments in order, then calls `f` with the results:
+
+<!-- sample: {"kind":"definition","group":"macros"} -->
+```clojure
+(defmacro in-order
+  ([f [& names]] `(~f ~@names))
+  ([f [& names] arg & args]
+    `(let [g# ~arg] (in-order ~f [~@names g#] ~@args))))
+(in-order primitives/sub-i64 [] 9 2)          ; => 7
+```
+
+`/expand` shows generated names in the expanded code. Do not rely on their
+spelling. A symbol that a macro builds from a string keeps its text, even if
+that text looks like a generated name.
+
+Free references written in a template bind in the macro's defining module,
+including its imports, aliases and `super`. A caller's same-spelled local or
+definition does not redirect them; a missing name does not fall back to the caller. Caller-supplied forms
+inserted with `~` or `~@` keep the caller's context.
+
+Names deliberately introduced as bindings or declarations belong to the caller's
+context. Such a binding can capture names in a caller-supplied body, as `with-value`
+intentionally does. Use auto-gensym for private temporaries. See
+[spec §9.8](../../spec/09-macros.md#98-hygiene).
+
+For example, create `h.cl` with `(defn seven [] 7)`. In `forms.cl`, write
+`(import [h [seven]])` followed by ``(defmacro mk [] `(seven))``.
+A caller's own `seven` does not replace it:
+
+<!-- sample: {"kind":"repl","files":{"h.cl":"(defn seven [] 7)\n","forms.cl":"(import [h [seven]])\n(defmacro mk [] `(seven))\n"}} -->
+```
+user> (import [forms [mk]])
+user> (defn seven [] 3)
+:(Fn [] primitives/Int) user/seven ; defn
+user> /expand (mk)
+(h/seven)
+user> (mk)
+:primitives/Int 7
+```
 
 ## Put expansion helpers in dependencies
 
@@ -211,6 +278,12 @@ user> (saved)
 user> (amount)
 :primitives/Int 9
 ```
+
+`/expand` shows a template reference's fully qualified name when it resolves to
+one definition in the defining context. If argument types must still select
+among candidates, or the defining module is not loaded, it keeps the spelling
+and adds `; read in module <module>` before that symbol. Saved source keeps
+what you wrote. See [expansion display](../../repl/spec/11-macro-introspection.md#111-expand-command).
 
 Macro replacement affects **future expansions**. `saved` keeps the old expansion
 until you redefine or reload it. `/sig`, `/doc`, `/info` and `/list` inspect

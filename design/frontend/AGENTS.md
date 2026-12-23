@@ -26,8 +26,8 @@ the judgments that hold it, not the migration that produced it.
 - [reader.md](reader.md) — source bytes to `Sexp`: precedence, reader macros,
   name lexing, comment preservation, the nesting bound.
 - [ast-builder.md](ast-builder.md) — `Sexp` to AST: entry points, `build_form`,
-  head classification, type expressions, `deftype`, patterns, the nesting
-  gate.
+  head classification, type expressions and trait bounds, `deftype`, patterns,
+  the nesting gate.
 - [modules.md](modules.md) — structural-declaration extraction, import and
   export entry classification, and `super` normalisation.
 - [module-preamble.md](module-preamble.md) — leading comment-block capture and
@@ -35,16 +35,21 @@ the judgments that hold it, not the migration that produced it.
 - [defmacro-synthesis.md](defmacro-synthesis.md) — `defmacro` shape parse and
   per-clause definition synthesis.
 - [quasiquote-fold.md](quasiquote-fold.md) — quote-family desugaring, its
-  fold into the AST chokepoints, and the nesting bounds of the lowering.
+  fold into the AST chokepoints, the nesting bounds of the lowering, and
+  auto-gensym names.
 - [annotation-and-declaration-shape.md](annotation-and-declaration-shape.md) —
   the read-time annotation fold, `deftype` declaration-shape enforcement and
   the §7.1 trait-method tail.
 - [binder-head-reject.md](binder-head-reject.md) — the one reject for a
-  qualified or dotted spelling in any binder position.
+  qualified or dotted spelling in any binder position, and the rule that a
+  definition's name is one source can spell.
 - [enforcement-matrices.md](enforcement-matrices.md) — one item per expression
   position, the body seam and the reader's dangling-qualifier rejects.
+- [reference-scope.md](reference-scope.md) — a symbol's reference scope:
+  the positions that copy it onto a reference node, and those that ignore it.
 - [trait-impl-head-parse.md](trait-impl-head-parse.md) — the `deftrait` and
-  `impl` head grammar.
+  `impl` head grammar: the bare, constructor and impl-fixed heads, and the
+  refusal of `self` at every type-variable binder.
 
 ## What belongs here
 

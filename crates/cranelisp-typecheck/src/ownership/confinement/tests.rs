@@ -2,6 +2,7 @@
 //! (`design/typecheck/ownership-inference.md` §13.7 `confinement.rs` block):
 //! strand-context, join, propagation, and the increment-I negatives.
 
+use cranelisp_types::ReferenceScope;
 use std::collections::HashMap;
 
 use cranelisp_types::{
@@ -24,10 +25,14 @@ impl TestEnv {
     }
 }
 impl TransferEnv for TestEnv {
-    fn terminal_kind(&self, _name: &Symbol) -> Option<TerminalKind> {
+    fn terminal_kind(&self, _global: &FQSymbol) -> Option<TerminalKind> {
         None
     }
-    fn summary_of(&self, name: &Symbol) -> Option<(FQSymbol, ModeSummary)> {
+    fn summary_of(
+        &self,
+        callee: &super::super::classify::CalleeKey,
+    ) -> Option<(FQSymbol, ModeSummary)> {
+        let name = callee.symbol();
         self.summaries.get(name).map(|s| {
             (
                 FQSymbol {
@@ -45,7 +50,6 @@ fn s() -> Span {
 }
 fn var(n: &str) -> MonoExpr {
     MonoExpr::Var {
-        name: Symbol::from(n),
         span: s(),
         resolved_call: None,
         ty: ConcreteType::String,
@@ -342,6 +346,7 @@ fn confine_two_match_arms_same_name_param_restored() {
             name: cranelisp_types::SymbolRef {
                 module: None,
                 name: Symbol::from("Box"),
+                scope: ReferenceScope::Enclosing,
             },
             bindings: vec![Symbol::from("p")],
             span: s(),
@@ -356,6 +361,7 @@ fn confine_two_match_arms_same_name_param_restored() {
             name: cranelisp_types::SymbolRef {
                 module: None,
                 name: Symbol::from("Cell"),
+                scope: ReferenceScope::Enclosing,
             },
             bindings: vec![Symbol::from("p")],
             span: s(),
@@ -393,5 +399,35 @@ fn confine_two_match_arms_same_name_param_restored() {
     assert!(
         r.spark_ops[0],
         "param p must survive two same-name arms (each its own frame); the spark consume sets spark_ops"
+    );
+}
+
+// spec: design/typecheck/typecheck.md §3.10 row W4 — a `Global(m/f)` argument
+// beside a parameter `f` sets no spark operation on the parameter, while the
+// local `f` in the same position does.
+#[test]
+fn w4_global_argument_beside_a_parameter_sets_no_spark_op() {
+    let global = MonoExpr::Var {
+        span: s(),
+        resolved_call: None,
+        ty: ConcreteType::String,
+        resolution: cranelisp_types::VarRef::Global(FQSymbol {
+            module: ModuleFullPath::from("m"),
+            symbol: Symbol::from("f"),
+        }),
+    };
+    let env = TestEnv::default().summary("spark", sm(vec![Mode::Owned], vec![true]));
+    let params = [(Symbol::from("f"), Mode::Owned)];
+    let with_global = confine(&params, &call("spark", vec![global]), &env);
+    assert_eq!(
+        with_global.spark_ops,
+        vec![false],
+        "m/f is not the parameter"
+    );
+    let with_local = confine(&params, &call("spark", vec![var("f")]), &env);
+    assert_eq!(
+        with_local.spark_ops,
+        vec![true],
+        "control: the local `f` is the parameter"
     );
 }

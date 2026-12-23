@@ -25,6 +25,10 @@
 
 ;; my-inc emits an addition; the generated expression runs at runtime.
 ;; When you write (my-inc 41), the compiler replaces it with (add-i64 41 1).
+;; The template's free add-i64 reference resolves in the macro's defining
+;; module, including its imports (spec/09-macros.md §9.8). A same-named caller
+;; local cannot capture it. The syntax inserted by ~x keeps the caller's
+;; context; an absent template name does not fall back to that context.
 (defmacro my-inc [x]
   `(add-i64 ~x 1))
 
@@ -38,6 +42,8 @@
 ;;   hidden
 ;; The first prints :primitives/Int. /type refuses a definition; hidden
 ;; remains undefined. Type inspection does not save a definition.
+;; /expand (my-inc 41) shows the bound name primitives/add-i64. A template
+;; name with several candidates keeps its spelling and a defining-module note.
 ;;
 ;; Generated-definition exercise, in a second fresh session:
 ;;   (defmacro two [] '(begin (defn p [] 1) (defn q [] 2)))
@@ -72,6 +78,13 @@
 ;; The second factory call is refused for dropping b; a returns 9 and b
 ;; returns 2. The diagnostic distinguishes dropped b from retained a.
 ;; Restore factory's original body before restarting this separate exercise.
+;;
+;; A begin processes its members in order and stops at the first failure:
+;;   (begin (defn kept [] 7) (add-i64 true 1) (defn skipped [] 9))
+;;   (kept)
+;;   (skipped)
+;; In a fresh REPL, kept returns 7; the type error prevents skipped from
+;; being defined. Earlier successful members remain (spec §9.6.1).
 
 ;; --- Control flow macros ---
 
@@ -127,13 +140,38 @@
 (defmacro with-double [x body]
   `(let [doubled (add-i64 ~x ~x)] ~body))
 
-;; A private temporary uses auto-gensym: value# and doubled# each become
-;; fresh names per expansion; repeated occurrences share that fresh name.
+;; A private temporary uses a generated name. In a template, value# means
+;; "a private name; I do not care what it is". Every value# in this template
+;; is the same name, and doubled# is another. A call nested inside another
+;; call gets different names, so the two cannot clash.
 ;; x occurs once, so it is evaluated once. body keeps its caller's bindings.
 (defmacro add-double [x body]
   `(let [value# ~x
          doubled# (add-i64 value# value#)]
      (add-i64 doubled# ~body)))
+
+;; To see the names, enter add-double in a REPL session as above, then:
+;;   /expand (add-double 1 (add-double 2 3))
+;; The outer and inner calls bind different names. Their spelling is the
+;; compiler's choice, so do not write code that depends on it.
+;;
+;; Generated names have two limits:
+;;   (defn helper [] `(add-i64 value# 1))
+;; is refused where value# is written. The notation belongs to a macro call,
+;; so it is legal only in a template directly in a defmacro body, not in a
+;; defn or in an fn inside the macro. A helper function that needs the name
+;; takes it as an argument from the macro.
+;;   (defmacro split [x]
+;;     (let [use `(add-i64 value# 1)]
+;;       `(let [value# ~x] ~use)))
+;; is accepted, but the call (split 3) fails with an undefined variable: the
+;; two templates are separate, so each value# is a different name. Name it
+;; once and insert that name in both:
+;;   (defmacro joined [x]
+;;     (let [n `value#
+;;           use `(add-i64 ~n 1)]
+;;       `(let [~n ~x] ~use)))
+;; Now (joined 3) returns 4.
 
 (defn check-with-double []
   (let [doubled 7]

@@ -38,6 +38,7 @@ impl Nodes {
 
     fn var(&self, name: &str) -> Expr {
         Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from(name),
             span: self.span(),
             resolved_call: None,

@@ -241,7 +241,7 @@ pub(crate) fn format_prelude_implicit_group(names: &[String]) -> String {
 /// Format a Sexp value as a readable string.
 pub(crate) fn format_sexp(sexp: &Sexp) -> String {
     match sexp {
-        Sexp::Symbol(name, _) => name.clone(),
+        Sexp::Symbol(name, _, _) => name.clone(),
         Sexp::Int(n, _) => format!("{n}"),
         Sexp::Float(v, _) => {
             let s = format!("{v}");
@@ -306,6 +306,25 @@ impl CompilerSession {
     ///
     /// Produces the universal output format (spec §1.1):
     ///   `:Type {value|name} ; {classification} - {docstring}`
+    /// An eval turn's answer: a value is preceded by the confirmation of each
+    /// definition the turn installed (REPL §1.3, condition 80); any other
+    /// answer is rendered as [`Self::format_eval_result`] renders it.
+    pub fn format_turn_answer(&self, result: &EvalResult) -> String {
+        let installed = self.turn_record.installed();
+        if installed.is_empty()
+            || !matches!(
+                result,
+                EvalResult::Val { .. } | EvalResult::DisplayValue { .. }
+            )
+        {
+            return self.format_eval_result(result);
+        }
+        let mut doc = self.format_symbol_lines_doc(installed);
+        doc.plain("\n");
+        doc.extend(self.format_eval_result_doc(result));
+        render(&doc)
+    }
+
     pub fn format_eval_result(&self, result: &EvalResult) -> String {
         // S83 W2 (FIXME 0363): surface accumulated typecheck `Warning`s in the
         // REPL output. Warnings are DATA accumulated through the eval chain
@@ -433,7 +452,7 @@ impl CompilerSession {
     fn format_display_only_value_doc(&self, ty: &Type, form: &Sexp) -> StyledDoc {
         let value = match form {
             Sexp::Bracket(items, _) if items.is_empty() => "[]".to_string(),
-            Sexp::Symbol(name, _) => self
+            Sexp::Symbol(name, _, _) => self
                 .lookup_with_prelude_fallback_opt(name, false)
                 .and_then(|(entry, resolved_module)| {
                     let callable = entry.callable()?;

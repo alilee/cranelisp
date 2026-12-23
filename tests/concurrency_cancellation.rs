@@ -150,7 +150,8 @@ fn race_returns_first_completed_value() {
     let prog = format!(
         "(platform {plat})\n\
          (import [platform.{plat} [{read}]])\n\
-         (import [primitives [race]])\n\
+         (import [primitives [select]])\n\
+         (defn race [a b] (primitives/select [a b]))\n\
          (defn main [] (race ({read} 1 1 {fast}) ({read} 2 1 {slow})))\n",
         plat = POLL_PLATFORM,
         read = POLL_READ,
@@ -177,7 +178,8 @@ fn race_loser_completion_side_effect_absent_neg() {
     let prog = format!(
         "(platform {plat})\n\
          (import [platform.{plat} [{log}]])\n\
-         (import [primitives [race]])\n\
+         (import [primitives [select]])\n\
+         (defn race [a b] (primitives/select [a b]))\n\
          (defn main [] (race ({log} 1 1 {fast} \"win\") ({log} 2 1 {slow} \"lose\")))\n",
         plat = POLL_PLATFORM,
         log = POLL_LOG,
@@ -215,7 +217,8 @@ fn race_loser_releases_resource_permit() {
     let prog = format!(
         "(platform {plat})\n\
          (import [platform.{plat} [{read}]])\n\
-         (import [primitives [race bind]])\n\
+         (import [primitives [select bind]])\n\
+         (defn race [a b] (primitives/select [a b]))\n\
          (defn main []\n\
            (bind (race ({read} 7 1 {fast}) ({read} 7 1 {slow})) (fn [_]\n\
              ({read} 7 1 {d}))))\n",
@@ -459,7 +462,8 @@ fn timeout_io_completes_before_deadline_returns_result() {
     let prog = format!(
         "(platform {plat})\n\
          (import [platform.{plat} [{read}]])\n\
-         (import [primitives [race]])\n\
+         (import [primitives [select]])\n\
+         (defn race [a b] (primitives/select [a b]))\n\
          (defn main [] (race ({read} 1 1 {fast}) ({read} 99 1 {slow})))\n",
         plat = POLL_PLATFORM,
         read = POLL_READ,
@@ -490,7 +494,8 @@ fn timeout_io_exceeds_deadline_fires_and_cancels_io_neg() {
     let prog = format!(
         "(platform {plat})\n\
          (import [platform.{plat} [{read} {log}]])\n\
-         (import [primitives [race]])\n\
+         (import [primitives [select]])\n\
+         (defn race [a b] (primitives/select [a b]))\n\
          (defn main [] (race ({log} 1 1 {slow} \"io\") ({read} 99 1 {fast})))\n",
         plat = POLL_PLATFORM,
         read = POLL_READ,
@@ -537,7 +542,8 @@ fn cancelled_inflight_poll_releases_permit_next_waiter_proceeds_e2e() {
     let prog = format!(
         "(platform {plat})\n\
          (import [platform.{plat} [{read}]])\n\
-         (import [primitives [race bind]])\n\
+         (import [primitives [select bind]])\n\
+         (defn race [a b] (primitives/select [a b]))\n\
          (defn main []\n\
            (bind (race ({read} 7 1 {slow}) ({read} 99 1 {fast})) (fn [_]\n\
              ({read} 7 1 {d}))))\n",
@@ -579,7 +585,8 @@ fn volume_cancellation_does_not_leak_fd_waiters_bounded() {
     let prog = format!(
         "(platform {plat})\n\
          (import [platform.{plat} [{read} {block}]])\n\
-         (import [primitives [race bind pure sub-i64 eq-i64]])\n\
+         (import [primitives [select bind pure sub-i64 eq-i64]])\n\
+         (defn race [a b] (primitives/select [a b]))\n\
          (defn cancel-loop [n]\n\
            (if (eq-i64 n 0)\n\
                (primitives/pure 0)\n\
@@ -623,7 +630,8 @@ fn volume_cancel_while_awaiting_permit_next_live_waiter_proceeds() {
     let prog = format!(
         "(platform {plat})\n\
          (import [platform.{plat} [{read}]])\n\
-         (import [primitives [race bind pure sub-i64 eq-i64]])\n\
+         (import [primitives [select bind pure sub-i64 eq-i64]])\n\
+         (defn race [a b] (primitives/select [a b]))\n\
          (defn await-cancel-loop [n]\n\
            (if (eq-i64 n 0)\n\
                (primitives/pure 0)\n\
@@ -665,7 +673,8 @@ fn race_loser_logging_effect_cancelled_permit_reused_by_trailing_effect() {
     let prog = format!(
         "(platform {plat})\n\
          (import [platform.{plat} [{read} {log}]])\n\
-         (import [primitives [race bind]])\n\
+         (import [primitives [select bind]])\n\
+         (defn race [a b] (primitives/select [a b]))\n\
          (defn main []\n\
            (bind (race ({log} 7 1 {slow} \"io\") ({read} 88 1 {fast})) (fn [_]\n\
              ({read} 7 1 {d}))))\n",
@@ -703,6 +712,7 @@ fn s124_0977_race() {
     run_prog(r#"(platform poll-pool)
 (import [platform.poll-pool [poll-read poll-log]])
 (import [primitives [*]])
+(defn race [a b] (primitives/select [a b]))
 (defn fan [n d v] (if (eq-i64 n 0) (bind (poll-read 99 1 d) (fn [x] (primitives/pure (add-i64 x v)))) (let [m (sub-i64 n 1)] (bind (poll-log n 1 400 "L") (fn [r] (fan m d v))))))
 (defn other [d v] (bind (poll-read 98 1 d) (fn [x] (primitives/pure (add-i64 x v)))))
 (defn tail [r] (bind (poll-read 97 1 900) (fn [q] (primitives/pure (add-i64 r (sub-i64 q q)))))) (defn main [] (bind (race (fan 3 3000 3) (other 50 4)) tail))"#).assert_exit(54).assert_stdout_eq(r#""#);
@@ -726,6 +736,7 @@ fn s124_0977_winner_control() {
     run_prog(r#"(platform poll-pool)
 (import [platform.poll-pool [poll-read poll-log]])
 (import [primitives [*]])
+(defn race [a b] (primitives/select [a b]))
 (defn fan [n d v] (if (eq-i64 n 0) (bind (poll-read 99 1 d) (fn [x] (primitives/pure (add-i64 x v)))) (let [m (sub-i64 n 1)] (bind (poll-log n 1 400 "L") (fn [r] (fan m d v))))))
 (defn other [d v] (bind (poll-read 98 1 d) (fn [x] (primitives/pure (add-i64 x v)))))
 (defn tail [r] (bind (poll-read 97 1 900) (fn [q] (primitives/pure (add-i64 r (sub-i64 q q)))))) (defn main [] (bind (race (fan 3 50 3) (other 3000 4)) tail))"#).assert_exit(53).assert_stdout_eq(r#"LLL"#);
@@ -737,6 +748,7 @@ fn s124_0977_launched_control() {
     run_prog(r#"(platform poll-pool)
 (import [platform.poll-pool [poll-read poll-log]])
 (import [primitives [*]])
+(defn race [a b] (primitives/select [a b]))
 (defn fan [n d v] (if (eq-i64 n 0) (bind (poll-read 99 1 d) (fn [x] (primitives/pure (add-i64 x v)))) (let [m (sub-i64 n 1)] (bind (poll-log n 1 400 "L") (fn [r] (fan m d v))))))
 (defn other [d v] (bind (poll-read 98 1 d) (fn [x] (primitives/pure (add-i64 x v)))))
 (defn tail [r] (bind (poll-read 97 1 900) (fn [q] (primitives/pure (add-i64 r (sub-i64 q q)))))) (defn main [] (race (fan 3 50 3) (other 200 4)))"#).assert_exit(53).assert_stdout_eq(r#"LLL"#);
@@ -748,6 +760,7 @@ fn s124_0977_inline_control() {
     run_prog(r#"(platform poll-pool)
 (import [platform.poll-pool [poll-read poll-log]])
 (import [primitives [*]])
+(defn race [a b] (primitives/select [a b]))
 (defn fan [n d v] (if (eq-i64 n 0) (bind (poll-read 99 1 d) (fn [x] (primitives/pure (add-i64 x v)))) (let [m (sub-i64 n 1)] (bind (poll-log n 1 400 "L") (fn [r] (fan m d v))))))
 (defn other [d v] (bind (poll-read 98 1 d) (fn [x] (primitives/pure (add-i64 x v)))))
 (defn tail [r] (bind (poll-read 97 1 900) (fn [q] (primitives/pure (add-i64 r (sub-i64 q q)))))) (defn main [] (race (bind (poll-log 7 1 400 "D") (fn [x] (primitives/pure (add-i64 x 3)))) (other 50 4)))"#).assert_exit(54).assert_stdout_eq(r#""#);
@@ -760,6 +773,7 @@ fn s124_0977_timeout() {
     run_prog(r#"(platform poll-pool)
 (import [platform.poll-pool [poll-read poll-log]])
 (import [primitives [*]])
+(defn race [a b] (primitives/select [a b]))
 (defn fan [n d v] (if (eq-i64 n 0) (bind (poll-read 99 1 d) (fn [x] (primitives/pure (add-i64 x v)))) (let [m (sub-i64 n 1)] (bind (poll-log n 1 400 "L") (fn [r] (fan m d v))))))
 (defn other [d v] (bind (poll-read 98 1 d) (fn [x] (primitives/pure (add-i64 x v)))))
 (defn tail [r] (bind (poll-read 97 1 900) (fn [q] (primitives/pure (add-i64 r (sub-i64 q q)))))) (defn main [] (bind (race (fan 3 3000 3) (sleep 50)) (fn [_] (tail 54))))"#).assert_exit(54).assert_stdout_eq(r#""#);

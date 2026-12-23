@@ -543,6 +543,26 @@ pub(crate) mod hooks {
     /// before re-registration (§7.7, the rebuild seam).
     pub(crate) static REBUILD_OPENED: ModuleHook = Mutex::new(None);
 
+    /// In the entry's load, after its ancestors are established and before its
+    /// typecheck is queued (`design/int/s130-src-defects.md` §20.6).
+    pub(crate) static ENTRY_ANCESTORS_ESTABLISHED: ModuleHook = Mutex::new(None);
+
+    /// In a platform's install, after its table is inserted and before the
+    /// platform is recorded as loaded (§20.6).
+    pub(crate) static PLATFORM_INSERTED: ModuleHook = Mutex::new(None);
+
+    /// In a failed load, before it waits for the loads in flight; with the
+    /// prompt's module (§40).
+    pub(crate) static FAILED_LOAD_WAITS: ModuleHook = Mutex::new(None);
+
+    /// In a failed load's reset, after each module whose never-compiled table
+    /// was dropped, and before any registration is removed (§20.6).
+    pub(crate) static RESET_TABLE_DROPPED: ModuleHook = Mutex::new(None);
+
+    /// In the readiness predicate, between its read of the scheduler and its
+    /// read of the session's tables (§20.7).
+    pub(crate) static READINESS_READ: ModuleHook = Mutex::new(None);
+
     /// In a live publication, after its write and before its close (§7.7,
     /// the publication seam).
     pub(crate) static PUBLICATION_OPEN: ModuleHook = Mutex::new(None);
@@ -625,7 +645,13 @@ mod tests {
         let mut s = compiled_session(root, source);
         let lib = ModuleFullPath::from("lib");
         let shared = &s.shared;
-        let sources = ModuleSources::new(root, &[], &shared.symbol_tables, &shared.cache);
+        let sources = ModuleSources::new(
+            root,
+            &[],
+            &shared.symbol_tables,
+            &shared.cache,
+            &shared.platform_interfaces,
+        );
         let validity = shared.cache.validate(
             &lib,
             &cranelisp_backend::cache::manifest::hash_source(source),
@@ -808,6 +834,221 @@ mod tests {
             .count()
     }
 
+    /// The source hash the manifest on disk holds for `module`.
+    fn entry_on_disk(cache_dir: &Path, module: &str) -> Option<String> {
+        let manifest = cranelisp_backend::cache::manifest::read_manifest(cache_dir)?;
+        manifest.modules.get(module).map(|m| m.source_hash.clone())
+    }
+
+    /// The inode of the manifest on disk: each write is a new file.
+    fn manifest_file(s: &CompilerSession) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        let cache_dir = s.shared.cache.cache_dir().expect("cache enabled");
+        std::fs::metadata(cache_dir.join("manifest.json"))
+            .unwrap()
+            .ino()
+    }
+
+    fn unnamed(object_path: &Path) {
+        let left = entry_on_disk(object_path.parent().unwrap(), "lib");
+        assert_eq!(left, None, "an entry beside files of a later pass");
+    }
+
+    fn stops_after_the_meta(object_path: &Path, _: &[u8]) -> std::io::Result<()> {
+        unnamed(object_path);
+        Err(std::io::Error::other("stopped after the .meta"))
+    }
+
+    fn stops_after_the_object(object_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        crate::cache::publish_object(object_path, bytes)?;
+        unnamed(object_path);
+        Err(std::io::Error::other("stopped after the .o"))
+    }
+
+    const LIB: &str = "(defn c [] 3)\n";
+    const LIB_LATER: &str = "(defn c [] 4)\n";
+
+    /// A session over a stored `lib` and its importer `user`, both written by
+    /// an earlier session, whose files `text` then replaced.
+    fn reloaded_lib(root: &Path, text: &str) -> CompilerSession {
+        std::fs::write(root.join("lib.cl"), LIB).unwrap();
+        std::fs::write(
+            root.join("user.cl"),
+            "(import [lib [c]])\n(defn k [] (c))\n",
+        )
+        .unwrap();
+        for saved in [None, Some(text)] {
+            let mut s = manual_session(root, "user", RunMode::Repl);
+            s.register_module("user").unwrap();
+            s.wait_inmem_complete().unwrap();
+            drain(&s);
+            s.shared.cache.flush_manifest();
+            let Some(text) = saved else {
+                s.shutdown();
+                continue;
+            };
+            let file = root.join("lib.cl");
+            std::fs::write(&file, text).unwrap();
+            s.reload_roots(vec![(ModuleFullPath::from("lib"), file)]);
+            return s;
+        }
+        unreachable!("the second start returns")
+    }
+
+    fn pass_over_lib(s: &CompilerSession, publish: super::PublishObject) -> super::PassOutcome {
+        let cache_dir = s.shared.cache.cache_dir().expect("cache enabled");
+        let claim = claim(s, &ModuleFullPath::from("lib"));
+        super::run_object_pass(&s.shared, &claim, &cache_dir, publish)
+    }
+
+    // spec: design/int/int.md §7.6.5, *An entry leaves the disk before the
+    // files it names are replaced* — §35 row 6q (RH2): from before a pass writes
+    // its `.meta` until it is recorded and flushed, the manifest on disk names
+    // the module in no write, that of a flush in the pass's middle included.
+    #[test]
+    fn an_entry_leaves_the_disk_before_its_files_are_replaced() {
+        for publish in [
+            stops_after_the_meta as super::PublishObject,
+            stops_after_the_object,
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut s = reloaded_lib(root.path(), LIB_LATER);
+            let cache_dir = s.shared.cache.cache_dir().unwrap();
+            let key = cranelisp_backend::cache::manifest::hash_source;
+            assert_eq!(entry_on_disk(&cache_dir, "lib"), Some(key(LIB)));
+            pass_over_lib(&s, publish);
+            let lib = ModuleFullPath::from("lib");
+            assert_eq!(stopped_stages(&s), [(lib, PassStage::Object)]);
+            s.shared.cache.flush_manifest();
+            let left = entry_on_disk(&cache_dir, "lib");
+            assert_eq!(left, None, "a flush put the earlier entry back");
+
+            pass_over_lib(&s, crate::cache::publish_object);
+            assert_eq!(stopped_stages(&s), []);
+            s.shared.cache.flush_manifest();
+            assert_eq!(entry_on_disk(&cache_dir, "lib"), Some(key(LIB_LATER)));
+            s.shutdown();
+        }
+
+        // The `.meta` cannot be written: the entry has gone by then.
+        let root = tempfile::tempdir().unwrap();
+        let mut s = reloaded_lib(root.path(), LIB_LATER);
+        let (meta, _) = artifacts(&s, "lib");
+        std::fs::remove_file(&meta).unwrap();
+        std::fs::create_dir_all(meta.join("in-the-way")).unwrap();
+        pass_over_lib(&s, crate::cache::publish_object);
+        assert_eq!(entry_on_disk(meta.parent().unwrap(), "lib"), None);
+        s.shutdown();
+    }
+
+    // spec: design/int/int.md §7.6.5 — §35 row 6q: a manifest that cannot be
+    // written stops the pass before it changes a file: the earlier `.meta`,
+    // `.o` and entry stand.
+    #[test]
+    fn a_manifest_that_cannot_be_written_stops_the_pass() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("p")).unwrap();
+        std::fs::write(root.path().join("p.cl"), "(mod c)\n").unwrap();
+        let file = root.path().join("p/c.cl");
+        std::fs::write(&file, LIB).unwrap();
+        let mut s = manual_session(root.path(), "p", RunMode::Repl);
+        s.register_module("p").unwrap();
+        s.wait_inmem_complete().unwrap();
+        drain(&s);
+        s.shared.cache.flush_manifest();
+        std::fs::write(&file, LIB_LATER).unwrap();
+        let child = ModuleFullPath::from("p.c");
+        s.reload_roots(vec![(child.clone(), file)]);
+
+        let cache_dir = s.shared.cache.cache_dir().unwrap();
+        let (meta, object) = artifacts(&s, "p.c");
+        let stored = || {
+            (
+                std::fs::read(&meta).ok(),
+                std::fs::read(&object).ok(),
+                entry_on_disk(&cache_dir, "p.c"),
+            )
+        };
+        let before = stored();
+        assert!(before.0.is_some() && before.1.is_some() && before.2.is_some());
+        let mode = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&cache_dir, mode).unwrap();
+        };
+        mode(0o555);
+        let claim = claim(&s, &child);
+        let publish = crate::cache::publish_object;
+        super::run_object_pass(&s.shared, &claim, &cache_dir, publish);
+        mode(0o755);
+        assert!(stored() == before, "the earlier files and entry stand");
+        assert_eq!(stopped_stages(&s), [(child, PassStage::Metadata)]);
+        s.shared.cache.flush_manifest();
+        assert!(stored() == before, "and the entry in memory stands");
+        s.shutdown();
+    }
+
+    // spec: design/int/int.md §7.6.5 — §35 row 6q: the manifest of another
+    // compiler, discarded at the start, is written over before the files it
+    // names are, or that compiler would load them.
+    #[test]
+    fn a_discarded_manifest_does_not_outlive_the_files_it_names() {
+        use cranelisp_backend::cache::manifest::{read_manifest, write_manifest};
+        let root = tempfile::tempdir().unwrap();
+        compiled_session(root.path(), LIB).shutdown();
+        let cache_dir = root.path().join(".cranelisp-cache");
+        let mut other = read_manifest(&cache_dir).unwrap();
+        other.compiler_mtime = "another compiler".to_string();
+        write_manifest(&cache_dir, &other).unwrap();
+
+        let mut s = manual_session(root.path(), "lib", RunMode::Run);
+        s.register_module("lib").unwrap();
+        s.wait_inmem_complete().unwrap();
+        assert!(entry_on_disk(&cache_dir, "lib").is_some());
+        pass_over_lib(&s, stops_after_the_meta);
+        assert_eq!(entry_on_disk(&cache_dir, "lib"), None);
+        s.shutdown();
+    }
+
+    // spec: design/int/int.md §7.6.5, *Cost* — §35 row 6q: what a start restores
+    // writes no manifest, and modules reloaded together share one
+    // write before the flush.
+    #[test]
+    fn a_manifest_is_written_only_for_what_is_compiled() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = reloaded_lib(root.path(), LIB_LATER);
+        let stored = manifest_file(&s);
+        assert_eq!(
+            run_claimed(&s.shared),
+            Some(super::PassOutcome::Settled),
+            "precondition: a pass was due"
+        );
+        let first = manifest_file(&s);
+        assert_ne!(first, stored);
+        drain(&s);
+        for module in ["lib", "user"] {
+            let cache_dir = s.shared.cache.cache_dir().unwrap();
+            assert_eq!(entry_on_disk(&cache_dir, module), None, "{module}");
+        }
+        assert_eq!(manifest_file(&s), first, "one write for both");
+        s.shared.cache.flush_manifest();
+        s.shutdown();
+
+        let mut s = manual_session(root.path(), "user", RunMode::Repl);
+        let stored = manifest_file(&s);
+        s.register_module("user").unwrap();
+        s.wait_inmem_complete().unwrap();
+        s.shared.cache.flush_manifest();
+        assert_eq!(manifest_file(&s), stored, "nothing is recorded yet");
+        // A start compiles its entry again and nothing else.
+        let claim = s.shared.scheduler.try_claim_object_pass().unwrap();
+        assert_eq!(claim.module, ModuleFullPath::from("user"));
+        assert_eq!(s.shared.scheduler.try_claim_object_pass(), None);
+        let cache_dir = s.shared.cache.cache_dir().unwrap();
+        assert!(entry_on_disk(&cache_dir, "lib").is_some());
+        s.shutdown();
+    }
+
     /// `lib` built from `source` with its object work drained and its files
     /// then removed, so any later write shows.
     fn rebuild_fixture(root: &Path, source: &str) -> CompilerSession {
@@ -864,54 +1105,53 @@ mod tests {
             .map(|stored| stored.symbol_table)
     }
 
-    /// An edit of a persisted field, made while the session is locked so the
-    /// regeneration that follows it does not run, with an object pass claimed
-    /// before it and paused at its snapshot. The pass and every later one
-    /// must write nothing.
+    /// An edit of a persisted field whose file cannot be written, with an
+    /// object pass claimed before it and paused at its snapshot. The edit is
+    /// refused, the paused pass writes nothing, and the pass after it writes
+    /// the table without the edit.
     #[cfg(feature = "agent")]
-    fn edit_under_an_outstanding_claim(edit: impl FnOnce(&mut CompilerSession)) {
+    fn refused_edit_under_an_outstanding_claim(
+        edit: impl FnOnce(&mut CompilerSession) -> Result<(), String>,
+    ) {
         let root = tempfile::tempdir().unwrap();
         let mut s = rebuild_fixture(root.path(), "(defn f [] 1)\n");
-        s.stand_failed(
-            &ModuleFullPath::from("other"),
-            &root.path().join("other.cl"),
-            crate::session_v4::FailureCause::FailedSource,
-        );
-        assert!(s.is_locked(), "the regeneration must not run");
+        crate::source_file::hook::fail_writes_of("lib.cl");
         let old = PausedPass::start(&s, &super::hooks::BEFORE_SNAPSHOT);
-        edit(&mut s);
+        edit(&mut s).expect_err("the file cannot be written");
         assert_eq!(old.resume(), super::PassOutcome::Superseded);
         drain(&s);
-        assert!(
-            stored_table(&s, "lib").is_none(),
-            "the edited table was written under the file's old hash"
-        );
+        let stored = stored_table(&s, "lib").expect("the unedited table is written");
+        assert_eq!(stored.module_preamble, None);
+        assert_eq!(stored.get("f").unwrap().callable().unwrap().docstring, None);
     }
 
     // spec: design/int/int.md §7.7 — a preamble edit takes the bracket: an
-    // outstanding claim writes nothing, and with no regeneration nothing is
-    // written at all
+    // outstanding claim writes nothing, and an edit its file does not hold is
+    // in no `.meta.json`
     #[cfg(feature = "agent")]
     #[test]
-    fn a_preamble_edit_without_its_regeneration_writes_nothing() {
-        edit_under_an_outstanding_claim(|s| s.apply_preamble_edit("lib", "edited"));
+    fn a_refused_preamble_edit_is_not_stored() {
+        refused_edit_under_an_outstanding_claim(|s| {
+            s.apply_preamble_edit(&ModuleFullPath::from("lib"), "edited")
+        });
     }
 
     // spec: design/int/int.md §7.7 — a docstring edit takes the bracket
     #[cfg(feature = "agent")]
     #[test]
-    fn a_docstring_edit_without_its_regeneration_writes_nothing() {
-        edit_under_an_outstanding_claim(|s| s.apply_docstring_edit("f", "edited").unwrap());
+    fn a_refused_docstring_edit_is_not_stored() {
+        refused_edit_under_an_outstanding_claim(|s| s.apply_docstring_edit("f", "edited"));
     }
 
-    // spec: design/int/int.md §7.7 — negative leg: with its regeneration, the
-    // edit is written with the file that holds it
+    // spec: design/int/int.md §7.7 — negative leg: an edit its file holds is
+    // stored with it
     #[cfg(feature = "agent")]
     #[test]
-    fn an_edit_with_its_regeneration_writes_the_edited_table() {
+    fn an_edit_its_file_holds_is_stored() {
         let root = tempfile::tempdir().unwrap();
         let mut s = publication_fixture(root.path());
-        s.apply_preamble_edit("user", "edited");
+        s.apply_preamble_edit(&ModuleFullPath::from("user"), "edited")
+            .unwrap();
         s.apply_docstring_edit("g", "doc").unwrap();
         drain(&s);
         let stored = stored_table(&s, "user").expect("the regenerated module is written");
@@ -1094,16 +1334,14 @@ mod tests {
     /// Make a docstring edit on `g` in `user` while an object claim taken
     /// before it is outstanding, complete that claim, then wait for every
     /// object with a bound, running passes as a nice worker would. Answers
-    /// whether the wait returned, and `user`'s `.meta.json` bytes before the
-    /// edit and after the wait.
+    /// the edit's outcome, whether the wait returned, and the docstring `g` has
+    /// in `user`'s `.meta.json` after it.
     #[cfg(feature = "agent")]
-    fn edit_then_wait(s: &mut CompilerSession) -> (bool, Vec<u8>, Vec<u8>) {
+    fn edit_then_wait(s: &mut CompilerSession) -> (Result<(), String>, bool, Option<String>) {
         let user = ModuleFullPath::from("user");
         let cache_dir = s.shared.cache.cache_dir().expect("cache enabled");
-        let meta = cranelisp_backend::cache::module_cache_path(&cache_dir, &user).0;
-        let before = std::fs::read(&meta).expect("user's `.meta.json` written");
         let old = claim(s, &user);
-        s.apply_docstring_edit("g", "doc").unwrap();
+        let edited = s.apply_docstring_edit("g", "doc");
         let _ = super::run_object_pass(&s.shared, &old, &cache_dir, crate::cache::publish_object);
         s.shared.scheduler.complete_object_claim(&old);
         let (done_tx, done) = mpsc::channel();
@@ -1124,47 +1362,43 @@ mod tests {
                 break false;
             }
         };
-        (returned, before, std::fs::read(&meta).unwrap_or_default())
+        let stored = stored_table(s, "user").expect("user's `.meta.json` written");
+        let docstring = stored
+            .get("g")
+            .unwrap()
+            .callable()
+            .unwrap()
+            .docstring
+            .clone();
+        (edited, returned, docstring)
     }
 
-    // spec: design/int/int.md §7.7 — an edit whose regeneration declines
-    // (the inline-module preservation guard) with a claim outstanding from
-    // before it: the object wait returns, and no `.meta.json` holds the edit
+    // spec: design/int/int.md §7.7 — an edit whose file cannot be written,
+    // with a claim outstanding from before it: the object wait returns, and no
+    // `.meta.json` holds the edit
     #[cfg(feature = "agent")]
     #[test]
-    fn an_edit_whose_regeneration_declines_ends_the_object_wait_unwritten() {
-        let root = tempfile::tempdir().unwrap();
-        std::fs::write(
-            root.path().join("user.cl"),
-            "(mod child (defn h [] 2))\n(defn g [] 41)\n",
-        )
-        .unwrap();
-        let mut s = manual_session(root.path(), "user", RunMode::Repl);
-        s.register_module("user").unwrap();
-        s.wait_inmem_complete().unwrap();
-        drain(&s);
-        let (returned, before, after) = edit_then_wait(&mut s);
-        assert!(returned, "the object wait stranded on the edited module");
-        // The divergence retires the stored entry rather than keep the bytes
-        // from before the edit: either way no `.meta.json` holds the edit.
-        assert!(
-            after.is_empty() || after == before,
-            "the edit was written while the file lacks it"
-        );
-        assert!(!String::from_utf8_lossy(&after).contains("\"doc\""));
-    }
-
-    // spec: design/int/int.md §7.7 — negative leg: with a regeneration that
-    // writes, the wait returns and the `.meta.json` holds the edit
-    #[cfg(feature = "agent")]
-    #[test]
-    fn an_edit_whose_regeneration_writes_ends_the_object_wait_written() {
+    fn an_edit_whose_save_fails_ends_the_object_wait_unwritten() {
         let root = tempfile::tempdir().unwrap();
         let mut s = publication_fixture(root.path());
-        let (returned, before, after) = edit_then_wait(&mut s);
-        assert!(returned);
-        assert_ne!(after, before);
-        assert!(String::from_utf8_lossy(&after).contains("\"doc\""));
+        crate::source_file::hook::fail_writes_of("user.cl");
+        let (edited, returned, docstring) = edit_then_wait(&mut s);
+        assert!(edited.is_err(), "precondition: the save failed");
+        assert!(returned, "the object wait stranded on the edited module");
+        assert_eq!(docstring, None, "the file lacks the edit");
+    }
+
+    // spec: design/int/int.md §7.7 — negative leg: with a save that writes,
+    // the wait returns and the `.meta.json` holds the edit
+    #[cfg(feature = "agent")]
+    #[test]
+    fn an_edit_whose_save_writes_ends_the_object_wait_written() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = publication_fixture(root.path());
+        let (edited, returned, docstring) = edit_then_wait(&mut s);
+        assert_eq!(edited, Ok(()));
+        assert!(returned, "the object wait stranded on the edited module");
+        assert_eq!(docstring.as_deref(), Some("doc"));
     }
 
     /// A publication into `lib` stamped with `registration`, run on its own
@@ -1240,56 +1474,167 @@ mod tests {
     }
 
     // defect: class=claim-before-hold locus=src/session_v4/lifecycle.rs::rebuild_from_file found=S127 owner=/dev ACT-1127
-    // spec: design/int/int.md §7.1 rule 5 — a load claim won between the
-    // rebuild's settle wait and its hold, whose prologue then fails, must not
-    // replace the rebuild's registration: the save rebuilds. Carried, failing
-    // (user ruling C, S127): the claimant's `fail_generation` replaces the
-    // held registration, `release_rebuild(false)` is ignored, and the rebuild
-    // reports the claimant's failure.
+    // spec: design/int/int.md §7.1 rule 5; design/int/s130-src-defects.md
+    // §1.3, §1.4 — a load claimed just before the rebuild's hold, its
+    // claimant on its own thread and paused mid-prologue: the hold waits for
+    // the claim to end, the claimant's prologue failure records nothing on
+    // the held registration, and the rebuild reports its own outcome.
     #[test]
     fn a_load_claimed_before_the_rebuilds_hold_does_not_fail_the_rebuild() {
         let root = tempfile::tempdir().unwrap();
         let (mut s, _) = refused_child_fixture(root.path());
         let claimed = Arc::new(std::sync::Mutex::new(None));
-        let (shared, slot) = (Arc::clone(&s.shared), Arc::clone(&claimed));
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let claimant: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let (shared, slot, end, thread) = (
+            Arc::clone(&s.shared),
+            Arc::clone(&claimed),
+            Arc::clone(&ended),
+            Arc::clone(&claimant),
+        );
         super::hooks::arm(&super::hooks::REBUILD_SETTLED, move |child| {
-            // The claim is kept open, as a claimant mid-prologue holds it.
-            let won = match shared
-                .scheduler
-                .claim_module_load(child, crate::scheduler::LoadRoute::Fresh)
-            {
-                crate::scheduler::LoadClaimAnswer::Won(claim) => {
-                    std::mem::forget(claim);
-                    true
-                }
-                crate::scheduler::LoadClaimAnswer::Lost => false,
-            };
-            *slot.lock().unwrap() = Some(won);
-        });
-        let shared = Arc::clone(&s.shared);
-        super::hooks::arm(&super::hooks::REBUILD_REGISTERED, move |child| {
-            // The claimant's prologue fails as `fail_before_registration` does.
-            shared.scheduler.fail_generation(
-                child,
-                cranelisp_types::CranelispError::ModuleError {
+            let (won_tx, won_rx) = std::sync::mpsc::channel();
+            let child = child.clone();
+            *thread.lock().unwrap() = Some(std::thread::spawn(move || {
+                let claim = match shared
+                    .scheduler
+                    .claim_module_load(&child, crate::scheduler::LoadRoute::Fresh)
+                {
+                    crate::scheduler::LoadClaimAnswer::Won(claim) => claim,
+                    crate::scheduler::LoadClaimAnswer::Lost => {
+                        won_tx.send(false).unwrap();
+                        return;
+                    }
+                };
+                won_tx.send(true).unwrap();
+                // Paused mid-prologue while the rebuild takes its hold.
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                end.store(true, std::sync::atomic::Ordering::SeqCst);
+                // The claimant's read fails, as `fail_before_registration`'s does.
+                claim.fail(cranelisp_types::CranelispError::ModuleError {
                     message: "the claimant's read failed".to_string(),
                     location: cranelisp_types::ErrorLocation::from_span(
                         cranelisp_types::Span::SYNTHETIC,
                     ),
-                },
+                });
+            }));
+            *slot.lock().unwrap() = Some(won_rx.recv().unwrap());
+        });
+        let (shared, end) = (Arc::clone(&s.shared), Arc::clone(&ended));
+        let after_hold = Arc::new(std::sync::Mutex::new(None));
+        let observed = Arc::clone(&after_hold);
+        super::hooks::arm(&super::hooks::REBUILD_REGISTERED, move |child| {
+            let lost = matches!(
+                shared
+                    .scheduler
+                    .claim_module_load(child, crate::scheduler::LoadRoute::Fresh),
+                crate::scheduler::LoadClaimAnswer::Lost
             );
+            *observed.lock().unwrap() = Some((end.load(std::sync::atomic::Ordering::SeqCst), lost));
         });
         let rebuilt = rebuild_child(&mut s, root.path());
+        if let Some(thread) = claimant.lock().unwrap().take() {
+            thread.join().unwrap();
+        }
         assert_eq!(
             *claimed.lock().unwrap(),
             Some(true),
             "the window was reached"
+        );
+        assert_eq!(
+            *after_hold.lock().unwrap(),
+            Some((true, true)),
+            "the hold returns after the claim ended, and a claim after it loses"
         );
         assert!(
             rebuilt,
             "the claimant's failure replaced the rebuild's outcome"
         );
         assert!(!s.shared.scheduler.is_failed(&ModuleFullPath::from("p.c")));
+        // No object generation was left open by the losing claim.
+        assert!(
+            s.shared
+                .scheduler
+                .is_object_generation_closed(&ModuleFullPath::from("p.c"))
+        );
+    }
+
+    /// Run one reload plan for `lib`, its declaration phase first, writing
+    /// `later` to its file between that phase and the rebuild when given.
+    fn plan_reload_lib(s: &mut CompilerSession, root: &Path, later: Option<&'static str>) {
+        let file = root.join("lib.cl");
+        if let Some(later) = later {
+            let path = file.clone();
+            super::hooks::arm(&super::hooks::REBUILD_SETTLED, move |_| {
+                std::fs::write(&path, later).unwrap();
+            });
+        }
+        let mut roots = vec![(ModuleFullPath::from("lib"), file)];
+        s.retire_undeclared_children(&mut roots);
+        s.run_reload_plan(roots);
+    }
+
+    // spec: design/int/s130-src-defects.md §2 (L-1); load drive §2.5 step 1 —
+    // a plan reads each root's text once: a save between the declaration
+    // phase and the rebuild reaches neither the rebuilt body nor the recorded
+    // state, so the next poll rebuilds from it.
+    #[test]
+    fn a_plan_rebuilds_its_root_from_the_text_its_declaration_phase_read() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = rebuild_fixture(root.path(), "(defn f [] 1)\n");
+        let planned = "(defn planned [] 2)\n";
+        std::fs::write(root.path().join("lib.cl"), planned).unwrap();
+        plan_reload_lib(&mut s, root.path(), Some("(defn later [] 3)\n"));
+        let lib = ModuleFullPath::from("lib");
+        let table = s.shared.symbol_tables.get(&lib).unwrap();
+        assert!(
+            table.get("planned").is_some(),
+            "the body is the planned text"
+        );
+        assert!(table.get("later").is_none(), "the later save is not read");
+        drop(table);
+        let recorded = s
+            .shared
+            .recorded_sources
+            .get(&root.path().join("lib.cl"))
+            .map(|state| state.clone());
+        assert_eq!(
+            recorded,
+            Some(crate::watch::FileState::of_source(planned)),
+            "the recorded state names the planned text, so the later save is a change"
+        );
+        assert!(
+            s.saved_texts.is_empty(),
+            "the plan keeps no text past its end"
+        );
+    }
+
+    // spec: design/int/s130-src-defects.md §2 (L-1) — negative leg: with no
+    // save inside the plan, the rebuild is the saved file, recorded as read.
+    #[test]
+    fn a_plan_with_no_save_inside_it_rebuilds_the_saved_file() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = rebuild_fixture(root.path(), "(defn f [] 1)\n");
+        let saved = "(defn saved [] 2)\n";
+        std::fs::write(root.path().join("lib.cl"), saved).unwrap();
+        plan_reload_lib(&mut s, root.path(), None);
+        let lib = ModuleFullPath::from("lib");
+        assert!(
+            s.shared
+                .symbol_tables
+                .get(&lib)
+                .unwrap()
+                .get("saved")
+                .is_some()
+        );
+        assert_eq!(
+            s.shared
+                .recorded_sources
+                .get(&root.path().join("lib.cl"))
+                .map(|state| state.clone()),
+            Some(crate::watch::FileState::of_source(saved))
+        );
     }
 
     fn rebuild(s: &mut CompilerSession, root: &Path, source: &str) -> bool {
@@ -1716,7 +2061,7 @@ mod tests {
 
         fn reexport(target: &str) -> ExportSpec {
             ExportSpec {
-                module_path: m(target),
+                module: cranelisp_types::ModuleReference::Path(m(target)),
                 alias: None,
                 names: ImportNames::Glob,
                 span: Span::SYNTHETIC,

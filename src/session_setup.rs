@@ -46,6 +46,9 @@ pub struct CacheState {
     /// (`design/int/int.md` §7.7, step 4). A pass whose generation is lower
     /// writes nothing.
     committed: HashMap<ModuleFullPath, u64>,
+    /// The modules the manifest on disk may name; `None` when it is one this
+    /// session discarded, whose names are not read.
+    on_disk: Option<HashSet<String>>,
 }
 
 /// Whether a module's live table agrees with the source file its cache entry
@@ -96,9 +99,10 @@ impl CacheState {
     /// This is the src/-side cure for the class; backend's `read_manifest`
     /// already cures the ownership-polarity instance the same way.
     pub fn new(cache_dir: PathBuf) -> Self {
-        let manifest = cache_manifest::read_manifest(&cache_dir)
-            .filter(manifest_globals_current)
-            .unwrap_or_else(cache_manifest::CacheManifest::new_for_host);
+        let current = cache_manifest::read_manifest(&cache_dir).filter(manifest_globals_current);
+        let none_there = matches!(cache_dir.join("manifest.json").try_exists(), Ok(false));
+        let on_disk = (current.is_some() || none_there).then(|| names_of(current.as_ref()));
+        let manifest = current.unwrap_or_else(cache_manifest::CacheManifest::new_for_host);
         CacheState {
             manifest,
             cache_dir,
@@ -108,6 +112,7 @@ impl CacheState {
             recompiled: HashSet::new(),
             diverged: HashSet::new(),
             committed: HashMap::new(),
+            on_disk,
         }
     }
 
@@ -208,10 +213,39 @@ impl CacheState {
         self.deferred.drain().map(|(_, entry)| entry).collect()
     }
 
+    /// Take `module_path`'s entry from the manifest on disk, then from the one
+    /// in memory, before a pass replaces the files it names
+    /// (`design/int/int.md` §7.6.5): a session that a signal ends leaves no
+    /// entry beside a later object. A write leaves out every other module
+    /// compiled from source too, so modules compiled together share one; a
+    /// flush puts back each entry still in memory. On an error nothing has
+    /// changed.
+    pub(crate) fn retire_entry(
+        &mut self,
+        module_path: &ModuleFullPath,
+    ) -> Result<(), CranelispError> {
+        let name = module_path.to_string();
+        if (self.on_disk.as_ref()).is_none_or(|names| names.contains(&name)) {
+            let mut kept = self.manifest.clone();
+            kept.remove_module(module_path);
+            for (module, loaded) in &self.loaded {
+                if matches!(loaded, LoadedSource::Fresh { .. }) {
+                    kept.remove_module(module);
+                }
+            }
+            cache_manifest::write_manifest(&self.cache_dir, &kept)?;
+            self.on_disk = Some(names_of(Some(&kept)));
+            self.dirty = true;
+        }
+        self.manifest.remove_module(module_path);
+        Ok(())
+    }
+
     /// Write the manifest to disk if it was modified.
-    pub fn flush(&self) -> Result<(), CranelispError> {
+    pub fn flush(&mut self) -> Result<(), CranelispError> {
         if self.dirty {
             cache_manifest::write_manifest(&self.cache_dir, &self.manifest)?;
+            self.on_disk = Some(names_of(Some(&self.manifest)));
         }
         Ok(())
     }
@@ -220,7 +254,7 @@ impl CacheState {
     ///
     /// Writes the manifest if any modules were compiled during this session.
     /// Silently swallows errors (REPL should not crash on cache write failure).
-    pub fn flush_manifest(&self) {
+    pub fn flush_manifest(&mut self) {
         let _ = self.flush();
     }
 
@@ -271,6 +305,11 @@ impl CacheState {
         );
         self.diverged.remove(module_path);
     }
+}
+
+/// The modules `manifest` names; none without one.
+fn names_of(manifest: Option<&cache_manifest::CacheManifest>) -> HashSet<String> {
+    manifest.map_or_else(HashSet::new, |m| m.modules.keys().cloned().collect())
 }
 
 /// True iff a loaded manifest's GLOBAL invalidation keys match the current
@@ -433,7 +472,7 @@ fn render_scaffold_contents(env_lib: Option<&str>) -> String {
 ///   file (any content) is left verbatim. Idempotent.
 /// - **Never write outside the resolved project root** — a single
 ///   non-recursive `project_root.join(...)`.
-/// - **Atomic** — temp-then-rename via `save::atomic_write`.
+/// - **Atomic** — written by `source_file::write`.
 /// - **Graceful on read-only dir** — a write failure returns `Ok(false)`, not
 ///   an error, so the caller never fails the REPL launch.
 /// - **REPL-only** — called from the REPL §0.5-rule-3 path; never from
@@ -450,7 +489,7 @@ pub fn scaffold_project_config(project_root: &Path) -> std::io::Result<bool> {
     let contents = render_scaffold_contents(env_lib.as_deref());
     // Atomic write; graceful on a read-only directory — a write failure is
     // non-fatal (the absent-file resolution path is well-defined and unchanged).
-    match crate::save::atomic_write(&candidate, &contents) {
+    match crate::source_file::write(&candidate, &contents, None) {
         Ok(()) => Ok(true),
         Err(_) => Ok(false),
     }
@@ -742,6 +781,7 @@ mod manifest_convergence_tests {
                     &[],
                     &dashmap::DashMap::new(),
                     &crate::cache::ObjectCache::new(None, None),
+                    &Default::default(),
                 ),
             ),
             CacheValidity::Valid {
@@ -816,7 +856,7 @@ mod project_config_tests {
                     "error must cite spec §8.11.4: {message}"
                 );
                 assert!(
-                    location.file.is_some(),
+                    location.file().is_some(),
                     "error must carry the file path for IDE diagnostics"
                 );
             }

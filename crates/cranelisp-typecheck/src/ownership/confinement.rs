@@ -24,7 +24,7 @@
 
 use std::collections::HashMap;
 
-use cranelisp_types::{Mode, MonoExpr, Span, Symbol};
+use cranelisp_types::{Mode, MonoExpr, Span, Symbol, VarRef};
 
 use super::classify::{CallClass, classify_call};
 use super::transfer::{TransferEnv, collect_pattern_bindings};
@@ -174,10 +174,13 @@ impl<'e, E: TransferEnv> Confiner<'e, E> {
                 // computation, not to the handoff of a bare param Var).
                 let arg_strand = join_strand(strand, Strand::PotentialFork);
                 match class {
-                    CallClass::Summarised(name) => {
-                        let summary = self.env.summary_of(&name).map(|(_, s)| s);
+                    CallClass::Summarised(callee_key) => {
+                        let summary = self.env.summary_of(&callee_key).map(|(_, s)| s);
                         for (j, arg) in args.iter().enumerate() {
-                            if let MonoExpr::Var { name: an, .. } = arg
+                            if let MonoExpr::Var {
+                                resolution: VarRef::Local { binder: an, .. },
+                                ..
+                            } = arg
                                 && let Some(&i) = self.param_idx.get(an)
                                 && self.param_mode[i] != Mode::Copy
                             {
@@ -199,7 +202,10 @@ impl<'e, E: TransferEnv> Confiner<'e, E> {
                     }
                     CallClass::Decision24 => {
                         for arg in args {
-                            if let MonoExpr::Var { name: an, .. } = arg
+                            if let MonoExpr::Var {
+                                resolution: VarRef::Local { binder: an, .. },
+                                ..
+                            } = arg
                                 && let Some(&i) = self.param_idx.get(an)
                                 && self.param_mode[i] != Mode::Copy
                                 && strand.off_parent()

@@ -5,22 +5,15 @@ process starts, how it ends the process on a fault, how it reports stack
 exhaustion, and how the program driver returns only once the runtime's work
 has settled.
 
-**Status.** §2 is in source (S123). §1 is the S126 design for rows
+**Status.** Built: every section is in source. The governing rows are
 [PN-1](../arch/interfaces.md#the-panic-entry-removed-row-pn-1) and
-[SD-1](../arch/interfaces.md#the-exhaustion-diagnostic-row-sd-1). Row SD-1, the
-trap guard, stack exhaustion and allocation failure of §1.8–§1.10, is in the
-uncommitted tree (read 2026-12-01). Row PN-1 is not: source still has the
-language-panic entry `runtime/panic`. §3, the driver's quiescent return, is
-row [DQ-1](../arch/interfaces.md#the-driver-returns-quiescent-row-dq-1) and is
-in the uncommitted tree (read 2026-12-02): the `SparkTask` guard and the
-`LIVE_SPARK_TASKS` count in `ivar.rs`, and the wait at the end of
-`cranelisp_run_program` in `panic.rs`. The row's amendment, a second caller
-obligation (§3.3), is not yet in the driver's rustdoc.
+[SD-1](../arch/interfaces.md#the-exhaustion-diagnostic-row-sd-1) for §1 and
+[DQ-1](../arch/interfaces.md#the-driver-returns-quiescent-row-dq-1) for §3.
 
-The boundary contract is `arch`'s
-([bounded contexts §4b](../arch/bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics)
-invariants 13, 14 and 18). Rows PN-1 and SD-1 restate invariants 13 and 14 with
-the source change. This document is the intrinsics interior that realises them.
+The boundary contract is `arch`'s ([bounded contexts
+§4b](../arch/bounded-contexts.md#4b-intrinsics-cratescranelisp-intrinsics)
+invariants 13, 14 and 18). This document is the intrinsics interior that
+realises them.
 
 Governing requirements:
 
@@ -77,7 +70,7 @@ take the same process-wide claim, so one report is ever written.
 |---|---|---|---|
 | Platform dispatch fault | the IO dispatch guard (`io_guard`) after a platform `Effect` thunk faults (§1.8) | the platform function name and the cause | status 1 |
 | Runtime defect | the supervised-strand boundary's `catch_unwind` (`reactor.md` §2.12) | `error: runtime defect: `, then the Rust panic payload | status 1 |
-| `OneShot` backstop expiry | the reactor drive (`reactor.md` §8.2) | the backstop diagnostic | status 70 |
+| Backstop expiry, only when `CRANELISP_REACTOR_BACKSTOP_MS` is set | the reactor drive (`reactor.md` §8.2) | the backstop diagnostic | status 70 |
 | Switch-install misuse | the switch install entry (§2.1) | a located configuration message | status 1 |
 | Unknown release key | the platform `release` callback ([platform host](platform-host.md) §6) | the key a platform released a block under, unregistered | status 1 |
 | Stack exhaustion | the trap handler ([§1.9](#19-stack-exhaustion-row-sd-1)) | `error: stack exhausted` | the trapping signal |
@@ -86,8 +79,7 @@ There is no language-panic kind (row PN-1). Every raiser it served is gone with
 its rule: the emitted division and index checks and the primitive division body
 with row RP-1, the match safety net with spec §6.5.3, the empty `select` with
 `reactor.md` §9, and the nested trace with row TR-2
-([trace runtime](trace-runtime.md) §7). `runtime/panic`, its catalog row, the
-panic prefix and the published exit status leave together, built last.
+([trace runtime](trace-runtime.md) §7).
 
 The terminator, in order:
 
@@ -113,7 +105,7 @@ The terminator reads no mode and no host state.
 **How a supervisor tells endings apart.** The compiler test runner classifies
 an ended child by its exit status or signal and its last stderr line
 ([test runner §6.5](../int/test-runner.md#65-the-test-child)); it names no
-item of this crate once row PN-1 is built. Status 1 is shared by four kinds,
+item of this crate. Status 1 is shared by four kinds,
 so no consumer may classify by status alone.
 
 **Every report is one line.** Each piece of text the terminator inserts — a
@@ -236,12 +228,12 @@ Stated for their owners; the governing rows are PN-1 and SD-1.
   SD-1). The test runner classifies a child's ending by status or signal and
   its last stderr line (user ruling S126-Q7). The linked stub calls
   `cranelisp_run_program`, then exits through its clean path only.
-- **`design`(backend).** Nothing emitted calls into the terminator; the raise
-  module is deleted with row PN-1. No emitted stack check exists (row SD-1).
+- **`design`(backend).** Nothing emitted calls into the terminator, and there
+  is no raise module. No emitted stack check exists (row SD-1).
 - **`design`(primitives).** No primitive body raises. An unknown-tag arm in
   marshalling is a defect and ends as one.
-- **Platforms.** `poll-pool` drops its `runtime/panic` import. A platform
-  fault still ends the process through the dispatch guard.
+- **Platforms.** No platform imports a runtime panic entry. A platform
+  fault ends the process through the dispatch guard.
 
 ### 1.7 Evidence seams
 
@@ -479,7 +471,7 @@ Every configuration value the runtime reads comes from one module,
   | `rc.rs` | `CRANELISP_RC_TRACE`, `CRANELISP_NONATOMIC_RC`, `CRANELISP_RC_STATS` |
   | `diagnostics.rs` | `CRANELISP_QUARANTINE_FREED`, `CRANELISP_QUARANTINE_MAX_BYTES`, `CRANELISP_SCRUB_FREED`, `CRANELISP_ALLOC_PARITY`, `CRANELISP_ALLOC_PARITY_DUMP`, `CRANELISP_RC_DEC_CHECK`, `CRANELISP_TEST_FAULTS`, `CRANELISP_TEST_FAULT` |
   | `ivar.rs` | `CRANELISP_SPARK_STATS`, `CRANELISP_IVAR_SPIN`, `CRANELISP_SATURATION_GATE`, `CRANELISP_SPARK_CORE_MULT`, `CRANELISP_SPARK_BUDGET`, `CRANELISP_SPARK_MAX_DEPTH`, `CRANELISP_HIER_DECLINE` |
-  | `reactor.rs` | `CRANELISP_DRIVE_MODE`, `CRANELISP_REACTOR_BACKSTOP_MS`, `CRANELISP_DEGREE` |
+  | `reactor.rs` | `CRANELISP_REACTOR_BACKSTOP_MS`, `CRANELISP_DEGREE` |
 
   The other crates linked into an executable — `cranelisp-primitives`,
   `cranelisp-platform` and `cranelisp-exe-bundle` — read no environment. The
@@ -694,13 +686,11 @@ has only finite work left, not because of a timer.
   task is counted: `unconstructable`. The wait at the single exit: `gated` by
   §3.6's subject. The host-thread caller: asserted, with the falsifier of a
   driver call reached from a spark task or `rayon` worker, seen as a hang at
-  the exit. The second obligation: `--run`, REPL startup and the linked stub
-  meet it; the REPL does not. `design`(int) refuted it there by reading
-  source: a turn can execute while a priority worker runs a child load's
-  macro clauses. Its grade is `unasserted` for the REPL until row
-  [DQ-2](../arch/interfaces.md#the-driver-returns-quiescent-row-dq-1) lands,
-  when the readiness value required at the execution point makes it
-  structural. That ordering is `design`(int)'s.
+  the exit. The second obligation: `--run`, REPL startup and
+  the linked stub meet it by their order; a REPL turn and the test child meet
+  it through the readiness value their execution point requires (row
+  [DQ-2](../arch/interfaces.md#the-driver-returns-quiescent-row-dq-1)), which
+  is structural. That ordering is `design`(int)'s.
 - **Fault exits do not wait.** The terminator ends the process with tasks
   still running, as §1.2 permits. §1.4 records the effect on the counts.
 
@@ -710,7 +700,7 @@ has only finite work left, not because of a timer.
   clauses are called directly (`src/expander.rs`). A tail from such a call is
   drained at the next driver return, but not when the expansion itself ends.
   Macro clauses are the only such site this extension covers: the test
-  runner, which called each compiled test directly, moves onto the driver
+  runner runs each compiled test through the driver
   (row [DQ-1](../arch/interfaces.md#the-driver-returns-quiescent-row-dq-1),
   the test-runner ruling), so each test's tails end before the next test
   runs.
@@ -764,17 +754,12 @@ is its detection proof.
 
 ## 4. Public surface
 
-The exact items are the source rustdoc and `crates/cranelisp-intrinsics/public-api.txt`;
-the open rows are `arch`'s in
-[boundary types](../arch/interfaces.md#approved-changes-not-yet-in-source-s124).
+The exact items are the source rustdoc and
+`crates/cranelisp-intrinsics/public-api.txt`.
 This document's items:
 
-| Item | State |
+| Item | Meaning |
 |---|---|
-| `panic::cranelisp_run_program(main_ptr, main_returns_io) -> i64` | in source. Signature and symbol are unchanged. Row [DQ-1](../arch/interfaces.md#the-driver-returns-quiescent-row-dq-1) (§3), in source: a postcondition that no spark task is live at return, and a precondition that the caller is a host thread, both in the rustdoc. The amendment's second obligation (§3.3) is not yet in the rustdoc. `public-api.txt` does not change |
-| `runtime_switches::capture_runtime_switches()`, export `cranelisp_install_runtime_switches` | in source; the install also installs the trap handler and the alternate stacks (row SD-1) |
-| `panic::runtime_panic` (export `runtime/panic`), its catalog row, `panic::PANIC_REPORT_PREFIX`, `panic::PANIC_EXIT_STATUS` | removed by row PN-1, built last |
-| `panic::install_trap_handlers()` | added by row SD-1; idempotent; the binary's one consumer call |
-
-No crate edge is added. The cache effect of row PN-1 is the backend's schema
-bump.
+| `panic::cranelisp_run_program(main_ptr, main_returns_io) -> i64` | the program driver. Its rustdoc states the postcondition that no spark task is live at return and the two caller obligations of §3.3 (row [DQ-1](../arch/interfaces.md#the-driver-returns-quiescent-row-dq-1)) |
+| `runtime_switches::capture_runtime_switches()`, export `cranelisp_install_runtime_switches` | the switch capture and install; the install also installs the trap handler and the alternate stacks (row SD-1) |
+| `panic::install_trap_handlers()` | idempotent; the binary's one consumer call (row SD-1) |

@@ -4,10 +4,11 @@
 //! `saved_tail` and must restore it only AFTER `compile_operands`: an operand
 //! compiled with the flag still set takes `compile_apply`'s TCO fast path, so a
 //! self-call operand becomes the loop jump and the combinator node is never
-//! reached (`(race (f n') (Pure 99))` returned the recursion's value).
+//! reached (`(race (f n') (Pure 99))` returned the recursion's value, when
+//! `race` was a combinator; it is now a library definition over `select`).
 //!
 //! The probes ride the production per-body seam (`probe_defn_clif`) and read
-//! the emitted CLIF of `(defn f [x] (race …))` with `f` carrying its own storage
+//! the emitted CLIF of `(defn f [x] (select [… …]))` with `f` carrying its own storage
 //! FQ, the genuine self-call signal. The discriminator is the function's
 //! `return`: it must return the `IO_TAG_SELECT` node's base, and the recursion
 //! must be an argument-passing call rather than a `jump`.
@@ -39,12 +40,14 @@ fn io_int_lit(value: i64, span: Span) -> Expr {
 fn self_call(apply_span: Span) -> Expr {
     Expr::Apply {
         callee: Box::new(Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("f"),
             span: Span::new(apply_span.start + 1, apply_span.start + 2),
             resolved_call: None,
             inferred_type: Some(Box::new(Type::Fn(vec![Type::Int], Box::new(io_int_type())))),
         }),
         args: vec![Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("x"),
             span: Span::new(apply_span.start + 3, apply_span.start + 4),
             resolved_call: None,
@@ -56,17 +59,26 @@ fn self_call(apply_span: Span) -> Expr {
     }
 }
 
-/// `(race a b)` with the `BuiltinFn` carrier typecheck records.
-fn race(a: Expr, b: Expr) -> Expr {
-    let name = Symbol::from("race");
+/// `(select [a b])` with the `BuiltinFn` carrier typecheck records.
+fn select(a: Expr, b: Expr) -> Expr {
+    let name = Symbol::from("select");
+    let branches = Expr::VecLit {
+        elements: vec![a, b],
+        span: Span::new(16, 390),
+        inferred_type: Some(Box::new(Type::ADT(
+            FQTypeName::new(ModuleFullPath::from("primitives"), TypeName::from("Vec")),
+            vec![io_int_type()],
+        ))),
+    };
     Expr::Apply {
         callee: Box::new(Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: name.clone(),
             span: Span::new(11, 15),
             resolved_call: Some(Box::new(ResolvedCall::BuiltinFn { name: name.clone() })),
             inferred_type: Some(Box::new(Type::Int)),
         }),
-        args: vec![a, b],
+        args: vec![branches],
         span: Span::new(10, 400),
         resolved_call: Some(Box::new(ResolvedCall::BuiltinFn { name })),
         inferred_type: Some(Box::new(io_int_type())),
@@ -137,43 +149,43 @@ fn has_loop_back_jump(clif: &str) -> bool {
         .any(|l| l.trim().starts_with("jump block1"))
 }
 
-fn assert_race_is_the_result(clif: &str) {
+fn assert_select_is_the_result(clif: &str) {
     let bases = node_bases_for_tag(clif, IO_TAG_SELECT);
     let returns = returned_values(clif);
     assert!(
         !bases.is_empty() && returns.iter().all(|r| bases.contains(r)),
-        "every `return` of `f` must be the race's IO_TAG_SELECT node \
+        "every `return` of `f` must be the select's IO_TAG_SELECT node \
          (bases {bases:?}, returns {returns:?}); CLIF:\n{clif}"
     );
     assert!(
         !has_loop_back_jump(clif),
-        "a race operand must not lower to the TCO loop-header jump; CLIF:\n{clif}"
+        "a select branch must not lower to the TCO loop-header jump; CLIF:\n{clif}"
     );
 }
 
-// spec: spec/10-io.md §10.12.8 — a race runs both effects; a self-call in the
-// FIRST operand is an effect of the race, not the function's tail call.
+// spec: spec/10-io.md §10.12.8 — a select runs its branches; a self-call in
+// the FIRST branch is an effect of the select, not the function's tail call.
 #[test]
-fn race_first_operand_self_call_is_an_effect_not_a_tail_jump() {
-    let clif = clif_of_f(race(
+fn select_first_branch_self_call_is_an_effect_not_a_tail_jump() {
+    let clif = clif_of_f(select(
         self_call(Span::new(100, 110)),
         io_int_lit(99, Span::new(200, 202)),
     ));
-    assert_race_is_the_result(&clif);
+    assert_select_is_the_result(&clif);
 }
 
-// spec: spec/10-io.md §10.12.8 — either operand position; a correction confined
-// to the first operand would leave this one jumping.
+// spec: spec/10-io.md §10.12.8 — either branch position; a correction confined
+// to the first branch would leave this one jumping.
 #[test]
-fn race_second_operand_self_call_is_an_effect_not_a_tail_jump() {
-    let clif = clif_of_f(race(
+fn select_second_branch_self_call_is_an_effect_not_a_tail_jump() {
+    let clif = clif_of_f(select(
         io_int_lit(99, Span::new(200, 202)),
         self_call(Span::new(100, 110)),
     ));
-    assert_race_is_the_result(&clif);
+    assert_select_is_the_result(&clif);
 }
 
-// spec: spec/12-runtime.md §12.5 — negative leg: the tail flag the race arm
+// spec: spec/12-runtime.md §12.5 — negative leg: the tail flag the select arm
 // restores still governs a genuine tail self-call outside any combinator, so
 // the correction does not turn TCO off.
 #[test]

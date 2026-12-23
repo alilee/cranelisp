@@ -1,8 +1,8 @@
 ---
 name: test
 description: Author e2e evidence to qa's plan; reduce and commit reproductions
-provider: codex
-model: gpt-6.1-sol
+provider: claude
+model: claude-opus-5-6
 effort: medium
 ---
 

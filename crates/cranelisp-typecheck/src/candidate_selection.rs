@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use cranelisp_types::{
     ApplyRef, Binding, CallableOrigin, CranelispError, Decl, ErrorLocation, Expr, FQSymbol, Scheme,
-    Span, Subst, Symbol, Type, TypeId, VarRef, apply, free_vars,
+    Span, Subst, Symbol, Type, TypeId, apply, free_vars,
 };
 
 use crate::checker::{CheckState, TypeCheckEnv};
@@ -121,6 +121,19 @@ pub(crate) fn is_value_candidate<C: cranelisp_types::CodeStore>(binding: &Bindin
     ValueDeclaration::of(binding).is_some()
 }
 
+/// Whether a reference to `binding` is a `callees` edge: a user function or
+/// trait method, or a family at family grain, clause chosen or not
+/// (`design/typecheck/typecheck.md` §12, FD1). Both recording places read it.
+pub(crate) fn is_dependency<C: cranelisp_types::CodeStore>(binding: &Binding<C>) -> bool {
+    matches!(binding.declaration, cranelisp_types::Decl::Overloaded(_))
+        || binding.callable().is_some_and(|callable| {
+            matches!(
+                callable.origin,
+                CallableOrigin::Plain | CallableOrigin::TraitMethod { .. }
+            )
+        })
+}
+
 fn instantiate_for_trial(scheme: &Scheme, base: &Subst) -> (Type, HashMap<TypeId, TypeId>) {
     if scheme.type_vars.is_empty() {
         return (scheme.ty.clone(), HashMap::new());
@@ -153,8 +166,8 @@ fn instantiate_for_trial(scheme: &Scheme, base: &Subst) -> (Type, HashMap<TypeId
 }
 
 fn apply_application_constraints(
-    subst: &mut Subst,
-    rigid: &HashSet<TypeId>,
+    subst: &mut crate::unify::ClusterSubst,
+    rigid: &crate::checker::Rigidity<'_>,
     candidate_type: &Type,
     application: &PendingApplication,
 ) -> Result<(), CranelispError> {
@@ -171,7 +184,7 @@ fn apply_application_constraints(
         });
     }
     for (parameter, argument) in parameters.iter().zip(application.argument_types.iter()) {
-        crate::unify::unify_with_rigid(subst, rigid, parameter, argument)?;
+        crate::unify::unify_in(subst, rigid, parameter, argument)?;
     }
     let supplied = application.argument_types.len();
     let resulting_type = if supplied == parameters.len() {
@@ -179,7 +192,7 @@ fn apply_application_constraints(
     } else {
         Type::Fn(parameters[supplied..].to_vec(), result)
     };
-    crate::unify::unify_with_rigid(subst, rigid, &resulting_type, &application.result_type)
+    crate::unify::unify_in(subst, rigid, &resulting_type, &application.result_type)
 }
 
 impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEnv<'_, C, L> {
@@ -217,17 +230,19 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             );
 
             self.settle_pending_candidates(state, CandidateRound::Closing, false)?;
-            self.resolve_deferred_trait_calls(state, body)?;
-            self.resolve_value_position_trait_methods(state, body, false)?;
+            let uses = self.unresolved_trait_uses(state, body);
+            self.retry_trait_uses(state, uses)?;
             match scope {
                 BodySettlementScope::TopLevel => {
-                    self.resolve_auto_curry(state, crate::program::AutoCurryDrain::Deferrable);
+                    self.resolve_auto_curry(state, crate::program::AutoCurryDrain::Deferrable)?;
                 }
                 BodySettlementScope::Isolated => {
                     self.resolve_pending_overloads(state, None)?;
-                    self.resolve_auto_curry(state, crate::program::AutoCurryDrain::Final);
+                    self.settle_ready_auto_curries(state)?;
                 }
             }
+
+            self.rejoin_own_results(state)?;
 
             let measure_after = (
                 state.body_frame.pending_name_uses.len(),
@@ -254,7 +269,55 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             }
         }
 
-        self.settle_pending_candidates(state, CandidateRound::Final, true)
+        self.settle_pending_candidates(state, CandidateRound::Final, true)?;
+        let waiting = self.unresolved_trait_uses(state, body);
+        state.waiting_trait_uses.extend(waiting);
+        if scope != BodySettlementScope::Isolated {
+            let uses = self.default_result_uses(state, body);
+            state.default_result_uses.extend(uses);
+        }
+        if scope == BodySettlementScope::Isolated {
+            // An instance's recheck drains its own calls (traits §7.0.7, steps
+            // 1, 5 and 7); it owes no obligation.
+            while self.drain_round(state, None)? {}
+            self.close_drain(state)?;
+            self.mint_overloads(state, None)?;
+        }
+        Ok(())
+    }
+
+    /// One round of the drain over every kind of waiting work
+    /// (`design/typecheck/traits.md` §7.0.3, §7.0.7 step 1): overloaded calls,
+    /// trait-method uses, partial calls and bounds. Returns whether it decided
+    /// anything; each productive step takes an item off its queue, types one
+    /// once or binds a variable, so rounds end. No instance is made.
+    pub(crate) fn drain_round(
+        &self,
+        state: &mut CheckState,
+        bodies: Option<&crate::program::BodyLedger>,
+    ) -> Result<bool, CranelispError> {
+        let mut progress = self.resolve_pending_overloads(state, bodies)?;
+        let uses = std::mem::take(&mut state.waiting_trait_uses);
+        let before = uses.len();
+        state.waiting_trait_uses = self.retry_trait_uses(state, uses)?;
+        progress |= state.waiting_trait_uses.len() < before;
+        progress |= self.settle_ready_auto_curries(state)?;
+        progress |= self.normalise_bounds(state, Span::SYNTHETIC)?;
+        Ok(progress)
+    }
+
+    /// End a drain whose rounds decide nothing more. An overloaded call that
+    /// several clauses can still take is ambiguous. A partial call is recorded
+    /// without a target. A trait-method use belongs to a generic template, or to the ambiguity
+    /// scan and the unresolved-dispatch signal, which run after the drain.
+    pub(crate) fn close_drain(&self, state: &mut CheckState) -> Result<(), CranelispError> {
+        self.refuse_ambiguous_overloads(state)?;
+        let held = std::mem::take(&mut state.deferred_auto_curry);
+        state.pending_auto_curry.splice(0..0, held);
+        self.resolve_auto_curry(state, crate::program::AutoCurryDrain::Final)?;
+        state.waiting_trait_uses.clear();
+        state.default_result_uses.clear();
+        Ok(())
     }
 
     pub(crate) fn collect_pending_pattern_use(
@@ -382,9 +445,9 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
     ) -> bool {
         let mut trial_subst = state.subst.clone();
         let (candidate_type, trial_ids) = instantiate_for_trial(scheme, &trial_subst);
-        if crate::unify::unify_with_rigid(
+        if crate::unify::unify_in(
             &mut trial_subst,
-            &state.body_frame.rigid_vars,
+            &state.rigidity(),
             &site.anchor,
             &candidate_type,
         )
@@ -395,7 +458,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         let applications_match = site.applications.iter().all(|application| {
             apply_application_constraints(
                 &mut trial_subst,
-                &state.body_frame.rigid_vars,
+                &state.rigidity(),
                 &candidate_type,
                 application,
             )
@@ -412,26 +475,33 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         trial_ids: &HashMap<TypeId, TypeId>,
         subst: &Subst,
     ) -> bool {
-        let scheme_constraints = scheme.constraints.iter().filter_map(|(original, traits)| {
-            trial_ids
-                .get(original)
-                .map(|trial| (*trial, traits.as_slice()))
+        // A candidate's own bound is over the trial's variables.
+        let trial: Subst = trial_ids
+            .iter()
+            .map(|(original, trial)| (*original, Type::Var(*trial)))
+            .collect();
+        let of_candidate = scheme.constraints.iter().filter_map(|(original, bounds)| {
+            let bounds = bounds
+                .iter()
+                .map(|bound| crate::scheme::instantiate_bound(&trial, bound))
+                .collect::<Vec<_>>();
+            trial_ids.get(original).map(|trial| (*trial, bounds))
         });
-        let active_constraints = state
+        let of_body = state
             .active_constraints
             .all()
-            .map(|(id, traits)| (*id, traits.as_slice()));
-        scheme_constraints
-            .chain(active_constraints)
-            .all(|(id, traits)| {
-                let resolved = apply(subst, &Type::Var(id));
-                let Some(receiver) = crate::traits::receiver_identity(&resolved) else {
-                    return true;
-                };
-                traits
-                    .iter()
-                    .all(|required| self.impl_shell(required, &receiver).is_some())
+            .map(|(id, bounds)| (*id, bounds.to_vec()));
+        of_candidate.chain(of_body).all(|(id, bounds)| {
+            let at = apply(subst, &Type::Var(id));
+            // A function type is judged where the candidate is used.
+            if crate::traits::receiver_identity(&at).is_none() {
+                return true;
+            }
+            bounds.iter().all(|bound| {
+                let bound = crate::scheme::instantiate_bound(subst, bound);
+                !self.bound_removes_candidate(state, &bound, &at)
             })
+        })
     }
 
     fn replay_selected_candidate(
@@ -454,7 +524,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         let Some(scheme) = declaration.single() else {
             return self.replay_selected_family(state, site, selected, &binding);
         };
-        let candidate_type = self.instantiate(state, scheme);
+        let candidate_type = self.instantiate_use(state, scheme, site.source_span);
         self.unify(
             state,
             crate::checker::Expected(&site.anchor),
@@ -464,7 +534,11 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         for application in &site.applications {
             apply_application_constraints(
                 &mut state.subst,
-                &state.body_frame.rigid_vars,
+                &crate::checker::rigidity(
+                    &state.body_frame,
+                    &state.pending_impls,
+                    &state.abstract_vars,
+                ),
                 &candidate_type,
                 application,
             )
@@ -474,19 +548,21 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             })?;
             match &binding.declaration {
                 Decl::TraitMethod(_) => {
-                    let arguments = application
-                        .argument_types
-                        .iter()
-                        .map(|argument| self.apply_subst(state, argument))
-                        .collect::<Vec<_>>();
                     if let Some(dispatch) = self.try_resolve_selected_trait_method(
                         state,
                         selected,
-                        &arguments,
+                        &candidate_type,
                         application.call_span,
                     )? {
-                        let resolution =
-                            self.settle_dispatch(state, application.call_span, dispatch);
+                        let resolution = self.settle_dispatch(
+                            state,
+                            crate::program::DispatchUse {
+                                site: application.call_span,
+                                reference: site.source_span,
+                                callee_type: &candidate_type,
+                            },
+                            dispatch,
+                        )?;
                         state
                             .method_resolutions
                             .resolved_calls
@@ -511,21 +587,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             site.source_span,
             self.apply_subst(state, &candidate_type),
         );
-        state
-            .method_resolutions
-            .var_refs
-            .insert(site.source_span, VarRef::Global(selected.clone()));
-        if binding.callable().is_some_and(|callable| {
-            matches!(
-                callable.origin,
-                CallableOrigin::Plain | CallableOrigin::TraitMethod { .. }
-            )
-        }) {
-            state
-                .body_frame
-                .user_fn_refs
-                .insert(site.source_span, selected.clone());
-        }
+        self.record_global_reference(state, site.source_span, selected.clone());
         Ok(())
     }
 
@@ -579,10 +641,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             site.source_span,
             self.apply_subst(state, &site.anchor),
         );
-        state
-            .method_resolutions
-            .var_refs
-            .insert(site.source_span, VarRef::Global(selected.clone()));
+        self.record_global_reference(state, site.source_span, selected.clone());
         Ok(())
     }
 
@@ -689,13 +748,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             }
             _ => return false,
         };
-        if crate::unify::unify_with_rigid(
-            &mut subst,
-            &state.body_frame.rigid_vars,
-            &site.scrutinee,
-            &result,
-        )
-        .is_err()
+        if crate::unify::unify_in(&mut subst, &state.rigidity(), &site.scrutinee, &result).is_err()
         {
             return false;
         }
@@ -703,13 +756,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             .iter()
             .zip(&site.binder_anchors)
             .all(|(field, anchor)| {
-                crate::unify::unify_with_rigid(
-                    &mut subst,
-                    &state.body_frame.rigid_vars,
-                    field,
-                    anchor,
-                )
-                .is_ok()
+                crate::unify::unify_in(&mut subst, &state.rigidity(), field, anchor).is_ok()
             })
     }
 
@@ -729,7 +776,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             message: format!("selected declaration `{selected}` is not a constructor"),
             location: ErrorLocation::from_span(site.source_span),
         })?;
-        let candidate = self.instantiate(state, scheme);
+        let candidate = self.instantiate(state, scheme, site.source_span);
         let (fields, result) = match candidate {
             Type::ADT(..) if site.binder_anchors.is_empty() => (Vec::new(), candidate),
             Type::Fn(fields, result) if fields.len() == site.binder_anchors.len() => {

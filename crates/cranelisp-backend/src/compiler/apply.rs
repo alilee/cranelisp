@@ -125,14 +125,12 @@ where
     ) -> Result<Value, CranelispError> {
         // An ordinary Apply must never lower a macro's private clause body.
         // Check the exact typecheck-selected storage key before TCO, sparking,
-        // argument emission, or call emission. A local binding still wins
-        // before consulting a stale global carrier.
-        let ordinary_target = apply_target.or_else(|| match callee {
+        // argument emission, or call emission.
+        let ordinary_target = apply_target.or(match callee {
             MonoExpr::Var {
-                name,
                 resolution: VarRef::Global(fq),
                 ..
-            } if !self.binds(name) => Some(fq),
+            } => Some(fq),
             _ => None,
         });
         if let Some(fq) = ordinary_target {
@@ -149,9 +147,8 @@ where
         //   this fn's storage identity `{ctx.current_module, current_fn_name}`
         //   (module AND symbol). typecheck records exactly this FQ for a genuine
         //   self-call and records NOTHING for a shadowing `let`/`fn`/param local
-        //   (which resolves at a deeper frame) — so a carrier-absent callee never
-        //   matches, falls through to `compile_var_apply`, whose local-binding
-        //   check finds the shadow and emits an indirect call (the `(defn s1 [x]
+        //   (which resolves at a deeper frame) — so a `VarRef::Local` callee never
+        //   matches, and `compile_var_apply` calls it as a closure value (the `(defn s1 [x]
         //   (let [s1 (fn [y] y)] (s1 x)))` §4.6 lexical-shadow case — LOCAL wins,
         //   no hang). The pre-S113 bare `*name == *fn_name` match was DELETED (not
         //   demoted to a fallback — the keyed-read-else-re-resolve hybrid
@@ -356,12 +353,12 @@ where
         // Regular function call: callee must be a Var referring to a known function,
         // a data constructor, or a local variable holding a closure.
         if let MonoExpr::Var {
-            name,
             span: var_span,
+            resolution,
             ..
         } = callee
         {
-            return self.compile_var_apply(node, name, *var_span, callee, args, span, saved_tail);
+            return self.compile_var_apply(node, resolution, *var_span, args, span, saved_tail);
         }
 
         // Callee is not a variable: a computed closure value.
@@ -382,7 +379,7 @@ where
         let callee_val = operands.evaluated_callee(span)?;
         self.in_tail_position = saved_tail;
         let result = self.compile_closure_call(callee_val, &operands.values, span)?;
-        self.emit_closure_dec(callee_val, span);
+        self.emit_closure_dec(callee_val, span)?;
         Ok(result)
     }
 
@@ -509,20 +506,13 @@ where
                     self.in_tail_position = saved_tail;
                     self.compile_bind_inline(&arg_vals, input_disposer, span)
                 }
-                // `select` takes one owned branch `Vec (IO a)`; `race a b`
-                // builds the same `IO_TAG_SELECT` node over a 2-element branch
-                // Vec of its operands (`io-trampoline.md` §16.2/§16.3/§16.4).
+                // `select` takes one owned branch `Vec (IO a)`
+                // (`io-trampoline.md` §16.2/§16.4).
                 IoCombinator::Select => {
                     let result_disposer = self.result_disposer_for_select_expr(&args[0], span)?;
                     let arg_vals = self.compile_operands(node)?.values;
                     self.in_tail_position = saved_tail;
                     self.compile_select(&arg_vals, result_disposer, span)
-                }
-                IoCombinator::Race => {
-                    let result_disposer = self.result_disposer_for_io_expr(&args[0], span)?;
-                    let branch_vals = self.compile_operands(node)?.values;
-                    self.in_tail_position = saved_tail;
-                    self.compile_race(&branch_vals, result_disposer, span)
                 }
                 // The runtime timer poll leaf (`reactor.md` §2.18): an
                 // `IO_TAG_EFFECT_POLL` node whose `code_ptr` is the runtime symbol
@@ -832,14 +822,9 @@ where
                 message: format!("selected callable target '{target:?}' has no concrete GOT slot"),
                 location: ErrorLocation::from_span(span),
             })?;
-        let got_symbol = crate::compiler::got_data_symbol_name(&owner.module);
         let data_id = self
-            .module
-            .declare_data(&got_symbol, cranelift_module::Linkage::Import, false, false)
-            .map_err(|error| CranelispError::CodegenError {
-                message: format!("failed to declare GOT data '{got_symbol}': {error}"),
-                location: ErrorLocation::from_span(span),
-            })?;
+            .ctx
+            .import_module_got(self.module, &owner.module, span)?;
         self.emit_got_indirect_call_via_data_id(data_id, slot, &arg_vals)
     }
 
@@ -938,79 +923,36 @@ where
         )
     }
 
-    /// Compile a function application where the callee is a Var.
-    /// Dispatches between data constructor, local closure, and direct call.
-    #[allow(clippy::too_many_arguments)]
+    /// Compile a function application whose callee is a variable. A local
+    /// callee is a closure value; a global one is a constructor or a keyed
+    /// direct call on its storage key.
     fn compile_var_apply(
         &mut self,
         node: &MonoExpr,
-        name: &Symbol,
+        resolution: &VarRef,
         var_span: Span,
-        callee: &MonoExpr,
         args: &[MonoExpr],
         span: Span,
         saved_tail: bool,
     ) -> Result<Value, CranelispError> {
-        // === Locals-BEFORE-keyed-read (S110 W1, FIXME 0619 item 2 — the §1.1
-        // pinned invariant). ===
-        // The environment/locals binding is checked FIRST, before ANY keyed read
-        // of the callee `Var`'s `resolved_target`. The producer's self-recursion
-        // carve-out over-matches a same-named local (it records the enclosing
-        // fn's storage FQ on a shadowing local Var), so a keyed read taken before
-        // the locals check would mis-dispatch a local closure call to the
-        // carrier's FQ. Checking the local bindings first makes a shadowing local
-        // unconditionally win the closure-call path — the carrier is never
-        // consulted for it.
-        if self.binds(name) {
-            return self.compile_owned_closure_call(node, span, saved_tail);
-        }
-
-        // The callee `Var`'s carrier — the terminal STORAGE key typecheck
-        // resolved (§1.1.2). Computed ONCE here and reused by both the S3/S4
-        // ctor branch and the S5/S7 direct-call branch. For a construction-
-        // position ctor this is now the CANONICAL `m/Type.Ctor` `member_key`
-        // (the W1.1/0620 recorder flip records `resolved.storage_fq()`, not the
-        // bare alias), so the keyed `ctor_meta_at` read below lands on the real
-        // `DefKind::Constructor` `Def` — a direct read, NO chain-follow.
-        // S114 carrier flip (backend-keyed-consumer.md §1): the callee `Var`'s
-        // typed verdict. Exhaustive on the closed `VarRef` sum (no `_` arm):
-        // `Global` carries the storage FQ the keyed reads consume; `Local` is a
-        // scope-stack reference (its slot is backend-side) — `None` here, so it
-        // falls through to `compile_direct_call`, whose carrier-miss is the loud
-        // hard error (Rev-2, never a re-resolve). A `Local` reaching here has
-        // already missed the locals-first binding check above.
-        let callee_target = match callee {
-            MonoExpr::Var { resolution, .. } => match resolution {
-                VarRef::Global(fq) => Some(fq),
-                VarRef::Local { .. } => None,
-            },
-            _ => None,
+        let fq = match resolution {
+            VarRef::Local { .. } => return self.compile_owned_closure_call(node, span, saved_tail),
+            VarRef::Global(fq) => fq,
         };
 
-        // === S3/S4 — data-constructor call (keyed, S110 W1). ===
-        // Flipped from the legacy `lookup_constructor` chain-follow to the keyed
-        // `ctor_meta_at` read off the callee's carrier — now safe because the
-        // producer records the canonical `member_key` for ctors (FIXME 0620
-        // recorder flip). This removes the last apply-site caller of
-        // `lookup_constructor` (Rev-2 §1.2: the ctor kind flips whole, no
-        // hybrid; the value-position nullary/ctor-as-value sites are the
-        // untouched-legacy W2 kinds). A non-ctor carrier (or a fn callee)
-        // returns `None` from `extract_constructor` and falls through to the
-        // S5/S7 keyed direct-call arm below. Covers data AND nullary ctors so no
-        // ctor Var callee reaches `compile_direct_call`.
-        let callee_ctor = match callee_target {
-            Some(fq) => self
-                .ctx
-                .ctor_meta_at(fq)
-                .map_err(|short| short.refusal(fq, span))?,
-            None => None,
-        };
+        // A constructor callee is recognised by a keyed `ctor_meta_at` read
+        // off the storage key, which for a sum constructor is its canonical
+        // `m/Type.Ctor` member key.
+        let callee_ctor = self
+            .ctx
+            .ctor_meta_at(fq)
+            .map_err(|short| short.refusal(fq, span))?;
         if let Some((type_name, meta)) = callee_ctor {
             let field_count = meta.fields.len();
             if args.len() != field_count {
                 return Err(CranelispError::CodegenError {
                     message: format!(
-                        "constructor '{name}' expects {field_count} args, got {}",
+                        "constructor '{fq}' expects {field_count} args, got {}",
                         args.len()
                     ),
                     location: ErrorLocation::from_span(span),
@@ -1025,17 +967,11 @@ where
             return self.emit_adt_construct(meta.tag, construct, span);
         }
 
-        // S5/S7 — user function (keyed): moded consuming convention (§3.1). A bare
-        // `Var` callee with no resolved_call reaches dispatch here; the keyed read
-        // of the callee `Var`'s carrier (`callee_target`, computed above) keys the
-        // per-position elision + GOT dispatch off the resolved callee,
-        // byte-identical when the callee carries no summary. The ctor kind was
-        // fully handled above, so a `None` carrier here is a genuine non-ctor
-        // reference (a hard error downstream if the carrier is absent — Rev-2,
-        // never a fall-through to the scan).
+        // A user function: moded consuming convention (§3.1), keyed on the
+        // callee's storage key.
         let arg_vals = self.compile_operands(node)?.values;
         self.in_tail_position = saved_tail;
-        self.compile_direct_call(name, &arg_vals, var_span, callee_target)
+        self.compile_direct_call(&fq.symbol, &arg_vals, var_span, Some(fq))
     }
 
     /// Evaluate the operands `node` consumes, in the shared operand order
@@ -1207,14 +1143,7 @@ where
 
         // GOT-indirect through the callee's slot in its storage module's GOT
         // (§5.1), the same shape in JIT and object code.
-        let got_sym = crate::compiler::got_data_symbol_name(&home);
-        let data_id = self
-            .module
-            .declare_data(&got_sym, cranelift_module::Linkage::Import, false, false)
-            .map_err(|e| CranelispError::CodegenError {
-                message: format!("failed to declare GOT data '{}': {e}", got_sym),
-                location: ErrorLocation::from_span(span),
-            })?;
+        let data_id = self.ctx.import_module_got(self.module, &home, span)?;
         let node_val = self.emit_got_indirect_call_via_data_id(data_id, slot, arg_vals)?;
         // A platform effect's node carries its statically known name, stamped
         // at construction so the fault guard can report it even when the
@@ -1430,14 +1359,7 @@ where
         let leaf_args = arg_vals;
 
         // 1. GOT-load the poll-fn (the shared load prefix — NO call at the site).
-        let got_sym = crate::compiler::got_data_symbol_name(module_path);
-        let data_id = self
-            .module
-            .declare_data(&got_sym, cranelift_module::Linkage::Import, false, false)
-            .map_err(|e| CranelispError::CodegenError {
-                message: format!("failed to declare platform GOT data '{got_sym}': {e}"),
-                location: ErrorLocation::from_span(span),
-            })?;
+        let data_id = self.ctx.import_module_got(self.module, module_path, span)?;
         let poll_fn = self.emit_got_slot_load(data_id, slot);
 
         // 2. Build the state-closure: env = result slot + one capture per arg.
@@ -1926,8 +1848,12 @@ where
     }
 
     /// Emit RC dec for a temporary closure value, using the shared method.
-    pub(crate) fn emit_closure_dec(&mut self, closure_val: Value, _span: Span) {
-        self.emit_closure_dec_inline(closure_val, self.ctx.dealloc_func_id);
+    pub(crate) fn emit_closure_dec(
+        &mut self,
+        closure_val: Value,
+        span: Span,
+    ) -> Result<(), CranelispError> {
+        self.emit_closure_dec_inline(closure_val, self.ctx.dealloc_func_id, span)
     }
 }
 
@@ -2051,7 +1977,7 @@ pub(crate) const VEC_PRIMITIVES: &[&str] = &["vec-get", "vec-set", "vec-push", "
 /// readers consume it:
 ///
 /// 1. **The lenient apply-argument spark exclusion** (`compile_apply`,
-///    `lenient-eval.md` §2.5). `bind`, `race` and `select` take IO
+///    `lenient-eval.md` §2.5). `bind` and `select` take IO
 ///    computations the trampoline runs, NOT values to force on the rayon spark
 ///    pool — sparking them is semantically wrong. `sleep` and `pure` take a
 ///    value; a unary call never meets the at-least-two spark gate, so excluding
@@ -2068,7 +1994,6 @@ pub(crate) const VEC_PRIMITIVES: &[&str] = &["vec-get", "vec-set", "vec-push", "
 pub(crate) enum IoCombinator {
     Bind,
     Select,
-    Race,
     Sleep,
     Pure,
 }
@@ -2081,7 +2006,6 @@ impl IoCombinator {
         Some(match name {
             "bind" => Self::Bind,
             "select" => Self::Select,
-            "race" => Self::Race,
             "sleep" => Self::Sleep,
             "pure" => Self::Pure,
             _ => return None,
@@ -2168,10 +2092,6 @@ where
             HostPromisedLowering::Io(IoCombinator::Bind) => {
                 let disposer = self.result_disposer_for_io(first()?, span)?;
                 self.compile_bind_inline(operands, disposer, span)
-            }
-            HostPromisedLowering::Io(IoCombinator::Race) => {
-                let disposer = self.result_disposer_for_io(first()?, span)?;
-                self.compile_race(operands, disposer, span)
             }
             HostPromisedLowering::Io(IoCombinator::Select) => {
                 let disposer = self.result_disposer_for_select(first()?, span)?;

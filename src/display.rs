@@ -5,13 +5,13 @@
 // layout constants from cranelisp-backend::heap; depends on cranelisp-types
 // for type definitions and cranelisp-intrinsics for string access.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use dashmap::DashMap;
 
 use cranelisp_types::{
     ConcreteType, FQTypeName, ModuleFullPath, PrimitiveNaming, Scheme, SumRepr, SumWord, Symbol,
-    SymbolTable, Type, TypeDefInfo, TypeId, VarNaming, render_type, sum_repr,
+    SymbolTable, TraitBound, Type, TypeDefInfo, TypeId, VarNaming, render_type, sum_repr,
 };
 
 use cranelisp_intrinsics::alloc::HeapAdt;
@@ -166,108 +166,178 @@ pub(crate) fn format_scheme_display_doc(
 /// This is the single source of truth (Principle 7) for "scheme → type
 /// string" used by both the definition-display path (`format_scheme_display`
 /// / `format_def_entry`) and the `/list` per-symbol line
-/// (`repl.rs::handle_list`). It normalizes type variables to consecutive
-/// lowercase letters (`t1` → `a`) via `type_var_names` and qualifies
-/// primitive/ADT names (`Int` → `primitives/Int`). When the scheme carries
-/// constraints, every constrained var occurrence in parameter position is
-/// shown as `:TraitName var` (spec §3.5.1); an unconstrained scheme renders
-/// as the plain qualified type.
+/// (`repl.rs::handle_list`). Type variables are lettered `a`, `b`, … in the
+/// order the line prints them, and primitive/ADT names are qualified
+/// (`Int` → `primitives/Int`). An unconstrained scheme renders as the plain
+/// qualified type; a constrained one places its bounds as
+/// [`SchemeLine`] states.
 pub fn format_scheme_type(scheme: &Scheme) -> String {
-    let var_names = cranelisp_types::type_var_names(&scheme.ty);
-
     if scheme.constraints.is_empty() {
-        // No constraints: the plain qualified+normalized type via the shared walk
-        // (S87 consolidation, FIXME 0420). Reuse the var_names so normalization
-        // is identical to the constrained path.
+        let var_names = cranelisp_types::type_var_names(&scheme.ty);
         return render_type(
             &scheme.ty,
             PrimitiveNaming::Qualified,
             VarNaming::Lettered(&var_names),
         );
     }
-
-    // Build a map from TypeId to the canonical constraint-trait identities for
-    // quick lookup.  The typechecker has already resolved these names; display
-    // must consume that settled identity rather than narrowing it back to a
-    // bare name and trying to qualify it again later.
-    let mut constraint_map: HashMap<TypeId, Vec<String>> = HashMap::new();
-    for (type_id, traits) in &scheme.constraints {
-        let mut trait_strs: Vec<String> = traits.iter().map(ToString::to_string).collect();
-        trait_strs.sort();
-        constraint_map.insert(*type_id, trait_strs);
-    }
-
-    format_type_with_inline_constraints(&scheme.ty, &var_names, &constraint_map, false)
+    SchemeLine::new(scheme).render(&scheme.ty, Position::Structural)
 }
 
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/// Format a type with inline constraint annotations (spec §1.3, §1.4).
+/// Where a type is printed in a scheme's line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Position {
+    /// A whole function parameter, at any depth of the function structure.
+    Parameter,
+    /// The function structure itself: the line's root and a result.
+    Structural,
+    /// Inside an applied type's arguments or a bound's binding.
+    Nested,
+}
+
+/// One constrained scheme's displayed line (`design/int/s130-src-defects.md`
+/// §9.1), decided in the order it prints, so its lettering is the print order.
 ///
-/// Type names are fully qualified. Inside function param lists (`in_params = true`):
-///   every occurrence of constrained var: `:TraitName var` (spec §3.5.1)
-/// Outside param lists (return type, ADT args): vars are always bare.
-///
-/// S87 (FIXME 0420, §4.4 approach (a)): this renderer is REPL-display-specific —
-/// the `:TraitName var` decoration in param position is a `cranelisp-types`
-/// boundary crate must NOT own (Principle 1). It therefore keeps its own
-/// recursion to thread `in_params`, but routes every variant that carries NO
-/// constraint decoration — the primitive leaves, `ADT`, and `TyConApp` (vars
-/// inside ADT/TyConApp args are always rendered bare) — through the shared
-/// `cranelisp_types::render_type` walk with FQ primitives + lettered vars.
-/// Only the `Fn` structure (which must thread `in_params`) and the constrained
-/// `Var`-in-params decoration stay local.
-fn format_type_with_inline_constraints(
-    ty: &Type,
-    var_names: &HashMap<TypeId, String>,
-    constraints: &HashMap<TypeId, Vec<String>>,
-    in_params: bool,
-) -> String {
-    match ty {
-        Type::Fn(params, ret) => {
-            let parts: Vec<String> = params
-                .iter()
-                .map(|p| format_type_with_inline_constraints(p, var_names, constraints, true))
-                .collect();
-            let ret_s = format_type_with_inline_constraints(ret, var_names, constraints, false);
-            format!("(Fn [{}] {ret_s})", parts.join(" "))
+/// - A bound is `:Trait`, or `:(Trait binding)` for an impl-fixed trait; one
+///   variable's bounds are ordered by trait name.
+/// - A bound is written on every occurrence of its variable in a parameter
+///   position. A bounded variable with no such occurrence has its bounds
+///   written once, at its first printed occurrence.
+/// - A binding is always written (Q-0005 answer A, the current reading). A
+///   bound on a constructor variable is not written (Q-0016 answer B, today's
+///   output); each answer is the one predicate named for it below.
+/// - The `t{id}` fallback past 26 letters is `type_var_names`'s.
+struct SchemeLine<'s> {
+    bounds: HashMap<TypeId, Vec<&'s TraitBound>>,
+    parameter_variables: HashSet<TypeId>,
+    letters: HashMap<TypeId, String>,
+    placed: HashSet<TypeId>,
+}
+
+impl<'s> SchemeLine<'s> {
+    fn new(scheme: &'s Scheme) -> Self {
+        let bounds = scheme
+            .constraints
+            .iter()
+            .filter(|(_, bounds)| !bounds.is_empty())
+            .map(|(id, bounds)| {
+                let mut bounds: Vec<&TraitBound> = bounds.iter().collect();
+                bounds.sort_by_key(|bound| bound.trait_name.to_string());
+                (*id, bounds)
+            })
+            .collect();
+        let mut parameter_variables = HashSet::new();
+        collect_parameter_variables(&scheme.ty, &mut parameter_variables);
+        SchemeLine {
+            bounds,
+            parameter_variables,
+            letters: HashMap::new(),
+            placed: HashSet::new(),
         }
-        Type::Var(id) => {
-            let var_name = var_names
-                .get(id)
-                .cloned()
-                .unwrap_or_else(|| format!("t{id}"));
-            if in_params {
-                if let Some(traits) = constraints.get(id) {
-                    // Every occurrence in params: show `:TraitName var`
-                    let trait_prefix: Vec<String> =
-                        traits.iter().map(|t| format!(":{t}")).collect();
-                    format!("{} {var_name}", trait_prefix.join(" "))
-                } else {
-                    // Unconstrained var in params: bare name
-                    var_name
-                }
-            } else {
-                // Outside params (return type, etc.): always bare
-                var_name
+    }
+
+    fn letter(&mut self, id: TypeId) -> String {
+        let next = self.letters.len();
+        self.letters
+            .entry(id)
+            .or_insert_with(|| match u8::try_from(next) {
+                Ok(index) if index < 26 => char::from(b'a' + index).to_string(),
+                _ => format!("t{id}"),
+            })
+            .clone()
+    }
+
+    fn render(&mut self, ty: &Type, position: Position) -> String {
+        match ty {
+            Type::Fn(params, ret) => {
+                let parameter = match position {
+                    Position::Nested => Position::Nested,
+                    Position::Parameter | Position::Structural => Position::Parameter,
+                };
+                let result = match position {
+                    Position::Nested => Position::Nested,
+                    Position::Parameter | Position::Structural => Position::Structural,
+                };
+                let parts: Vec<String> = params.iter().map(|p| self.render(p, parameter)).collect();
+                let ret_s = self.render(ret, result);
+                format!("(Fn [{}] {ret_s})", parts.join(" "))
             }
+            Type::Var(id) => {
+                let written = self.bounds.contains_key(id)
+                    && match position {
+                        Position::Parameter => true,
+                        Position::Structural | Position::Nested => {
+                            !self.parameter_variables.contains(id) && self.placed.insert(*id)
+                        }
+                    };
+                if written {
+                    self.placed.insert(*id);
+                    let bounds = self.bounds_text(*id);
+                    format!("{bounds} {}", self.letter(*id))
+                } else {
+                    self.letter(*id)
+                }
+            }
+            Type::ADT(fqtn, args) if !args.is_empty() => {
+                let args: Vec<String> = args
+                    .iter()
+                    .map(|arg| self.render(arg, Position::Nested))
+                    .collect();
+                format!("({fqtn} {})", args.join(" "))
+            }
+            // Q-0016 answer B: a constructor variable's bound is not written.
+            Type::TyConApp(id, args) => {
+                let head = self.letter(*id);
+                if args.is_empty() {
+                    head
+                } else {
+                    let args: Vec<String> = args
+                        .iter()
+                        .map(|arg| self.render(arg, Position::Nested))
+                        .collect();
+                    format!("({head} {})", args.join(" "))
+                }
+            }
+            Type::Int | Type::Bool | Type::String | Type::Float | Type::ADT(..) => render_type(
+                ty,
+                PrimitiveNaming::Qualified,
+                VarNaming::Lettered(&HashMap::new()),
+            ),
         }
-        // Primitives, ADT, and TyConApp carry no `:TraitName` decoration (vars in
-        // their args are always rendered bare), so they delegate fully to the
-        // shared walk — FQ primitives + lettered vars, byte-identical to the
-        // former local arms.
-        Type::Int
-        | Type::Bool
-        | Type::String
-        | Type::Float
-        | Type::ADT(_, _)
-        | Type::TyConApp(_, _) => render_type(
-            ty,
-            PrimitiveNaming::Qualified,
-            VarNaming::Lettered(var_names),
-        ),
+    }
+
+    /// `id`'s bounds, each binding rendered in turn so its variables are
+    /// lettered where they print.
+    fn bounds_text(&mut self, id: TypeId) -> String {
+        let bounds = self.bounds.get(&id).cloned().unwrap_or_default();
+        let parts: Vec<String> = bounds
+            .iter()
+            .map(|bound| match &bound.binding {
+                None => format!(":{}", bound.trait_name),
+                Some(binding) => {
+                    let binding = self.render(binding, Position::Nested);
+                    format!(":({} {binding})", bound.trait_name)
+                }
+            })
+            .collect();
+        parts.join(" ")
+    }
+}
+
+/// The variables that are a whole function parameter somewhere in `ty`'s
+/// function structure; an applied type's arguments are not that structure.
+fn collect_parameter_variables(ty: &Type, out: &mut HashSet<TypeId>) {
+    if let Type::Fn(params, ret) = ty {
+        for param in params {
+            if let Type::Var(id) = param {
+                out.insert(*id);
+            }
+            collect_parameter_variables(param, out);
+        }
+        collect_parameter_variables(ret, out);
     }
 }
 
@@ -949,7 +1019,125 @@ mod tests {
         assert_eq!(s, ":primitives/Float 2.5");
     }
 
+    // --- the scheme line with impl-fixed bindings (s130-src-defects.md §9.1) ---
+
+    fn user_trait(name: &str) -> FQTraitName {
+        FQTraitName::new(ModuleFullPath::from("user"), name.into())
+    }
+
+    fn bound_on(trait_name: &str, binding: Option<Type>) -> TraitBound {
+        TraitBound {
+            trait_name: user_trait(trait_name),
+            binding,
+        }
+    }
+
+    fn line(
+        type_vars: Vec<TypeId>,
+        constraints: Vec<(TypeId, Vec<TraitBound>)>,
+        ty: Type,
+    ) -> String {
+        format_scheme_type(&Scheme {
+            type_vars,
+            constraints: constraints.into_iter().collect(),
+            ty,
+        })
+    }
+
+    fn opt(arg: Type) -> Type {
+        Type::ADT(
+            FQTypeName::new(ModuleFullPath::from("user"), "Opt".into()),
+            vec![arg],
+        )
+    }
+
+    // spec: repl/spec/01-display-format.md §1.4 — a binding is written as any
+    // type in the line is, and variables are lettered in print order.
+    #[test]
+    fn impl_fixed_bindings_print_in_their_bounds() {
+        let (sigma, alpha) = (900, 17);
+        let lookup = |binding| vec![bound_on("Lookup", Some(binding))];
+        let bool_fn = |params| Type::Fn(params, Box::new(Type::Bool));
+        assert_eq!(
+            line(
+                vec![sigma],
+                vec![(sigma, lookup(Type::Int))],
+                bool_fn(vec![Type::Var(sigma)])
+            ),
+            "(Fn [:(user/Lookup primitives/Int) a] primitives/Bool)"
+        );
+        assert_eq!(
+            line(
+                vec![alpha, sigma],
+                vec![(sigma, lookup(Type::Var(alpha)))],
+                bool_fn(vec![Type::Var(alpha), Type::Var(sigma)])
+            ),
+            "(Fn [a :(user/Lookup a) b] primitives/Bool)"
+        );
+        assert_eq!(
+            line(
+                vec![alpha, sigma],
+                vec![(sigma, lookup(Type::Var(alpha)))],
+                bool_fn(vec![Type::Var(sigma), Type::Var(alpha)])
+            ),
+            "(Fn [:(user/Lookup a) b a] primitives/Bool)"
+        );
+        // A variable that occurs only in a binding is lettered where it prints
+        // (Q-0005 answer A: the binding is written).
+        let lone = line(
+            vec![alpha, sigma],
+            vec![(sigma, lookup(Type::Var(alpha)))],
+            bool_fn(vec![Type::Var(sigma)]),
+        );
+        assert_eq!(lone, "(Fn [:(user/Lookup a) b] primitives/Bool)");
+        let numbered = lone
+            .as_bytes()
+            .windows(2)
+            .any(|pair| pair[0] == b't' && pair[1].is_ascii_digit());
+        assert!(!numbered, "no `t<id>` fallback: {lone}");
+    }
+
+    // spec: repl/spec/01-display-format.md §1.4 — a bound variable with no
+    // parameter occurrence has its bound written at its first printed
+    // occurrence (cell V1).
+    #[test]
+    fn bound_inside_an_applied_parameter_is_written_once_where_it_prints() {
+        let a = 5;
+        let disp = vec![(a, vec![bound_on("Disp", None)])];
+        assert_eq!(
+            line(
+                vec![a],
+                disp.clone(),
+                Type::Fn(
+                    vec![opt(Type::Var(a)), opt(Type::Var(a))],
+                    Box::new(Type::Int)
+                )
+            ),
+            "(Fn [(user/Opt :user/Disp a) (user/Opt a)] primitives/Int)"
+        );
+        // Negative: a parameter-position variable keeps today's placement and
+        // its other occurrences stay bare.
+        assert_eq!(
+            line(
+                vec![a],
+                disp,
+                Type::Fn(
+                    vec![opt(Type::Var(a)), Type::Var(a)],
+                    Box::new(Type::Var(a))
+                )
+            ),
+            "(Fn [(user/Opt a) :user/Disp a] a)"
+        );
+    }
+
     // --- format_scheme_display: constrained types ---
+
+    fn bare_bound(trait_name: FQTraitName) -> TraitBound {
+        TraitBound {
+            trait_name,
+            binding: None,
+        }
+    }
 
     // spec: spec/03-types.md §3.5.1 — constraint prefix repeated on every occurrence
     #[test]
@@ -961,10 +1149,10 @@ mod tests {
             type_vars: vec![var_id],
             constraints: HashMap::from([(
                 var_id,
-                vec![FQTraitName::new(
+                vec![bare_bound(FQTraitName::new(
                     ModuleFullPath::from("core.num"),
                     "Num".into(),
-                )],
+                ))],
             )]),
             ty: Type::Fn(
                 vec![Type::Var(var_id), Type::Var(var_id)],
@@ -986,8 +1174,14 @@ mod tests {
             constraints: HashMap::from([(
                 var_id,
                 vec![
-                    FQTraitName::new(ModuleFullPath::from("core.num"), "Num".into()),
-                    FQTraitName::new(ModuleFullPath::from("core.eq"), "Eq".into()),
+                    bare_bound(FQTraitName::new(
+                        ModuleFullPath::from("core.num"),
+                        "Num".into(),
+                    )),
+                    bare_bound(FQTraitName::new(
+                        ModuleFullPath::from("core.eq"),
+                        "Eq".into(),
+                    )),
                 ],
             )]),
             ty: Type::Fn(

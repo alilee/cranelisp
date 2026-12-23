@@ -8,7 +8,7 @@ fn parse_one(input: &str) -> Sexp {
 
 fn assert_symbol(sexp: &Sexp, expected: &str) {
     match sexp {
-        Sexp::Symbol(s, _) => assert_eq!(s, expected),
+        Sexp::Symbol(s, _, _) => assert_eq!(s, expected),
         other => panic!("expected Symbol({expected:?}), got {other:?}"),
     }
 }
@@ -420,7 +420,7 @@ fn annotation_fold_handles_compound_spaced_quoted_and_full_span_forms() {
     };
     assert!(matches!(annotation.as_ref(), Sexp::List(..)));
     assert!(
-        matches!(subject.as_ref(), Sexp::List(items, _) if matches!(&items[0], Sexp::Symbol(s, _) if s == "quote"))
+        matches!(subject.as_ref(), Sexp::List(items, _) if matches!(&items[0], Sexp::Symbol(s, _, _) if s == "quote"))
     );
     assert_eq!(span, Span::new(0, 20));
 }
@@ -439,8 +439,8 @@ fn annotation_fold_hoists_intervening_comments_before_the_node() {
     assert!(matches!(&forms[2], Sexp::Comment(text, _) if text == "still before subject"));
     assert!(
         matches!(&forms[3], Sexp::Annotated { annotation, subject, .. }
-            if matches!(annotation.as_ref(), Sexp::Symbol(s, _) if s == "Int")
-            && matches!(subject.as_ref(), Sexp::Symbol(s, _) if s == "value"))
+            if matches!(annotation.as_ref(), Sexp::Symbol(s, _, _) if s == "Int")
+            && matches!(subject.as_ref(), Sexp::Symbol(s, _, _) if s == "value"))
     );
 
     // The compilation reader discards the same comments but preserves the
@@ -460,10 +460,10 @@ fn annotation_comment_hoist_preserves_enclosing_list_order() {
     else {
         panic!()
     };
-    assert!(matches!(&items[0], Sexp::Symbol(s, _) if s == "before"));
+    assert!(matches!(&items[0], Sexp::Symbol(s, _, _) if s == "before"));
     assert!(matches!(&items[1], Sexp::Comment(text, _) if text == "attached"));
     assert!(matches!(&items[2], Sexp::Annotated { .. }));
-    assert!(matches!(&items[3], Sexp::Symbol(s, _) if s == "after"));
+    assert!(matches!(&items[3], Sexp::Symbol(s, _, _) if s == "after"));
 }
 
 // spec: 01-lexical §§1.2, 1.4.5 — comments do not satisfy an annotation's

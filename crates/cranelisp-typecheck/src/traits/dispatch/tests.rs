@@ -3,6 +3,7 @@
 //! content-unchanged, now a sibling of the code it exercises so attribution is
 //! structural, per METHOD §2.2 / Principle 23).
 
+use cranelisp_types::ReferenceScope;
 use cranelisp_types::{
     CranelispError, Defn, DefnVariant, Expr, ResolvedCall, Span, Symbol, TraitImpl, TraitName,
     Type, TypeExpr, TypeName, Visibility,
@@ -21,8 +22,16 @@ fn test_try_resolve_trait_method_success() {
 
     let impl_ = TraitImpl {
         head_con_var: None,
-        trait_name: cranelisp_types::TraitRef::new(None, TraitName::from("TestTrait")),
-        target: TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from("Int"))),
+        trait_name: cranelisp_types::TraitRef::new(
+            None,
+            TraitName::from("TestTrait"),
+            ReferenceScope::Enclosing,
+        ),
+        target: TypeExpr::Named(cranelisp_types::TypeRef::new(
+            None,
+            TypeName::from("Int"),
+            ReferenceScope::Enclosing,
+        )),
         type_constraints: vec![],
         methods: vec![Defn {
             name: Symbol::from("test-op"),
@@ -53,7 +62,7 @@ fn test_try_resolve_trait_method_success() {
 
     let result = tc.try_resolve_trait_method_self(
         &Symbol::from("test-op"),
-        &[Type::Int, Type::Int],
+        &method_type(&[Type::Int, Type::Int]),
         Span::SYNTHETIC,
     );
     let result = result.expect("should not error");
@@ -71,7 +80,10 @@ fn test_try_resolve_trait_method_success() {
         assert_eq!(impl_type.name.as_ref(), "Int");
         // S102 4th lossy-head cure: the `$Type` suffix carries FQ nominal
         // identity (`primitives/Int`), lock-step with the definition side.
-        assert_eq!(mangled_name.as_ref(), "TestTrait.test-op$primitives/Int");
+        assert_eq!(
+            mangled_name.as_ref(),
+            "TestTrait.test-op$primitives/Int$test"
+        );
         // S110 W0.1b (§1.1.1): the carrier's storage module is the impl-writer's
         // module, read off the `TraitImpl` shell. `tc_with_prims` sets the
         // fixture's current module to `test`, where both trait + impl are
@@ -106,7 +118,10 @@ fn resolved_target_cross_module_trait_method_records_impl_writer_module() {
             TypeName::from("Int"),
         ),
         cranelisp_types::ModuleFullPath::from("writermod"),
-        vec![Symbol::from("test-op")],
+        vec![cranelisp_types::ImplMethod {
+            name: Symbol::from("test-op"),
+            source: cranelisp_types::ImplMethodSource::Written,
+        }],
         Visibility::Public,
         Symbol::from("TestTrait.Int"),
     );
@@ -118,7 +133,7 @@ fn resolved_target_cross_module_trait_method_records_impl_writer_module() {
     let result = tc
         .try_resolve_trait_method_self(
             &Symbol::from("test-op"),
-            &[Type::Int, Type::Int],
+            &method_type(&[Type::Int, Type::Int]),
             Span::SYNTHETIC,
         )
         .expect("should not error");
@@ -133,7 +148,10 @@ fn resolved_target_cross_module_trait_method_records_impl_writer_module() {
                 "writermod",
                 "carrier must name the impl-writer's module, not current_module"
             );
-            assert_eq!(mangled_name.as_ref(), "TestTrait.test-op$primitives/Int");
+            assert_eq!(
+                mangled_name.as_ref(),
+                "TestTrait.test-op$primitives/Int$test"
+            );
         }
         other => panic!("expected a TraitMethod resolution, got {other:?}"),
     }
@@ -165,7 +183,7 @@ fn dotted_trait_method_dispatches_through_imported_trait_head() {
     let dispatch = |tc: &mut TestFixture| {
         tc.try_resolve_trait_method_self(
             &Symbol::from("TestTrait.test-op"),
-            &[Type::Int, Type::Int],
+            &method_type(&[Type::Int, Type::Int]),
             Span::SYNTHETIC,
         )
         .expect("should not error")
@@ -184,7 +202,7 @@ fn dotted_trait_method_dispatches_through_imported_trait_head() {
                 assert_eq!(method_name.as_ref(), "test-op", "{route}");
                 assert_eq!(
                     mangled_name.as_ref(),
-                    "TestTrait.test-op$primitives/Int",
+                    "TestTrait.test-op$primitives/Int$test",
                     "{route}"
                 );
             }
@@ -231,7 +249,7 @@ fn dotted_trait_method_dispatch_rejects_ambiguous_trait_head() {
 
     let result = tc.try_resolve_trait_method_self(
         &Symbol::from("TestTrait.test-op"),
-        &[Type::Int, Type::Int],
+        &method_type(&[Type::Int, Type::Int]),
         Span::SYNTHETIC,
     );
     let Err(error) = result else {
@@ -254,7 +272,7 @@ fn test_try_resolve_trait_method_no_impl() {
 
     let result = tc.try_resolve_trait_method_self(
         &Symbol::from("test-op"),
-        &[Type::Bool, Type::Bool],
+        &method_type(&[Type::Bool, Type::Bool]),
         Span::SYNTHETIC,
     );
     assert!(result.is_err());
@@ -309,7 +327,7 @@ fn no_impl_diagnostic_renders_type_fully_qualified() {
     let err = tc
         .try_resolve_trait_method_self(
             &Symbol::from("test-op"),
-            &[widget.clone(), widget],
+            &method_type(&[widget.clone(), widget]),
             Span::SYNTHETIC,
         )
         .expect_err("missing impl must be a type error");
@@ -340,14 +358,15 @@ fn nullary_return_poly_method_dispatches_on_return_type() {
     let mut tc = tc_with_prims();
     register_nullary_rp_int_impl(&mut tc);
 
-    // Simulate the post-inference recorded call return type: `(z)` fixed to
-    // Int by its call context. `try_resolve_trait_method` reads this from
-    // `expr_types` at the call span when there is no dispatch argument.
+    // `(z)` fixed to Int by its call context: the method's type at the use.
     let call_span = Span::new(10, 13);
-    tc.seed_expr_type(call_span, Type::Int);
 
     let result = tc
-        .try_resolve_trait_method_self(&Symbol::from("z"), &[], call_span)
+        .try_resolve_trait_method_self(
+            &Symbol::from("z"),
+            &Type::Fn(vec![], Box::new(Type::Int)),
+            call_span,
+        )
         .expect("should not error");
     let resolved = result.expect("nullary return-poly method must resolve to the Int impl");
     match resolved {
@@ -359,14 +378,14 @@ fn nullary_return_poly_method_dispatches_on_return_type() {
         } => {
             assert_eq!(method_name.as_ref(), "z");
             assert_eq!(impl_type.name.as_ref(), "Int");
-            assert_eq!(mangled_name.as_ref(), "NullaryRP.z$primitives/Int");
+            assert_eq!(mangled_name.as_ref(), "NullaryRP.z$primitives/Int$test");
         }
         other => panic!("expected TraitMethod resolution, got {other:?}"),
     }
 }
 
-// spec: 07-traits §7.4 — NEGATIVE: when the call return type is NOT yet
-// fixed (no `expr_types` entry / still a var), a nullary return-poly method
+// spec: 07-traits §7.4 — NEGATIVE: when the result is NOT yet
+// fixed (still a var), a nullary return-poly method
 // must DEFER (`Ok(None)`), not guess an impl. The later deferred pass
 // resolves it once the context pins the type.
 #[test]
@@ -374,8 +393,8 @@ fn nullary_return_poly_method_defers_when_return_type_unfixed() {
     let mut tc = tc_with_prims();
     register_nullary_rp_int_impl(&mut tc);
 
-    // No expr_types entry seeded at the span → return type is unknown.
-    let result = tc.try_resolve_trait_method_self(&Symbol::from("z"), &[], Span::new(20, 23));
+    let result =
+        tc.try_resolve_trait_method_self(&Symbol::from("z"), &method_type(&[]), Span::new(20, 23));
     assert!(
         matches!(result, Ok(None)),
         "must defer when the return type is not yet fixed, got {result:?}"
@@ -388,7 +407,7 @@ fn test_try_resolve_non_trait_method() {
     let mut tc = tf_prims();
     let result = tc.try_resolve_trait_method_self(
         &Symbol::from("add-i64"),
-        &[Type::Int, Type::Int],
+        &method_type(&[Type::Int, Type::Int]),
         Span::SYNTHETIC,
     );
     assert!(matches!(result, Ok(None)));
@@ -416,8 +435,16 @@ fn test_try_resolve_with_inline_trait() {
     // Register impl Num for Int
     let impl_ = TraitImpl {
         head_con_var: None,
-        trait_name: cranelisp_types::TraitRef::new(None, TraitName::from("Num")),
-        target: TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from("Int"))),
+        trait_name: cranelisp_types::TraitRef::new(
+            None,
+            TraitName::from("Num"),
+            ReferenceScope::Enclosing,
+        ),
+        target: TypeExpr::Named(cranelisp_types::TypeRef::new(
+            None,
+            TypeName::from("Int"),
+            ReferenceScope::Enclosing,
+        )),
         type_constraints: vec![],
         methods: vec![Defn {
             name: Symbol::from("+"),
@@ -445,13 +472,17 @@ fn test_try_resolve_with_inline_trait() {
     tc.clear_transient_state();
 
     let result = tc
-        .try_resolve_trait_method_self(&Symbol::from("+"), &[Type::Int, Type::Int], Span::SYNTHETIC)
+        .try_resolve_trait_method_self(
+            &Symbol::from("+"),
+            &method_type(&[Type::Int, Type::Int]),
+            Span::SYNTHETIC,
+        )
         .expect("should not error");
     assert!(result.is_some());
     // NOTE: `Num.+`/Int hits the primitive short-circuit → `BuiltinFn`, so this
     // arm is not taken; kept FQ-consistent for the day the path changes.
     if let Some(ResolvedCall::TraitMethod { mangled_name, .. }) = result {
-        assert_eq!(mangled_name.as_ref(), "Num.+$primitives/Int");
+        assert_eq!(mangled_name.as_ref(), "Num.+$primitives/Int$test");
     }
 }
 
@@ -479,11 +510,19 @@ fn fqtn(module: &str, name: &str) -> cranelisp_types::FQTypeName {
 // spec: spec/07-traits.md §7.4 — mangled name carries the impl type identity.
 #[test]
 fn mangle_trait_method_carries_fq_home_qualified_head() {
-    let m = crate::traits::mangle_trait_method("Show", "show", &fqtn("primitives", "Int"));
-    assert_eq!(m, "Show.show$primitives/Int");
+    let m = crate::traits::mangle_trait_method(
+        &test_fqtn_trait("Show"),
+        "show",
+        &fqtn("primitives", "Int"),
+    );
+    assert_eq!(m, "Show.show$primitives/Int$test");
     // A user single-home ADT stays stable and unambiguous too.
-    let u = crate::traits::mangle_trait_method("Describe", "describe", &fqtn("user", "Point"));
-    assert_eq!(u, "Describe.describe$user/Point");
+    let u = crate::traits::mangle_trait_method(
+        &test_fqtn_trait("Describe"),
+        "describe",
+        &fqtn("user", "Point"),
+    );
+    assert_eq!(u, "Describe.describe$user/Point$test");
 }
 
 // (c) COLLISION cell — the crux, FAILING-FIRST on the bare-head grammar. Two
@@ -494,10 +533,18 @@ fn mangle_trait_method_carries_fq_home_qualified_head() {
 // spec: spec/03-types.md §3.8.4 — same bare name, different module ⇒ distinct.
 #[test]
 fn mangle_trait_method_distinct_for_same_bare_name_different_home() {
-    let a = crate::traits::mangle_trait_method("Describe", "describe", &fqtn("a", "Widget"));
-    let b = crate::traits::mangle_trait_method("Describe", "describe", &fqtn("b", "Widget"));
-    assert_eq!(a, "Describe.describe$a/Widget");
-    assert_eq!(b, "Describe.describe$b/Widget");
+    let a = crate::traits::mangle_trait_method(
+        &test_fqtn_trait("Describe"),
+        "describe",
+        &fqtn("a", "Widget"),
+    );
+    let b = crate::traits::mangle_trait_method(
+        &test_fqtn_trait("Describe"),
+        "describe",
+        &fqtn("b", "Widget"),
+    );
+    assert_eq!(a, "Describe.describe$a/Widget$test");
+    assert_eq!(b, "Describe.describe$b/Widget$test");
     assert_ne!(
         a, b,
         "same-bare-name-different-home types must not collide (§3.8.4)"
@@ -557,8 +604,8 @@ fn receiver_identity_head_grain_drops_type_args() {
         a, b,
         "both Vec instantiations share the head key (grain = receiver head)"
     );
-    let m = crate::traits::mangle_trait_method("Sizeable", "size", &a);
-    assert_eq!(m, "Sizeable.size$primitives/Vec");
+    let m = crate::traits::mangle_trait_method(&test_fqtn_trait("Sizeable"), "size", &a);
+    assert_eq!(m, "Sizeable.size$primitives/Vec$test");
 }
 
 // (b) LOCK-STEP end-to-end: the dispatch site's minted `mangled_name` MUST equal
@@ -578,7 +625,7 @@ fn dispatch_mangle_equals_definition_writeback_key_lockstep() {
     let result = tc
         .try_resolve_trait_method_self(
             &Symbol::from("test-op"),
-            &[Type::Int, Type::Int],
+            &method_type(&[Type::Int, Type::Int]),
             Span::SYNTHETIC,
         )
         .expect("should not error");
@@ -586,7 +633,7 @@ fn dispatch_mangle_equals_definition_writeback_key_lockstep() {
         Some(ResolvedCall::TraitMethod { mangled_name, .. }) => mangled_name.as_ref().to_string(),
         other => panic!("expected TraitMethod, got {other:?}"),
     };
-    assert_eq!(dispatch_key, "TestTrait.test-op$primitives/Int");
+    assert_eq!(dispatch_key, "TestTrait.test-op$primitives/Int$test");
     // The definition side must have written a Def entry under the SAME key.
     // Probe the symbol table directly by exact key: bare-name `lookup` would
     // mis-split the `/` in the FQ suffix as a module separator (the documented
@@ -602,8 +649,16 @@ fn dispatch_mangle_equals_definition_writeback_key_lockstep() {
 fn test_trait_int_impl() -> TraitImpl {
     TraitImpl {
         head_con_var: None,
-        trait_name: cranelisp_types::TraitRef::new(None, TraitName::from("TestTrait")),
-        target: TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from("Int"))),
+        trait_name: cranelisp_types::TraitRef::new(
+            None,
+            TraitName::from("TestTrait"),
+            ReferenceScope::Enclosing,
+        ),
+        target: TypeExpr::Named(cranelisp_types::TypeRef::new(
+            None,
+            TypeName::from("Int"),
+            ReferenceScope::Enclosing,
+        )),
         type_constraints: vec![],
         methods: vec![Defn {
             name: Symbol::from("test-op"),
@@ -660,7 +715,10 @@ fn trait_home_with_shells(receivers: &[cranelisp_types::FQTypeName]) -> TestFixt
             test_trait_fq(),
             receiver.clone(),
             cranelisp_types::ModuleFullPath::from("writermod"),
-            vec![Symbol::from("test-op")],
+            vec![cranelisp_types::ImplMethod {
+                name: Symbol::from("test-op"),
+                source: cranelisp_types::ImplMethodSource::Written,
+            }],
             Visibility::Public,
             Symbol::from(format!("TestTrait.{}", receiver.name)),
         );
@@ -683,12 +741,12 @@ fn impl_for_same_named_type_in_another_module_does_not_satisfy_trait() {
     let tc = trait_home_with_shells(&[fqtn("a", "U")]);
     let env = tc.env();
     assert_eq!(
-        env.trait_satisfaction(&test_trait_fq(), &adt("a", "U")),
+        env.bound_satisfaction(&tc.state, &test_trait_fq(), None, &adt("a", "U")),
         TraitSatisfaction::Satisfied
     );
     assert_eq!(
-        env.trait_satisfaction(&test_trait_fq(), &adt("b", "U")),
-        TraitSatisfaction::Unsatisfied,
+        env.bound_satisfaction(&tc.state, &test_trait_fq(), None, &adt("b", "U")),
+        TraitSatisfaction::Unsatisfied(Unsatisfied::NoImplementation),
         "`a/U`'s impl must not satisfy `b/U`"
     );
 }
@@ -700,12 +758,12 @@ fn impl_for_adt_named_int_does_not_satisfy_scalar_int() {
     let tc = trait_home_with_shells(&[fqtn("test", "Int")]);
     let env = tc.env();
     assert_eq!(
-        env.trait_satisfaction(&test_trait_fq(), &adt("test", "Int")),
+        env.bound_satisfaction(&tc.state, &test_trait_fq(), None, &adt("test", "Int")),
         TraitSatisfaction::Satisfied
     );
     assert_eq!(
-        env.trait_satisfaction(&test_trait_fq(), &Type::Int),
-        TraitSatisfaction::Unsatisfied,
+        env.bound_satisfaction(&tc.state, &test_trait_fq(), None, &Type::Int),
+        TraitSatisfaction::Unsatisfied(Unsatisfied::NoImplementation),
         "`test/Int`'s impl must not satisfy `primitives/Int`"
     );
 }
@@ -717,12 +775,12 @@ fn impl_for_scalar_int_does_not_satisfy_adt_named_int() {
     let tc = trait_home_with_shells(&[fqtn("primitives", "Int")]);
     let env = tc.env();
     assert_eq!(
-        env.trait_satisfaction(&test_trait_fq(), &Type::Int),
+        env.bound_satisfaction(&tc.state, &test_trait_fq(), None, &Type::Int),
         TraitSatisfaction::Satisfied
     );
     assert_eq!(
-        env.trait_satisfaction(&test_trait_fq(), &adt("test", "Int")),
-        TraitSatisfaction::Unsatisfied,
+        env.bound_satisfaction(&tc.state, &test_trait_fq(), None, &adt("test", "Int")),
+        TraitSatisfaction::Unsatisfied(Unsatisfied::NoImplementation),
         "`primitives/Int`'s impl must not satisfy `test/Int`"
     );
 }
@@ -737,7 +795,7 @@ fn dispatch_at_same_named_type_without_impl_is_no_impl_error() {
     let err = tc
         .try_resolve_trait_method_self(
             &Symbol::from("test-op"),
-            &[adt("b", "U"), adt("b", "U")],
+            &method_type(&[adt("b", "U"), adt("b", "U")]),
             located,
         )
         .expect_err("`b/U` has no impl of `TestTrait`");
@@ -753,7 +811,7 @@ fn dispatch_at_same_named_type_without_impl_is_no_impl_error() {
     let resolved = tc
         .try_resolve_trait_method_self(
             &Symbol::from("test-op"),
-            &[adt("a", "U"), adt("a", "U")],
+            &method_type(&[adt("a", "U"), adt("a", "U")]),
             Span::SYNTHETIC,
         )
         .expect("`a/U` has an impl");
@@ -763,7 +821,7 @@ fn dispatch_at_same_named_type_without_impl_is_no_impl_error() {
             impl_module,
             ..
         }) => {
-            assert_eq!(mangled_name.as_ref(), "TestTrait.test-op$a/U");
+            assert_eq!(mangled_name.as_ref(), "TestTrait.test-op$a/U$test");
             assert_eq!(impl_module.as_ref(), "writermod");
         }
         other => panic!("expected a TraitMethod resolution, got {other:?}"),
@@ -799,7 +857,7 @@ fn dispatch_of_scalar_beside_home_local_int_adt_mints_primitives_key_lockstep() 
     let result = tc
         .try_resolve_trait_method_self(
             &Symbol::from("test-op"),
-            &[Type::Int, Type::Int],
+            &method_type(&[Type::Int, Type::Int]),
             Span::SYNTHETIC,
         )
         .expect("the scalar impl exists");
@@ -811,7 +869,7 @@ fn dispatch_of_scalar_beside_home_local_int_adt_mints_primitives_key_lockstep() 
         }) => (mangled_name.as_ref().to_string(), impl_type),
         other => panic!("expected a TraitMethod resolution, got {other:?}"),
     };
-    assert_eq!(mangled_name, "TestTrait.test-op$primitives/Int");
+    assert_eq!(mangled_name, "TestTrait.test-op$primitives/Int$test");
     assert_eq!(impl_type, fqtn("primitives", "Int"));
     assert!(
         tc.symbol_table().get(mangled_name.as_str()).is_some(),
@@ -825,8 +883,8 @@ fn dispatch_of_scalar_beside_home_local_int_adt_mints_primitives_key_lockstep() 
 // and builtin table read that declaration's method name, never the spelling.
 // ===========================================================================
 
-fn resolve_written(tc: &mut TestFixture, written: &str, arg_types: &[Type]) -> ResolvedCall {
-    tc.try_resolve_trait_method_self(&Symbol::from(written), arg_types, Span::SYNTHETIC)
+fn resolve_written(tc: &mut TestFixture, written: &str, callee_type: &Type) -> ResolvedCall {
+    tc.try_resolve_trait_method_self(&Symbol::from(written), callee_type, Span::SYNTHETIC)
         .unwrap_or_else(|error| panic!("`{written}` must resolve: {error}"))
         .unwrap_or_else(|| panic!("`{written}` must dispatch"))
 }
@@ -847,14 +905,14 @@ fn trait_qualified_method_dispatches_to_the_bare_method_impl() {
             method_name,
             mangled_name,
             ..
-        } = resolve_written(&mut tc, written, &[Type::Int, Type::Int])
+        } = resolve_written(&mut tc, written, &method_type(&[Type::Int, Type::Int]))
         else {
             panic!("`{written}` must resolve to a TraitMethod");
         };
         assert_eq!(method_name.as_ref(), "test-op", "{written}");
         assert_eq!(
             mangled_name.as_ref(),
-            "TestTrait.test-op$primitives/Int",
+            "TestTrait.test-op$primitives/Int$test",
             "{written}"
         );
         assert!(tc.symbol_table().get(mangled_name.as_ref()).is_some());
@@ -870,20 +928,15 @@ fn trait_qualified_operator_dispatches_as_the_bare_spelling() {
 
     let mangles: Vec<String> = ["+", "Num.+"]
         .into_iter()
-        .map(
-            |written| match resolve_written(&mut tc, written, &[Type::Int, Type::Int]) {
+        .map(|written| {
+            match resolve_written(&mut tc, written, &method_type(&[Type::Int, Type::Int])) {
                 ResolvedCall::TraitMethod { mangled_name, .. } => mangled_name.to_string(),
                 other => panic!("`{written}` dispatches to the implementation, got {other:?}"),
-            },
-        )
+            }
+        })
         .collect();
     assert_eq!(mangles[0], mangles[1], "one mangle for both spellings");
-    assert_eq!(
-        mangles[0].matches('$').count(),
-        1,
-        "not doubled: {}",
-        mangles[0]
-    );
+    assert_eq!(mangles[0], "Num.+$primitives/Int$test", "not doubled");
 }
 
 // spec: spec/07-traits.md §7.4.2a — through call-position inference, a
@@ -921,7 +974,10 @@ fn trait_qualified_call_records_the_impl_mangle() {
     assert_eq!(tc.infer_expr_for_test(&mut call).unwrap(), Type::Int);
     match tc.state.method_resolutions.resolved_calls.get(&call_span) {
         Some(ResolvedCall::TraitMethod { mangled_name, .. }) => {
-            assert_eq!(mangled_name.as_ref(), "TestTrait.test-op$primitives/Int");
+            assert_eq!(
+                mangled_name.as_ref(),
+                "TestTrait.test-op$primitives/Int$test"
+            );
         }
         other => panic!("expected a TraitMethod resolution, got {other:?}"),
     }

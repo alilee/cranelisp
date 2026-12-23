@@ -7,7 +7,7 @@ use cranelift::prelude::*;
 use cranelift_module::Module;
 
 use cranelisp_types::{
-    CranelispError, ErrorLocation, FQSymbol, FQTypeName, ResolvedCall, Span, Symbol, Type, VarRef,
+    CranelispError, ErrorLocation, FQSymbol, FQTypeName, ResolvedCall, Span, Type,
 };
 
 use super::FnCompiler;
@@ -103,47 +103,17 @@ where
 
     // --- Variable reference ---
 
+    /// A global reference in value position, read by keyed lookups on its
+    /// storage key `fq`. A local reference is the ownership plan's and never
+    /// reaches here.
     pub(crate) fn compile_var(
         &mut self,
-        name: &Symbol,
+        fq: &FQSymbol,
         span: Span,
         resolved_call: Option<&ResolvedCall>,
         inferred_type: Option<&Type>,
-        // S114 carrier flip (`backend-keyed-consumer.md` §1; the S110 W2
-        // §4 S10–S18 seams): the Var's typed
-        // resolution verdict. `VarRef::Global(storage_fq)` drives every value-seam
-        // keyed read below; `VarRef::Local` is a scope-stack reference caught by
-        // the scope-chain lookup first (KC-N6) — a `Local` that MISSES every
-        // live binder is a hard producer/backend invariant failure carrying the binder
-        // identity (§2.7.2), never the old silent "undefined variable".
-        resolution: &VarRef,
     ) -> Result<Value, CranelispError> {
-        // A local reference is the plan's (`compile_expr` routes every planned
-        // occurrence to `compile_occurrence` first, so a shadowing local wins
-        // before any keyed read — KC-N6). A local reaching here was not
-        // planned, so its count cannot be known: that is an invariant breach.
-        if self.binds(name) {
-            return Err(CranelispError::CodegenError {
-                message: format!(
-                    "internal invariant violation: local reference '{name}' has no ownership \
-                     plan entry"
-                ),
-                location: ErrorLocation::from_span(span),
-            });
-        }
-
-        // Past the scope-stack read: convert the typed verdict to the keyed-read
-        // target. Exhaustive on the closed `VarRef` sum. A `VarRef::Local` here
-        // has no storage FQ — its keyed reads are all `None` (it can only match
-        // the binding lookup, which already missed), and it resolves to the
-        // hard invariant failure at the terminal below.
-        let resolved_target: Option<&FQSymbol> = match resolution {
-            VarRef::Global(fq) => Some(fq),
-            VarRef::Local { .. } => None,
-        };
-        if let Some(fq) = resolved_target {
-            self.ctx.ensure_language_callable_target(fq, span)?;
-        }
+        self.ctx.ensure_language_callable_target(fq, span)?;
 
         // Value-position trait-method reference (spec §7.6). Typecheck
         // annotates a bare `Expr::Var` that names a trait method used in value
@@ -158,7 +128,7 @@ where
                 _ => {
                     return Err(CranelispError::CodegenError {
                         message: format!(
-                            "value-position trait method '{name}' has a \
+                            "value-position trait method '{fq}' has a \
                              resolved_call but no Fn inferred_type to supply \
                              arity"
                         ),
@@ -172,7 +142,7 @@ where
         // A field-less constructor reference (e.g. `None`, `Red`), recognised by
         // a keyed `ctor_meta_at` read off the Var's carrier (§1.1.2), is built
         // through the single core emitter as its type's case says (§2.6.1).
-        if let Some((type_name, tag)) = self.fieldless_constructor(resolved_target, span)? {
+        if let Some((type_name, tag)) = self.fieldless_constructor(Some(fq), span)? {
             let repr = self.ctx.sum_repr_at(&type_name, span)?;
             return self.emit_adt_construct(tag, Construct::fieldless(repr), span);
         }
@@ -192,8 +162,8 @@ where
         // inferred `Fn` type rides along so the vec-query wrapper arm can
         // recover the per-site element type (§12.7). S110 W2 (S12): the gate is
         // now a keyed `is_callable_target` read off the Var's carrier.
-        if self.is_known_function(resolved_target) {
-            return self.compile_fn_as_value(name, span, inferred_type, resolved_target);
+        if self.is_known_function(Some(fq)) {
+            return self.compile_fn_as_value(fq, span, inferred_type);
         }
 
         // S110 W2 — the 0585 loud backstop (`backend-keyed-consumer.md` §7 leg 2).
@@ -205,44 +175,22 @@ where
         // variable` leak below. (The check-side §3.11 ambiguity gate is the
         // primary cure for an indeterminate top-level generic value; this backend
         // backstop is the honest floor for any producer gap that leaks past it.)
-        if let Some(fq) = resolved_target
-            && self.ctx.is_slotless_template_at(fq)
-        {
+        if self.ctx.is_slotless_template_at(fq) {
             return Err(CranelispError::CodegenError {
                 message: format!(
-                    "generic value reference '{name}' reached codegen without a \
+                    "generic value reference '{fq}' reached codegen without a \
                      mono instance"
                 ),
                 location: ErrorLocation::from_span(span),
             });
         }
 
-        // Terminal. S114 carrier flip (§2.7.2, unit obligation 4): a `VarRef::Local`
-        // reaching here MISSED the scope-stack read above — a hard producer/backend
-        // invariant failure (Principle 18), carrying the binder identity, NOT the
-        // old silent "undefined variable" (the `Local` constructor asserts typecheck
-        // bound this reference to a local, so a backend scope-stack miss is a
-        // contract breach). A `VarRef::Global` at the terminal is a genuinely
-        // undefined table reference (unreachable post-typecheck — the located
-        // `ViewBuildError::Unresolved` fires at `from_expr`) and keeps the message.
-        match resolution {
-            VarRef::Local {
-                binder,
-                binding_span,
-            } => Err(CranelispError::CodegenError {
-                message: format!(
-                    "internal invariant violation (VarRef::Local): binder '{binder}' \
-                     for reference '{name}' is absent from the backend scope stack \
-                     (binding-form span {}..{})",
-                    binding_span.start, binding_span.end
-                ),
-                location: ErrorLocation::from_span(span),
-            }),
-            VarRef::Global(_) => Err(CranelispError::CodegenError {
-                message: format!("undefined variable: {name}"),
-                location: ErrorLocation::from_span(span),
-            }),
-        }
+        // Unreachable after typecheck: `ViewBuildError::Unresolved` refuses an
+        // unresolved reference when the view is built.
+        Err(CranelispError::CodegenError {
+            message: format!("undefined variable: {fq}"),
+            location: ErrorLocation::from_span(span),
+        })
     }
 
     /// The type and tag of the field-less constructor the Var's carrier names.

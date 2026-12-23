@@ -112,12 +112,12 @@ The reservation is purely about *which bare names a library promotes to the prel
 - prescribe how operator symbols are bound — using them as trait methods is one library choice (§7.5).
 
 ## 11.5 Trace Support
-<!-- coverage: [S20] -->
+<!-- coverage: [Uncovered S130 — library module renamed; was S20] -->
 
-The `trace` form is a **root special form** — always available with no import and no module path (see [Section 2.3.10](02-grammar.md#2310-trace----execution-trace) and [Section 3.2.4](03-types.md#324-trace-type)); it is NOT a `primitives` entry and cannot be re-exported. The `Trace` ADT, `TraceCall` constructor, and field accessor functions (`name`, `params`, `result`, `children`, `nanos`) ARE compiler-seeded in the `primitives` module and are NOT auto-imported (the deliberate form/ADT asymmetry, see [Section 3.2.4](03-types.md#324-trace-type)). A standard library SHOULD re-export the ADT names and provide additional display functions through a `core.trace` module:
+The `trace` form is a **root special form** — always available with no import and no module path (see [Section 2.3.10](02-grammar.md#2310-trace----execution-trace) and [Section 3.2.4](03-types.md#324-trace-type)); it is NOT a `primitives` entry and cannot be re-exported. The `Trace` ADT, `TraceCall` constructor, and field accessor functions (`name`, `params`, `result`, `children`, `nanos`) ARE compiler-seeded in the `primitives` module and are NOT auto-imported (the deliberate form/ADT asymmetry, see [Section 3.2.4](03-types.md#324-trace-type)). A standard library SHOULD re-export the ADT names and provide additional display functions through a `core.tracing` module:
 
 ```clojure
-;; stdlib/core/trace.cl
+;; stdlib/core/tracing.cl
 (export [primitives [Trace TraceCall name params result children nanos]])
 
 ;; Display functions defined here:
@@ -126,4 +126,4 @@ The `trace` form is a **root special form** — always available with no import 
 ;; trace-call-string :: Trace -> String — call signature: "(name p1 p2 ...)"
 ```
 
-Users import the combined package: `(import [core [trace [*]]])` brings in the re-exported `Trace` ADT names and the display functions together (the `trace` form itself is always available without import). These are not part of the prelude because tracing is a developer tool, not a general-purpose facility.
+Users import the combined package: `(import [core [tracing [*]]])` brings in the re-exported `Trace` ADT names and the display functions together (the `trace` form itself is always available without import). These are not part of the prelude because tracing is a developer tool, not a general-purpose facility.

@@ -1211,3 +1211,222 @@ fn s127_1080_value_annotation_repl() {
 fn s127_1080_value_annotation_run() {
     s124_return_diagnostic_roles("run", "value_annotation");
 }
+
+// spec: repl/spec/05-error-presentation.md §5.1 — Q-0062 B, including batch presentation
+// defect: class=display-envelope-mirror locus=cranelisp-types::CranelispError::Display found=S130 owner=/dev
+// Numeric spans previously counted UTF-8 bytes (S130 condition 101).
+#[test]
+fn s130_presented_spans_count_unicode_scalars() {
+    use helpers::e2e::{PreludeVariant, Stage};
+    let mut errors = Vec::new();
+    for character in ["é", "e"] {
+        let source = format!("(begin \"{character}\" missing)");
+        for mode in ["prompt", "file", "run"] {
+            let cr = Cranelisp::new()
+                .with_prelude(PreludeVariant::None)
+                .env("CRANELISP_NO_LENIENT", "1");
+            let module = format!("(defn bad [] (let [s \"{character}\"] missing))\n");
+            let expected = if mode == "prompt" { "11..18" } else { "26..33" };
+            let o = match mode {
+                "prompt" => cr.stdin(&format!("{source}\n/quit\n")).output(),
+                "file" => cr.file("m.cl", &module).stdin("/mod m\n/quit\n").output(),
+                _ => cr
+                    .user(&format!("{module}(defn main [] (primitives/pure 0))\n"))
+                    .run("user.cl")
+                    .output(),
+            };
+            let text = format!("{}{}", o.stdout, o.stderr);
+            eprintln!("{mode} {source}: {text}");
+            if o.status.code() != Some(if mode == "run" { 1 } else { 0 })
+                || !text.contains(&format!("at {expected}:"))
+                || !text.contains("undefined variable: missing")
+                || (mode == "run" && !text.contains("user.cl:1:27:"))
+            {
+                errors.push(format!("{mode} {source}: expected {expected}\n{text}"));
+            }
+        }
+    }
+    let o = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .env("CRANELISP_NO_LENIENT", "1")
+        .file("m.cl", "(defn bad [] (let [s \"é\"] missing))\n")
+        .staged_output(&[
+            Stage::Line("/mod m"),
+            Stage::Write(
+                "m.cl",
+                ";;𝄞\n(defn bad [] (let [s \"é\"] missing))\n".as_bytes(),
+            ),
+            Stage::LineUntilOutput("", "[errors: m.cl]"),
+            Stage::Line("/quit"),
+        ]);
+    let text = format!("{}{}", o.stdout, o.stderr);
+    eprintln!("later save: {text}");
+    let (before_save, after_save) = text.split_once("[errors: m.cl]").unwrap_or(("", ""));
+    if !o.status.success()
+        || !before_save.contains("at 26..33:")
+        || !after_save.contains("at 30..37:")
+        || !after_save.contains("undefined variable: missing")
+        || !after_save.contains("m.cl")
+    {
+        errors.push(format!(
+            "later save: original 26..33 and saved 30..37 required\n{text}"
+        ));
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+// spec: repl/spec/05-error-presentation.md §5.1 — SP1, a failed import retains its source position.
+// defect: class=display-envelope-mirror locus=cranelisp-types::CranelispError::Display found=S130 owner=/dev
+#[test]
+fn s130_sp1_failed_import_counts_scalars() {
+    s130_span_site("SP1");
+}
+
+// spec: repl/spec/05-error-presentation.md §5.1 — SP2, a failed ancestor uses one span unit.
+// defect: class=display-envelope-mirror locus=cranelisp-types::CranelispError::Display found=S130 owner=/dev
+#[test]
+fn s130_sp2_failed_ancestor_counts_scalars() {
+    s130_span_site("SP2");
+}
+
+// spec: repl/spec/05-error-presentation.md §5.1 — SP3, the entry reader retains text before loading.
+// defect: class=display-envelope-mirror locus=cranelisp-types::CranelispError::Display found=S130 owner=/dev
+#[test]
+fn s130_sp3_entry_reader_counts_scalars() {
+    s130_span_site("SP3");
+}
+
+// spec: repl/spec/05-error-presentation.md §5.1, §5.5 — SP4, one scalar span on a macro refusal.
+// defect: class=display-envelope-mirror locus=cranelisp-types::MacroInvokeError::Display found=S130 owner=/dev
+#[test]
+fn s130_sp4_macro_refusal_counts_scalars_once() {
+    s130_span_site("SP4");
+}
+
+// spec: repl/spec/05-error-presentation.md §5.1 — SP5, the batch entry gate retains text.
+// defect: class=display-envelope-mirror locus=cranelisp-types::CranelispError::Display found=S130 owner=/dev
+#[test]
+fn s130_sp5_main_shape_counts_scalars() {
+    s130_span_site("SP5");
+}
+
+fn s130_span_site(site: &str) {
+    use helpers::e2e::PreludeVariant;
+    let mut failures = Vec::new();
+    for character in ["e", "é"] {
+        let modes: &[&str] = match site {
+            "SP3" => &["run", "startup"],
+            "SP5" => &["run", "link"],
+            _ => &["prompt"],
+        };
+        for mode in modes {
+            let cr = Cranelisp::new().with_prelude(PreludeVariant::None);
+            let bad = format!("(defn bad [] (let [s \"{character}\"] missing))\n");
+            let (out, span, byte_span, subject) = match site {
+                "SP1" => (
+                    cr.file("m.cl", &bad)
+                        .stdin("(import [m [bad]])\n/quit\n")
+                        .output(),
+                    "26..33",
+                    "27..34",
+                    "m.cl",
+                ),
+                "SP2" => (
+                    cr.file("p.cl", &format!("(mod c)\n{bad}"))
+                        .file("p/c.cl", "(defn f [] 1)\n")
+                        .stdin("(import [p.c [f]])\n/quit\n")
+                        .output(),
+                    "34..41",
+                    "35..42",
+                    "p.cl",
+                ),
+                "SP3" => {
+                    let cr = cr.user(&format!(";{character}\n(defn main [] (pure 0)"));
+                    let out = if *mode == "run" {
+                        cr.run("user.cl").output()
+                    } else {
+                        cr.stdin("/quit\n").output()
+                    };
+                    (out, "3..25", "4..26", "user.cl")
+                }
+                "SP4" => (
+                    cr.stdin(&format!(
+                        "(defmacro one [a] a)\n(begin \"{character}\" (one 1 2))\n/quit\n"
+                    ))
+                    .output(),
+                    "11..20",
+                    "12..21",
+                    "one",
+                ),
+                "SP5" => {
+                    let cr = cr.user(&format!(";{character}\n(defn main [] 1)\n"));
+                    let out = if *mode == "run" {
+                        cr.run("user.cl").output()
+                    } else {
+                        cr.link("user.cl").output()
+                    };
+                    (out, "3..19", "4..20", "user.cl")
+                }
+                _ => unreachable!(),
+            };
+            let text = format!("{}{}", out.stdout, out.stderr);
+            let located = format!("at {span}:");
+            let expected_exit = if ["run", "link"].contains(mode) { 1 } else { 0 };
+            let valid = out.status.code() == Some(expected_exit)
+                && text.contains(&located)
+                && text.contains(subject)
+                && !text.contains(&format!("at {byte_span}:"))
+                && (site != "SP4" || text.matches(&located).count() == 1)
+                && (site != "SP3"
+                    || if *mode == "run" {
+                        text.contains("user.cl:2:1:")
+                    } else {
+                        text.contains("[errors: user.cl]")
+                    })
+                && (site != "SP5" || text.contains("user.cl:2:1:"));
+            eprintln!("{site} {character} {mode}: status={}\n{text}", out.status);
+            if !valid {
+                failures.push(format!("{site} {character} {mode}: expected {located}, subject {subject}, exit {expected_exit}\n{text}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// spec: repl/spec/05-error-presentation.md §5.5 — SP6, one located category prefix per diagnostic.
+// defect: class=display-envelope-mirror locus=src/session_v4/settle.rs::chained_failure found=S130 owner=/dev
+#[test]
+fn s130_sp6_failed_ancestor_has_one_located_prefix() {
+    use helpers::e2e::PreludeVariant;
+    let bad = "(defn bad [] (let [s \"e\"] missing))\n";
+    let mut failures = Vec::new();
+    for ancestor in [false, true] {
+        let cr = Cranelisp::new().with_prelude(PreludeVariant::None);
+        let out = if ancestor {
+            cr.file("p.cl", &format!("(mod c)\n{bad}"))
+                .file("p/c.cl", "(defn f [] 1)\n")
+                .stdin("(import [p.c [f]])\n/quit\n")
+                .output()
+        } else {
+            cr.file("m.cl", bad)
+                .stdin("(import [m [bad]])\n/quit\n")
+                .output()
+        };
+        let text = format!("{}{}", out.stdout, out.stderr);
+        let line = text
+            .lines()
+            .find(|line| line.contains("undefined variable: missing"))
+            .expect("the fixture must reach the missing variable");
+        let count = regex::Regex::new(r"\bat \d+\.\.\d+:")
+            .unwrap()
+            .find_iter(line)
+            .count();
+        eprintln!("SP6 ancestor={ancestor}: {line}");
+        if !out.status.success() || count != 1 {
+            failures.push(format!(
+                "ancestor={ancestor}: expected one located prefix, got {count}: {line}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}

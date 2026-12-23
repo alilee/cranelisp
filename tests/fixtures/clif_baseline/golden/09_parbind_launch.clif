@@ -42,7 +42,7 @@ function %mid-of(i64, i64) -> i64 system_v {
     gv0 = symbol userextname0
     sig0 = (i64, i64) -> i64 system_v
     sig1 = (i64) system_v
-    fn0 = colocated u0:50 sig1
+    fn0 = colocated u0:51 sig1
 
 block0(v0: i64, v1: i64):
     jump block1(v0, v1)
@@ -118,19 +118,19 @@ function %reduce-range(i64, i64) -> i64 system_v {
     sig14 = (i64) -> i64 system_v
     sig15 = (i64, i64) -> i64 system_v
     sig16 = (i64, i64) -> i64 system_v
-    fn0 = u0:19 sig2
+    fn0 = u0:20 sig2
     fn1 = u0:0 sig3
-    fn2 = colocated u0:51 sig4
-    fn3 = u0:15 sig5
-    fn4 = u0:16 sig6
+    fn2 = colocated u0:52 sig4
+    fn3 = u0:16 sig5
+    fn4 = u0:17 sig6
     fn5 = u0:0 sig7
-    fn6 = colocated u0:52 sig8
-    fn7 = u0:15 sig9
-    fn8 = u0:16 sig10
-    fn9 = u0:17 sig11
-    fn10 = u0:18 sig12
-    fn11 = u0:17 sig13
-    fn12 = u0:18 sig14
+    fn6 = colocated u0:53 sig8
+    fn7 = u0:16 sig9
+    fn8 = u0:17 sig10
+    fn9 = u0:18 sig11
+    fn10 = u0:19 sig12
+    fn11 = u0:18 sig13
+    fn12 = u0:19 sig14
 
 block0(v0: i64, v1: i64):
     jump block1(v0, v1)

@@ -188,7 +188,8 @@ fn position_of(s: &CompilerSession, name: &str) -> Option<AuthoredPosition> {
 // spec: spec/09-macros.md §9.6 (the SHOULD leniency);
 // design/int/s125-binary-clean.md §4.2 row 2 — a legacy backing file's `begin`
 // loads and dissolves: its members take distinct file positions in member
-// order, and the next save writes the members with no `begin`.
+// order. The next save keeps the `begin` as written (REPL §15.4;
+// design/int/s130-src-defects.md §22.3).
 #[test]
 fn a_legacy_file_begin_dissolves_at_load() {
     let root = tempfile::tempdir().unwrap();
@@ -209,18 +210,7 @@ fn a_legacy_file_begin_dissolves_at_load() {
         first.is_some() && first < f && f < g,
         "members take distinct file positions in member order: {first:?} {f:?} {g:?}"
     );
-    assert!(
-        in_order(
-            &saved,
-            &[
-                "(defn first",
-                "(defn f [] 1)",
-                "(defn g [] 10)",
-                "(defn later"
-            ]
-        ) && !saved.contains("(begin"),
-        "user.cl:\n{saved}"
-    );
+    assert_eq!(saved, format!("{backing}\n(defn later [] 2)\n"));
 }
 
 // spec: repl/spec/15-session-persistence.md §15.4 rules 1–2; spec/09-macros.md
@@ -300,10 +290,10 @@ fn a_shrinking_re_entry_is_refused_and_publishes_nothing() {
     let mut s = repl_session(root.path());
     s.eval(TWO).unwrap();
     s.eval("(two)").unwrap();
-    s.regenerate_backing_file();
-    let before = std::fs::read_to_string(root.path().join("user.cl")).unwrap();
     s.eval("(defmacro two [] '(begin (defmacro h [] 5) (defn p [] 1)))")
         .unwrap();
+    // The redefinition turn regenerated the file; the refused turn must not.
+    let before = std::fs::read_to_string(root.path().join("user.cl")).unwrap();
     let Err(error) = s.eval("(two)") else {
         panic!("the shrinking re-entry is refused");
     };
@@ -512,12 +502,13 @@ fn cached_session_over(root: &Path, backing: &str) -> CompilerSession {
 }
 
 // spec: repl/spec/15-session-persistence.md §15.2; design/int/s125-binary-clean.md
-// §4.3 — a definition turn whose regeneration did not write (here the
-// inline-`mod` guard) leaves the table ahead of the file: the module diverges.
+// §4.3 — a definition turn whose regeneration did not write (here over a save
+// the session has not seen) leaves the table ahead of the file: the module
+// diverges.
 #[test]
 fn a_regeneration_that_does_not_write_diverges_the_module() {
     let root = tempfile::tempdir().unwrap();
-    let backing = "(defn old [] 1)\n(mod nested (defn child [] 1))\n";
+    let backing = "(defn old [] 1)\n";
     let mut s = cached_session_over(root.path(), backing);
     let user = ModuleFullPath::from("user");
     assert_eq!(
@@ -525,13 +516,16 @@ fn a_regeneration_that_does_not_write_diverges_the_module() {
         crate::session_setup::FileAgreement::Agrees,
         "a loaded module agrees with its file"
     );
+    let unseen = "(defn old [] 1)\n(defn theirs [] 2)\n";
+    std::fs::write(root.path().join("user.cl"), unseen).unwrap();
     s.eval("(defn unsaved [] 42)").unwrap();
+    assert!(s.take_save_error().is_some());
     s.regenerate_backing_file();
     let diverged = s.shared.cache.agreement(&user);
     s.shutdown();
     assert_eq!(
         std::fs::read_to_string(root.path().join("user.cl")).unwrap(),
-        backing
+        unseen
     );
     assert_eq!(diverged, crate::session_setup::FileAgreement::Diverged);
 }

@@ -45,6 +45,11 @@ Each rule is owned elsewhere; the link is the authority.
   type's one glue body
   ([transitive drop glue](../../design/backend/transitive-drop-glue.md);
   non-concrete types: [non-concrete release](../../design/backend/non-concrete-release-contract.md)).
+- **A final release that owns a child goes through the drain.** An ADT with
+  an owning field and a closure box with glue hand the block and its
+  discharge to `drop_glue::emit_defer_to_drain`; no final branch calls a
+  child's glue or a discharge
+  ([transitive drop glue §3.5](../../design/backend/transitive-drop-glue.md#35-release-at-any-depth-the-drain-row-dg-1)).
 - **A binder is its slot, never its name**
   ([binding scope](../../design/backend/binding-scope.md)).
 - **Every codegen gate is byte-identical when off**, and a non-empty golden
@@ -67,9 +72,12 @@ Each rule is owned elsewhere; the link is the authority.
   `cranelisp-types`'. `heap.rs` only converts the Vec offsets to `i32` once
   ([heap layout owners](../../design/intrinsics/heap-layout.md)). Never spell a
   literal offset against an object base.
-- **`got_data_symbol_name` in `compiler/resolution.rs` is a one-line forward**
-  to `cranelisp_types::got_data_symbol_name`. Int defines the symbol through the
-  types function, so a backend-local change breaks every cross-module call.
+- **A module's GOT symbol comes from its symbol table, never from its path.**
+  Codegen addresses a GOT only through `CompileContext::import_module_got`;
+  `Jit::new` and the object's own definition ask the same table, through
+  `SymbolTable::got_data_symbol`
+  ([per-module GOT §5](../../design/backend/per-module-got.md#5-where-the-symbols-name-comes-from-row-gs-1)).
+  `cache/linker.rs` recognises a GOT atom by the prefix `__cranelisp_got_`.
 - **Do not call a Vec teardown entry (`runtime/vec_drop_scalar`,
   `runtime/vec_drop_counted`) directly to release a Vec.** Each tears down
   unconditionally; release goes through `vec_codegen::emit_vec_rc_dec_with_drop`.

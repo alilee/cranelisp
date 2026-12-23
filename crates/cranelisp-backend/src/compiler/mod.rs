@@ -12,9 +12,9 @@
 //! resolvers were deleted** — the backend keyed-reads typecheck's
 //! `resolved_target` carrier (`CompileContext::entry_at` / `ctor_meta_at` /
 //! `got_entry_at`) and hard-errors on miss (Principle 24). The only survivors in
-//! `resolution.rs` are the symbol-naming primitives `got_data_symbol_name` /
-//! `inner_fn_discriminator_for` (fixed compile-time name schemes, NOT
-//! resolvers).
+//! `resolution.rs` are the symbol-naming primitives
+//! `inner_fn_discriminator_for` and `local_function_name` (fixed compile-time
+//! name schemes, NOT resolvers).
 //!
 //! **Forbidden pattern.** Every primitive — including `not`, `+`, `=`, and the
 //! arithmetic/comparison operators — goes through the SAME GOT-indirect
@@ -40,6 +40,8 @@ mod context;
 mod extern_call;
 mod fn_compiler;
 mod io_nodes;
+#[cfg(test)]
+mod local_reference_tests;
 pub(crate) mod ownership_plan;
 pub(crate) mod rc_emission;
 mod resolution;
@@ -60,11 +62,10 @@ pub(crate) use fn_compiler::{FnCompiler, MatchContext, defn_param_types, is_self
 // now a pure keyed-lookup consumer (`entry_at`/`ctor_meta_at`/`got_entry_at`),
 // reading typecheck's `resolved_target` carrier and hard-erroring on miss (§3
 // S1–S24; `backend-keyed-consumer.md` §1.3). `resolution.rs` retains only the
-// two symbol-naming primitives (NOT resolvers — a fixed compile-time naming
+// symbol-naming primitives (NOT resolvers — a fixed compile-time naming
 // scheme, no scan / no precedence walk).
 pub(crate) use resolution::{
-    LocalFunction, declare_import, got_data_symbol_name, inner_fn_discriminator_for,
-    local_function_name,
+    LocalFunction, declare_import, inner_fn_discriminator_for, local_function_name,
 };
 
 /// Information about a single function to be traced by `(trace ...)`.
@@ -85,7 +86,7 @@ pub(crate) struct TracedFnInfo {
     pub frame_name: String,
     /// Module that defines this function (e.g., "user", "primitives"). The
     /// grouping key for `compile_trace`, and used to reference the module's GOT
-    /// **data symbol** (`got_data_symbol_name`) via relocation in both JIT and
+    /// **data symbol** (its table's answer) via relocation in both JIT and
     /// object mode — the GOT base is never baked as a compiling-process
     /// `iconst` (FIXME 0275).
     pub module_path: cranelisp_types::ModuleFullPath,

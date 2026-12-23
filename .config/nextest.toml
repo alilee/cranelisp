@@ -19,8 +19,29 @@
 # nextest's experimental opt-in, so the feature is declared here.
 experimental = ["setup-scripts"]
 
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 [scripts.setup.link-prereqs]
 command = 'bash tests/scripts/build-link-prereqs.sh'
+
+# Disk syncs are no-ops in a test run (tests/AGENTS.md, "Disk syncs").
+[scripts.setup.nosync]
+command = 'bash tests/scripts/nosync.sh'
+
+[[profile.default.scripts]]
+# The set left out keeps real syncs: the module tests of the source writer and of
+# the two cache writers, one end-to-end save, and the proof that they are real.
+filter = '''
+not (
+  (package(cranelisp) & kind(lib) & test(/^source_file::tests::/))
+  | (package(cranelisp) & kind(lib) & test(=cache::tests::a_published_object_holds_its_bytes_alone_in_the_directory))
+  | (package(cranelisp-backend) & kind(lib) & test(/^cache::tests::(test_)?atomic_write/))
+  | (binary(repl_persist) & test(=w4_atomic_save_reloads_and_persists_saved_source))
+  | (binary(sync_mode) & test(=syncs_are_real_in_the_kept_set))
+)
+'''
+setup = 'nosync'
 
 [[profile.default.scripts]]
 # Run the prerequisite build before every test in the default profile.
@@ -70,11 +91,22 @@ setup = 'link-prereqs'
 [test-groups]
 cpu-perf = { max-threads = 1 }
 process-resource-failures = { max-threads = 1 }
+s130-starts = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'test(/s130_.*(sixty|twenty_|mi4_four_workers|dl5_|imported_inline_extraction)/)'
+test-group = 's130-starts'
+threads-required = 'num-cpus'
 
 [[profile.default.overrides]]
 filter = 'test(/^(lenient_vec_map_reduce_parallelizes|lenient_vec_map_reduce_prior_binding_stays_serial|apply_arg_single_expensive_stays_serial|apply_arg_par_map_parallelizes|budget_naive_fib_floor_not_slower_than_serial|budget_three_regime_result_equivalence)$/)'
 test-group = 'cpu-perf'
 threads-required = 'num-cpus'
+
+[[profile.default.overrides]]
+filter = 'package(cranelisp) & kind(lib) & test(=session_v4::refused_mod_tests::a_chain_after_a_failed_start_is_mended_in_any_order)'
+# The close-time count (CRANELISP_S130_FULL_STARTS=1) runs 1,092 starts.
+slow-timeout = { period = "60s", terminate-after = 9 }
 
 [[profile.default.overrides]]
 filter = 'package(cranelisp) & kind(lib)'
@@ -83,4 +115,13 @@ slow-timeout = { period = "5s", terminate-after = 2 }
 [[profile.default.overrides]]
 filter = 'binary(process_resource_failures)'
 test-group = 'process-resource-failures'
+threads-required = 'num-cpus'
+
+[[profile.default.overrides]]
+filter = 'package(cranelisp-intrinsics) & kind(lib)'
+slow-timeout = { period = "30s", terminate-after = 2 }
+
+[[profile.default.overrides]]
+filter = 'binary(spec_10_io) & test(/^auto_io_independent_diff_token_parallelizes_e2e$/)'
+test-group = 'cpu-perf'
 threads-required = 'num-cpus'

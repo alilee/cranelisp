@@ -134,7 +134,7 @@ have settled, `infer_match` checks a match whose scrutinee is a concrete ADT:
   the scrutinee's type, never the as-written names;
 - a wildcard or variable pattern covers everything. Spec §6.1 also requires at
   least one constructor-pattern arm in every match, for every scrutinee type. That
-  rule is scheduled for S126 and is not yet in source
+  rule is not yet in source
   ([`typecheck.md` §12](typecheck.md#12-designed-changes-not-yet-in-source));
 - every constructor `TypeDefInfo.constructors` lists must be covered; no
   constructor is exempt, and a type with none (`IO`) is trivially covered;

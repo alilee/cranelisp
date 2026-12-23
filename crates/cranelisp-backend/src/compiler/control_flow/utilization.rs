@@ -21,7 +21,7 @@ use std::sync::{LazyLock, Mutex};
 
 use cranelift_module::Module;
 
-use cranelisp_types::{FQSymbol, ModuleFullPath, MonoExpr, Span, Symbol};
+use cranelisp_types::{FQSymbol, ModuleFullPath, MonoExpr, Span, Symbol, VarRef};
 
 use super::FnCompiler;
 
@@ -172,11 +172,11 @@ fn bare_name(s: &str) -> &str {
     after_module.split('$').next().unwrap_or(after_module)
 }
 
-/// The graph-node `FQSymbol` for a callee reference `name` seen in `current`
-/// module context: split a `module/symbol` qualifier if present, else assume the
-/// current module; the symbol is normalised to its source bare name so it matches
-/// the `callees`-derived graph keys.
-fn callee_fqsymbol(current: &ModuleFullPath, name: &str) -> FQSymbol {
+/// The graph-node `FQSymbol` for a callee `name` stored in module `home`:
+/// split a `module/symbol` qualifier if `name` carries one, else take `home`;
+/// the symbol is normalised to its source bare name so it matches the
+/// `callees`-derived graph keys.
+fn callee_fqsymbol(home: &ModuleFullPath, name: &str) -> FQSymbol {
     let owner = authored_owner(name);
     if let Some(pos) = owner.find('/') {
         FQSymbol {
@@ -185,7 +185,7 @@ fn callee_fqsymbol(current: &ModuleFullPath, name: &str) -> FQSymbol {
         }
     } else {
         FQSymbol {
-            module: current.clone(),
+            module: home.clone(),
             symbol: Symbol::from(bare_name(owner)),
         }
     }
@@ -290,9 +290,9 @@ where
     /// (callee bare-name == the enclosing function — recovers the self-edge the
     /// `callees` feed drops). `tail?` = the candidate's own tail position
     /// (spark candidates are compiled non-tail, so this is `false` at every
-    /// current site — recorded faithfully). Returns `None` for a non-`Apply` or a
-    /// computed (non-`Var`) callee ⇒ treated as non-recursive/decline, the
-    /// soundness-toward-decline default (§2.8.2).
+    /// current site — recorded faithfully). Returns `None` for a non-`Apply`, a
+    /// local closure callee or a computed callee ⇒ treated as
+    /// non-recursive/decline, the soundness-toward-decline default (§2.8.2).
     fn classify_spark_callee(
         &self,
         candidate: &MonoExpr,
@@ -307,18 +307,22 @@ where
         else {
             return None;
         };
-        let MonoExpr::Var { name, .. } = callee.as_ref() else {
+        let MonoExpr::Var {
+            resolution: VarRef::Global(target),
+            ..
+        } = callee.as_ref()
+        else {
             return None;
         };
-        let fq = callee_fqsymbol(&self.ctx.current_module, name);
+        let fq = callee_fqsymbol(&target.module, &target.symbol);
         // Direct self-recursion recovery (the self-edge the `callees` feed drops).
         // Uses the ONE shared `is_self_call` predicate (FIXME 0654; Principle 7) —
         // the carrier-keyed identity + the `SigDispatch` mangled-name shape — NOT
         // the pre-S113 bare written-name compare (which false-admitted a §4.6-
         // shadowed local named like the fn as self-recursive; the carrier is
         // absent for a local, so `is_self_call` correctly declines). Scheduling-
-        // only: a mis-classification is sound (lenient-eval §2.8.2). `fq` (composed
-        // from the written name, mono-suffix-stripped) is retained for the SCC-set
+        // only: a mis-classification is sound (lenient-eval §2.8.2). `fq` (the
+        // callee's storage key, mono-suffix-stripped) is retained for the SCC-set
         // membership lookup, a separate concern from the self-edge.
         let is_self = crate::compiler::is_self_call(
             callee.as_ref(),
@@ -552,39 +556,24 @@ mod tests {
     // module-blind self-call fix and the §2.8.2 admission matrix are exercised on
     // the *actual* codegen methods, not a mirror of their logic.
 
+    /// `(callee)` against the table function `user/{callee}`.
     fn apply_var(callee: &str, ret: cranelisp_types::ConcreteType) -> MonoExpr {
-        apply_var_inner(callee, None, ret)
+        apply_var_c("user", callee, ret)
     }
-    /// `apply_var` whose callee `Var` carries a `resolved_target` storage FQ — the
-    /// realistic shape the producer records for a resolved reference (the self-
-    /// recursion carve-out records `{module, fn}` for a genuine self-call). The
-    /// carrier-keyed `is_self_call` predicate keys on THIS, not the written name.
-    fn apply_var_c(
-        callee: &str,
-        module: &str,
-        symbol: &str,
-        ret: cranelisp_types::ConcreteType,
-    ) -> MonoExpr {
-        apply_var_inner(callee, Some(fq(module, symbol)), ret)
+    /// `(callee)` whose callee `Var` carries the storage FQ `{module, symbol}` —
+    /// the shape the producer records for a resolved reference (the self-
+    /// recursion carve-out records `{module, fn}` for a genuine self-call).
+    fn apply_var_c(module: &str, symbol: &str, ret: cranelisp_types::ConcreteType) -> MonoExpr {
+        apply_ref(cranelisp_types::VarRef::Global(fq(module, symbol)), ret)
     }
-    fn apply_var_inner(
-        callee: &str,
-        carrier: Option<FQSymbol>,
+    fn apply_ref(
+        resolution: cranelisp_types::VarRef,
         ret: cranelisp_types::ConcreteType,
     ) -> MonoExpr {
         MonoExpr::Apply {
             dispatch: cranelisp_types::ApplyRef::ViaCallee,
             callee: Box::new(MonoExpr::Var {
-                // S114 flip: a carrier present ⇒ the table-resolved verdict (the
-                // fp1 self-call carrier shape); absent ⇒ a scope-stack local.
-                resolution: match carrier {
-                    Some(fq) => cranelisp_types::VarRef::Global(fq),
-                    None => cranelisp_types::VarRef::Local {
-                        binder: Symbol::from(callee),
-                        binding_span: Span::SYNTHETIC,
-                    },
-                },
-                name: Symbol::from(callee),
+                resolution,
                 span: Span::new(0, 0),
                 resolved_call: None,
                 ty: cranelisp_types::ConcreteType::Int,
@@ -667,10 +656,8 @@ mod tests {
         //     with an empty graph.
         compiler.current_fn_name = Some(Symbol::from("fib"));
         assert!(
-            compiler.mstatic_admits_candidate(
-                &apply_var_c("fib", "user", "fib", ConcreteType::Int),
-                &empty
-            ),
+            compiler
+                .mstatic_admits_candidate(&apply_var_c("user", "fib", ConcreteType::Int), &empty),
             "self-recursive non-tail `fib` → admit"
         );
 
@@ -679,10 +666,8 @@ mod tests {
         //     identity `{user, fib}`, so `is_self_call` declines it (module AND
         //     symbol must match) — no bare-name false-admit. Empty graph ⇒ declined.
         assert!(
-            !compiler.mstatic_admits_candidate(
-                &apply_var_c("other/fib", "other", "fib", ConcreteType::Int),
-                &empty
-            ),
+            !compiler
+                .mstatic_admits_candidate(&apply_var_c("other", "fib", ConcreteType::Int), &empty),
             "cross-module same-bare-name `other/fib` is NOT self-recursive → decline"
         );
 
@@ -706,9 +691,9 @@ mod tests {
         //     returns exactly the two recursive indices.
         compiler.current_fn_name = Some(Symbol::from("fib"));
         let args = vec![
-            apply_var_c("fib", "user", "fib", ConcreteType::Int),
+            apply_var_c("user", "fib", ConcreteType::Int),
             apply_var("cell-at", ConcreteType::Int),
-            apply_var_c("fib", "user", "fib", ConcreteType::Int),
+            apply_var_c("user", "fib", ConcreteType::Int),
         ];
         let idxs =
             find_sparkable_args_with(&args, |e| compiler.mstatic_admits_candidate(e, &empty));
@@ -721,7 +706,7 @@ mod tests {
         // (6) Below the ≥2 gate: a single recursive candidate + flat accessor →
         //     no sparks (the gate suppresses lone candidates).
         let args_one = vec![
-            apply_var_c("fib", "user", "fib", ConcreteType::Int),
+            apply_var_c("user", "fib", ConcreteType::Int),
             apply_var("cell-at", ConcreteType::Int),
         ];
         assert!(

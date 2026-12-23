@@ -31,7 +31,11 @@ fn install_macro(table: &mut SymbolTable, name: &Symbol) {
             name.clone(),
             None,
             0,
-            cranelisp_types::Sexp::Symbol(name.to_string(), Span::SYNTHETIC),
+            cranelisp_types::Sexp::Symbol(
+                name.to_string(),
+                Span::SYNTHETIC,
+                cranelisp_types::ReferenceScope::Enclosing,
+            ),
             vec![MacroClauseDraft::new(
                 Vec::new(),
                 None,
@@ -104,6 +108,7 @@ fn ordinary_call_carrier_to_macro_clause_refuses_before_emission() {
     let error = compile_reference(
         Expr::Apply {
             callee: Box::new(Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("opaque-macro"),
                 span: callee_span,
                 resolved_call: None,
@@ -127,6 +132,7 @@ fn ordinary_value_carrier_to_macro_clause_refuses_before_emission() {
     let span = Span::new(20, 21);
     let error = compile_reference(
         Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("opaque-macro"),
             span,
             resolved_call: None,

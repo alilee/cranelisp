@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 
 use cranelisp_types::{
-    Binding, CallableArmDraft, CallableOrigin, CallableTarget, ConcreteType, ConstrainedMeta, Decl,
-    DefnVariant, ExportSpec, Expr, FQSymbol, FQTypeName, ImportEntry, ImportNames, InstanceLink,
-    Life, MacroClauseDraft, ModeSummary, MonoDefnVariant, MonoExpr, Realization, Scheme, Sexp,
-    Span, SpecialFormRecord, StagedPublicationDecision, Symbol, SymbolTable, SymbolTables,
-    SynthSpec, TemplateBody, TemplateKind, TraitDeclInfo, TraitMethodRecord, TraitName,
-    TraitRecord, Type, TypeName, Visibility, WrittenTraitImpl, member_key,
+    Binding, CallableArmDraft, CallableOrigin, CallableTarget, ConcreteType, Decl, DefnVariant,
+    ExportSpec, Expr, FQSymbol, FQTypeName, ImportEntry, ImportNames, InstanceLink, Life,
+    MacroClauseDraft, ModeSummary, ModuleReference, MonoDefnVariant, MonoExpr, Realization,
+    ReferenceScope, Scheme, Sexp, Span, SpecialFormRecord, StagedPublicationDecision, Symbol,
+    SymbolTable, SymbolTables, SynthSpec, TemplateBody, TemplateKind, TraitBound, TraitDeclInfo,
+    TraitHead, TraitMethodRecord, TraitName, TraitRecord, Type, TypeName, Visibility,
+    WrittenTraitImpl, member_key,
 };
 
 fn scheme(ty: Type) -> Scheme {
@@ -73,7 +74,7 @@ fn external_consumer_can_author_lifecycle_records_and_instance_funnel() {
     let trait_record = TraitRecord::new(
         TraitDeclInfo {
             name: TraitName::from("Display"),
-            type_params: Vec::new(),
+            head: TraitHead::Plain,
             methods: Vec::new(),
         },
         Some("trait".into()),
@@ -81,11 +82,24 @@ fn external_consumer_can_author_lifecycle_records_and_instance_funnel() {
     let trait_name =
         cranelisp_types::FQTraitName::new("consumer".into(), TraitName::from("Display"));
     let trait_method = TraitMethodRecord::new(
-        concrete.clone(),
+        Scheme {
+            type_vars: vec![0],
+            constraints: HashMap::from([(
+                0,
+                vec![TraitBound {
+                    trait_name: trait_name.clone(),
+                    binding: None,
+                }],
+            )]),
+            ty: Type::Fn(vec![Type::Var(0)], Box::new(Type::Int)),
+        },
+        0,
         vec![Symbol::from("self")],
         Some("method".into()),
         trait_name.clone(),
-    );
+    )
+    .expect("the receiver is quantified and bounded by the record's trait");
+    assert_eq!(trait_method.receiver(), 0);
     let special_form = SpecialFormRecord::new(
         concrete.clone(),
         Vec::new(),
@@ -93,7 +107,6 @@ fn external_consumer_can_author_lifecycle_records_and_instance_funnel() {
         "usage".into(),
     );
     let synth = SynthSpec::new(ast());
-    let constrained = ConstrainedMeta::new(HashMap::new());
     let mut table = SymbolTable::new("consumer".into());
     for (name, decl) in [
         ("trait", Decl::Trait(trait_record)),
@@ -123,7 +136,11 @@ fn external_consumer_can_author_lifecycle_records_and_instance_funnel() {
             Symbol::from("macro"),
             Some("macro".into()),
             1,
-            Sexp::Symbol("macro-source".into(), Span::SYNTHETIC),
+            Sexp::Symbol(
+                "macro-source".into(),
+                Span::SYNTHETIC,
+                ReferenceScope::Enclosing,
+            ),
             vec![MacroClauseDraft::new(
                 Vec::new(),
                 None,
@@ -224,7 +241,7 @@ fn external_consumer_can_author_lifecycle_records_and_instance_funnel() {
                 type_def: None,
             },
             TemplateBody::Synth(synth),
-            TemplateKind::Constrained(Box::new(constrained)),
+            TemplateKind::Constrained,
             Vec::new(),
             Visibility::Private,
         )
@@ -272,7 +289,6 @@ fn external_consumer_can_author_lifecycle_records_and_instance_funnel() {
             realization(),
             Some(ast()),
             Vec::new(),
-            Visibility::Private,
         )
         .unwrap();
     assert_eq!(key, expected);
@@ -312,7 +328,10 @@ fn external_consumer_can_author_lifecycle_records_and_instance_funnel() {
         cranelisp_types::FQTraitName::new("traits".into(), TraitName::from("Display")),
         FQTypeName::new("consumer".into(), TypeName::from("Thing")),
         "consumer".into(),
-        vec![Symbol::from("display")],
+        vec![cranelisp_types::ImplMethod {
+            name: Symbol::from("display"),
+            source: cranelisp_types::ImplMethodSource::Written,
+        }],
         Visibility::Public,
         Symbol::from("Display.Thing"),
     );
@@ -505,7 +524,7 @@ fn import_entries_and_export_specs_are_authorable_across_the_crate_boundary() {
         ImportEntry::MemberGlob(Symbol::from("Shape")),
     ];
     let export = ExportSpec {
-        module_path: "dep.shapes".into(),
+        module: ModuleReference::Path("dep.shapes".into()),
         alias: Some("sh".into()),
         names: ImportNames::Specific(entries),
         span: Span::SYNTHETIC,

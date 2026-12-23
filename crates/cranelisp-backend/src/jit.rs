@@ -16,7 +16,6 @@ use cranelift_module::{FuncId, Linkage, Module};
 
 use cranelisp_types::{
     CallableOrigin, CranelispError, Defn, ErrorLocation, Span, Symbol, SymbolTables,
-    got_data_symbol_name,
 };
 
 /// Register all runtime intrinsics on a JITBuilder by function pointer.
@@ -319,7 +318,8 @@ impl Jit {
     ///   2. **Per-module GOT data symbols** — one `__cranelisp_got_{M}` →
     ///      `symbol_tables[M].got.base_ptr()` symbol per module in
     ///      `symbol_tables` (incl. the synthetic `primitives` module), named
-    ///      via the types-crate `got_data_symbol_name`. Decision 23: the
+    ///      by the table itself (`SymbolTable::got_data_symbol`), so the
+    ///      name and the base come from one value. Decision 23: the
     ///      symbol address IS the slab base, no pointer-cell indirection.
     ///   3. **Platform-effect jit-names** — every `DefKind::PlatformEffect`
     ///      def with a populated GOT slot registers `(symbol-key,
@@ -349,8 +349,8 @@ impl Jit {
         // (2) Per-module GOT data symbols — the symbol address IS the slab
         // base (Decision 23, no pointer-cell indirection).
         for entry in symbol_tables.iter() {
-            let name = got_data_symbol_name(entry.key());
-            builder.symbol(name, entry.value().got.base_ptr());
+            let table = entry.value();
+            builder.symbol(table.got_data_symbol().as_ref(), table.got.base_ptr());
         }
 
         // (3) Platform-effect jit-names — walk defs + import chains.

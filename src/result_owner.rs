@@ -149,7 +149,7 @@ impl OwnedProgramResult {
     ///
     /// `module` is the **emitting** module — the module whose
     /// `compile_to_module` produced the glue, i.e. the module that owns `main`
-    /// / `__expr`. Never a source expression's module and never the most
+    /// / `(expression)`. Never a source expression's module and never the most
     /// recently compiled function's.
     pub(crate) fn new<C, L>(
         value: i64,
@@ -372,14 +372,12 @@ impl std::fmt::Debug for OwnedProgramResult {
 ///    failure here is the §5 hard invariant error: never a shallow release,
 ///    never a silent leak.
 ///
-/// **Why (1) is not merely an optimisation** (S118 W4, `/dev`): the design's
-/// §1.1/§5 assumed every clean typed-exit result type is concrete. It is not —
-/// `repl/spec.md` §1.5's empty-`Vec` display (`[]` ⇒ `(Vec t1)`) and a bare
-/// polymorphic nullary constructor (`None` ⇒ `(Option t2)`) are spec-required
-/// REPL displays whose observed `Type` carries a residual var. Backend already
-/// resolves those through `MonoExpr::lenient_from_expr`, and int must reach the
-/// same verdict backend reached, not a second one. FIXME 0896 is ratified in
-/// `design/int/result-owner.md` §1.1.1.
+/// **Why (1) is not merely an optimisation**: a clean typed-exit result type is
+/// not always concrete. An unannotated `(Err "boom")` displays as
+/// `(Result a String)`, whose observed `Type` carries a residual variable,
+/// while the codegen view typecheck published names the `(Result Int String)`
+/// backend emitted the release for. Int must reach the producer's verdict, not
+/// a second one (`design/int/result-owner.md` §1.1.1).
 fn release_key(
     codegen_result_ty: Option<ConcreteType>,
     ty: &Type,

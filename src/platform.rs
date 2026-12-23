@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 
 use cranelisp_platform::{ABI_VERSION, OwnedPlatformFnDescriptor, PlatformManifestEntry};
 use cranelisp_types::{
-    CranelispError, ErrorLocation, ModuleFullPath, Scheme, Sexp, Span, Symbol, Type, Visibility,
+    CranelispError, ErrorLocation, LinkerSymbol, ModuleFullPath, Scheme, Sexp, Span, Symbol, Type,
+    Visibility,
 };
 
 /// A loaded platform DLL. Must remain alive for the process lifetime
@@ -33,6 +34,9 @@ pub struct LoadedPlatform {
     /// session in `SharedState::kept_dlls`. `None` only if the symbol was
     /// absent (a pre-GOT-export DLL — load aborts before this is consulted).
     pub got_base: *const std::sync::atomic::AtomicPtr<u8>,
+    /// The symbol `got_base` was looked up by: the slab's export, which the
+    /// platform's table answers as its GOT symbol.
+    pub got_symbol: LinkerSymbol,
     /// The DLL's exported layout-hash string
     /// (`__cranelisp_layout_hash_<name>`), or `None` if the platform declared
     /// no schema (scalar-only platform — first-build/absent tolerated,
@@ -222,17 +226,17 @@ pub fn load_platform_dll(
         })?;
 
     // The entry populated the exported GOT slab (slot i = functions[i]).
-    let got_sym_name = format!("__cranelisp_got_platform_{name}");
+    let got_symbol = LinkerSymbol::from(format!("__cranelisp_got_platform_{name}"));
     // SAFETY: the symbol is the slab `[AtomicPtr<u8>; GOT_TABLE_SIZE]`; the
     // `Symbol` is its address.
     let got_base = unsafe {
         library
-            .get::<*const std::sync::atomic::AtomicPtr<u8>>(got_sym_name.as_bytes())
+            .get::<*const std::sync::atomic::AtomicPtr<u8>>(got_symbol.as_ref().as_bytes())
             .map(|sym| *sym)
     }
     .map_err(|_| {
         load_failed(format!(
-            "platform DLL does not export its GOT symbol '{got_sym_name}' \
+            "platform DLL does not export its GOT symbol '{got_symbol}' \
              (rebuild the platform with the current declare_platform! macro)"
         ))
     })?;
@@ -259,6 +263,7 @@ pub fn load_platform_dll(
         version,
         descriptors,
         got_base,
+        got_symbol,
         layout_hash,
         span,
     })
@@ -273,6 +278,83 @@ pub fn load_platform_dll(
 pub struct StagedPlatform {
     table: crate::code::SessionSymbolTable,
     platform: LoadedPlatform,
+    interface: PlatformInterface,
+}
+
+/// What an importer's object embeds of a platform, as a cache key: a
+/// fingerprint of every staged effect with its slot, and the modules its
+/// signatures name (`design/int/s130-src-defects.md` §7.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlatformInterface {
+    key: String,
+    signature_modules: Vec<ModuleFullPath>,
+}
+
+impl PlatformInterface {
+    /// The interface of the effects `specs`, each at its slot, whose
+    /// signatures name `signature_modules`.
+    fn of(specs: &[PlatformFnSpec<'_>], signature_modules: Vec<ModuleFullPath>) -> Self {
+        let mut rendered = String::new();
+        for (slot, spec) in specs.iter().enumerate() {
+            let PlatformFnSpec {
+                name,
+                type_sig,
+                docstring,
+                param_names,
+                scheduling_class,
+                poll_shape,
+            } = spec;
+            rendered.push_str(&format!(
+                "{slot}\t{name}\t{type_sig}\t{docstring:?}\t{param_names:?}\t{scheduling_class:?}\t{poll_shape}\n"
+            ));
+        }
+        PlatformInterface {
+            key: format!(
+                "platform:{}",
+                cranelisp_backend::cache::manifest::hash_source(&rendered)
+            ),
+            signature_modules,
+        }
+    }
+
+    /// The member key an importer's record holds for the platform: disjoint
+    /// from a source member's `<hash>+slots:<hash>`.
+    pub(crate) fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// The modules the platform's signatures name: members of an importer's
+    /// record beside the platform.
+    pub(crate) fn signature_modules(&self) -> &[ModuleFullPath] {
+        &self.signature_modules
+    }
+}
+
+/// The interface of every platform the session holds, by its
+/// `platform.<name>` module, published with its table.
+#[derive(Debug, Default)]
+pub(crate) struct PlatformInterfaces(dashmap::DashMap<ModuleFullPath, PlatformInterface>);
+
+impl PlatformInterfaces {
+    pub(crate) fn get(&self, module: &ModuleFullPath) -> Option<PlatformInterface> {
+        self.0.get(module).map(|interface| interface.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_for_test(
+        &self,
+        module: ModuleFullPath,
+        key: &str,
+        signature_modules: Vec<ModuleFullPath>,
+    ) {
+        self.0.insert(
+            module,
+            PlatformInterface {
+                key: key.to_string(),
+                signature_modules,
+            },
+        );
+    }
 }
 
 /// Check every signature of `platform` against the session's tables and
@@ -301,7 +383,18 @@ pub fn stage_platform(
             &PlatformFnSpec::of(desc),
         )?;
     }
-    Ok(StagedPlatform { table, platform })
+    let specs: Vec<PlatformFnSpec<'_>> = platform
+        .descriptors
+        .iter()
+        .map(PlatformFnSpec::of)
+        .collect();
+    let interface = PlatformInterface::of(&specs, referenced_sig_modules(&platform.descriptors));
+    drop(specs);
+    Ok(StagedPlatform {
+        table,
+        platform,
+        interface,
+    })
 }
 
 impl StagedPlatform {
@@ -316,8 +409,12 @@ impl StagedPlatform {
 
     /// The one step that puts a platform in the session: retain the library,
     /// wrap its exported GOT slab as the table's GOT, publish the table in
-    /// place of any earlier one, and owe the platform's releases
-    /// (`design/int/io-integration.md` §2.4, §2.6, §2.7).
+    /// place of any earlier one, record its module as loaded, and owe the
+    /// platform's releases (`design/int/io-integration.md` §2.4, §2.6, §2.7).
+    /// The table is published under the scheduler's claim of the module, so a
+    /// reader that meets it before the record waits; a module the search index
+    /// holds on the platform is then returned to its worklist
+    /// (`design/int/s130-src-defects.md` §20.6).
     ///
     /// The library is retained before the table is published, so no table in
     /// the session wraps a slab whose library is not held (Principle 22).
@@ -331,6 +428,7 @@ impl StagedPlatform {
         let StagedPlatform {
             mut table,
             platform,
+            interface,
         } = self;
         // SAFETY: `got_base` is the library's exported
         // `[AtomicPtr<u8>; GOT_TABLE_SIZE]` static, populated by its entry.
@@ -339,7 +437,10 @@ impl StagedPlatform {
         // writable array `with_static_backing` requires.
         let slab: &'static [std::sync::atomic::AtomicPtr<u8>; cranelisp_types::GOT_TABLE_SIZE] =
             unsafe { &*(platform.got_base as *const _) };
-        table.got = std::sync::Arc::new(cranelisp_types::GotTable::with_static_backing(slab));
+        table.got = std::sync::Arc::new(cranelisp_types::GotTable::with_static_backing(
+            slab,
+            platform.got_symbol.clone(),
+        ));
         let module_path = platform_module_path(&platform.name);
         let span = platform.span;
         match shared {
@@ -350,10 +451,24 @@ impl StagedPlatform {
                 .push(platform),
             None => std::mem::forget(platform),
         }
-        symbol_tables.insert(module_path.clone(), table);
-        if let Some(shared) = shared {
-            shared.owed_platform_releases.owe(module_path, span);
-        }
+        let Some(shared) = shared else {
+            symbol_tables.insert(module_path, table);
+            return;
+        };
+        shared.scheduler.install_ready(&module_path, || {
+            shared
+                .platform_interfaces
+                .0
+                .insert(module_path.clone(), interface);
+            symbol_tables.insert(module_path.clone(), table);
+            #[cfg(test)]
+            crate::session_v4::nice_worker::hooks::reach(
+                &crate::session_v4::nice_worker::hooks::PLATFORM_INSERTED,
+                &module_path,
+            );
+        });
+        crate::session_v4::index_worker::release_deferred(shared, &module_path);
+        shared.owed_platform_releases.owe(module_path, span);
     }
 }
 
@@ -557,6 +672,7 @@ fn split_slashed_type_ref(name: &str) -> Option<cranelisp_types::TypeRef> {
         Some(TypeRef::new(
             Some(ModuleFullPath::from(module_part)),
             TypeName::from(leaf),
+            cranelisp_types::ReferenceScope::Enclosing,
         ))
     } else {
         None
@@ -582,14 +698,17 @@ fn parse_and_check_platform_type_sig(
     fn_name: &str,
 ) -> Result<Type, CranelispError> {
     let resolution_root = ModuleFullPath::from("primitives");
-    let expr =
-        cranelisp_frontend::parse_type_expr(sig).map_err(|e| CranelispError::ModuleError {
+    let expr = cranelisp_frontend::parse_type_expr(sig).map_err(|e| {
+        // The reader's span counts from the signature the message quotes.
+        let e = crate::source_text::SourceText::of_input(sig).located(e);
+        CranelispError::ModuleError {
             message: format!(
                 "invalid type signature for platform function '{}': {} ({})",
                 fn_name, sig, e
             ),
             location: ErrorLocation::from_span_file(Span::SYNTHETIC, None),
-        })?;
+        }
+    })?;
     let expr = fqize_type_expr(expr);
 
     let mut ctx =
@@ -782,7 +901,7 @@ fn declared_ctor_fields(
 pub(crate) fn is_platform_form(sexp: &Sexp) -> bool {
     if let Sexp::List(elems, _) = sexp
         && elems.len() == 2
-        && let Sexp::Symbol(head, _) = &elems[0]
+        && let Sexp::Symbol(head, _, _) = &elems[0]
     {
         return head.as_str() == "platform";
     }
@@ -798,9 +917,9 @@ pub(crate) fn is_platform_form(sexp: &Sexp) -> bool {
 pub(crate) fn extract_platform_name(sexp: &Sexp) -> Option<(String, Span)> {
     if let Sexp::List(elems, span) = sexp
         && elems.len() == 2
-        && let Sexp::Symbol(head, _) = &elems[0]
+        && let Sexp::Symbol(head, _, _) = &elems[0]
         && head.as_str() == "platform"
-        && let Sexp::Symbol(name, _) = &elems[1]
+        && let Sexp::Symbol(name, _, _) = &elems[1]
     {
         return Some((name.to_string(), *span));
     }

@@ -585,7 +585,11 @@ fn try_match_frame(
         scrutinee: Box::new(var("b", 1)),
         arms: vec![MatchArm {
             pattern: Pattern::Constructor {
-                name: SymbolRef::new(None, Symbol::from(ctor.name.as_ref())),
+                name: SymbolRef::new(
+                    None,
+                    Symbol::from(ctor.name.as_ref()),
+                    cranelisp_types::ReferenceScope::Enclosing,
+                ),
                 bindings: vec![Symbol::from("v")],
                 span: pattern_span,
             },
@@ -761,7 +765,11 @@ fn compile_to_module_attributes_records_to_the_targets_partition() {
         scrutinee: Box::new(Expr::var(self_sym.clone(), Span::SYNTHETIC)),
         arms: vec![MatchArm {
             pattern: Pattern::Constructor {
-                name: SymbolRef::new(None, Symbol::from("Bx")),
+                name: SymbolRef::new(
+                    None,
+                    Symbol::from("Bx"),
+                    cranelisp_types::ReferenceScope::Enclosing,
+                ),
                 bindings: vec![Symbol::from("v")],
                 span: pattern_span,
             },
@@ -787,7 +795,12 @@ fn compile_to_module_attributes_records_to_the_targets_partition() {
     let view = cranelisp_types::MonoDefnVariant {
         name: name.clone(),
         params: vec![self_sym.clone()],
-        body: MonoExpr::synthetic_local_from_expr(&ast.body, &pattern_ctors),
+        body: cranelisp_types::test_support::lenient_from_expr(
+            &ast.body,
+            &pattern_ctors,
+            &HashMap::new(),
+            &HashMap::new(),
+        ),
         span: Span::SYNTHETIC,
         mode_summary: None,
     };
@@ -842,7 +855,12 @@ fn install_target(table: &mut SymbolTable, name: &str, partition: Partition, bod
     let view = cranelisp_types::MonoDefnVariant {
         name: name.clone(),
         params: vec![],
-        body: MonoExpr::synthetic_local_from_expr(&ast.body, &HashMap::new()),
+        body: cranelisp_types::test_support::lenient_from_expr(
+            &ast.body,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        ),
         span: Span::SYNTHETIC,
         mode_summary: None,
     };
@@ -962,7 +980,11 @@ fn census_file_child() {
         scrutinee: Box::new(var("b", 1)),
         arms: vec![MatchArm {
             pattern: Pattern::Constructor {
-                name: SymbolRef::new(None, Symbol::from("Bx")),
+                name: SymbolRef::new(
+                    None,
+                    Symbol::from("Bx"),
+                    cranelisp_types::ReferenceScope::Enclosing,
+                ),
                 bindings: vec![Symbol::from("v")],
                 span: pattern_span,
             },

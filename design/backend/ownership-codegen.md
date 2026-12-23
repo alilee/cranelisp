@@ -421,9 +421,8 @@ position to serve, because no position borrows
 `CacheStale::SiblingSlotOutOfRange`, whose only producer was the cache
 loader's sibling-slot validation. `CACHE_SCHEMA_VERSION` went from 34 to 35 in
 that commit, because `Realization` is persisted, so a sidecar of the earlier
-shape is a miss under the existing version cell. No source names the sibling
-at `81d186c6`; the types and backend baselines still list the field and the
-variant until the phase checkpoint regenerates them.
+shape is a miss under the existing version cell. No source or baseline names
+the sibling.
 
 ## §10. What must not ship
 

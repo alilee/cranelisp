@@ -17,6 +17,9 @@
 // but only for as long as that premise holds, which is why the second cell in
 // this file executes the premise continuously instead of trusting this comment.
 
+#[path = "helpers/mod.rs"]
+mod helpers;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -70,6 +73,12 @@ fn warm_residue_of(dir: &Path, entry: &str) -> (i64, String) {
             .env("CRANELISP_NO_LENIENT", "1")
             .env("CRANELISP_RC_STATS", "1")
             .output()
+            .inspect(|out| {
+                helpers::e2e::assert_no_concrete_instance_demand(
+                    &String::from_utf8_lossy(&out.stdout),
+                    &String::from_utf8_lossy(&out.stderr),
+                )
+            })
             .expect("run copied exemplar entry")
     };
     let cold = run();

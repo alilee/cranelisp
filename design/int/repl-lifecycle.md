@@ -76,7 +76,8 @@ that save by atomic rename would lose a per-file watch.
     rebuild, reports nothing. `qa` owns the loaded end-to-end runs ACT-1061
     names.
 - **Filter.** The watcher keeps only create and modify events on `.cl` files,
-  excluding `.cl.tmp`, with canonical paths.
+  with canonical paths. A text that waits beside its file is named
+  `{file}.cl.{process}.{number}.tmp`, so it is none of them.
 - **Content hash: one record of what the session last saw** (review N2;
   Principle 7). `SharedState.recorded_sources` maps each source file the
   session has loaded or written to its state: its source hash, or
@@ -139,7 +140,8 @@ that save by atomic rename would lose a per-file watch.
     The same record answers R1: an entry unreadable at startup is recorded
     unreadable, so its first readable save is a change and releases the
     lock.
-  - **An unreadable save is a change.** A candidate that exists but cannot
+  - **An unreadable save is a change** (to change under Q-0081: only a file that
+    opens and is not text; one that cannot be opened is replaced, band §32). A candidate that exists but cannot
     be read, for example invalid UTF-8 or permission denied, differs from a
     recorded hash. Its rebuild fails at the read, after the prologue, and
     records unreadable, so the module stands failed with a located read
@@ -152,10 +154,12 @@ that save by atomic rename would lose a per-file watch.
     longer exists is skipped: a delete, or the moment between an editor's
     write and rename. The module keeps its generation, so its definitions
     stay live, and its record is unchanged.
-  - **A deleted backing file needs nothing** (user ruling 2026-11-16,
+  - **A deleted backing file needs nothing** (to change under Q-0081: it is written
+    after the next turn, band §32) (user ruling 2026-11-16,
     resolving ACT-1048; `14-file-watching.md` §14.9). The REPL owns its
     backing files, so a deletion is not detected, reported or asked about.
-    The next definition's regeneration writes the missing file as usual
+    A reload of a module it depends on rebuilds it from the session's own text
+    (*Reload set*). The next definition's regeneration writes the missing file as usual
     ([§1.3.1](#131-session-lock), Write chokepoint) and records the state it wrote. A file the
     user recreates first differs from the record, so it is an unseen save
     and the next poll reloads it, as for any save.
@@ -192,8 +196,8 @@ that save by atomic rename would lose a per-file watch.
   startup-failed dependency has no table (§1.3.1).
 - **Reload set.** The changed modules plus every module that reaches one of
   them transitively over reload edges. A dependent is admitted when
-  `file_to_module` maps a file to it and that file is not recorded absent;
-  any other is skipped
+  `file_to_module` maps a file to it, whether or not that file exists; any other
+  is skipped
   ([session transaction §7.3.3](session-transaction.md#733-slot-reuse-and-the-plan-invariant)
   names the residuals).
   - **Ancestors select, and do not order** (S127, row AC-1; built as
@@ -202,13 +206,18 @@ that save by atomic rename would lose a per-file watch.
     ancestor's `mod` or `mod-` selects the asker. *Order* below does not
     take that step
     ([load drive §5](s127-module-load-drive.md#5-lookup-dependencies-and-failure-records-row-ac-1)).
-  - **An absent dependent keeps its generation** (as built S123). A module
-    recorded absent has no saved source to rebuild from, so like a missing
-    file it is not a change. Attempting it would fail at the read and lock
-    the session until the user created the file. The record is absent only
-    until regeneration first writes the file, and every defining turn
-    regenerates, so a skipped module holds no compiled definition unless a
-    write failed.
+  - **A dependent whose file is missing is rebuilt from the session's own text**
+    (S130, rows XM2 and RL4; built). Missing is asked of the disk: the file was
+    never written, or was deleted since. The module still holds compiled code:
+    its definitions, and instances its expressions left. The reload reuses the slots that code calls. So the plan
+    admits it. Its source, as a save would write it, is kept before anything is
+    displaced, and is dropped once the module rebuilds or its file appears. Its
+    rebuild prints no `[updated: …]`. A module
+    that waits when its file goes has no text kept: its read fails and locks the
+    session, and today the same file put back does not release it (RL5, owed; how
+    much it should keep is with the user)
+    ([S130 band §23.8](s130-src-defects.md#238-a-reload-skips-a-module-with-no-file-memory-safety)
+    and §23.9 there).
 - **Order.** Condense the plan over the same edges and emit components
   dependency first; lexical order applies only inside a component and between
   unrelated components. The order is load-bearing: a whole-file rebuild
@@ -242,10 +251,76 @@ that save by atomic rename would lose a per-file watch.
     reaches is on the cycle and is attempted
     ([int §6.12](int.md#612-the-implicit-prelude-dependency), Refusal by a
     failed prelude);
-  - a member that the follow-on rebuilds ahead of the failed member can
-    compile, because the failed member is then unsettled. The failed member is
-    then refused again, the follow-on recurs, and the recurrence stop fails
-    both.
+  - a member that the follow-on rebuilds ahead of the failed member could
+    compile, because the failed member is then unsettled, and the plan would
+    swing between the cycle's members until the recurrence stop failed both.
+    **Withdrawn 2026-12-15:** that ending differs from a restart's, which
+    REPL §14.6 forbids. *Settling a cycle by a fresh load*, below,
+    replaces it.
+- **Settling a cycle by a fresh load** (designed 2026-12-15; revised the
+  same day after `dev` built and backed out the first version, saved at
+  the coordinator's scratch path as `cycle-settling-attempt.patch`). The
+  first version predicted a restart's answer: "the member a restart enters
+  first is refused, every other compiles". Measured, that holds only when
+  the inner members need nothing from the entered one. A qualified cycle
+  (`a` calling `b/g`, `b` calling `a/f`, the entry reaching `a` first)
+  restarts with `b` refused, naming `b -> a -> b`, and `a` waiting; an
+  import cycle is refused whole by the static gate at the entry. A rule
+  that predicts would have to model every way a member can wait. So the
+  plan does not decide a cycle. It **runs the restart's own mechanism over
+  the cycle**, and the answer is whatever that mechanism gives:
+  1. **Trigger.** An attempt in a plan is refused as a cycle: by the static
+     gate, the publication check, or cycle precedence at the failure exit
+     ([int §6.11](int.md#611-module-cycles-at-publication),
+     [§6.12](int.md#612-the-implicit-prelude-dependency)). The cycle is the
+     members the refusal names, over the new edges.
+  2. **Unload what a restart would not yet have.** The executor discards
+     the cycle's members and every plan member that reaches them, deepest
+     first, as a code turn's discard does
+     ([load drive §2.3](s127-module-load-drive.md#23-a-failed-ancestor-fails-the-attempt)):
+     no table, scheduler entry, failure record or failure dependency of
+     theirs remains. Modules that reach none of them stay as they are; a
+     restart would have compiled them the same way.
+  3. **Re-enter from outside, through the ordinary drive.** The executor
+     rebuilds, in plan order, each discarded module that is not a cycle
+     member, and then the session's entry module if it reaches the cycle.
+     Each rebuild is the plan's ordinary whole-file rebuild from its saved
+     text, whose Pass 0, prelude injection and reference gaps load the
+     cycle's members by `drive_load`, in the order that module's source
+     reaches them. These are the calls a restart makes, in the nesting it
+     makes them, so each member ends as a restart ends it: compiled,
+     refused by the gate or the publication check, or waiting.
+     - *The entry* is rebuilt from its backing file, which every defining
+       turn regenerates ([session persistence §1.1](session-persistence.md#11-trigger)).
+       A session with no saved entry has no restart to match, and no parity is
+       claimed there. The entry is rebuilt from its kept text, if it has one
+       (*Reload set*); then what it reached before the reload's first rebuild,
+       each recorded import in written order and each recorded reference edge by
+       name, is driven one at a time where no load has attempted it yet
+       (S130, [band §23.8](s130-src-defects.md#238-a-reload-skips-a-module-with-no-file-memory-safety)).
+     - *To change (S130, designed, not built):* if no member is attempted from
+       outside, the saved member is, so the save is always reported; and a module
+       that only reaches a cycle waits on it
+       ([band §25](s130-src-defects.md#25-a-save-that-closes-a-module-cycle-cy1-to-cy3)).
+     - *A cycle member that the drive does not reach* from any rebuilt
+       module stays unloaded, as at a restart, which would not load it; the
+       watcher mapping for its file is kept, so a later save selects it.
+  4. **Settled for the plan.** The cycle's members are marked settled. The
+     order check does not rebuild a settled member, and a follow-on root
+     set that differs only by settled members is not a new set, so the
+     plan ends after the re-entry. Each module's last outcome is its
+     notification.
+  5. **One re-entry per cycle.** A refusal met during the re-entry is the
+     answer, not a new trigger; the recurrence stop bounds anything else.
+
+  *Grade:* measured, not structural. The re-entry uses the restart's code
+  path, but which modules are re-entered, and in what order, is this
+  section's choice. *Falsifier:* any cycle whose session ending differs
+  from a restart's on the same saved files; each row below compares the
+  two directly rather than naming an expected member.
+
+  The recurrence stop stays as the bound of a recurrence that no cycle
+  explains, the §7.3.3 falsifier; it no longer decides a cycle.
 - **Recurrence stop.** A follow-on root set that recurs cannot arise from an
   acyclic set of successes; reaching it is the
   [§7.3.3](session-transaction.md#733-slot-reuse-and-the-plan-invariant)
@@ -300,6 +375,15 @@ that save by atomic rename would lose a per-file watch.
     dependent. It is attempted, and the cycle rules above decide it, as a
     restart does ([int §6.12](int.md#612-the-implicit-prelude-dependency),
     Refusal by a failed prelude).
+  - **Waiting on a later member is not settled** (designed 2026-12-15, the
+    same return). A member that waits because it reaches a module standing
+    failed which this plan rebuilds later has not met that module's
+    outcome. Its waiting is deferred as *Refused by a later member* defers a
+    refusal: when the failed module's rebuild succeeds, the waiting member
+    joins the follow-on roots and is attempted against the new generation;
+    when that rebuild fails or waits, the member waits as it stands. So a
+    save that opens a cycle, restoring `x`'s opt-out after the prelude was
+    held waiting on `x`, ends with both rebuilt, as a restart does.
   - **At its attempt.** A root is always attempted, because its saved
     source, not its previous edges, decides what it depends on. A save that
     removes the dependency, such as one that breaks a cycle, then compiles.
@@ -655,6 +739,12 @@ record and one admission site serve every trigger.
   (Principle 20). The map replaces the former error set, per-module lock map
   and startup failed forms. It is session state and never persisted, so a
   restart compiles the saved source afresh (§14.6).
+  - **Unsaved** (S130) carries the names of the saves since the module last
+    compiled: it has no file, and its kept text did not compile. Its remedy
+    names the module and those saves, and no file of its own. **Source
+    unavailable** is the same module when no text could be kept: it carries the
+    reason, and only a restart or a created file clears it
+    ([S130 band §23.8](s130-src-defects.md#238-a-reload-skips-a-module-with-no-file-memory-safety)).
 - **State: the ancestor-failure set** (S127, the save route, REPL §14.5;
   built as `AncestorHeld`). A second crate-private map, of the same shape, holds each
   module a reload loaded only as an ancestor and that failed
@@ -812,8 +902,9 @@ record and one admission site serve every trigger.
      so the outcome does not depend on the reset's order. A module whose
      chain is broken stands failed, but grounds no wait for another module
      classified in the same record.
-  4. Purge the never-compiled tables, other than the entry's, by the one
-     purge rule (`purge_never_compiled`). A kept never-compiled table reads
+  4. The never-compiled tables, other than the entry's at startup, are
+     dropped by the reset itself (`reset_failed`), before it removes the
+     registrations, so no table stands untracked. A kept never-compiled table reads
      as loaded to the `import` fast path and to qualified resolution, and
      the re-load from source then reports a different error from `--run`
      (ACT-1013).
@@ -837,11 +928,11 @@ record and one admission site serve every trigger.
      or waiting, the rebuild prologue replaces its table with a fresh one
      that keeps its GOT
      ([session transaction §7.3.1](session-transaction.md#731-the-whole-file-rebuild)).
-     No definition survives, including a slot assignment or scheme that
-     entry registration preloaded from the cache. The entry never compiled,
+     No definition survives. The entry never compiled,
      so it holds no established reference
      ([session transaction §7.3.2](session-transaction.md#732-the-established-reference)).
-     It is then re-registered empty as an increment. Recovery waits for that
+     The rebuild runs over an empty source, under a hold of the entry's
+     registration (`rebuild_empty`). Recovery waits for that
      registration's in-memory outcome and then for the entry's terminal pool,
      because a worker marks in-memory completion before the pass settles, so
      the entry is eval-owned as on a healthy start.
@@ -925,8 +1016,7 @@ record and one admission site serve every trigger.
     module is held `Failed` in the scheduler or reaches such a module over
     the reload graph: reload edges, established references and failure
     dependencies (§1.2, *Reload set*). That reach holds the rebuild the save
-    refused, every module waiting on it, and a REPL module recorded absent
-    that keeps a generation compiled against it. A module the turn asks for
+    refused, and every module waiting on it. A module the turn asks for
     is refused at the drive's step 1 or by the fail-fast, so the turn is
     refused as that input only. The test runs only while the set is
     non-empty, so an ordinary session pays nothing.
@@ -955,7 +1045,8 @@ record and one admission site serve every trigger.
       order and in the notification's file form. Each line names the held
       module's file and, with the remedy, the files of the failing
       ancestors that module reaches: save a version of each that compiles,
-      or drop the reference from the held file (`held_remedy`). It does not
+      or drop the reference from the held file (`held_remedy`); for a module with no
+      file, or restart. It does not
       name the file of the module referred to, a child of the ancestor. A
       held module records its ancestor as a failure dependency when the
       save route holds it (`settle_rebuild`), so its own ancestor is
@@ -977,7 +1068,10 @@ record and one admission site serve every trigger.
   same in every module. The wording is `dev`'s; as built it begins
   `Cannot evaluate: the session is locked while these files have errors:`
   and lists the files.
-- **Write chokepoint.** `regenerate_backing_file` returns before reading or
+- **Write chokepoint.** **To change** (designed S130 from Q-0081, not built): the
+  lock no longer stops a write; the comparison with the record, file by file, does
+  ([band §32](s130-src-defects.md#32-what-is-owed-to-a-file-is-written-after-every-turn-q-0081)).
+  As built, `regenerate_backing_file` returns before reading or
   writing while the session is locked, whatever the current module, and,
   unlocked, when admission's save-route test (`ancestor_held_refusal`)
   refuses the current module, so the fresh table of a refused rebuild never
@@ -1170,6 +1264,11 @@ module, and scheduler rows with `src/scheduler/tests.rs`.
 | Waiting, before the attempt | After `math` fails, a plan member that imports it and is not a root is not attempted. It holds a fresh table, the scheduler holds it `Failed` with `math` as its refusing dependency, `math` is among its failure dependencies, it is not in the failed set and it has no notification. An unrelated member of the same plan rebuilds |
 | Waiting, at the attempt | A saved root that still imports a failed module waits and leaves the failed set if it stood there. Control: a saved root whose new source drops that import, breaking a cycle, rebuilds |
 | Release | Once `math` compiles, its waiting dependents rebuild after it in the same pass, each notifying `[updated:]`, and the failed set is empty |
+| Settling a cycle: the prelude helper (S130) | `helper_save_dropping_its_prelude_opt_out_is_refused_as_a_cycle`, both directions and both reaches, with a `user.cl`: after the closing save the session's standing of `x` and the prelude equals a restart's on the same files, which the row starts and reads in the same test; the restoring save then updates both |
+| Settling a cycle: a qualified cycle (S130) | The `a`/`b` pair whose `h` calls `b/g` and whose `g` calls `a/f`, reached from a `user.cl` that references `a/f` and then `b/g`: the session's standing equals the restart's, measured as `b` refused naming `b -> a -> b` and `a` waiting. `reload_plan_closing_a_qualified_cycle_fails_one_member_and_the_other_waits` stays green; its acyclic twin rebuilds both |
+| Settling a cycle: an import cycle (S130) | A save that closes `a → b → a` by imports under a `user.cl` importing `a`: the session's standing of `user`, `a` and `b` equals the restart's, which the static gate refuses at the entry's import. Negative leg: a save that closes no cycle discards and re-enters nothing |
+| Settling a cycle: proofs (S130) | With the re-entry replaced by the first version's prediction, the qualified and import rows fail; with the settled mark removed, the order check re-runs a member and the helper row fails |
+| Waiting on a later member (S130) | With `x` standing failed and the prelude held waiting on it, a save restoring `x`'s opt-out rebuilds `x`, then attempts the prelude in a follow-on: both notify `[updated:]` and the failed set is empty. Negative leg: when `x`'s rebuild fails, the prelude waits as it stood |
 | Refusal chain | Two modules refused only by each other, with no module standing failed, end with the later one failed with the circular-dependency diagnostic, so the session is locked |
 | Last attempt | A parse failure after a §14.8 refusal records failed source; a successful reload removes the entry |
 | Dependency refusal record | Each refusing site records its dependency; a registration clears it; a reset carries it; a cycle refusal records none |
@@ -1183,7 +1282,7 @@ module, and scheduler rows with `src/scheduler/tests.rs`.
 | Held refusal's files (S129, M-69) | The refusal names the held module's file and the failing ancestor's, and not the file of the module referred to. With two holds by different ancestors, a module reaching one names that hold's file and its ancestor's and neither file of the other. As built: `persistence_tests.rs` `held_refusal_names_the_refused_file_and_the_failing_ancestors` and `held_refusal_pairs_each_hold_with_its_own_ancestor` |
 | Agent submit under a hold (S129, M-71) | With the held module current, and with a module reaching it, the submit returns the held refusal, reads no consent and defines nothing; with an unrelated module current, consent is read and the name is defined. As built: `src/agent/pull.rs` `agent_submit_refused_before_consent_beside_held_module` |
 | Measuring a definition (S129, M-70) | `/time` and `/mem` refuse a definition form, one a macro's expansion emits and a `begin` holding one, and leave the module's table unchanged; expressions are measured. As built: `src/repl/commands.rs` `measuring_commands_refuse_definitions_and_measure_expressions` |
-| Startup | (a) An entry type failure: the entry stands failed, holds no definition (a cache-preloaded scheme included), is terminal and eval-owned, and the report holds `[errors: <file>]` and the error. (b) A parse failure: the entry stands failed with that error, and the file is unchanged after a definition is refused. (c) A failing dependency: it stands failed, the entry waits and holds it as a failure dependency. (d) A startup cycle: the refused member stands failed and the other waits. (e) No restore notice when the entry did not compile |
+| Startup | (a) An entry type failure: the entry stands failed, holds no definition, is terminal and eval-owned, and the report holds `[errors: <file>]` and the error. (b) A parse failure: the entry stands failed with that error, and the file is unchanged after a definition is refused. (c) A failing dependency: it stands failed, the entry waits and holds it as a failure dependency. (d) A startup cycle: the refused member stands failed and the other waits. (e) No restore notice when the entry did not compile |
 | Admission | While any module stands failed, a definition, an expression and a structural turn are refused in a module that does not stand failed. Each `ReplCommand` variant has its expected classification, with `/mem` and `/time` both with and without an expression. The refusal lists every failed file in order with its cause's remedy |
 | Chokepoint | `regenerate_backing_file` writes nothing while any module stands failed, for a current module that does not |
 | Failing prelude (review finding 1) | A save of a project prelude that fails to parse, and separately to typecheck, leaves every module with the fallback bit on waiting: not attempted, no notification, not in the failed set; only the prelude stands failed. Control: the same shape through an explicit `import` of a failing module. The prelude's compiling save rebuilds them |
@@ -1196,7 +1295,7 @@ module, and scheduler rows with `src/scheduler/tests.rs`.
 | Watcher state (R1, R3) | Against `recorded_sources`: a file recorded unreadable at its load, then written readable, is a change, also when `sync_watcher` runs before the poll. A recorded file rewritten unreadable is a change, and once the rebuild records unreadable a second unreadable event is not. A deleted file is not a change. A same-content rewrite is no change |
 | Deleted backing file (ACT-1048) | A recorded file deleted between turns keeps its module's generation, prints nothing and does not lock. The next definition recreates it with the session's source, with no warning, and the next poll does not reload it |
 | Appearance (ACT-1047) | An entry registered with no file records absent. A file created at that path is reloaded at the next poll, and a definition admitted before that poll leaves its bytes unchanged. Control: a first session with no file creates it. As built: `watch.rs` `a_file_created_at_an_absent_record_is_a_change`; `persistence_tests.rs` `a_file_created_after_an_absent_entry_is_kept_and_reloaded`, `a_file_created_at_an_absent_entry_path_is_reloaded_at_the_next_poll`, `a_first_session_with_no_file_creates_it_control` and `an_absent_dotted_entry_is_backed_by_its_module_path` |
-| Absent dependent | A dependent recorded absent is not in the plan of a changed dependency; once its file is recorded written it is. As built: `lifecycle.rs` `reload_plan_skips_a_dependent_recorded_absent` |
+| Missing dependent | A dependent whose file was never written, or was deleted, is in the plan of a changed dependency, and is rebuilt from its kept text. As built: `lifecycle.rs` `reload_plan_selects_a_dependent_recorded_absent`, and `unsaved_reload_tests.rs` |
 | Unreadable save (R3) | A reload of a module whose saved file is not valid UTF-8 leaves it standing failed with a read error located in its file at an empty span, and a refused definition leaves the bytes unchanged. Its readable compiling save releases it |
 | Recurrence stop | A recurring set whose re-attempted deferred member last failed on a cycle reports that cycle; the helper-end row names `x -> prelude -> x`. A recurring set whose member's last failure was a refusal by a since-rebuilt module on a non-cycle error reports "did not settle". The cycle record is set at each cycle site, copied through a refusal, and cleared at registration |
 | Newly failed report (A2) | A module newly loaded by a reload that fails to typecheck reports `[errors: n.cl]` with its own error at its own span in `n.cl`, not at `0..0` |
@@ -1292,12 +1391,11 @@ There is no separate cache-writer thread.
 Every dependency, prelude and submodule handler calls `try_cache_hit_load`
 before a fresh build ([cache-hit flow](int.md#71-cache-hit-flow-inside-register_module)).
 The restore recurses through the restored module's dependencies. The CLI
-target itself is always compiled fresh, onto a table pre-seeded with its
-persisted slots when its cache entry is valid. The preload releases the
-persisted instances and `__expr`, which the recompile mints again, without a
-tombstone, so cached launches consume no GOT capacity (packet row P15, built
-in the S123 W4 tree;
-[session transaction §8.2](session-transaction.md#82-faithful-writes)). `/reset` loads nothing (§2). A
+target itself is always compiled fresh, into an empty table, so cached launches
+consume no GOT capacity
+([session transaction §8.2](session-transaction.md#82-faithful-writes)).
+Under row TS-1 (designed S130) the decoded table holds no retirement at all
+([§7.5](session-transaction.md#75-got-exhaustion)). `/reset` loads nothing (§2). A
 cache-installed module is recompiled from source before `/mod` makes it
 current (`session-persistence.md` §2.4.5).
 

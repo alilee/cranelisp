@@ -72,6 +72,53 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         Ok(pending)
     }
 
+    /// The trait methods a free spelling names, read in `state`'s module
+    /// exactly as inference resolves it ([`Self::free_value_terminals`]).
+    pub(crate) fn trait_methods_named(
+        &self,
+        state: &CheckState,
+        spelling: &Symbol,
+        reference_scope: &cranelisp_types::ReferenceScope,
+    ) -> Vec<FQSymbol> {
+        let spelling = self.normalize_self_qualified(state, spelling.as_ref(), reference_scope);
+        self.free_value_terminals(state, spelling, Span::SYNTHETIC)
+            .map(|terminals| terminals.trait_methods())
+            .unwrap_or_default()
+    }
+
+    /// The traits that bound a value candidate of a free spelling, read in
+    /// `scope`'s module, when it has several (typecheck §5.4, "Waiting edges").
+    /// A candidate of this cluster has no checked scheme yet: the bounds its
+    /// signature writes are held by `state`, on its parameters' variables.
+    fn contested_bounds(
+        &self,
+        state: &CheckState,
+        scope: &CheckState,
+        spelling: &Symbol,
+        reference_scope: &cranelisp_types::ReferenceScope,
+    ) -> Vec<cranelisp_types::FQTraitName> {
+        let spelling = self.normalize_self_qualified(scope, spelling.as_ref(), reference_scope);
+        let Ok(terminals) = self.free_value_terminals(scope, spelling, Span::SYNTHETIC) else {
+            return Vec::new();
+        };
+        let candidates = terminals.value_candidates();
+        if candidates.len() < 2 {
+            return Vec::new();
+        }
+        candidates
+            .iter()
+            .flat_map(|declaration| declaration.constituents())
+            .flat_map(|scheme| {
+                let held = cranelisp_types::free_vars(&scheme.ty)
+                    .into_iter()
+                    .filter_map(|var| state.active_constraints.get(var));
+                let held = held.flatten();
+                scheme.constraints.values().flatten().chain(held)
+            })
+            .map(|bound| bound.trait_name.clone())
+            .collect()
+    }
+
     /// The cluster's binding groups in body-check order
     /// ([`super::body_check_groups`]), each spelling resolved to the trait
     /// methods it names exactly as inference resolves it
@@ -83,26 +130,113 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         state: &CheckState,
         forms: &[TopLevel],
         impl_nodes: &[super::ImplOrderNode],
-    ) -> Vec<Vec<usize>> {
+    ) -> super::BodyOrder {
         let homes: std::cell::RefCell<HashMap<ModuleFullPath, CheckState>> = Default::default();
-        let methods_named = |spelling: &Symbol, scope: &ModuleFullPath| -> Vec<FQSymbol> {
-            let named = |scope_state: &CheckState| {
-                let spelling = self.normalize_self_qualified(scope_state, spelling.as_ref());
-                self.free_value_terminals(scope_state, spelling, Span::SYNTHETIC)
-                    .map(|terminals| terminals.trait_methods())
-                    .unwrap_or_default()
-            };
-            if *scope == state.current_module {
-                return named(state);
+        // Ask `read` in the scope of the module a name is spelled in.
+        let in_scope = |spelled_in: &ModuleFullPath, read: &mut dyn FnMut(&CheckState)| {
+            if *spelled_in == state.current_module {
+                return read(state);
             }
             let mut homes = homes.borrow_mut();
-            named(
+            read(
                 homes
-                    .entry(scope.clone())
-                    .or_insert_with(|| CheckState::new(scope.clone())),
+                    .entry(spelled_in.clone())
+                    .or_insert_with(|| CheckState::new(spelled_in.clone())),
             )
         };
-        super::body_check_groups(forms, &state.current_module, impl_nodes, &methods_named)
+        let methods_named = |spelling: &Symbol,
+                             reference_scope: &cranelisp_types::ReferenceScope,
+                             spelled_in: &ModuleFullPath|
+         -> Vec<FQSymbol> {
+            let mut named = Vec::new();
+            in_scope(spelled_in, &mut |scope| {
+                named = self.trait_methods_named(scope, spelling, reference_scope);
+            });
+            named
+        };
+        let contested_bounds = |spelling: &Symbol,
+                                reference_scope: &cranelisp_types::ReferenceScope,
+                                spelled_in: &ModuleFullPath|
+         -> Vec<cranelisp_types::FQTraitName> {
+            let mut bounds = Vec::new();
+            in_scope(spelled_in, &mut |scope| {
+                bounds = self.contested_bounds(state, scope, spelling, reference_scope);
+            });
+            bounds
+        };
+        let own_member = |spelling: &Symbol,
+                          reference_scope: &cranelisp_types::ReferenceScope,
+                          spelled_in: &ModuleFullPath|
+         -> Option<Symbol> {
+            // A definition edge is found for a body spelled in the cluster's
+            // own module (typecheck §5.5); a scoped reference reads from its
+            // module wherever it is spelled.
+            let referring = match reference_scope {
+                cranelisp_types::ReferenceScope::Enclosing
+                    if *spelled_in != state.current_module =>
+                {
+                    return None;
+                }
+                cranelisp_types::ReferenceScope::Enclosing => spelled_in,
+                cranelisp_types::ReferenceScope::Module(module) => module,
+            };
+            self.own_member(&state.current_module, referring, spelling.as_ref())
+                .map(Symbol::from)
+        };
+        super::body_check_groups(
+            forms,
+            &state.current_module,
+            impl_nodes,
+            &super::Spellings {
+                methods_named: &methods_named,
+                own_member: &own_member,
+                contested_bounds: &contested_bounds,
+            },
+        )
+    }
+
+    /// The helper-set agreement check (traits §7.0.11 rule 8): every cluster
+    /// definition FD1's writer recorded as referenced from an implementation's
+    /// bodies, or from its helpers' bodies, is one of its helpers.
+    #[cfg(test)]
+    fn assert_helpers_agree(
+        state: &CheckState,
+        forms: &[TopLevel],
+        impl_ordinal: &HashMap<usize, usize>,
+    ) {
+        let defined: HashSet<&str> = forms
+            .iter()
+            .filter_map(|form| match form {
+                TopLevel::Defn(defn) => Some(defn.name.as_ref()),
+                _ => None,
+            })
+            .collect();
+        for (&index, ordinal) in impl_ordinal {
+            let TopLevel::TraitImpl(impl_) = &forms[index] else {
+                continue;
+            };
+            let helpers = state.impl_helpers.get(ordinal).cloned().unwrap_or_default();
+            let from: Vec<Span> = std::iter::once(impl_.span)
+                .chain(helpers.iter().map(|(_, span)| *span))
+                .collect();
+            let referenced = state
+                .body_references
+                .iter()
+                .filter(|(by, _)| from.iter().any(|form| by.contains(form)))
+                .flat_map(|(_, references)| references);
+            for reference in referenced {
+                if reference.module == state.current_module
+                    && defined.contains(reference.symbol.as_ref())
+                {
+                    assert!(
+                        helpers.iter().any(|(name, _)| *name == reference.symbol),
+                        "helper sets disagree: `{reference}` is referenced from the \
+                         implementation of `{}` or its helpers, and is not its helper",
+                        impl_.trait_name
+                    );
+                }
+            }
+        }
     }
 
     /// Pass 2 over a cluster (`design/typecheck/typecheck.md` §5.4): its
@@ -122,12 +256,35 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         accumulator: &mut ModuleCheckAccumulator,
         frame: &mut crate::traits::ImplShellFrame<C>,
     ) -> Result<(), CranelispError> {
+        state.body_references.clear();
+        state.cluster_definitions = forms
+            .iter()
+            .filter_map(|form| match form {
+                TopLevel::Defn(defn) => Some((defn.name.clone(), defn.span)),
+                _ => None,
+            })
+            .collect();
+        if let Err(error) = self.resolve_cluster_bounds(state, &mut pending) {
+            self.abandon_pending_trait_impls(pending, frame);
+            return Err(error);
+        }
+        pending.open_staged_bindings(state);
         let impl_nodes = pending.order_nodes();
         // FIXME 0354 Bug A: every group starts from the post-Pass-1 declared
         // bounds, so a prior group's body-instantiation residue cannot bleed
         // into this group's generalisation.
         let pass1_constraints = state.active_constraints.clone();
-        let groups = self.body_order(state, forms, &impl_nodes);
+        let super::BodyOrder { groups, helpers } = self.body_order(state, forms, &impl_nodes);
+        state.impl_helpers = helpers
+            .iter()
+            .map(|(&ordinal, reached)| {
+                let named = reached.iter().filter_map(|&index| match &forms[index] {
+                    TopLevel::Defn(defn) => Some((defn.name.clone(), defn.span)),
+                    _ => None,
+                });
+                (ordinal, named.collect())
+            })
+            .collect();
         // The nth `impl` form is the staged occurrence with ordinal n.
         let impl_ordinal: HashMap<usize, usize> = (0..forms.len())
             .filter(|&index| matches!(forms[index], TopLevel::TraitImpl(_)))
@@ -136,13 +293,39 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             .collect();
         let mut impl_defns = Vec::new();
         let checked = (|| -> Result<(), CranelispError> {
-            for group in groups {
+            for super::BodyGroup {
+                forms: group,
+                implementations_before,
+            } in groups
+            {
                 state.active_constraints = pass1_constraints.clone();
+                for held in &mut state.cluster_targets {
+                    held.before_the_group = implementations_before.contains(&held.ordinal);
+                }
                 let ordinals: Vec<usize> = group
                     .iter()
                     .filter_map(|&index| impl_ordinal.get(&index).copied())
                     .collect();
                 if !ordinals.is_empty() {
+                    state.group_shared = Self::shared_by_definitions(forms, &group, accumulator);
+                    let in_group = |(_, form): &(Symbol, Span)| {
+                        group.iter().any(|&index| match &forms[index] {
+                            TopLevel::Defn(defn) => defn.span == *form,
+                            _ => false,
+                        })
+                    };
+                    state.helped_in_group = ordinals
+                        .iter()
+                        .filter(|ordinal| {
+                            state
+                                .impl_helpers
+                                .get(ordinal)
+                                .into_iter()
+                                .flatten()
+                                .any(in_group)
+                        })
+                        .copied()
+                        .collect();
                     let group_impls = pending.take(&ordinals);
                     self.check_pending_trait_impls(
                         state,
@@ -157,11 +340,33 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                     .filter(|&index| !matches!(forms[index], TopLevel::TraitImpl(_)))
                     .collect();
                 Self::open_binding_group(state, members.len());
+                let group_span = members
+                    .first()
+                    .and_then(|&index| match &forms[index] {
+                        TopLevel::Defn(defn) => Some(defn.span),
+                        _ => None,
+                    })
+                    .unwrap_or(Span::SYNTHETIC);
+                let spans: Vec<Span> = members
+                    .iter()
+                    .filter_map(|&index| match &forms[index] {
+                        TopLevel::Defn(defn) => Some(defn.span),
+                        _ => None,
+                    })
+                    .collect();
                 for index in members {
+                    state.checking = match &forms[index] {
+                        TopLevel::Defn(defn) => vec![defn.span],
+                        _ => Vec::new(),
+                    };
                     let result = self.check_form_body(state, &forms[index], accumulator)?;
                     self.merge_form_result_inner(state, accumulator, result);
                 }
-                let constrained = self.close_binding_group(state)?;
+                state.checking = spans;
+                let constrained = self.close_binding_group(state, group_span);
+                state.checking.clear();
+                state.helped_in_group.clear();
+                let constrained = constrained?;
                 accumulator.constrained_fn_names.extend(constrained);
             }
             debug_assert!(
@@ -174,7 +379,13 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             self.abandon_pending_trait_impls(pending, frame);
             return Err(error);
         }
+        #[cfg(test)]
+        Self::assert_helpers_agree(state, forms, &impl_ordinal);
 
+        // Every implementation is checked: an instance's choice reads them all.
+        for held in &mut state.cluster_targets {
+            held.before_the_group = true;
+        }
         accumulator.default_method_defns.extend(impl_defns);
         let defns = std::mem::take(&mut accumulator.default_method_defns);
         for defn in &defns {
@@ -184,6 +395,26 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         }
         accumulator.default_method_defns = defns;
         Ok(())
+    }
+
+    /// The Pass-1 parameter and result variables of `group`'s
+    /// single-signature definitions ([`CheckState::group_shared`]). A
+    /// family's clauses are withheld by the calls that select them.
+    fn shared_by_definitions(
+        forms: &[TopLevel],
+        group: &[usize],
+        accumulator: &ModuleCheckAccumulator,
+    ) -> HashSet<TypeId> {
+        group
+            .iter()
+            .filter_map(|&index| match &forms[index] {
+                TopLevel::Defn(defn) if !defn.is_multi_sig() => {
+                    accumulator.bodies.registration_for_publication(&defn.name)
+                }
+                _ => None,
+            })
+            .flat_map(|body| cranelisp_types::free_vars(&body.fn_type()))
+            .collect()
     }
 
     /// Pass 1 dispatch for one form: register a type def, trait decl,
@@ -254,6 +485,11 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         accumulator
             .bodies
             .reject_duplicate(&target, &defn.name, defn.span)?;
+        // The cluster's own definition replaces a live family of its name,
+        // loaded before the cluster registers (`monomorphisation.md` §3.8.7).
+        state.overloads.remove(&defn.name);
+        state.resolved_overloads.remove(&defn.name);
+        state.overload_homes.remove(&defn.name);
         let signature = self.register_defn_signature(state, defn)?;
         let already_checked_trait_method = self.impl_method_checked(state, &defn.name);
         if !already_checked_trait_method {
@@ -274,6 +510,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         accumulator: &mut ModuleCheckAccumulator,
     ) -> Result<FormCheckResult, CranelispError> {
         let mut overload_entries = Vec::new();
+        let mut written: Vec<Vec<Type>> = Vec::with_capacity(defn.variants.len());
         for (i, variant) in defn.variants.iter().enumerate() {
             let internal_name = Symbol::from(format!("{}__v{}", defn.name, i));
             let target = BodyTarget::MultiSignatureClause {
@@ -298,12 +535,14 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             };
             // Register each variant's signature
             let signature = self.register_defn_signature(state, &internal_defn)?;
+            written.push(signature.param_types.clone());
             accumulator.bodies.register(signature.into_registration(
                 target,
                 internal_name,
                 variant.span,
             ))?;
         }
+        refuse_written_overlap(defn, &written)?;
         state.overloads.insert(defn.name.clone(), overload_entries);
 
         Ok(FormCheckResult::empty())
@@ -328,7 +567,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 && matches!(
                     callable.arm.life,
                     Life::Template {
-                        kind: TemplateKind::Constrained(_),
+                        kind: TemplateKind::Constrained,
                         ..
                     }
                 )
@@ -338,41 +577,6 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         }
 
         names
-    }
-
-    /// Resolve a stacked trait-bound parameter annotation (`:Eq :Display a`,
-    /// spec §3.9.2) to a fresh constrained type variable (spec §3.9.3
-    /// try-type-then-trait; FIXME 0346 / 0341 typecheck half).
-    ///
-    /// Allocates a fresh `Type::Var`, resolves each `TraitRef` as written
-    /// through the step the type-or-trait annotation shares
-    /// (`design/typecheck/typecheck.md` §3.5), and records the (var, trait)
-    /// pairs on `state.active_constraints`. `generalize` then lifts these onto
-    /// the defn's `Scheme.constraints` when the var is quantified. A member that
-    /// does not resolve is the form's failure, so an absent module records its
-    /// `Type` gap. Returns the var and the resolved traits in written order,
-    /// which the ledger keeps as the parameter's declared bounds (§9.2.1).
-    ///
-    /// The binder is deliberately NOT unified with any concrete type here — it
-    /// is a fresh constrained var, and any concrete shape is contributed by the
-    /// body's use of the parameter (the bounds restrict which instantiations are
-    /// legal, exactly as a body-driven constrained-fn does).
-    pub(super) fn resolve_bound_param(
-        &self,
-        state: &mut CheckState,
-        bounds: &[cranelisp_types::TraitRef],
-        span: Span,
-    ) -> Result<(Type, Vec<cranelisp_types::FQTraitName>), CranelispError> {
-        let (var_ty, var_id) = self.fresh_var_id();
-        let mut traits = Vec::with_capacity(bounds.len());
-        for tref in bounds {
-            let fqtn = self
-                .resolve_trait_as_written(state, tref.module.as_ref(), tref.name.as_ref(), span)
-                .map_err(|failure| failure.into_form_error(state))?;
-            state.active_constraints.add(var_id, fqtn.clone());
-            traits.push(fqtn);
-        }
-        Ok((var_ty, traits))
     }
 
     /// Create fresh type variables for a function's parameters and return type,
@@ -397,8 +601,8 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // `finalize_check_result_inner`'s generalization pass, breaking trait
         // dispatch (e.g., `(double true)` silently accepting any type).
         //
-        // The name-pattern gate avoids false positives on `__expr` (REPL
-        // synthetic) or regular user defns whose ast was annotated by a prior
+        // The name-pattern gate avoids false positives on the REPL's
+        // synthetic wrapper or regular user defns whose ast was annotated by a prior
         // REPL evaluation.
         if self.impl_method_checked(state, &defn.name) {
             let r = self.current_symbol_table(state);
@@ -431,61 +635,45 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         let mut var_map: HashMap<Symbol, TypeId> = HashMap::new();
         let mut param_types = Vec::new();
         let mut declared_bounds = Vec::new();
-        for (param_index, (param, ann)) in defn.params().iter().enumerate() {
-            let (param_ty, bounds) = match ann {
-                // Stacked trait-bound annotation (`:Eq :Display a`, spec §3.9.2):
-                // the binder is "an unspecified type satisfying these traits"
-                // (spec §3.9.3 try-type-then-trait). It resolves to a FRESH
-                // constrained type variable, NOT a concrete type — so it is
-                // intercepted here, before delegating to the pure
-                // `TypeExpr -> Type` resolver (which has no fresh-var allocator
-                // or constraint sink). The traits accumulate onto the var via
-                // `active_constraints`, which `generalize` later lifts onto the
-                // defn's `Scheme.constraints` (FIXME 0346 / 0341 typecheck half).
-                Some(cranelisp_types::TypeExpr::Bounds(bounds)) => {
-                    self.resolve_bound_param(state, bounds, defn.span)?
-                }
+        for (param, ann) in defn.params() {
+            // The one parameter-annotation path (inference §4.6): a stacked
+            // run, or a single annotation that names a trait and no type
+            // (spec §3.9.3), is a fresh variable carrying its bounds; the
+            // bounds are declared, so `generalize` lifts them onto the scheme
+            // (§9.2.1). A bare written variable is flexible and only threads
+            // co-reference through `var_map`; `check_defn_body` seeds rigidity
+            // from the declared bounds, not from this map.
+            // A bound type variable inside the annotation is declared too,
+            // on its written variable (traits §3.3.4, the `defn` row).
+            let param_ty = match ann {
                 Some(ann) => {
-                    match self.resolve_annotation_type_expr_in_module(
-                        ann,
-                        &mut var_map,
-                        &state.current_module,
-                        defn.span,
-                    ) {
-                        // A bare param-annotation var is FLEXIBLE and carries only
-                        // its display name (§3.3.1 [S109 W6.3]); the shared scope
-                        // (`var_map`) threads it to Pass-2 for CO-REFERENCE, not
-                        // rigidity — `check_defn_body` seeds `rigid_vars` from
-                        // asserted-constraint param vars, not from `var_map`.
-                        Ok(ty) => (ty, Vec::new()),
-                        // Try-type-then-trait (spec §3.9.3). A SINGLE annotation
-                        // `:Eq a` is ambiguous between a concrete-type annotation
-                        // and a single trait bound; the frontend leaves it as a
-                        // `TypeExpr::Named`. When no TYPE exists, a name that
-                        // resolves as a trait (read by the step the value route
-                        // shares, typecheck.md §7.3.2) constrains a fresh var with
-                        // the trait's resolved home. Otherwise the type failure
-                        // (the genuine "neither type nor trait" case) propagates.
-                        Err(type_err) => {
-                            match self.resolve_annotation_trait(state, ann, defn.span) {
-                                Some(fq_trait) => {
-                                    let (var_ty, var_id) = self.fresh_var_id();
-                                    state.active_constraints.add(var_id, fq_trait.clone());
-                                    (var_ty, vec![fq_trait])
-                                }
-                                None => return Err(type_err.into_form_error(state)),
-                            }
-                        }
+                    let annotation =
+                        self.resolve_param_annotation(state, ann, &mut var_map, None, defn.span)?;
+                    for (subject, bound) in annotation.bounds {
+                        let subject_name = if annotation.ty == Type::Var(subject) {
+                            BoundSubject::Parameter(param.clone())
+                        } else {
+                            let written = var_map
+                                .iter()
+                                .find(|(_, id)| **id == subject)
+                                .map(|(name, _)| name.clone())
+                                .unwrap_or_else(|| param.clone());
+                            BoundSubject::WrittenVariable(written)
+                        };
+                        state
+                            .active_constraints
+                            .add(subject, bound.clone(), defn.span);
+                        declared_bounds.push(DeclaredBound {
+                            subject,
+                            subject_name,
+                            bound,
+                        });
                     }
+                    annotation.ty
                 }
-                None => (self.fresh_var(), Vec::new()),
+                None => self.fresh_var(),
             };
             param_types.push(param_ty);
-            declared_bounds.extend(bounds.into_iter().map(|trait_ref| DeclaredBound {
-                param_index,
-                param: param.clone(),
-                trait_ref,
-            }));
         }
         let ret_ty = self.fresh_var();
 
@@ -609,7 +797,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 span: variant.span,
             };
             let recheck =
-                self.recheck_body_for_mono(state, &mut wrap_defn, &[], &option_string, None);
+                self.recheck_body_for_mono(state, &mut wrap_defn, &[], &option_string, None, None);
             // If the body cannot be concretised at `(Option String)` (e.g. it
             // forces a different concrete `Option` instance), leave the
             // checked declaration untouched — discovery's eligibility filter will
@@ -671,3 +859,32 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
 
 #[cfg(test)]
 mod tests;
+
+/// Refuse a family two of whose same-arity clauses have written signatures
+/// that unify (spec §5.1.2; monomorphisation §11.3.3). `written` holds each
+/// clause's registered parameter tuple, read before any body is inferred, so
+/// no settled type reaches the judgment. Located at the later clause.
+fn refuse_written_overlap(defn: &Defn, written: &[Vec<Type>]) -> Result<(), CranelispError> {
+    for (later, params) in written.iter().enumerate() {
+        if let Some(earlier) = written[..later]
+            .iter()
+            .position(|prior| crate::overlap::parameter_tuples_unify(prior, params))
+        {
+            return Err(CranelispError::TypeError {
+                message: format!(
+                    "ambiguous dispatch for '{}': the {}-arg arity clauses \
+                     #{} and #{} have unifiable (overlapping) parameter types \
+                     — a call matching one matches both signatures (spec \
+                     §5.1.1 dispatch coherence); make their parameter types \
+                     disjoint",
+                    defn.name,
+                    params.len(),
+                    earlier + 1,
+                    later + 1
+                ),
+                location: ErrorLocation::from_span(defn.variants[later].span),
+            });
+        }
+    }
+    Ok(())
+}

@@ -1,7 +1,7 @@
 use super::*;
 #[cfg(test)]
 use cranelisp_types::ConcreteType;
-use cranelisp_types::{ApplyRef, MonoDemand, Scheme};
+use cranelisp_types::{ApplyRef, EXPRESSION_WRAPPER, MonoDemand};
 
 /// A polymorphic fn-value passed as an argument into a HOF, recorded per
 /// enclosing defn for post-mint `Var` rewrite (FIXME 0374 / 0488 sig b):
@@ -36,22 +36,21 @@ fn mono_scan_bodies(defn: &Defn) -> Vec<&Expr> {
 
 /// The settlement discipline a `resolve_auto_curry` drain runs under (S115 W4).
 ///
-/// The auto-curry drain runs at SIX seams, and they are not equivalent: the
-/// per-form body drains fire while later forms may still pin the operand type,
-/// whereas the finalize drain runs post-drain/post-Phase-A on settled state.
+/// The seams are not equivalent. A body's settlement and each drain round
+/// (`settle_ready_auto_curries`) run while later work may still pin the operand
+/// type; only the end of a drain (`close_drain`) has settled state.
 /// Only a settled drain may conclude "this trait operator has no impl to
 /// dispatch to"; a pre-settlement one must hold the entry back rather than
 /// transport the trait-method DECLARATION FQ as a dispatch carrier
 /// (`design/backend/s115-carrier-and-rc-sweep.md` §1.3 — the `'='` face).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AutoCurryDrain {
-    /// A pre-settlement seam (per-form / per-variant body post-pass). An
+    /// A pre-settlement seam (a body's settlement, or one drain round). An
     /// operator whose only available carrier is a trait-method-decl FQ is
     /// pushed to `CheckState::deferred_auto_curry` for the settled retry.
     Deferrable,
-    /// A settled or recheck-scoped seam (finalize; impl-method and mono-body
-    /// rechecks, whose resolution maps and module scope are swapped so nothing
-    /// may be deferred out of them). No entry is held back.
+    /// The end of a drain, the cluster's or an instance recheck's, whose
+    /// queues are its own. No entry is held back.
     Final,
 }
 
@@ -73,15 +72,14 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             .lookup(name)
             .and_then(Binding::callable)
             .cloned()?;
-        if selected_callable.arm.scheme.ty.is_concrete()
-            && selected_callable.arm.scheme.constraints.is_empty()
-        {
+        let scheme = self.settled_scheme(state, &selected.registration.fn_type());
+        if scheme.ty.is_concrete() && scheme.constraints.is_empty() {
             return None;
         }
         Some(crate::traits::TemplateFn {
             core: crate::traits::TemplateCore {
                 body: TemplateBody::Ast(selected.ast.clone()),
-                scheme: self.checked_body_scheme(state, selected.registration),
+                scheme,
                 origin: selected_callable.origin,
             },
             template_target: Some(CallableTarget::Binding(FQSymbol {
@@ -111,34 +109,43 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             else {
                 continue;
             };
-            if callable.arm.scheme.ty.is_concrete() && callable.arm.scheme.constraints.is_empty() {
+            let scheme = self.settled_scheme(state, &body.registration.fn_type());
+            if scheme.ty.is_concrete() && scheme.constraints.is_empty() {
                 continue;
             }
             templates.insert(
                 publication.clone(),
                 crate::traits::TemplateCore {
                     body: TemplateBody::Ast(body.ast.clone()),
-                    scheme: self.checked_body_scheme(state, body.registration),
+                    scheme,
                     origin: callable.origin,
                 },
             );
         }
+        // A held implementation method is a template too, until it settles.
+        for (name, held) in &state.pending_impl_views {
+            let scheme = self.settled_scheme(state, &held.scheme.ty);
+            let Some(callable) = self
+                .current_symbol_table(state)
+                .view()
+                .lookup(name)
+                .and_then(Binding::callable)
+                .cloned()
+            else {
+                continue;
+            };
+            if !scheme.ty.is_concrete() {
+                templates.insert(
+                    name.clone(),
+                    crate::traits::TemplateCore {
+                        body: TemplateBody::Ast(held.ast.clone()),
+                        scheme,
+                        origin: callable.origin,
+                    },
+                );
+            }
+        }
         crate::traits::MonoWindow::new(state.current_module.clone(), templates)
-    }
-
-    /// Rebuild a checked body's scheme from the ledger-owned monotypes and the
-    /// current settlement substitution. A symbol-table declaration may still
-    /// carry its pre-drain generalized scheme; instantiating that snapshot would
-    /// sever return/parameter refinements made by overload back-flow.
-    fn checked_body_scheme(&self, state: &CheckState, body: &RegisteredBody) -> Scheme {
-        let fn_type = Type::Fn(
-            body.param_types
-                .iter()
-                .map(|ty| apply(&state.subst, ty))
-                .collect(),
-            Box::new(apply(&state.subst, &body.ret_ty)),
-        );
-        self.generalize(state, &fn_type)
     }
 
     fn mono_demand(
@@ -254,6 +261,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             warnings,
             display: None,
             unresolved_dispatch: Vec::new(),
+            undecided_value: None,
         })
     }
 
@@ -402,52 +410,92 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             bodies,
         )?;
 
-        // Apply the fn-value `Var` renames to the stored ASTs. A later
-        // re-annotation pass (in `finalize_check_result_inner`) only writes
-        // `inferred_type` / `resolved_call` by span — it does not touch the
-        // `Var` name — so this rename survives.
-        if !fn_value_rewrites.is_empty() {
-            for (enclosing, arg_span, mangled_sym) in &fn_value_rewrites {
-                if let Some(body) = bodies.checked_mut_for_publication(enclosing) {
-                    rename_var_at_span(&mut body.ast.body, *arg_span, mangled_sym);
-                    body.callees.push(FQSymbol {
-                        module: current_module.clone(),
-                        symbol: mangled_sym.clone(),
-                    });
-                    body.callees.sort_by(|a, b| {
-                        a.module
-                            .as_ref()
-                            .cmp(b.module.as_ref())
-                            .then(a.symbol.as_ref().cmp(b.symbol.as_ref()))
-                    });
-                    body.callees.dedup();
-                }
-            }
-            // S110 W0.1b (§1.1.1, fn-value mono-rewrite carrier): the rename
-            // repoints the arg-position `Var` at the caller-local mangled mono,
-            // but the span-keyed carrier still names the slot-less template (or
-            // is absent). Update the sidecar to the minted instance's STORAGE
-            // identity — the caller's module (`register_mono_entry` registers
-            // the mono in `current_module`, even for an imported generic whose
-            // mangle embeds its home). Without this, the W2 0585 keyed read
-            // would hard-fail this VALID program on the stale template carrier.
-            for (_enclosing, arg_span, mangled_sym) in &fn_value_rewrites {
-                // Arg-position fn-value `Var` → the minted instance's storage FQ
-                // (a table reference: `VarRef::Global`). S114 carrier flip.
-                state.method_resolutions.var_refs.insert(
-                    *arg_span,
-                    cranelisp_types::VarRef::Global(FQSymbol {
-                        module: current_module.clone(),
-                        symbol: mangled_sym.clone(),
-                    }),
-                );
-            }
+        for (enclosing, reference, instance) in fn_value_rewrites {
+            let instance = FQSymbol {
+                module: current_module.clone(),
+                symbol: instance,
+            };
+            self.redirect_cluster_function_value(state, bodies, &enclosing, reference, &instance)?;
         }
 
         // S84 Phase-3 (FIXME 0392): the concrete-boundary `MonoExpr` view of
         // each minted instance is now set ON its `ModuleEntry::Def.codegen_view`
         // at `register_mono_entry` — no parallel `Vec` to drain.
         Ok(mono_defns)
+    }
+
+    /// Redirect one function value of a cluster body to its instance, and give
+    /// the body a call edge to it. A definition's body, and each clause's, is
+    /// the ledger's; an implementation method's is already in the table.
+    fn redirect_cluster_function_value(
+        &self,
+        state: &mut CheckState,
+        bodies: &mut BodyLedger,
+        enclosing: &Symbol,
+        reference: Span,
+        instance: &FQSymbol,
+    ) -> Result<(), CranelispError> {
+        if let Some(body) = bodies.checked_mut_for_definition(enclosing, reference) {
+            crate::traits::redirect_function_value(
+                &mut state.method_resolutions,
+                &mut body.ast.body,
+                reference,
+                instance,
+            );
+            if body.is_definition {
+                rename_var_at_span(&mut body.ast.body, reference, &instance.symbol);
+            }
+            body.callees.push(instance.clone());
+            return Ok(());
+        }
+        let Some(callable) = self
+            .current_symbol_table(state)
+            .view()
+            .lookup(enclosing)
+            .and_then(Binding::callable)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let scheme = callable.arm.scheme.clone();
+        match callable.arm.life {
+            Life::Concrete {
+                ast: Some(mut ast),
+                realization: cranelisp_types::Realization::Body { view, .. },
+                mut callees,
+                ..
+            } => {
+                crate::traits::redirect_function_value(
+                    &mut state.method_resolutions,
+                    &mut ast.body,
+                    reference,
+                    instance,
+                );
+                callees.push(instance.clone());
+                // Publication rebuilds the view from the redirected maps.
+                self.current_symbol_table_mut(state)
+                    .settle_checked_concrete(enclosing, scheme, ast, view, callees)
+                    .map_err(crate::result::lifecycle_error)?;
+            }
+            Life::Template {
+                body: TemplateBody::Ast(mut ast),
+                kind,
+                mut callees,
+            } => {
+                crate::traits::redirect_function_value(
+                    &mut state.method_resolutions,
+                    &mut ast.body,
+                    reference,
+                    instance,
+                );
+                callees.push(instance.clone());
+                self.current_symbol_table_mut(state)
+                    .settle_checked_template(enclosing, scheme, ast, kind, callees)
+                    .map_err(crate::result::lifecycle_error)?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Collect the Pass-4 monomorphisation work list from every defn body
@@ -478,7 +526,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                         !callable.arm.scheme.ty.is_concrete()
                             || !callable.arm.scheme.constraints.is_empty()
                     });
-                (name.as_ref() != "__expr" && is_template).then(|| name.clone())
+                (name.as_ref() != EXPRESSION_WRAPPER && is_template).then(|| name.clone())
             })
             .collect();
         // Collect call sites: (fn_name, arg_spans, call_span, home_module).
@@ -541,7 +589,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // hops) — collect call sites for LOCAL (same-module) pure-parametric
         // polymorphic callees. These are NOT in `constrained_fn_names` (that set
         // holds only trait-constrained fns — `detect_constrained_fns` keys on
-        // `Life::Template { kind: TemplateKind::Constrained(..) }`), and they
+        // `Life::Template { kind: TemplateKind::Constrained }`), and they
         // live in the current module so the
         // imported-call pass above (which requires `home != current_module`)
         // skips them too. Yet a hop like `(defn h1 [f] (h2 f))` whose RESULT type
@@ -1060,24 +1108,37 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         local_template_names: &HashSet<Symbol>,
         out: &mut Vec<(FQSymbol, Span, Type)>,
     ) {
-        // The fn-value is its selection verdict's identity, read by key
-        // (defect 1075); a local carries no `Global` verdict.
-        if let Expr::Var { span, .. } = var_expr
-            && let Some(ty) = state.expr_types.get(span)
-            && let Type::Fn(param_types, ret_ty) = apply(&state.subst, ty)
-            // The fn-value's full signature must be concrete — the instantiation
-            // the use demands, and the shape that pins any residual ADT-field
-            // `Type::Var`.
-            && param_types.iter().all(|p| p.is_concrete())
-            && ret_ty.is_concrete()
-            && let Some(callee) = callee_identity(&state.method_resolutions.var_refs, *span)
-            && ((callee.module == state.current_module
-                && local_template_names.contains(&callee.symbol))
-                || self
-                    .probe_module_entry_owned(&callee.module, callee.symbol.as_ref())
-                    .is_some_and(|entry| Self::entry_is_monomorphisable_polymorphic(&entry)))
-        {
-            out.push((callee.clone(), *span, Type::Fn(param_types, ret_ty)));
+        // The full signature must be concrete: the instantiation the use
+        // demands, and the shape that pins any residual ADT-field `Type::Var`.
+        let Expr::Var { span, .. } = var_expr else {
+            return;
+        };
+        let Some(use_type) = state
+            .expr_types
+            .get(span)
+            .map(|ty| apply(&state.subst, ty))
+            .filter(|ty| matches!(ty, Type::Fn(..)) && ty.is_concrete())
+        else {
+            return;
+        };
+        use crate::traits::FunctionValueName;
+        let template = match crate::traits::function_value_name(&state.method_resolutions, *span) {
+            Some(FunctionValueName::Dispatched(target)) => self
+                .dispatch_template(state, target)
+                .is_some()
+                .then_some(target),
+            Some(FunctionValueName::Reference(callee)) => {
+                let is_template = (callee.module == state.current_module
+                    && local_template_names.contains(&callee.symbol))
+                    || self
+                        .probe_module_entry_owned(&callee.module, callee.symbol.as_ref())
+                        .is_some_and(|entry| Self::entry_is_monomorphisable_polymorphic(&entry));
+                is_template.then_some(callee)
+            }
+            None => None,
+        };
+        if let Some(template) = template {
+            out.push((template.clone(), *span, use_type));
         }
     }
 
@@ -1169,6 +1230,19 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         });
     }
 
+    /// The partial-call step of one drain round: retry every queued curry,
+    /// those an earlier seam held back included. Returns whether any settled.
+    pub(crate) fn settle_ready_auto_curries(
+        &self,
+        state: &mut CheckState,
+    ) -> Result<bool, CranelispError> {
+        let held = std::mem::take(&mut state.deferred_auto_curry);
+        state.pending_auto_curry.splice(0..0, held);
+        let before = state.pending_auto_curry.len();
+        self.resolve_auto_curry(state, AutoCurryDrain::Deferrable)?;
+        Ok(state.deferred_auto_curry.len() < before)
+    }
+
     // --- Result building ---
 
     /// Drain pending auto-curry resolutions into method_resolutions.
@@ -1179,8 +1253,8 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
     /// backend can use for codegen.
     ///
     /// `drain` is a REQUIRED parameter, deliberately (Principle 18 — enforce
-    /// invariants structurally; FIXME 0775). The drain runs at six
-    /// non-equivalent seams and the safe answer differs between them, so there
+    /// invariants structurally; FIXME 0775). The drain runs at
+    /// non-equivalent seams ([`AutoCurryDrain`]) and the safe answer differs between them, so there
     /// is **no default and no short convenience name**: every call site names
     /// its discipline, and a seam added later cannot inherit "never defer"
     /// silently by calling the obvious function. `Final` is the dangerous
@@ -1189,16 +1263,19 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
     /// `ViaCallee` fallback, diagnosed one crate away as the backend's located
     /// producer contradiction.
     ///
-    /// The seam census is the mapping this parameter forces each caller to
-    /// answer. `mono_collect::tests::auto_curry_drain_*` pins the two polarity
-    /// behaviours directly; the per-seam reasons remain design-recorded:
+    /// `mono_collect::tests::auto_curry_drain_*` pins the two polarity
+    /// behaviours directly; the reason each seam selects its own is in
+    /// `design/typecheck/auto-curry.md` §1.2.
     ///
-    /// | Seam | Discipline | Why |
-    /// |---|---|---|
-    /// The complete six-seam census and the reason each seam selects
-    /// `Deferrable` or `Final` live in `design/typecheck/auto-curry.md` §1.2.
-    /// Keeping the durable set there avoids stale source-line coordinates.
-    pub(crate) fn resolve_auto_curry(&self, state: &mut CheckState, drain: AutoCurryDrain) {
+    /// A seam that selects the target settles it at the entry's callee type,
+    /// which shares the closure's remaining parameters and result
+    /// (`design/typecheck/traits.md` §7.0.2). An entry settled when it was
+    /// queued keeps its resolution and carrier.
+    pub(crate) fn resolve_auto_curry(
+        &self,
+        state: &mut CheckState,
+        drain: AutoCurryDrain,
+    ) -> Result<(), CranelispError> {
         let pending = std::mem::take(&mut state.pending_auto_curry);
         for (
             span,
@@ -1206,7 +1283,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             applied_count,
             total_count,
             callee_ty,
-            mut pending_dispatch,
+            mut trait_resolution,
             callee_var_span,
         ) in pending
         {
@@ -1215,34 +1292,36 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             // Later unifications (e.g., from a call site like `(make-adder 10)`)
             // may have pinned the type vars to concrete types.
             //
-            // §11.8.8 (W3-review Important-1) — "the carrier is the IDENTITY". Gate
-            // this raw-name re-resolution on the callee's recorded CARRIER VERDICT:
-            // a callee resolved to a §4.6 LOCAL shadow (`(let [+ (fn [a b] 0)]
-            // ((+ 1) 2))`) has `VarRef::Local`, so it must curry the LOCAL closure,
-            // NOT re-derive the trait/primitive dispatch by raw name (mis-dispatch
-            // → 3). `callee_identity` is the shared P7 carrier reader (an
-            // identity only for `VarRef::Global`); a `None` inner resolution then transports
-            // the local carrier downstream (below), currying the closure.
-            if pending_dispatch.is_none()
+            // The carrier is the identity (§11.8.8; Principle 24): selection
+            // reads the callee's recorded verdict, not its spelling, so a
+            // callee that is a local shadow (`VarRef::Local`) curries the local
+            // closure, and a renamed or contested name selects as it resolved.
+            if trait_resolution.is_none()
                 && callee_var_span.is_none_or(|sp| {
                     callee_identity(&state.method_resolutions.var_refs, sp).is_some()
                 })
             {
-                let resolved_callee = self.apply_subst(state, &callee_ty);
-                if let Type::Fn(full_params, _) = &resolved_callee {
-                    let resolved_params: Vec<Type> = full_params
-                        .iter()
-                        .map(|t| self.apply_subst(state, t))
-                        .collect();
-                    match self.try_resolve_trait_method(state, &name, &resolved_params, span) {
-                        Ok(Some(dispatch)) => pending_dispatch = Some(dispatch),
-                        _ => {
-                            if let Some(builtin) = self.resolve_builtin(state, &name, span) {
-                                pending_dispatch =
-                                    Some(crate::checker::PendingDispatch::Builtin(builtin));
-                            }
-                        }
-                    }
+                let reference = callee_var_span.unwrap_or(span);
+                let dispatch = self
+                    .try_resolve_trait_method_from_carrier(
+                        state, &name, reference, &callee_ty, span,
+                    )?
+                    .or_else(|| {
+                        self.resolve_builtin(state, &name, span)
+                            .map(super::PendingDispatch::builtin)
+                    });
+                if let Some(dispatch) = dispatch {
+                    trait_resolution = Some(state.rigid_where_written(span, |state| {
+                        self.settle_dispatch(
+                            state,
+                            super::DispatchUse {
+                                site: span,
+                                reference,
+                                callee_type: &callee_ty,
+                            },
+                            dispatch,
+                        )
+                    })?);
                 }
             }
 
@@ -1261,7 +1340,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             // settled finalize drain, where the call site has pinned the
             // operand concrete and `try_resolve_trait_method` above yields the
             // real impl (`primitives/eq-i64`) — P26, record from settled state.
-            if pending_dispatch.is_none()
+            if trait_resolution.is_none()
                 && let Some(cvs) = callee_var_span
                 && let Some(cranelisp_types::VarRef::Global(fq)) =
                     state.method_resolutions.var_refs.get(&cvs)
@@ -1274,7 +1353,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                         applied_count,
                         total_count,
                         callee_ty,
-                        pending_dispatch,
+                        trait_resolution,
                         callee_var_span,
                     ));
                     continue;
@@ -1296,18 +1375,6 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 continue;
             }
 
-            let builtin_storage = match &pending_dispatch {
-                Some(crate::checker::PendingDispatch::Builtin(builtin)) => {
-                    Some(builtin.storage_fq.clone())
-                }
-                _ => None,
-            };
-            let trait_resolution = pending_dispatch.map(|dispatch| match dispatch {
-                crate::checker::PendingDispatch::Resolved(resolution) => resolution,
-                crate::checker::PendingDispatch::Builtin(builtin) => ResolvedCall::BuiltinFn {
-                    name: builtin.jit_name,
-                },
-            });
             let has_inner = trait_resolution.is_some();
             let resolution = ResolvedCall::AutoCurry {
                 target_name: name,
@@ -1315,23 +1382,13 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 total_count,
                 trait_resolution: trait_resolution.map(Box::new),
             };
-            // S110 0583 leg 1 + W0.1b (§1.1.1): auto-curry carrier at the Apply
-            // span. A trait/primitive curry derives from the inner resolution
-            // (TraitMethod now reads `impl_module`). A PLAIN-fn curry instead
+            // The curry's carrier at the Apply span. A trait method's or a
+            // builtin's was recorded when it settled. A PLAIN-fn curry
             // TRANSPORTS the callee `Var`'s already-recorded storage carrier
-            // (resolve-once, shadow-correct) — the old `{current_module,
-            // target}` derivation was wrong for an imported target. Matches
-            // nothing for a local-binding target (`infer_var` records
-            // `VarRef::Local`, not a `Global` — S114 carrier flip; was "recorded
-            // nothing").
-            if let Some(storage_fq) = builtin_storage {
-                state
-                    .method_resolutions
-                    .apply_refs
-                    .insert(span, cranelisp_types::ApplyRef::Dispatch(storage_fq));
-            } else if has_inner {
-                self.record_dispatch_target(state, span, &resolution);
-            } else if let Some(cvs) = callee_var_span
+            // (resolve-once, shadow-correct), whatever module holds the target;
+            // a local callee records `VarRef::Local` and matches nothing.
+            if !has_inner
+                && let Some(cvs) = callee_var_span
                 && let Some(cranelisp_types::VarRef::Global(fq)) =
                     state.method_resolutions.var_refs.get(&cvs).cloned()
             {
@@ -1350,6 +1407,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 .resolved_calls
                 .insert(span, resolution);
         }
+        Ok(())
     }
 
     /// Is `fq` the storage identity of a trait-method **DECLARATION** (the

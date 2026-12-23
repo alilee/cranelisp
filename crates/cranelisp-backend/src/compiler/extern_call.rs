@@ -86,6 +86,7 @@ mod tests {
 
         let expr = Expr::Apply {
             callee: Box::new(Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("macros/sconcat"),
                 span: Span::new(2001, 2015),
                 resolved_call: None,
@@ -162,13 +163,11 @@ mod tests {
         // wired to the table's GOT base — register via
         // `Jit::new_with_symbols` (a separate code path from
         // `test_compile_and_run`'s `Jit::new`).
-        let got_data_name =
-            crate::compiler::got_data_symbol_name(&ModuleFullPath::from("primitives"));
-        let prim_got_base = tables
+        let (got_data_name, prim_got_base) = tables
             .get(&ModuleFullPath::from("primitives"))
-            .map(|st| st.got.base_ptr())
+            .map(|st| (st.got_data_symbol(), st.got.base_ptr()))
             .expect("primitives table just inserted");
-        let extras: Vec<(&str, *const u8)> = vec![(got_data_name.as_str(), prim_got_base)];
+        let extras: Vec<(&str, *const u8)> = vec![(got_data_name.as_ref(), prim_got_base)];
 
         let mut defn = Defn {
             name: Symbol::from("__expr__"),
@@ -226,10 +225,9 @@ mod tests {
 
     // spec: appendix-a-builtins §A.2 — missing resolved_call causes "undefined function"
     //
-    // Companion to the test above: when resolved_call is None (not enriched),
-    // compile_apply falls through to compile_var_apply -> compile_direct_call
-    // which fails because "macros/sconcat" has no GOT slot or FuncId.
-    // This is the broken path that the integration test hits.
+    // Companion to the test above: with neither a resolved_call nor a callee
+    // carrier, the harness records the callee as a local, so the call is a
+    // closure call on a binder the body never bound and fails loudly.
     #[test]
     fn test_extern_primitive_without_resolved_call_fails() {
         // Build: (defn main [] (macros/sconcat 0 0))
@@ -239,6 +237,7 @@ mod tests {
         // No method_resolutions — resolved_call stays None.
         let expr = Expr::Apply {
             callee: Box::new(Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("macros/sconcat"),
                 span: Span::new(2101, 2115),
                 resolved_call: None,
@@ -268,15 +267,12 @@ mod tests {
             result.is_err(),
             "macros/sconcat without resolved_call should fail"
         );
-        // S110 W1 (Rev-2 §1.2): a call reaching codegen with neither a `resolved_call`
-        // nor a `resolved_target` carrier is a hard `CodegenError` at the keyed read —
-        // the loud no-soft-fallback backstop that replaced the old scan's
-        // "undefined function" surface for the carrier-absent case.
+        // Never a call keyed by the spelling: the failure names the reference.
         let err_msg = format!("{:?}", result.unwrap_err());
         assert!(
-            err_msg.contains("no resolved_target carrier")
-                || err_msg.contains("undefined function"),
-            "error should name the missing carrier (W1 keyed read), got: {err_msg}"
+            err_msg.contains("macros/sconcat")
+                && err_msg.contains("absent from the backend scope stack"),
+            "error should name the reference and its missing binder, got: {err_msg}"
         );
     }
 }

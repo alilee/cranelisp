@@ -24,7 +24,7 @@ The **native binder special forms** are `defn`/`defn-`, `deftype`/`deftype-`, `d
 | `defmacro`/`defmacro-` head | §5.5 | binder | bare symbol; qualified/dotted rejects [S115] |
 | `impl`-body method-defn head | §5.4, §7.3 | binder | bare symbol; qualified/dotted rejects [S115] |
 | `const`/`const-`, `def`/`def-` head (stdlib macros) | §5.6, §5.7 | binder (post-expansion) | bare symbol; qualified/dotted rejects, **span at the written head** [S115] |
-| `mod`/`mod-` name | §5.8 | binder (module) | simple symbol — not qualified, not dotted |
+| `mod`/`mod-` name | §5.8, §8.1.2 | binder (module) | simple symbol — not qualified, not dotted; reserved words rejected (§2.9); exact `platform` also prohibited when file-derived (§8.1.2), including at top level and as the entry [Uncovered S130] |
 | `platform` name | §5.10 | binder (composes module path) | simple symbol — not qualified, not dotted |
 | `defn`/`defmacro` parameters | §5.1, §5.5 | local binder | bare symbol; qualified/dotted rejects [S115] |
 | `fn` (lambda) parameters | §4.5 | local binder | bare symbol; qualified/dotted rejects [S115] |
@@ -209,7 +209,7 @@ For a multi-signature `defn`, the unit of redefinition is the whole overload
 family and its language type is the complete clause-signature set (§18.3).
 
 ## 5.2 Type Definition (`deftype` / `deftype-`)
-<!-- coverage: [Tested+Neg tests/deftype_constructor_form_rulings_s116.rs::deftype_content_free_paren_constructor_rejected_neg, tests/deftype_constructor_form_rulings_s116.rs::deftype_empty_field_list_arm_rejected_neg, tests/deftype_constructor_form_rulings_s116.rs::deftype_nullary_constructor_sharing_type_name_rejected_neg, tests/deftype_constructor_form_rulings_s116.rs::deftype_unit_zero_field_product_control_green] -->
+<!-- coverage: [S130 — partial: the opaque type's name written outside its module is uncovered; its cell is allocated, red, and is not built in S130 (condition 97, cell G1; S130 evidence delta §6.20); otherwise Tested+Neg tests/deftype_constructor_form_rulings_s116.rs::deftype_content_free_paren_constructor_rejected_neg, tests/deftype_constructor_form_rulings_s116.rs::deftype_empty_field_list_arm_rejected_neg, tests/deftype_constructor_form_rulings_s116.rs::deftype_nullary_constructor_sharing_type_name_rejected_neg, tests/deftype_constructor_form_rulings_s116.rs::deftype_unit_zero_field_product_control_green] -->
 
 ```ebnf
 deftype_form   = '(' ('deftype' | 'deftype-') type_head docstring? type_body ')'
@@ -229,6 +229,19 @@ ctor_fields    = '[' field_def+ ']'            (* constructor arm: at least one 
 The parenthesized arms require **content** — a docstring, a field list, or both. There is no `'(' name ')'` production: see §5.2.2, *Parentheses on a constructor require content*. [S115] An **empty field list is legal only in product position** (`type_body = field_list`, the unit type `(deftype Unit [])`): a constructor arm's field list is `ctor_fields`, which requires **at least one field**, so `(Ctor [])` inside a sum type is not admitted — see §5.2.2, *An empty field list is legal only in product position*. [S115]
 
 A type definition introduces an algebraic data type (ADT) into scope. Three shapes are supported: product types, sum types, and enums.
+
+`deftype` makes the type name, constructors and generated product accessors
+public. `deftype-` defines an **opaque type**: its type name MAY be written
+anywhere, including in another module's type annotation (for example,
+`:grid/Grid`). All its constructors and generated product accessors are
+private under [§8.7.3](08-modules.md#873-private-name-semantics). Constructor
+privacy applies both to value uses and to constructor patterns. A product's
+shared spelling denotes the publicly nameable type in a type position and
+the private constructor in a value or pattern position. [S130 — cell allocated, red; not built in S130: condition 97, cell G1 (S130 evidence delta §6.20)]
+
+Opacity does not change value display: values retain their ordinary type and
+constructor display, for example `:grid/Grid (Grid 7)`; no opaque placeholder
+is substituted. [S130 — cell allocated; holds today: a clause of cell G1, condition 97 (S130 evidence delta §6.20)]
 
 The `type_head` name is a **binder** (§5, *Declaration heads are binders*) — a **bare (unqualified)** symbol; a qualified **or dotted** head (`(deftype fmt/Point …)`, `(deftype (fmt/Pair a b) …)`, `(deftype A.B …)`) is a compile-time error (§5, *Binder positions*). The type parameters are binders on the same rule — `(deftype (Pair prim/a b) …)` is a **located** reject with the span on the parameter, not an incidental resolution failure. [S113] [S115]
 
@@ -384,9 +397,9 @@ An optional docstring MAY appear after the type head (before the body) and after
 `(None "Represents absence")` is a **documented nullary** constructor: it keeps its parens because the docstring is the content, and this is its only spelling. Dropping the docstring means dropping the parens too — plain `None` — since parens with neither docstring nor field list are a parse error (§5.2.2). [S115] This documented nullary is legal because `None` is **not** the name of its type (`Option`); a documented nullary that *shares* its type's name is illegal — the docstring never rescues a same-name nullary (§5.2.2, *The docstring never enters this verdict*). A documented nullary carries **no** field list — never a spurious `(None "…" [])` (§5.2.2, *An empty field list is legal only in product position*). [S115]
 
 ### 5.2.6 Generated Accessors
-<!-- coverage: [S127 — partial: Tested+Neg tests/spec_05_definitions::accessor_cross_type_duplicate_field_name, tests/spec_05_definitions::bare_field_ambiguity_message_lists_both_alternatives, tests/spec_field_accessor::sum_payload_label_extracts_by_match_and_mints_no_accessor_neg; accessors of two types sharing a field spelling; the registration prerequisite and the accessor and trait-method refusal are uncovered (S127 evidence delta §11, §12 condition 51)] -->
+<!-- coverage: [S130 — partial: an opaque type's accessors refused outside its module are a clause of cell G1, allocated (S130 evidence delta §6.20); otherwise S127 — partial: Tested+Neg tests/spec_05_definitions::accessor_cross_type_duplicate_field_name, tests/spec_05_definitions::bare_field_ambiguity_message_lists_both_alternatives, tests/spec_field_accessor::sum_payload_label_extracts_by_match_and_mints_no_accessor_neg; accessors of two types sharing a field spelling; the registration prerequisite and the accessor and trait-method refusal are uncovered (S127 evidence delta §11, §12 condition 51)] -->
 
-For each named field of a **product type**, a total accessor function is automatically generated. **The canonical name of the accessor is the dotted form `Type.field`** — e.g. `Box.v`, `Point.x` — always available wherever `Type` is in bare scope (§8.5.2). This mirrors the language's qualified-display convention used everywhere else (`:primitives/Int`, `:(Fn [a] a) user/id`): the fully-qualified `Type.field` is the primary, displayed/reported name of the accessor (FIXME 0365/0439, settled S91).
+For each named field of a **product type**, a total accessor function is automatically generated. **The canonical name of the accessor is the dotted form `Type.field`** — e.g. `Box.v`, `Point.x` — available wherever `Type` is in bare scope (§8.5.2) and the accessor is accessible under §8.7.3. For `deftype-`, making the type name available does not expose its generated accessors (§5.2). [S130 — cell allocated; holds today: a clause of cell G1, condition 97 (S130 evidence delta §6.20)] This mirrors the language's qualified-display convention used everywhere else (`:primitives/Int`, `:(Fn [a] a) user/id`): the fully-qualified `Type.field` is the primary, displayed/reported name of the accessor (FIXME 0365/0439, settled S91).
 
 The **unqualified accessor name** (`v`, `x`) is a **convenience projection** of the canonical accessor into module scope. It contributes `Type.field` as a candidate for that spelling; it is not a separate function. When several in-scope types contribute the same spelling, registration must first succeed under §8.6.4; ordinary use-site resolution (§8.6.5) then selects one by type, or the source uses the canonical `Type.field` form. [Tested tests/spec_05_definitions::accessor_cross_type_duplicate_field_name, tests/spec_05_definitions::bare_field_ambiguity_message_lists_both_alternatives — accessors of two types are both admitted, a use selects by type, and an unconstrained use lists both; two accessors never overlap under §8.6.4, because their receiver types differ]
 
@@ -419,9 +432,9 @@ unwrap          ; undefined — no bare accessor is introduced
 
 Product accessor functions are first-class values and can be passed as arguments or bound to variables. The canonical `Type.field` form is always first-class. An unqualified accessor is also first-class when ordinary argument, result, annotation, or surrounding expected-type constraints select exactly one candidate (§8.6.5).
 
-**Duplicate product field names share an unqualified spelling, not a canonical identity.** Two product type definitions MAY use the same field name (for example, `(deftype Box [:Int v])` and `(deftype Cup [:Bool v])`). Their canonical accessors `Box.v : (Fn [Box] Int)` and `Cup.v : (Fn [Cup] Bool)` are distinct and always valid. In `(v box)`, `box : Box` eliminates `Cup.v`, so the call resolves to `Box.v`; `(v cup)` analogously resolves to `Cup.v`. A use with no constraints that select exactly one candidate is ambiguous and MUST use `Box.v` or `Cup.v` (§8.6.5). The compiler MUST NOT choose a winner by declaration or import order.
+**Duplicate product field names share an unqualified spelling, not a canonical identity.** Two product type definitions MAY use the same field name (for example, `(deftype Box [:Int v])` and `(deftype Cup [:Bool v])`). Their canonical accessors `Box.v : (Fn [Box] Int)` and `Cup.v : (Fn [Cup] Bool)` are distinct and valid wherever the accessors are accessible under §8.7.3. [S130 — cell allocated; holds today: a clause of cell G1, condition 97 (S130 evidence delta §6.20)] In `(v box)`, `box : Box` eliminates `Cup.v`, so the call resolves to `Box.v`; `(v cup)` analogously resolves to `Cup.v`. A use with no constraints that select exactly one candidate is ambiguous and MUST use `Box.v` or `Cup.v` (§8.6.5). The compiler MUST NOT choose a winner by declaration or import order.
 
-After successful registration, the field stays reachable:
+After successful registration, and subject to accessor privacy (§8.7.3), the field stays reachable: [S130 — cell allocated; holds today: a clause of cell G1, condition 97 (S130 evidence delta §6.20)]
 - via the canonical accessor `Box.v` / `Cup.v` (§8.5.2) — **always valid**, in both the unique and contested cases, same-module and cross-module. This is the primary form; it is never an "escape hatch" because it is the accessor's real name;
 - cross-module, via module-qualified names (§8.5.1) — `m/Box.v` (or the bare `m/v` where it resolves) reaches the module's accessor.
 
@@ -472,7 +485,7 @@ type_expr      = 'self'                       (* implementing type *)
 A trait declaration introduces a named interface with one or more method signatures. All methods use named parameters in brackets. A method signature has exactly **one** element after the parameter bracket: a **type expression** makes the method **required**; any other **expression** makes it a **default** method whose type is inferred from that body, optionally pinned by an ordinary `:Type` annotation on the body. There is no three-element `[params] ret_type body` form. [S115] The trait head (`name` in the grammar above) is a **binder** — a **bare (unqualified) uppercase symbol** (§5, *Declaration heads are binders*, and [§7.1](07-traits.md#71-trait-declaration)); a qualified **or dotted** head is a compile-time error (§5, *Binder positions*). [S113] [S115]
 
 ### 5.3.1 Simple Traits
-<!-- coverage: [S127 — partial: Tested tests/spec_07_traits::user_trait_simple, tests/spec_05_definitions::deftrait_impl_and_dispatch; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [Uncovered S130 — was S127 — partial: Tested tests/spec_07_traits::user_trait_simple, tests/spec_05_definitions::deftrait_impl_and_dispatch; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
 
 ```clojure
 (deftrait Display "Convert a value to its string representation"
@@ -484,7 +497,7 @@ A trait declaration introduces a named interface with one or more method signatu
 
 - All methods use named parameters in brackets. Bare parameter names default to the implementing type.
 - `self` (lowercase) in return type position refers to the implementing type.
-- A required method ends with a return **type expression**; a default method ends with a **body expression** whose type is inferred (§7.1.5). Which one it is, is discriminated at resolution — the trailing element is a return type iff it resolves as a type expression. [S115]
+- A required method ends with a return **type expression**; a default method ends with a **body expression** whose type is inferred (§7.1.5). Which one it is, is discriminated at resolution — the trailing element is a return type iff it resolves as a type expression. The declaration MUST determine each method's result under §7.1.5's declaration-time result rule; a default with an undetermined result is refused at `deftrait` with the repairing annotation named. [Uncovered S130 — was S115]
 - An optional docstring MAY appear on the trait itself and on each method.
 
 **Conventional trait with an impl-fixed variable. [S127]**
@@ -621,10 +634,10 @@ This implements Display for `(Option Int)` specifically. The `(show x)` call in 
 - `(show (Some 42))` generates a specialization `show$Option$Int`.
 
 ### 5.4.4 Higher-Kinded Implementation
-<!-- coverage: [Tested+Neg tests/spec_07_traits::qualified_hkt_impl_trait_reference_resolves_canonical_home_and_dispatches, tests/spec_07_traits::hkt_impl_targets_bare_type_constructor_not_applied_form, tests/spec_07_traits::hkt_impl_on_user_well_kinded_adt_dispatches, tests/spec_07_traits::hkt_impl_pairing_head_qualified_bad_module_rejected_no_dispatch_neg, tests/spec_07_traits::hkt_impl_pairing_head_qualified_different_module_same_named_trait_rejected_not_registered_neg] -->
+<!-- coverage: [Uncovered S130 — constructor-variable renaming permitted; was Tested+Neg tests/spec_07_traits::qualified_hkt_impl_trait_reference_resolves_canonical_home_and_dispatches, tests/spec_07_traits::hkt_impl_targets_bare_type_constructor_not_applied_form, tests/spec_07_traits::hkt_impl_on_user_well_kinded_adt_dispatches, tests/spec_07_traits::hkt_impl_pairing_head_qualified_bad_module_rejected_no_dispatch_neg, tests/spec_07_traits::hkt_impl_pairing_head_qualified_different_module_same_named_trait_rejected_not_registered_neg] -->
 
-For HKT traits, the impl echoes the declared head's **shape and constructor
-variable** in slot 1 while referencing the trait either bare or qualified, and
+For HKT traits, the impl matches the declared head's **shape** in slot 1
+while referencing the trait either bare or qualified, and
 names a trait-constructor pairing `(Functor Option)` in slot 2 (the constructor
 named in the pairing is bare, never an applied type — see
 [§7.3.4](07-traits.md#734-higher-kinded-implementation)):
@@ -638,7 +651,8 @@ named in the pairing is bare, never an applied type — see
 ```
 
 The same trait may be referenced as `(fmt/Functor f)` when its canonical home
-is module `fmt`; the `f` binder still echoes the declaration verbatim.
+is module `fmt`. The constructor-variable binder may have a different spelling
+from the declaration; §7.3 governs matching up to bound-variable renaming.
 
 ### 5.4.5 Implementation Semantics
 <!-- coverage: [S127 — partial: Tested+Neg tests/impl_redefinition_dispatch.rs::reimpl_same_type_hot_reloads_dispatch, tests/impl_redefinition_dispatch.rs::reimpl_omitting_a_method_reverts_it_to_the_trait_default, tests/impl_redefinition_dispatch.rs::reimpl_default_then_override_then_default_cycles, tests/impl_redefinition_dispatch.rs::reimpl_neg_type_changing_body_rejected_and_prior_impl_keeps_dispatching; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] [S126 — two `impl` forms for one pair in one cluster refuse the cluster (S125-Q2): unimplemented, no cell] [S125 — a generated implementation is not redefined by a later form (§9.6.1): allocated, T-Q5] [Tested+Neg tests/impl_redefinition_dispatch.rs::s127_duplicate_impl_pair_neg_run, tests/impl_redefinition_dispatch.rs::s127_duplicate_impl_pair_neg_repl, tests/impl_redefinition_dispatch.rs::s127_two_impls_of_distinct_pairs_in_one_cluster_control, tests/impl_redefinition_dispatch.rs::s127_duplicate_impl_later_turn_replacement_control — two `impl` forms for one pair in one cluster are refused as a duplicate, naming the trait and the type and located at the second; neither body dispatches; impls of distinct pairs and a later-turn replacement are accepted (green from S127 wave 4; S127 evidence delta §8.3, §19.19, §19.22)] -->
@@ -647,6 +661,9 @@ is module `fmt`; the `f` binder still echoes the declaration verbatim.
 - Method definitions within `impl` follow `defn` syntax but MUST NOT include docstrings (the docstring comes from the trait declaration).
 - The method parameter count and types MUST conform to the trait's declared signature.
 - Method bodies are type-checked against the instantiated trait signature.
+  An override of a default is free of the default body's argument requirements
+  but MUST preserve its independently fixed result type, even when the default
+  cannot accept the target, under [§7.1.5](07-traits.md#715-default-method-implementations).
   For an impl-fixed trait variable, conformance determines the one shared
   binding under §7.3.6 while preserving caller-chosen method variables. [S127]
 - A re-`impl` MUST preserve the committed impl-fixed binding as required by
@@ -865,14 +882,14 @@ A platform declaration specifies which platform DLL provides IO primitives for t
 - See [Section 10: IO Model](10-io.md) for platform loading and IO semantics.
 
 ## 5.11 Visibility
-<!-- coverage: [S127 — partial: Tested tests/spec_05_definitions::private_defn_callable_in_module — a private function used in its own module; no cell for the other private forms; access by other modules is annotated at §8.7.3 (S126 evidence delta §35)] -->
+<!-- coverage: [S130 — partial: the opaque type's name written outside its module is uncovered; its cell is allocated, red, and is not built in S130 (condition 97, cell G1; S130 evidence delta §6.20); otherwise S127 — partial: Tested tests/spec_05_definitions::private_defn_callable_in_module — a private function used in its own module; no cell for the other private forms; access by other modules is annotated at §8.7.3 (S126 evidence delta §35)] -->
 
-All definitions are **public by default**. A `-` suffix on the definition keyword makes the definition private.
+All definitions are **public by default**. A `-` suffix on the definition keyword makes the definition private, except that `deftype-` leaves the type name publicly nameable while making its constructors and generated accessors private (§5.2). [S130 — cell allocated, red; not built in S130: condition 97, cell G1 (S130 evidence delta §6.20)]
 
 | Public | Private | Definition |
 |---|---|---|
 | `defn` | `defn-` | Function |
-| `deftype` | `deftype-` | Type |
+| `deftype` | `deftype-` | Type; the private variant is opaque as defined in §5.2 [S130 — cell allocated, red; not built in S130: condition 97, cell G1 (S130 evidence delta §6.20)] |
 | `deftrait` | `deftrait-` | Trait |
 | `defmacro` | `defmacro-` | Macro |
 | `const` | `const-` | Library constant macro (illustrative) |
@@ -886,7 +903,7 @@ All definitions are **public by default**. A `-` suffix on the definition keywor
 - `import`, `export`, and `platform` have no private variants.
 
 ### 5.11.1 Impl Visibility — Transitive Import Closure
-<!-- coverage: [S66] -->
+<!-- coverage: [S130 — no cell: an impl on an opaque type answers from outside its module, probed (S130 evidence delta §3.23); was S66] -->
 
 A trait implementation `(impl Trait Type ...)` declared in module L is visible in module N when **both** the trait `Trait` and the type `Type` are reachable from N through the transitive closure of N's `import` declarations. An implementation MUST NOT require N to directly import L for the impl to be visible; if L's impl is reachable through any chain of imports (or re-exports — see §8.4.8) that brings `Trait` and `Type` into N's scope, the impl is in scope at N.
 
@@ -913,7 +930,7 @@ This matches the "instances are global within the import closure" semantics foun
 
 N reaches `Display` and `Color` through M's re-export of L's names. The `(impl Display Color)` declared in L is therefore visible at N's call to `show`, and the call resolves to L's `Color` impl — even though N never wrote `(import [l ...])`. This applies symmetrically whether N reaches the trait/type via explicit re-export (`(export [l [...]])`), via a glob re-export (`(export [l [*]])`), or via direct import of L from a module that itself imports L.
 
-**Visibility is a property of the trait + type pair, not the impl form.** An impl becomes invisible from N only when at least one of `Trait` or `Type` is unreachable from N. In particular, a private name (`defn-`, `deftype-`, `deftrait-`, see §5.11) breaks the chain: an impl declared in L for a private trait or type cannot reach beyond L's submodule subtree, because the names themselves cannot.
+**Visibility is a property of the trait + type pair, not the impl form.** An impl becomes invisible from N only when at least one of `Trait` or `Type` is unreachable from N. In particular, a private trait (`deftrait-`, see §5.11) cannot reach beyond L's submodule subtree. The type name introduced by `deftype-` is publicly nameable (§5.2); constructor privacy alone does not make that type unreachable. The import-closure requirement above still applies. [S130 — no cell: an impl on an opaque type answers from outside its module, probed (S130 evidence delta §3.23); was S66]
 
 **A trait *method* is a sufficient trait-side entry point (D2, user ruling
 2026-07-19). [Tested+Neg tests/nullary_return_dispatch_method_only_import::method_import_single_of_two_dispatches, tests/nullary_return_dispatch_method_only_import::method_only_import_no_impl_diagnostic_names_owning_trait]** The "reach `Trait`" leg above is
@@ -1067,12 +1084,12 @@ definitions publish together (§9.12.1).
 `mod`, `import`, `export`, and `platform` are extracted before any other processing. Their position in the source file relative to other definitions does not matter, though by convention they appear at the top.
 
 ## 5.14 Summary of Top-Level Forms
-<!-- coverage: [S124 — rollup / no direct witness; was Tested (evidence delta §14.14, row 31)] -->
+<!-- coverage: [S124 — rollup / no direct witness; the `deftype-` row is condition 97 (S130 evidence delta §6.20)] -->
 
 | Form | Kind | Visibility | Phase |
 |---|---|---|---|
 | `defn` / `defn-` | Special form | Public / Private | AST building |
-| `deftype` / `deftype-` | Special form | Public / Private | AST building |
+| `deftype` / `deftype-` | Special form | Public / Public type name with private constructors and generated accessors (§5.2) | AST building |
 | `deftrait` / `deftrait-` | Special form | Public / Private | AST building |
 | `impl` | Special form | Always public | AST building |
 | `defmacro` / `defmacro-` | Special form | Public / Private | Macro expansion |

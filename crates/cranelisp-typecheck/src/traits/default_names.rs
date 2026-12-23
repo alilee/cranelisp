@@ -49,16 +49,22 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                     method.params.iter().map(|(name, _)| name.clone()).collect();
                 for reference in crate::program::free_references(&params, body) {
                     let (name, span, gap) = match reference {
-                        Reference::Value(name, span) => {
-                            let spelling = self.normalize_self_qualified(state, name.as_ref());
+                        Reference::Value(name, scope, span) => {
+                            let spelling =
+                                self.normalize_self_qualified(state, name.as_ref(), &scope);
                             match self.classify_free_value(state, spelling, span) {
                                 FreeValue::Undefined => (name, span, None),
                                 FreeValue::Gap(gap) => (name, span, Some(gap)),
                                 _ => continue,
                             }
                         }
-                        Reference::Constructor(name, span) => {
-                            match self.classify_pattern_constructor(state, name.as_ref(), span) {
+                        Reference::Constructor(name, scope, span) => {
+                            match self.classify_pattern_constructor(
+                                state,
+                                &scope,
+                                name.as_ref(),
+                                span,
+                            ) {
                                 PatternConstructor::Undefined => (name, span, None),
                                 PatternConstructor::Gap(gap) => (name, span, Some(gap)),
                                 PatternConstructor::Defined => continue,

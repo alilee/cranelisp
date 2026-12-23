@@ -8,7 +8,9 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use cranelisp_types::{CranelispError, ErrorLocation, ModuleFullPath, Sexp, Span, TopLevel};
+use cranelisp_types::{
+    CranelispError, Decl, ErrorLocation, FQSymbol, ModuleFullPath, Sexp, Span, TopLevel,
+};
 
 use super::dependency::{Asker, Drive};
 use super::form_walk::{FormWalk, GapPolicy, Halt, Met, WalkTarget};
@@ -26,6 +28,31 @@ pub(crate) struct WalkOutcome {
     pub(crate) forms: Vec<OriginatedForm>,
     pub(crate) refused: Option<WalkRefusal>,
     pub(crate) loaded_before: HashSet<ModuleFullPath>,
+    /// The reference point at which the walk entered each written form.
+    pub(crate) entries: FormEntries,
+}
+
+/// The modules loaded as the walk entered each written form, by the position
+/// its first kept form takes (`design/int/s130-src-defects.md` §11.8): a stop
+/// discards back to its member's entry.
+#[derive(Default)]
+pub(crate) struct FormEntries(Vec<(usize, HashSet<ModuleFullPath>)>);
+
+impl FormEntries {
+    fn enter(&mut self, kept: usize, loaded: &HashSet<ModuleFullPath>) {
+        self.0.push((kept, loaded.clone()));
+    }
+
+    /// The reference point of the member whose first kept form is at
+    /// `start`: the last written form entered there, since every member
+    /// entered before it at the same position kept nothing.
+    pub(crate) fn at(&self, start: usize) -> Option<&HashSet<ModuleFullPath>> {
+        self.0
+            .iter()
+            .rev()
+            .find(|(kept, _)| *kept == start)
+            .map(|(_, loaded)| loaded)
+    }
 }
 
 /// The refusal that ended a walk, and the rule it takes.
@@ -72,10 +99,11 @@ pub(crate) fn walk_begin(
         held,
         loaded_before,
         stop: None,
+        entries: FormEntries::default(),
     };
     let mut built = BuiltProgram::default();
     let mut forms = Vec::new();
-    let refused = match policy.prologue(ctx, members) {
+    let refused = match policy.prologue(ctx, members, definitions) {
         Err(refusal) => Some(refusal),
         Ok(()) => {
             let mut walk = FormWalk::of_written(members);
@@ -108,6 +136,7 @@ pub(crate) fn walk_begin(
         forms,
         refused,
         loaded_before: policy.loaded_before,
+        entries: policy.entries,
     }
 }
 
@@ -122,9 +151,14 @@ struct InPlace<'h> {
     held: &'h BTreeSet<ModuleFullPath>,
     loaded_before: HashSet<ModuleFullPath>,
     stop: Option<WalkStop>,
+    entries: FormEntries,
 }
 
 impl GapPolicy for InPlace<'_> {
+    fn enter(&mut self, kept: usize) {
+        self.entries.enter(kept, &self.loaded_before);
+    }
+
     fn meet(
         &mut self,
         ctx: &mut ModuleCompiler<'_>,
@@ -230,9 +264,20 @@ impl InPlace<'_> {
     }
 
     /// The turn's prologue, waiting in place for what it loads.
-    fn prologue(&mut self, ctx: &mut ModuleCompiler, members: &[Sexp]) -> Result<(), Refused> {
+    fn prologue(
+        &mut self,
+        ctx: &mut ModuleCompiler,
+        members: &[Sexp],
+        definitions: &mut TurnDefinitions,
+    ) -> Result<(), Refused> {
         loop {
-            match run_cluster_prologue(ctx, &self.module, members, ModuleStrategy::Additive) {
+            match run_cluster_prologue(
+                ctx,
+                &self.module,
+                (members, None),
+                (ModuleStrategy::Additive, None),
+                Some(&mut *definitions),
+            ) {
                 Ok(None) => return Ok(()),
                 Ok(Some(dep)) => self
                     .wait(ctx, &dep, Span::SYNTHETIC)
@@ -293,6 +338,197 @@ pub(crate) fn partition_expanded(forms: Vec<OriginatedForm>) -> BeginPartition {
     partition
 }
 
+/// Where a `begin` stops (`design/int/s130-src-defects.md` §11.2): its first
+/// refused form in walk order, by position among the kept forms, with the
+/// rule and error of that refusal. A walk refusal stands at the end of the
+/// kept forms, since the walk kept only the forms before it.
+pub(crate) struct BeginStop {
+    pub(crate) position: usize,
+    pub(crate) kind: RefusalKind,
+    pub(crate) error: CranelispError,
+}
+
+impl BeginStop {
+    /// The stop among `refusals`: the earliest.
+    pub(crate) fn first(refusals: impl IntoIterator<Item = BeginStop>) -> Option<BeginStop> {
+        refusals.into_iter().min_by_key(|stop| stop.position)
+    }
+
+    /// The position of the first form of the stopped member, whose entry is
+    /// the reference point its discard returns to.
+    pub(crate) fn member_entry(&self, forms: &[OriginatedForm]) -> usize {
+        member_start(forms, self.position)
+    }
+
+    /// The forms that stand when the `begin` stops here: none for a cluster
+    /// stop, whose refusal publishes no definition and runs no expression,
+    /// and for a member stop, those of the members before the stopped one,
+    /// which is refused whole.
+    pub(crate) fn standing(&self, forms: &[OriginatedForm]) -> usize {
+        match self.kind {
+            RefusalKind::Cluster => 0,
+            RefusalKind::Member => member_start(forms, self.position),
+        }
+    }
+}
+
+/// One macro checkpoint a turn's walk published: its position among the
+/// kept forms when it published, the macro's name and the macro's state just
+/// before (`design/int/s130-src-defects.md` §11.3, *What the walk records*).
+pub(crate) struct RecordedCheckpoint {
+    position: usize,
+    name: FQSymbol,
+    prior: PriorMacro,
+}
+
+impl RecordedCheckpoint {
+    pub(crate) fn new(position: usize, name: FQSymbol, prior: PriorMacro) -> Self {
+        RecordedCheckpoint {
+            position,
+            name,
+            prior,
+        }
+    }
+
+    pub(crate) fn name(&self) -> &FQSymbol {
+        &self.name
+    }
+}
+
+/// A checkpoint inside a group, not yet recorded for the turn: it is recorded
+/// at the group's release, among the held forms, after the `held_before`
+/// forms held before it (`design/int/expansion-qualification-scope.md` §5.7
+/// step 4). It rides a continuation with the open entry.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingCheckpoint {
+    pub(crate) held_before: usize,
+    pub(crate) name: FQSymbol,
+    pub(crate) prior: Option<PriorMacro>,
+}
+
+/// A macro's state just before a checkpoint published it: absent, or bound
+/// by a prior declaration.
+#[derive(Debug, Clone)]
+pub(crate) enum PriorMacro {
+    Absent,
+    Bound(Box<BoundMacro>),
+}
+
+/// A prior macro declaration, as its restore needs it: its `defmacro` form,
+/// written origin and declaration order, and its introspection entry.
+#[derive(Debug, Clone)]
+pub(crate) struct BoundMacro {
+    pub(crate) form: Sexp,
+    pub(crate) written_origin: Option<Span>,
+    pub(crate) seq: u64,
+    pub(crate) introspection: Option<crate::session_v4::Introspection>,
+}
+
+impl PriorMacro {
+    /// The state of `name` in the live tables now.
+    pub(crate) fn of(ctx: &ModuleCompiler<'_>, name: &FQSymbol) -> PriorMacro {
+        let Some(table) = ctx.symbol_tables.get(&name.module) else {
+            return PriorMacro::Absent;
+        };
+        let Some(Decl::Macro(declaration)) = table
+            .get(name.symbol.as_ref())
+            .map(|binding| &binding.declaration)
+        else {
+            return PriorMacro::Absent;
+        };
+        PriorMacro::Bound(Box::new(BoundMacro {
+            form: declaration.macro_sexp.clone(),
+            written_origin: table.written_origin(&name.symbol),
+            seq: declaration.seq,
+            introspection: ctx
+                .introspection
+                .and_then(|map| map.get(name).map(|entry| entry.clone())),
+        }))
+    }
+}
+
+/// How one checkpoint is withdrawn: a macro that was absent is retired, one
+/// that was bound is restored.
+pub(crate) enum Withdrawal {
+    Retire(FQSymbol),
+    Restore(FQSymbol, Box<BoundMacro>),
+}
+
+impl Withdrawal {
+    pub(crate) fn name(&self) -> &FQSymbol {
+        match self {
+            Withdrawal::Retire(name) | Withdrawal::Restore(name, _) => name,
+        }
+    }
+}
+
+/// The withdrawals a stop at kept position `stop` takes (§11.3): every
+/// checkpoint after it, in reverse publication order, so each sees the macro
+/// layer as it stood when its checkpoint published. A checkpoint at or
+/// before the stop stays.
+pub(crate) fn withdrawal_plan(
+    checkpoints: Vec<RecordedCheckpoint>,
+    stop: usize,
+) -> Vec<Withdrawal> {
+    checkpoints
+        .into_iter()
+        .rev()
+        .filter(|checkpoint| checkpoint.position > stop)
+        .map(|checkpoint| match checkpoint.prior {
+            PriorMacro::Absent => Withdrawal::Retire(checkpoint.name),
+            PriorMacro::Bound(prior) => Withdrawal::Restore(checkpoint.name, prior),
+        })
+        .collect()
+}
+
+/// Where a unit's check refused among its kept `forms`, when every form is
+/// one unit (§11.4): the form whose authored span holds the error, else the
+/// first.
+pub(crate) fn locate_unit_refusal(forms: &[OriginatedForm], error: &CranelispError) -> usize {
+    let every: Vec<usize> = (0..forms.len()).collect();
+    locate_cluster_refusal(forms, &every, error)
+}
+
+/// The definitions and expressions of `forms`, by position.
+pub(crate) fn definition_positions(forms: &[OriginatedForm]) -> (Vec<usize>, Vec<usize>) {
+    (0..forms.len()).partition(|&position| is_definition(&forms[position].form))
+}
+
+/// The kept form a cluster's refusal belongs to: the first definition whose
+/// authored form holds the error's location, so an emitted form's error,
+/// re-anchored to its member's call, takes the first form of that member. An
+/// error with no location, or none held, takes the first definition.
+pub(crate) fn locate_cluster_refusal(
+    forms: &[OriginatedForm],
+    definitions: &[usize],
+    error: &CranelispError,
+) -> usize {
+    let at = error.location().span;
+    let held = |position: &&usize| {
+        let authored = forms[**position].authored.span();
+        at != Span::SYNTHETIC && authored.start <= at.start && at.end <= authored.end
+    };
+    definitions
+        .iter()
+        .find(held)
+        .or(definitions.first())
+        .copied()
+        .unwrap_or(0)
+}
+
+/// The position of the first form of the member that produced the form at
+/// `position`: every form one member produces shares its authored form.
+fn member_start(forms: &[OriginatedForm], position: usize) -> usize {
+    let Some(stopped) = forms.get(position) else {
+        return position.min(forms.len());
+    };
+    let mut start = position;
+    while start > 0 && forms[start - 1].authored == stopped.authored {
+        start -= 1;
+    }
+    start
+}
+
 /// Whether an expanded form builds as a definition: the frontend decides.
 fn is_definition(form: &Sexp) -> bool {
     crate::worker::build_program_compat(std::slice::from_ref(form))
@@ -306,7 +542,7 @@ fn is_written_definition(member: &Sexp) -> bool {
     };
     matches!(
         items.first(),
-        Some(Sexp::Symbol(head, _)) if matches!(
+        Some(Sexp::Symbol(head, _, _)) if matches!(
             head.as_str(),
             "defn" | "defn-" | "defmacro" | "defmacro-" | "deftype" | "deftype-"
                 | "deftrait" | "deftrait-" | "impl"
@@ -369,5 +605,176 @@ mod tests {
                 RefusalKind::Member
             ]
         );
+    }
+
+    fn stop(position: usize, kind: RefusalKind) -> BeginStop {
+        BeginStop {
+            position,
+            kind,
+            error: CranelispError::ModuleError {
+                message: format!("refused at {position}"),
+                location: ErrorLocation::from_span(Span::SYNTHETIC),
+            },
+        }
+    }
+
+    // design/int/s130-src-defects.md §11.5 item 1 — no refusal gives no stop;
+    // each refusal alone gives it; a preparation refusal before the walk's
+    // wins; the rule is the refused form's.
+    #[test]
+    fn a_begins_stop_is_its_first_refusal() {
+        assert!(BeginStop::first(Vec::new()).is_none());
+        let walk = || stop(4, RefusalKind::Member);
+        let alone = BeginStop::first([walk()]).unwrap();
+        assert_eq!((alone.position, alone.kind), (4, RefusalKind::Member));
+        let first = BeginStop::first([walk(), stop(1, RefusalKind::Cluster)]).unwrap();
+        assert_eq!((first.position, first.kind), (1, RefusalKind::Cluster));
+        let first = BeginStop::first([stop(2, RefusalKind::Member), walk()]).unwrap();
+        assert_eq!((first.position, first.kind), (2, RefusalKind::Member));
+    }
+
+    // design/int/s130-src-defects.md §11.2 — a member stop keeps the forms of
+    // the members before it and refuses its member whole; a cluster stop
+    // keeps nothing. Negative: an expression's stop never keeps its own
+    // member's earlier forms.
+    #[test]
+    fn a_stop_keeps_the_members_before_it() {
+        let mut forms = written("(defn a [] 1) (f)");
+        let member = written("(make-two)").remove(0).authored;
+        for form in written("(defn b [] 2) (g)") {
+            forms.push(OriginatedForm {
+                authored: member.clone(),
+                ..form
+            });
+        }
+        assert_eq!(stop(3, RefusalKind::Member).standing(&forms), 2);
+        assert_eq!(stop(1, RefusalKind::Member).standing(&forms), 1);
+        assert_eq!(stop(4, RefusalKind::Member).standing(&forms), 4);
+        assert_eq!(stop(2, RefusalKind::Cluster).standing(&forms), 0);
+    }
+
+    // design/int/s130-src-defects.md §11.5 item 2 — a written definition's
+    // error locates its form; an emitted form's re-anchored error the first
+    // form of its member; an unlocated error the first definition.
+    #[test]
+    fn a_cluster_refusal_locates_its_form() {
+        let mut forms = written("(defn a [] 1) (defn b [] true)");
+        let call = written("      (make-two)").remove(0).authored;
+        for form in written("(defn c [] 3) (defn d [] 4)") {
+            forms.push(OriginatedForm {
+                authored: call.clone(),
+                ..form
+            });
+        }
+        let (definitions, expressions) = definition_positions(&forms);
+        assert_eq!(definitions, [0, 1, 2, 3]);
+        assert!(expressions.is_empty());
+        let at = |span: Span| CranelispError::TypeError {
+            message: "refused".to_string(),
+            location: ErrorLocation::from_span(span),
+        };
+        let b = forms[1].authored.span();
+        assert_eq!(locate_cluster_refusal(&forms, &definitions, &at(b)), 1);
+        assert_eq!(
+            locate_cluster_refusal(&forms, &definitions, &at(call.span())),
+            2
+        );
+        assert_eq!(
+            locate_cluster_refusal(&forms, &definitions, &at(Span::SYNTHETIC)),
+            0
+        );
+    }
+
+    // design/int/s130-src-defects.md §11.5 item 3 — the withdrawal plan: the
+    // checkpoints after the stop, in reverse publication order, each retired
+    // or restored by its prior state. Negative: none at or before the stop.
+    #[test]
+    fn a_withdrawal_plan_takes_the_checkpoints_after_the_stop_in_reverse() {
+        let name = |symbol: &str| FQSymbol {
+            module: ModuleFullPath::from("user"),
+            symbol: cranelisp_types::Symbol::from(symbol),
+        };
+        let bound = |seq: u64| {
+            PriorMacro::Bound(Box::new(BoundMacro {
+                form: written("(defmacro m [] 1)").remove(0).form,
+                written_origin: None,
+                seq,
+                introspection: None,
+            }))
+        };
+        let checkpoints = || {
+            vec![
+                RecordedCheckpoint::new(0, name("a"), PriorMacro::Absent),
+                RecordedCheckpoint::new(1, name("b"), bound(4)),
+                RecordedCheckpoint::new(2, name("c"), PriorMacro::Absent),
+                RecordedCheckpoint::new(2, name("d"), bound(7)),
+            ]
+        };
+        let planned = |stop: usize| -> Vec<(String, Option<u64>)> {
+            withdrawal_plan(checkpoints(), stop)
+                .into_iter()
+                .map(|withdrawal| match withdrawal {
+                    Withdrawal::Retire(name) => (name.symbol.to_string(), None),
+                    Withdrawal::Restore(name, prior) => (name.symbol.to_string(), Some(prior.seq)),
+                })
+                .collect()
+        };
+        assert_eq!(
+            planned(0),
+            [
+                ("d".to_string(), Some(7)),
+                ("c".to_string(), None),
+                ("b".to_string(), Some(4)),
+            ]
+        );
+        assert_eq!(
+            planned(1),
+            [("d".to_string(), Some(7)), ("c".to_string(), None)]
+        );
+        assert!(planned(2).is_empty(), "a checkpoint at the stop stays");
+        assert!(planned(5).is_empty());
+    }
+
+    // design/int/s130-src-defects.md §11.4 — a single-form unit's refusal is
+    // located among all its kept forms: the form holding the error, else the
+    // first, whatever its kind.
+    #[test]
+    fn a_unit_refusal_locates_among_every_kept_form() {
+        let forms = written("(f) (defn a [] 1) (g true)");
+        let at = |span: Span| CranelispError::TypeError {
+            message: "refused".to_string(),
+            location: ErrorLocation::from_span(span),
+        };
+        assert_eq!(
+            locate_unit_refusal(&forms, &at(forms[2].authored.span())),
+            2
+        );
+        assert_eq!(locate_unit_refusal(&forms, &at(Span::SYNTHETIC)), 0);
+        assert_eq!(locate_unit_refusal(&[], &at(Span::SYNTHETIC)), 0);
+    }
+
+    // design/int/s130-src-defects.md §11.8 — the reference point is the one at
+    // the stopped member's entry: a module first loaded by a form after it is
+    // in the discard set, one loaded before it is not.
+    #[test]
+    fn a_stop_discards_back_to_its_members_entry() {
+        let loaded = |names: &[&str]| -> HashSet<ModuleFullPath> {
+            names
+                .iter()
+                .map(|name| ModuleFullPath::from(*name))
+                .collect()
+        };
+        let mut entries = FormEntries::default();
+        entries.enter(0, &loaded(&[]));
+        entries.enter(1, &loaded(&["early"]));
+        // A `defmacro` member keeps nothing; the next member enters at the
+        // same position, after its load.
+        entries.enter(1, &loaded(&["early", "macro-dep"]));
+        entries.enter(2, &loaded(&["early", "macro-dep", "late"]));
+        let reference = entries.at(1).expect("the stopped member was entered");
+        assert!(reference.contains(&ModuleFullPath::from("macro-dep")));
+        assert!(!reference.contains(&ModuleFullPath::from("late")));
+        assert_eq!(entries.at(0), Some(&loaded(&[])));
+        assert!(entries.at(3).is_none());
     }
 }

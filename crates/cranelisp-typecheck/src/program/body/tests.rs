@@ -5,6 +5,7 @@
 //! two-pass `check_form` body arms are the sub-topics in sibling files.
 
 use super::*;
+use cranelisp_types::ReferenceScope;
 
 use crate::program::test_support::*;
 
@@ -15,6 +16,7 @@ mod check_form_arms;
 fn sentinel_body_frame(module: &ModuleFullPath) -> crate::checker::BodyFrame {
     crate::checker::BodyFrame {
         rigid_vars: HashSet::from([999]),
+        held_vars: HashMap::from([(997, Symbol::from("outer-held"))]),
         written_var_scope: Some(HashMap::from([(Symbol::from("outer"), 998)])),
         recursion: Some(crate::checker::RecursionBinding {
             name: Symbol::from("outer-recursion"),
@@ -55,6 +57,7 @@ fn sentinel_body_frame(module: &ModuleFullPath) -> crate::checker::BodyFrame {
                 symbol: Symbol::from("outer-ref"),
             },
         )]),
+        conformance: None,
     }
 }
 
@@ -137,6 +140,7 @@ fn body_frame_and_scope_restore_together_on_body_error() {
                 Some(TypeExpr::Named(cranelisp_types::TypeRef::new(
                     None,
                     TypeName::from("Int"),
+                    ReferenceScope::Enclosing,
                 ))),
             )],
             body: Expr::Apply {
@@ -552,7 +556,11 @@ fn test_check_program_forward_reference_pinned() {
                 params: vec![(
                     Symbol::from("x"),
                     Some(cranelisp_types::TypeExpr::Named(
-                        cranelisp_types::TypeRef::new(None, TypeName::from("Int")),
+                        cranelisp_types::TypeRef::new(
+                            None,
+                            TypeName::from("Int"),
+                            ReferenceScope::Enclosing,
+                        ),
                     )),
                 )],
                 body: Expr::Apply {
@@ -1002,7 +1010,7 @@ fn u4_value_position_constraint_is_a_satisfaction_check() {
 // annotation to a type with NO impl MUST reject at typecheck with the located
 // "no impl of trait X for type Y" error naming the owning trait — uniform with
 // the unary sibling (F-D2-7), NEVER a codegen `undefined function` leak. The
-// chokepoint is `resolve_deferred_trait_calls`: the nullary dispatch defers at
+// chokepoint is `retry_trait_uses`: the nullary dispatch defers at
 // `infer_apply` (return type still a Var), settles under the `:Widget`
 // annotation, and the settlement re-attempt now PROPAGATES the located no-impl
 // error `try_resolve_trait_method` raises (pre-S114 it swallowed it via
@@ -1296,7 +1304,7 @@ fn tc_with_imported_f(imported_f: &str) -> TestFixture {
 fn var_resolutions_named(tc: &TestFixture, defn: &str, name: &str) -> Vec<cranelisp_types::VarRef> {
     let view = main_codegen_view_of(tc, defn);
     let mut out = Vec::new();
-    collect_var_resolutions(&view.body, &mut out);
+    collect_var_resolutions(&view, &mut out);
     out.into_iter()
         .filter(|(written, _)| written == name)
         .map(|(_, resolution)| resolution)
@@ -1931,7 +1939,7 @@ fn selected_family_replay_commits_no_clause() {
         tc.state
             .pending_overload_resolutions
             .iter()
-            .any(|pending| pending.0 == call_span),
+            .any(|pending| pending.span == call_span),
         "the selected family's call is queued for the drain"
     );
     assert_eq!(
@@ -2001,12 +2009,13 @@ fn unapplied_family_exclusion_settles_trait_method_value_in_isolated_body() {
         .all_symbols()
         .filter_map(|(_, binding)| binding.codegen_view())
         .filter_map(|view| match &view.body {
+            // The impl method's whole body is the global use of `f`; the
+            // other bodies are `self`, a local.
             MonoExpr::Var {
-                name,
                 resolved_call,
-                resolution,
+                resolution: resolution @ cranelisp_types::VarRef::Global(_),
                 ..
-            } if name.as_ref() == "f" => Some((resolution.clone(), resolved_call.is_some())),
+            } => Some((resolution.clone(), resolved_call.is_some())),
             _ => None,
         })
         .collect();
@@ -2068,7 +2077,9 @@ fn inferred_constraint_survives_later_bodies_into_the_published_scheme() {
             .expect("g is published");
         let constraints: Vec<_> = callable.arm.scheme.constraints.values().flatten().collect();
         assert!(
-            constraints.iter().any(|t| t.name.as_ref() == "Ad"),
+            constraints
+                .iter()
+                .any(|t| t.trait_name.name.as_ref() == "Ad"),
             "g {order}: published scheme keeps `Ad`: {:?}",
             callable.arm.scheme
         );
@@ -2076,7 +2087,7 @@ fn inferred_constraint_survives_later_bodies_into_the_published_scheme() {
             matches!(
                 callable.arm.life,
                 Life::Template {
-                    kind: TemplateKind::Constrained(_),
+                    kind: TemplateKind::Constrained,
                     ..
                 }
             ),
@@ -2247,4 +2258,245 @@ fn unannotated_inherited_result_is_settled_before_its_caller() {
             "{shape}: `main` returns the implementation's `Int`"
         );
     }
+}
+
+// ---- Writeback withholds what a closed drain item decides (inference §3) ----
+
+const PICK: &str = "(defn pick ([:primitives/Int x] 41) ([:primitives/Bool x] 73))";
+
+fn check_turn(tc: &mut TestFixture, src: &str) -> Result<(), String> {
+    let forms = cranelisp_frontend::build_forms(&cranelisp_frontend::parse(src).unwrap()).unwrap();
+    tc.check_program_self(&forms)
+        .map(|_| ())
+        .map_err(|error| error.message().to_string())
+}
+
+fn scheme_text(tc: &TestFixture, name: &str) -> String {
+    let scheme = tc
+        .lookup(name)
+        .unwrap_or_else(|| panic!("{name} has a scheme"));
+    format!("{}", scheme.ty)
+}
+
+// spec: spec/03-types.md §3.5.2; spec/05-definitions.md §5.1.2 — a closed
+// overloaded call in a definition with no caller settles it concrete.
+#[test]
+fn a_closed_drain_item_settles_a_caller_free_definition_concrete() {
+    let mut tc = tc_with_prims();
+    check_turn(&mut tc, &format!("{PICK}\n(defn r [] (pick 1))")).expect("checks");
+    assert_eq!(scheme_text(&tc, "r"), "(Fn [] Int)");
+}
+
+// spec: spec/03-types.md §3.5.2; spec/05-definitions.md §5.1.2 — a same-cluster
+// caller uses the closed item's result in a fixed position, in either form
+// order, as one form per turn does.
+#[test]
+fn a_same_cluster_caller_shares_the_closed_items_result() {
+    for src in [
+        format!("{PICK}\n(defn r [] (pick 1))\n(defn m [] (primitives/pure (r)))"),
+        format!("{PICK}\n(defn m [] (primitives/pure (r)))\n(defn r [] (pick 1))"),
+    ] {
+        let mut tc = tc_with_prims();
+        check_turn(&mut tc, &src).unwrap_or_else(|message| panic!("{src}: {message}"));
+        assert_eq!(scheme_text(&tc, "r"), "(Fn [] Int)", "{src}");
+        assert!(
+            scheme_text(&tc, "m").contains("Int"),
+            "{src}: {}",
+            scheme_text(&tc, "m")
+        );
+    }
+}
+
+// spec: spec/03-types.md §3.5.2 — a consumer in a later cluster reads the
+// settled concrete scheme.
+#[test]
+fn a_later_cluster_reads_the_settled_scheme() {
+    let mut tc = tc_with_prims();
+    check_turn(&mut tc, &format!("{PICK}\n(defn r [] (pick 1))")).expect("first");
+    check_turn(&mut tc, "(defn m [] (primitives/add-i64 (r) 1))").expect("later");
+    assert_eq!(scheme_text(&tc, "m"), "(Fn [] Int)");
+}
+
+const CHAIN: [&str; 3] = ["(defn r [] (pick 1))", "(defn s [] (r))", "(defn t [] (s))"];
+
+// spec: spec/03-types.md §3.5.2 — inference §3: the withheld set is the
+// cluster's, so a chain of callers of a closed item shares its variable and
+// every member settles once the drain decides it, whatever the form order.
+#[test]
+fn a_chain_of_callers_shares_the_closed_items_variable() {
+    let forward = format!("{PICK}\n{}", CHAIN.join("\n"));
+    let mut reversed = CHAIN.to_vec();
+    reversed.reverse();
+    let reversed = format!("{PICK}\n{}", reversed.join("\n"));
+    for src in [forward, reversed] {
+        let mut tc = tc_with_prims();
+        check_turn(
+            &mut tc,
+            &format!("{src}\n(defn u [] (primitives/add-i64 (t) 1))"),
+        )
+        .unwrap_or_else(|message| panic!("{src}: {message}"));
+        for name in ["r", "s", "t", "u"] {
+            assert_eq!(scheme_text(&tc, name), "(Fn [] Int)", "{name} in {src}");
+        }
+    }
+}
+
+// spec: spec/03-types.md §3.5.2 — inference §3: a `let` binding's
+// generalisation inside a body excludes the withheld set too.
+#[test]
+fn a_let_bound_caller_shares_the_closed_items_variable() {
+    let mut tc = tc_with_prims();
+    check_turn(
+        &mut tc,
+        &format!(
+            "{PICK}\n(defn r [] (pick 1))\n(defn s2 [] (let [y (r)] y))\n\
+             (defn c [] (s2))"
+        ),
+    )
+    .expect("checks");
+    for name in ["s2", "c"] {
+        assert_eq!(scheme_text(&tc, name), "(Fn [] Int)", "{name}");
+    }
+}
+
+// spec: spec/03-types.md §3.5.2 — inference §3: an implementation method that
+// calls a closed item's definition (here the default body it inherits) shares
+// its variable, and so does a definition that calls the method.
+#[test]
+fn an_implementation_method_caller_shares_the_closed_items_variable() {
+    let mut tc = tc_with_prims();
+    check_turn(
+        &mut tc,
+        &format!(
+            "{PICK}\n(defn r [] (pick 1))\n\
+             (deftype B (B [:primitives/Int v]))\n\
+             (deftrait Gt (gt [x] (r)))\n\
+             (impl Gt B)\n\
+             (defn c [] (gt (B 1)))"
+        ),
+    )
+    .expect("checks");
+    assert_eq!(scheme_text(&tc, "c"), "(Fn [] Int)");
+}
+
+// spec: spec/03-types.md §3.5.2 — inference §3: the set holds only what a
+// closed item decides; an unrelated definition stays generic and is used at
+// two types.
+#[test]
+fn the_withheld_set_does_not_reach_an_unrelated_definition() {
+    let mut tc = tc_with_prims();
+    check_turn(
+        &mut tc,
+        &format!(
+            "{PICK}\n{}\n(defn id [x] x)\n\
+             (defn two [] (primitives/add-i64 (id 1) (primitives/str-len (id \"s\"))))",
+            CHAIN.join("\n")
+        ),
+    )
+    .expect("checks");
+    let id = tc.lookup("id").expect("id");
+    assert_eq!(id.type_vars.len(), 1, "{}", id.ty);
+}
+
+// spec: spec/03-types.md §3.5.2 — inference §3 "Uses copy a withheld
+// variable": two uses of `(r2)` at `Int` and at `Bool` each take a copy of
+// `r2`'s withheld result, so both are accepted, and `r2` publishes
+// `∀y. (Fn [] (Fn [y] y))`, as one form per REPL turn does.
+#[test]
+fn uses_copy_a_withheld_variable_rather_than_share_it() {
+    let mut tc = tc_with_prims();
+    check_turn(
+        &mut tc,
+        "(defn pick2 ([:primitives/Int x] (fn [y] y)) ([:primitives/Bool x] (fn [y] y)))\n\
+         (defn r2 [] (pick2 1))\n(defn z1 [] ((r2) 5))\n(defn z2 [] ((r2) true))",
+    )
+    .unwrap_or_else(|message| panic!("{message}"));
+    let r2 = tc.lookup("r2").expect("r2");
+    assert_eq!(r2.type_vars.len(), 1, "{}", r2.ty);
+    assert!(
+        matches!(&r2.ty, Type::Fn(params, result) if params.is_empty()
+            && matches!(&**result, Type::Fn(inner, out)
+                if matches!((&inner[..], &**out), ([Type::Var(a)], Type::Var(b)) if a == b))),
+        "{}",
+        r2.ty
+    );
+    assert_eq!(scheme_text(&tc, "z1"), "(Fn [] Int)");
+    assert_eq!(scheme_text(&tc, "z2"), "(Fn [] Bool)");
+}
+
+// spec: spec/03-types.md §3.5.2; spec/07-traits.md §7.3.6 — inference §3 "The
+// whole scheme is copied": `f`'s withheld variable occurs only in its bound's
+// binding, `Lookup(w)` on `stack`, so each use copies it there too. Two uses
+// at receivers whose `Lookup` bindings differ are both accepted in one
+// cluster.
+#[test]
+fn a_withheld_variable_in_a_constraint_binding_is_copied() {
+    let mut tc = tc_with_prims();
+    check_turn(
+        &mut tc,
+        "(defn pick2 ([:primitives/Int x] (fn [y] y)) ([:primitives/Bool x] (fn [y] y)))\n\
+         (defn r2 [] (pick2 1))\n\
+         (deftrait (Lookup [e]) (contains? [:e needle stack] primitives/Bool))\n\
+         (deftype IF (MkIF [:primitives/Int v]))\n\
+         (deftype BF (MkBF [:primitives/Int v]))\n\
+         (impl Lookup IF (defn contains? [needle stack] (primitives/eq-i64 (needle 1) 1)))\n\
+         (impl Lookup BF (defn contains? [needle stack] (needle true)))\n\
+         (defn f [stack] (contains? (r2) stack))\n\
+         (defn u1 [] (f (MkIF 1)))\n\
+         (defn u2 [] (f (MkBF 1)))",
+    )
+    .unwrap_or_else(|message| panic!("{message}"));
+    for name in ["u1", "u2"] {
+        assert_eq!(scheme_text(&tc, name), "(Fn [] Bool)", "{name}");
+    }
+}
+
+// spec: spec/03-types.md §3.5.2 — inference §3 "Discharging obligations": a
+// use that contradicts what the drain decides is refused at the use when its
+// obligation is discharged: `r` settles to `Int`, so its use as a `String`
+// fails at `r`.
+#[test]
+fn a_use_that_contradicts_the_drain_is_refused_at_the_use() {
+    let source = format!("{PICK}\n(defn r [] (pick 1))\n(defn bad [] (primitives/str-len (r)))");
+    let forms =
+        cranelisp_frontend::build_forms(&cranelisp_frontend::parse(&source).unwrap()).unwrap();
+    let error = tc_with_prims()
+        .check_program_self(&forms)
+        .expect_err("`r` is an Int");
+    let message = error.message();
+    assert!(
+        message.contains("String") && message.contains("Int"),
+        "{message}"
+    );
+    assert_eq!(
+        error.span().start as usize,
+        source.find("(r))").expect("use") + 1,
+        "located at the use of `r`: {message}"
+    );
+}
+
+// spec: spec/05-definitions.md §5.1.2; spec/07-traits.md §7.3.3 — inference §3:
+// an open item that two clauses can take is refused as an ambiguous call at
+// the call, in either form order; a later caller does not make it selectable.
+// Control: an open item one clause alone takes by arity.
+#[test]
+fn an_open_item_two_clauses_can_take_is_refused_at_the_call() {
+    for src in [
+        format!("{PICK}\n(defn r2 [x] (pick x))\n(defn c [] (r2 1))"),
+        format!("{PICK}\n(defn c [] (r2 1))\n(defn r2 [x] (pick x))"),
+    ] {
+        let mut tc = tc_with_prims();
+        let message = check_turn(&mut tc, &src).expect_err(&src);
+        assert!(
+            message.contains("ambiguous call to 'pick'"),
+            "{src}: {message}"
+        );
+    }
+    let mut tc = tc_with_prims();
+    check_turn(
+        &mut tc,
+        "(defn pk ([:primitives/Int x] 1) ([x y] 2))\n(defn r3 [x] (pk x))\n\
+         (defn c [] (r3 1))",
+    )
+    .expect("one clause takes the open item by arity");
 }

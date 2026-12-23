@@ -24,7 +24,6 @@ fn vec_ty() -> ConcreteType {
 
 fn local(name: &str) -> MonoExpr {
     MonoExpr::Var {
-        name: sym(name),
         span: Span::SYNTHETIC,
         resolved_call: None,
         resolution: VarRef::Local {
@@ -37,7 +36,6 @@ fn local(name: &str) -> MonoExpr {
 
 fn global(name: &str) -> MonoExpr {
     MonoExpr::Var {
-        name: sym(name),
         span: Span::SYNTHETIC,
         resolved_call: None,
         resolution: VarRef::Global(FQSymbol {
@@ -101,7 +99,7 @@ fn lambda(params: &[&str], body: MonoExpr) -> MonoExpr {
 fn ctor_arm(ctor: &str, bindings: &[&str], body: MonoExpr) -> MonoMatchArm {
     MonoMatchArm {
         pattern: Pattern::Constructor {
-            name: SymbolRef::new(None, sym(ctor)),
+            name: SymbolRef::new(None, sym(ctor), cranelisp_types::ReferenceScope::Enclosing),
             bindings: bindings.iter().map(|b| sym(b)).collect(),
             span: Span::SYNTHETIC,
         },

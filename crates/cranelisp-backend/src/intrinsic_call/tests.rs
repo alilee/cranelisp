@@ -294,6 +294,7 @@ fn every_former_raise_site() -> (
         inferred_type: Some(Box::new(Type::Int)),
     };
     let callee = |name: &str, at: u32, ty: Option<Type>| Expr::Var {
+        scope: cranelisp_types::ReferenceScope::Enclosing,
         name: Symbol::from(name),
         span: Span::new(at, at + 1),
         resolved_call: None,
@@ -375,7 +376,11 @@ fn every_former_raise_site() -> (
         ),
     ]);
     let ctor = |name: &str, bindings: Vec<Symbol>, span: Span| Pattern::Constructor {
-        name: SymbolRef::new(None, Symbol::from(name)),
+        name: SymbolRef::new(
+            None,
+            Symbol::from(name),
+            cranelisp_types::ReferenceScope::Enclosing,
+        ),
         bindings,
         span,
     };

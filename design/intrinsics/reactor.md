@@ -4,7 +4,7 @@ Owner: `/design` (intrinsics). Implements
 `crates/cranelisp-intrinsics/src/{reactor.rs,strand.rs,io.rs}`: the mio
 reactor, the async IO trampoline and its executor, the host `ctx` vtable, the
 token permit pool, the two-pool `Par` join, launch-and-continue with its
-supervisor, the `race`/`select` runtime and every cancellation release path.
+supervisor, the `select` runtime and every cancellation release path.
 
 Consumes without restating: `design/arch/effect-concurrency.md` (the
 concurrency model — §4.1.1 the `ctx`-vtable handle model, §7 the two pools,
@@ -121,7 +121,7 @@ repeats:
    live in any context and the bridge join count is zero** — so a finite
    program's detached strands drain before exit, and no blocking worker is
    still reading the caller's tree (§2.21);
-4. evaluate the `OneShot` backstop and the deadlock detector (§8);
+4. evaluate the backstop, if one is set, and the deadlock detector (§8);
 5. turn the reactor.
 
 The task waker sets the pending-wake flag and wakes the bridge eventfd. The flag
@@ -215,7 +215,7 @@ synchronously between awaits.
 - **Nested `Par` on a worker** uses the synchronous dispatcher, which still
   groups branches by token and runs each non-zero-token group serially.
 - **Blocking I/O is uncapped by design.** A slow but completing blocking branch
-  holds the `OneShot` backstop off (§8.2).
+  holds a set backstop off (§8.2).
 
 ### 2.7 Test fixture leaves
 
@@ -277,7 +277,7 @@ supervisor runtime-defect capture; the
 trampoline-frame guard; the
 keep-alive; the bridge-join ordering observer and its planted early-release
 detection proof; and the liveness predicates
-`reactor_is_armed` and `oneshot_backstop_action`.
+`reactor_is_armed` and `backstop_action`, with the rows of §8.4.
 
 End-to-end cells are in `tests/concurrency_*.rs`. The evidence plan and
 acceptance belong to `qa` (`tests/plan/`).
@@ -341,7 +341,7 @@ intake, which the next drive moves into the set before it polls. So a launch
 from inside a strand that the same supervisor is polling, and a winner's
 context joined to a supervisor that is being polled, need no second borrow.
 A live strand in any context counts as armed for the deadlock detector, but
-does not hold off the `OneShot` backstop (§8.2). The drive keeps one count of
+does not hold off a set backstop (§8.2). The drive keeps one count of
 live strands across every context: a spawn increments it and the strand's drop
 guard decrements it.
 
@@ -370,11 +370,12 @@ parked `AcquirePermit` (§2.17), the trampoline frame (§2.15.1), the contexts
 of any `select` it was running, and the global permit. No release path is
 specific to supervision.
 
-### 2.15 `race`/`select` — cancellation is drop
+### 2.15 `select` — cancellation is drop
 
-`race` and `select` lower to one node, `IO_TAG_SELECT`, whose field 0 owns a
+`select` lowers to one node, `IO_TAG_SELECT`, whose field 0 owns a
 `Vec (IO a)` of branches and whose field 1 is the branch-result disposer
-(`io-trampoline.md` §16). `race a b` is a two-element vector.
+(`io-trampoline.md` §16). The runtime knows no other combinator: `race a b`
+is the library's `(select [a b])` (`stdlib/core/io.cl`).
 
 The runtime arm:
 
@@ -690,18 +691,23 @@ produces one — is not handled (§5).
   rayon-routed branch cannot interpret poll, launch or select nodes (§4).
   *Trigger:* lowering that produces such a branch; `qa` intake decides whether
   it is reachable today.
-- **Drive-mode selection.** `Server` mode is chosen only by
-  `CRANELISP_DRIVE_MODE=server`, through the switch source. A linked program
-  takes it from the value baked at `--link`. No run-context signal selects it
-  (§8.2). *Trigger:* a server entry point that must not depend on a
-  link-time switch.
+- **Stalls the detector does not see.** A live detached strand and a parked
+  permit waiter each count as armed (§8.2), and the detector is not consulted
+  once the top future has completed. So a program whose only remaining work is
+  a launched strand that nothing can wake waits forever unless a backstop is
+  set. Today that takes a platform defect: a launched poll leaf that returns
+  `Pending` with nothing armed. A launched empty `select` would do the same,
+  but launch admits only platform leaves and `sleep` (`launch_eligible` in
+  `src/bind_chain_analysis.rs`).
+  [ACT-1118](../../sprints/actions/ACT-1118-runtime-deadlock-diagnostic.md)
+  carries the deadlock diagnostic that should cover it.
 - **Lazy reactor construction.** Construct no `mio::Poll` until the first
   `Pending`. Every `Pending` source must force construction before it parks:
   fd and timer registration, the `Par` blocking bridge, and the capacity park,
   whose permit-release wake also travels through the bridge waker.
   *Trigger:* a measured per-drive construction cost that matters to a delivered
   workload (`effect-concurrency.md` §6).
-- **The deadlock detector panics** (§8.2), unlike the backstop's clean exit.
+- **The deadlock detector panics** (§8.2), unlike a set backstop's clean exit.
   The one-line deadlock diagnostic of `spec/12-runtime.md` §12.7.5 replaces it;
   [ACT-1118](../../sprints/actions/ACT-1118-runtime-deadlock-diagnostic.md)
   carries the build, which `arch` places first.
@@ -806,12 +812,19 @@ A healthy idle server parked on its listener fd and a stuck reactor both make
 no progress for arbitrarily long, so a wall-clock cap cannot separate them.
 **Armedness** can.
 
-### 8.2 The deadlock detector and the drive modes
+So the runtime imposes no time limit of its own (user ruling, 2026-12-16): a
+program waiting on pending input or output keeps waiting, under `--run`,
+`--link` and at the REPL. A deadline belongs to the program, as a `timeout` or
+a `race` against `sleep`, or to a platform operation.
 
-**Deadlock detector (both modes).** After a top-future `Pending`, if the
-pending-wake flag is clear and nothing is armed, the drive clears the
-supervisor and panics with a located message. The reactor is armed when any of
-these holds:
+### 8.2 The deadlock detector and the opt-in backstop
+
+There is one way to drive. The detector is always on. The backstop exists only
+when it is asked for.
+
+**Deadlock detector.** After a top-future `Pending`, if the pending-wake flag is
+clear and nothing is armed, the drive clears the supervisor and panics with a
+located message. The reactor is armed when any of these holds:
 
 - a live fd waiter or a live **timer waiter** — not a `timer_heap` entry, which
   may be a tombstone and would read falsely armed;
@@ -819,42 +832,86 @@ these holds:
 - a live detached strand, in any cancellation context (§2.12);
 - a parked permit waiter.
 
-**`OneShot`** (the default, for `--run`, `--link` and REPL evaluation) adds a
-no-progress wall-clock backstop that catches an armed leaf that never readies:
+**Backstop.** `CRANELISP_REACTOR_BACKSTOP_MS=N`, with `N` a positive whole
+number of milliseconds, limits a drive, so that a test or a platform author can
+catch an armed leaf that never readies:
 
-- Its default is 30 s. `CRANELISP_REACTOR_BACKSTOP_MS` overrides it.
-- **Only a live bridge holds it off,** because blocking I/O is uncapped to match
-  sequential execution. A non-empty supervisor does not: an armed-but-hung
-  handler must still hit the backstop. The predicate `oneshot_backstop_action`
-  takes no supervisor input.
-- The per-turn block is capped at the remaining backstop window, so the
-  backstop fires on time.
-- A fired backstop clears the supervisor, prints the diagnostic and **exits
-  with status 70** (`EX_SOFTWARE`), not a panic. A panic would cross the
-  `cannot_unwind` program boundary and core-dump. The exit goes through the
-  one terminator, with its claim-once and flush
-  ([`process-lifecycle.md`](process-lifecycle.md) §1.1); the status and
-  diagnostic are unchanged. The unit-test seam
+- **Absent means none.** The drive holds the limit as an `Option<Duration>`. An
+  unset, zero or unparsable value is `None`, as for `CRANELISP_DEGREE`. There
+  is no default value in the source to fall back to.
+- **It limits the drive's whole waiting time, not its idle time.** The window
+  restarts only while a blocking branch runs, because blocking I/O is uncapped
+  to match sequential execution. Progress does not restart it, so a busy
+  program that outlasts the window is ended too. Choose a window longer than
+  the program should take.
+- **A non-empty supervisor does not hold it off:** an armed-but-hung handler
+  must still hit it. The predicate `backstop_action` takes no supervisor input.
+- **The per-turn block is capped at the remaining window,** so it fires on time.
+- **Firing clears the supervisor, prints one diagnostic line and exits with
+  status 70** (`EX_SOFTWARE`), through the one terminator
+  ([`process-lifecycle.md`](process-lifecycle.md) §1.1). A panic would cross
+  the `cannot_unwind` program boundary and core-dump. The line is
+  `block_on_reactor: backstop exceeded <window> — the program has not completed
+  (CRANELISP_REACTOR_BACKSTOP_MS)`. The unit-test seam
   (`block_on_reactor_capped`) panics instead, so tests can observe the trip.
+- **A linked executable takes it at link time,** like every runtime switch
+  ([process lifecycle §2.2](process-lifecycle.md#22-baking-at-link-installing-at-startup)).
+  A backstop set while linking is a property of that executable; setting it at
+  launch does nothing.
 
-**`Server`** (`CRANELISP_DRIVE_MODE=server`) has no wall-clock cap. An
-idle-but-armed server runs indefinitely; its deadlines come from `timeout` and
-cancel-on-disconnect. Both modes re-check every 5 s at most.
+With or without a backstop, the loop turns at least every 5 s.
 
-**Rejected: a per-leaf "may block indefinitely" descriptor flag.** It would add
-ABI surface for a fact that armedness already supplies, and every new leaf would
-have to declare it correctly. If a case ever needs per-leaf hang detection,
-propose the flag to `arch`.
+**There are no drive modes.** `CRANELISP_DRIVE_MODE` chose between a default
+backstop and none. With none as the default, its `server` value names what
+every program does and its other value repeats what setting the backstop
+already says, so the switch and the `DriveMode` type are retired. A leftover
+setting in an environment is ignored, as any unknown name is.
 
-### 8.3 Evidence obligations
+**Rejected:**
 
-- **Module tier:** detector trips on a `Pending` future with nothing armed;
-  detector silent when an fd is armed; backstop predicate ignores the
-  supervisor and holds off only on a bridge; capped drive panics on the test
-  seam.
-- **End-to-end** (`qa`): a server idling past 30 s in `Server` mode is then
-  served; a stuck one-shot aborts promptly; an armed-but-hung one-shot exits 70
-  without a core dump.
+- *Keep the mode switch as the opt-in, with a 30 s window.* Two switches would
+  express one fact, and a mode without a window needs a default number again.
+- *Turn the backstop on for the whole test suite.* The suite would then
+  exercise a configuration no user runs. The test that needs it sets it.
+- *A per-leaf "may block indefinitely" descriptor flag.* It would add ABI
+  surface for a fact that armedness already supplies, and every new leaf would
+  have to declare it correctly. If a case ever needs per-leaf hang detection,
+  propose the flag to `arch`.
+
+### 8.3 Where a lost wakeup or a never-ready leaf is detected
+
+| Where | What detects it |
+|---|---|
+| Module tests | The wake, re-registration, permit-forwarding and deregistration rows of §2.10 fail at the seam that loses the wake. A hang ends at the test runner's per-test limit, which names the test |
+| End-to-end tests | The harness's own child timeout, or the test runner's per-test limit where a test starts a child without one |
+| A test or a platform author looking for a hang | The backstop: a distinct status and a one-line report, sooner than an outer limit |
+| Ordinary use | Nothing. An armed leaf that never readies (a silent peer, a wrong descriptor, a platform error) or a lost wake of a strand waits, idle, until the program's own deadline or an external kill |
+
+The last row is the accepted cost of the ruling: the runtime cannot tell such a
+wait from a healthy idle server (§8.1).
+
+### 8.4 Evidence obligations
+
+| Row | Observes | Detection proof |
+|---|---|---|
+| LV-1 | The switch parse: unset, empty, `0`, `-5` and `abc` give no backstop; `1500` and ` 1500 ` give 1,500 ms | Fall back to 30 s: the five absent cases turn red, the two set cases stay green |
+| LV-2 | `backstop_action`: no backstop never fires, at any elapsed time; a set one waits inside the window and fires past it; a live bridge holds it off | Compare against 30 s when none is set: the first clause turns red. Ignore the bridge count: the last clause turns red |
+| LV-3 | One child body, run twice through the production `block_on_reactor`: a leaf waits on a descriptor that another thread feeds after 500 ms. With the switch at 50, the child ends with status 70 and one `backstop exceeded` line. With the switch unset, it completes with the fed value | Pass no backstop from `block_on_reactor`: the first leg completes and turns red without hanging. Pass a fixed 50 ms: the second leg turns red |
+| LV-4 | The detector reports a `Pending` future with nothing armed, with its own message, before a 5 s backstop | Make `reactor_is_armed` always true: the backstop's message appears instead |
+| LV-5 | An armed, never-fed descriptor does not trip the detector and reaches the backstop | Make `reactor_is_armed` always false: the detector's message appears instead |
+| LV-6 | A blocking branch that outlasts the backstop completes | LV-2's bridge plant |
+
+The rows are in `reactor/tests.rs`. LV-3 is the only one on the production
+ending. The retired switch's absence from the closed set needs no row: the enumeration
+is the set.
+
+- **End-to-end** (`qa`):
+  - with no switch set, a program whose wait passes 30 s completes under
+    `--run`, linked and at the REPL;
+  - with only the backstop set, an idle server exits 70 without a signal, with
+    one diagnostic line; with nothing set, the same server idles past that
+    window and then serves;
+  - a suspend with nothing armed aborts promptly with no switch set.
 
 ## 9. Empty `select`
 

@@ -71,12 +71,36 @@ consumer may act on. Absence is always the safe reading.
   ([monomorphisation](monomorphisation.md) §3.8.6).
 - It adds no pipeline stage, no store and no graph. It reads the cluster through the
   ordinary staging-aware accessor and writes through the ordinary publication funnel.
-- **The universe is the cluster's strict-concrete bodies.** A member is a binding with a
-  codegen view, a `Life::Concrete` arm carrying its checked AST, and a body that satisfies
-  `cranelisp_types::is_strict_type_concrete`. Ordinary concrete functions and mono
-  instances qualify. Synthesised constructor and accessor bodies do not; they read as
+- **The universe is the cluster's strict-concrete bodies, less the synthesised bodies of
+  declarations.** A member is a binding with a codegen view, a `Life::Concrete` arm
+  carrying its checked AST, and a body that satisfies
+  `cranelisp_types::is_strict_type_concrete`. A callable whose origin is
+  `CallableOrigin::Ctor` or `Accessor` and that is not an instance (`minted_from` is
+  `None`) is not a member, whatever the predicate answers. Ordinary concrete functions and
+  mono instances qualify, including an instance of a generic constructor or accessor,
+  whose body the instance site stamps. A declaration's constructor and accessor read as
   absent at their call sites. The strict predicate is exported beside the strict view
   builder so the two cannot drift.
+- **Why the origin test.** A declaration's synthesised constructor and accessor bodies carry
+  their types ([producer obligations §2.7](non-concrete-producer-obligations.md#27-synthesised-bodies-carry-their-types-row-r18-1)),
+  so the predicate alone answers true for them. Admitting them would change every caller's
+  summary, and codegen, without a ruling. `fixpoint.rs::in_universe` holds both tests.
+  *Potential extension:* admit them, which would give accessor
+  calls a projection summary (§4.1). Its trigger is a ruling to accept the codegen
+  change, measured by the differential oracle.
+- **Evidence** (`ownership/fixpoint/tests.rs`), bearing on safety register R1 and R21:
+
+  | Row | Observes |
+  |---|---|
+  | V1 | The stamped constructor and accessor of a concrete declaration are not in the universe |
+  | V2 | A monomorphised instance of a generic constructor and of a generic accessor is in the universe |
+  | V3 | A concrete definition and a mono instance of a definition are in; a definition whose body has a residual node type is out |
+  | V4 | `is_strict_type_concrete` answers true for V1's two bodies, so the origin test, not the predicate, excludes them |
+
+  Detection proof: with the origin test removed, V1 fails while V4 still holds.
+- **An instance passed as a value** is marked `value-use` by its verdict's identity, which is
+  its storage key in the demanding module, never by the `Var`'s spelling. Fence:
+  `crates/cranelisp-typecheck/src/program/finalize/tests.rs::an_instance_passed_as_a_value_in_its_demanding_module_is_marked_value_use`.
 
 ### 1.3 Components
 
@@ -375,7 +399,7 @@ two shapes.
 - Only inferred summaries carry `ProjectionOf`. No primitive declares it (§9.3): an
   element read returns a fresh `Option` node, so an rc-free view of the element would
   sit inside a node that releases its field.
-- A generated accessor is outside the universe and reads absent (§4.4), so its call is
+- A declaration's generated accessor is outside the universe and reads absent (§4.4), so its call is
   not a projection site either.
 
 ### 4.2 The rules
@@ -415,7 +439,7 @@ two shapes.
   fresh value.
 - The result therefore sits in the ABI half and reads `Fresh` when absent (§10.4).
 - A caller roots the call's result at its own argument's root (rule 6).
-- Generated accessor bodies are outside the analysed universe (§1.2), so an accessor call
+- A declaration's generated accessor bodies are outside the analysed universe (§1.2), so an accessor call
   reads an absent summary.
 - The existing ad-hoc borrow cases are reproduced as inferred cases:
   - match-scrutinee field borrows are rules 2 and 3 at the arm;
@@ -670,8 +694,8 @@ Each family lists parameter modes, parameter flows and the result.
   caller.
 - For refused clusters, residual frames and the toggle, the premise is the unanalysed
   lowering itself, which the oracle measures.
-- For host-promised externs and callables outside the universe, such as generated
-  accessors, the premise is asserted and load-bearing. `(defn get-inner [b] (inner b))`
+- For host-promised externs and callables outside the universe, such as a declaration's
+  generated accessors, the premise is asserted and load-bearing. `(defn get-inner [b] (inner b))`
   over a product accessor publishes `Fresh`.
 - **Falsifier:** a callable reachable at an absent summary that returns a parameter's
   reference without materialising it.

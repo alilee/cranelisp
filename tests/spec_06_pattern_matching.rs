@@ -635,7 +635,7 @@ fn contested_bare_pattern_indeterminate_scrutinee_poisoned_neg() {
          enter its survivor list; {text}"
     );
     assert!(
-        !text.contains("__expr"),
+        !text.contains("__expr") && !text.contains("(expression)"),
         "the diagnostic MUST NOT leak the internal `__expr` binder (0568); {text}"
     );
     // Control: the SAME match written dotted disambiguates and compiles.

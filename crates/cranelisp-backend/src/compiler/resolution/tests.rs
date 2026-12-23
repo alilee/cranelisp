@@ -187,100 +187,6 @@ fn drop_glue_naming_identity_span_keyed_mirrors() {
 // properties of the types-owned `drop_glue_symbol_name` and are pinned there:
 // `drop_glue::tests::glue_identity_discriminates_module_name_and_concrete_args`.
 
-// ── R4 — the GOT data-symbol mint (S115 W3 change-set 4) ─────────────────
-//
-// `design/arch/safety-invariants.md` §4 R4 ("every mangle semantic-identity →
-// symbol is injective, or additionally disambiguator-keyed"); census in
-// `design/backend/s115-carrier-and-rc-sweep.md` §4, where `got_data_symbol_name`
-// is the ONE backend-facing OWED-witness.
-//
-// TWO facts are pinned here, and only one of them is closable inside this crate:
-//
-// 1. **P7 agreement (closed).** The scheme's canonical home is
-//    `cranelisp_types::got_data_symbol_name` (relocated DOWN at S76 so it is not
-//    duplicated). The backend REFERENCES the symbol; **int DEFINES** it off the
-//    types-owned fn. A backend-local second body is a definer/consumer
-//    divergence channel — verified the hard way during this change-set: escaping
-//    the path here alone made every cross-module call fail with
-//    `can't resolve symbol __cranelisp_got_compare_dord` and the whole stdlib
-//    stopped loading. This cell is that fence.
-// 2. **Injectivity (CLOSED S119, FIXME 0748).** The types-owned mint now
-//    escapes injectively (`_`→`__`, `.`→`_d`, `-`→`_h`, `_u{cp:06x}`
-//    catch-all; alphanumerics fixed points; `_entry` outside the image). The
-//    fix landed at the types home exactly because a one-sided change here
-//    breaks the definer/consumer agreement (see 1).
-
-// spec: design/arch/principles/07-single-source-of-truth.md — the GOT
-// data-symbol scheme has ONE home (`cranelisp_types::got_data_symbol_name`); the
-// backend's `got_data_symbol_name` is a forward, never a second body. A
-// divergence breaks every cross-module GOT-indirect call at link time (the
-// consumer emits a relocation against a name the definer never registers).
-#[test]
-fn got_data_symbol_name_agrees_with_the_types_owned_home() {
-    use cranelisp_types::ModuleFullPath;
-    for path in [
-        "",
-        "user",
-        "prelude",
-        "primitives",
-        "compare.ord",
-        "fn.option.test",
-        "a.b",
-        "a_b",
-        "a-b",
-        "my-lib.sub_mod.deep",
-    ] {
-        let m = ModuleFullPath::from(path);
-        assert_eq!(
-            got_data_symbol_name(&m),
-            cranelisp_types::got_data_symbol_name(&m),
-            "backend and types MUST mint the identical GOT data symbol for {path:?} \
-             — the backend references what int defines"
-        );
-    }
-}
-
-// spec: design/arch/safety-invariants.md §4 R4 — the pinned link-time ABI names.
-// `__cranelisp_got_primitives` is an `export_name` LITERAL in
-// `cranelisp-primitives/src/lib.rs`, so this mint must agree with it exactly;
-// any future injectivity fix (FIXME 0748) must keep purely-alphanumeric paths as
-// fixed points or move that literal in the same change-set.
-#[test]
-fn got_data_symbol_name_matches_the_pinned_link_time_abi_literals() {
-    use cranelisp_types::ModuleFullPath;
-    assert_eq!(
-        got_data_symbol_name(&ModuleFullPath::from("primitives")),
-        "__cranelisp_got_primitives",
-        "must match the `export_name` literal in cranelisp-primitives"
-    );
-    for path in ["prelude", "user", "macros"] {
-        assert_eq!(
-            got_data_symbol_name(&ModuleFullPath::from(path)),
-            format!("__cranelisp_got_{path}")
-        );
-    }
-    assert_eq!(
-        got_data_symbol_name(&ModuleFullPath::from("")),
-        "__cranelisp_got__entry"
-    );
-}
-
-// spec: design/arch/safety-invariants.md §4 R4 — the R4 witness, INVERTED at
-// S119 (FIXME 0748 fixed at the types home): the injective escape mints
-// DISTINCT GOT slab data symbols for `a.b` and `a_b`. The types-side
-// round-trip battery (`cranelisp-types/src/module/tests.rs`) carries the
-// full injectivity argument; this cell is the backend-visible fence.
-#[test]
-fn got_data_symbol_name_collision_is_the_owed_r4_witness() {
-    use cranelisp_types::ModuleFullPath;
-    assert_ne!(
-        got_data_symbol_name(&ModuleFullPath::from("a.b")),
-        got_data_symbol_name(&ModuleFullPath::from("a_b")),
-        "R4 (FIXME 0748, fixed S119): two distinct modules must never share \
-         one GOT slab data symbol"
-    );
-}
-
 // ── local function names and the import declaration (compile-to-module §19.4) ──
 
 /// Decode a local function name into its tag and components, or `None` when
@@ -307,6 +213,7 @@ fn every_kind<'a>(texts: &'a [&'a str], span: Span) -> Vec<LocalFunction<'a>> {
     for &a in texts {
         all.push(LocalFunction::Target(a));
         all.push(LocalFunction::VecElemAdapter { glue: a });
+        all.push(LocalFunction::Discharge { glue: a });
         for &disc in texts {
             all.push(LocalFunction::ValueWrapper {
                 target: a,
@@ -338,6 +245,7 @@ fn every_kind<'a>(texts: &'a [&'a str], span: Span) -> Vec<LocalFunction<'a>> {
     }
     all.push(LocalFunction::VecElemInc { guarded: true });
     all.push(LocalFunction::VecElemInc { guarded: false });
+    all.push(LocalFunction::ClosureDischarge);
     all
 }
 
@@ -397,7 +305,10 @@ fn local_function_names_decode_to_their_input() {
         let name = local_function_name(*input);
         let (tag, parts) = decode(&name).unwrap_or_else(|| panic!("{name:?} decodes"));
         assert!(tag.chars().all(|c| c.is_ascii_lowercase()), "{name:?}");
-        assert!(!parts.is_empty(), "{name:?} has components");
+        assert!(
+            !parts.is_empty() || matches!(input, LocalFunction::ClosureDischarge),
+            "{name:?} has components"
+        );
         if let Some(other) = seen.insert(name.clone(), *input) {
             panic!("{other:?} and {input:?} share the name {name:?}");
         }

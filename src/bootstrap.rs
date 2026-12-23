@@ -23,7 +23,6 @@
 //! 4. `Option` ADT in `primitives`.
 //! 4b. `Pair` ADT in `primitives` (test-discovery.md ruling 1 — `discover-tests`
 //!    return shape).
-//! 4c. `Result` ADT in `primitives` (tag order Ok=0 / Err=1).
 //! 5. `IO` in `primitives`, a type with no constructor (row IO-T).
 //! 6. `bind` primitive in `primitives`.
 //! 7. `Trace` ADT (`TraceCall` + field accessors) in `primitives` (ADT data
@@ -43,8 +42,8 @@
 //!
 //! ## `next_type_id` threading
 //!
-//! Each polymorphic ADT (`SList`, `Option`, `Pair`, `Result`) and each generic
-//! primitive (`bind`, `pure`, `race`, `select`) allocate fresh `TypeId`s from the session `next_type_id`
+//! Each polymorphic ADT (`SList`, `Option`, `Pair`) and each generic
+//! primitive (`bind`, `pure`, `select`) allocate fresh `TypeId`s from the session `next_type_id`
 //! `AtomicU32` via [`fresh_type_id`]. The high-water mark therefore advances
 //! monotonically as the legacy body did (it allocated through
 //! `TypeCheckEnv::fresh_var_id`, the same `AtomicU32`).
@@ -132,7 +131,7 @@ struct SynthCtor {
 /// (builder rustdoc §"What the builder owns vs what callers keep").
 ///
 /// The builder handles both facets: **sum/enum** (distinct ctor names —
-/// `Option`/`Result`) get a separate `ModuleEntry::TypeDef` plus one
+/// `Option`) get a separate `ModuleEntry::TypeDef` plus one
 /// got-slotted `DefKind::Constructor { type_def: None }` per ctor (bare-name
 /// `Import` alias onto the canonical `member_key(Type, Ctor)` `Def`);
 /// **single-ctor product** (type-name == sole ctor-name — `Pair`) gets ONE
@@ -197,13 +196,22 @@ fn register_synth_adt(
                 .then(|| Symbol::from(key.as_ref().rsplit('.').next().unwrap_or(key.as_ref())));
                 let variant = spec.synth.variant.clone();
                 if spec.scheme.ty.is_concrete() {
+                    let body = cranelisp_types::MonoExpr::from_expr(
+                        &variant.body,
+                        &HashMap::new(),
+                        &HashMap::new(),
+                        &HashMap::new(),
+                    )
+                    .map_err(|error| {
+                        bootstrap_error(
+                            "building a concrete synthetic ADT member's view",
+                            format!("{error:?}"),
+                        )
+                    })?;
                     let view = cranelisp_types::MonoDefnVariant {
                         name: key.clone(),
                         params: spec.param_names.clone(),
-                        body: cranelisp_types::MonoExpr::synthetic_local_from_expr(
-                            &variant.body,
-                            &HashMap::new(),
-                        ),
+                        body,
                         span: variant.span,
                         mode_summary: None,
                     };
@@ -326,7 +334,6 @@ pub(crate) fn mount_synthetic_modules(
     register_macros_module(symbol_tables, next_id)?; // step 3
     register_option_type(symbol_tables, next_id)?; // step 4
     register_pair_type(symbol_tables, next_id)?; // step 4b (test-discovery.md ruling 1)
-    register_result_type(symbol_tables, next_id)?; // step 4c (test-discovery.md ruling 1)
     register_io_type(symbol_tables)?; // step 5
     register_bind_primitive(symbol_tables, next_id)?; // step 6
     register_pure_primitive(symbol_tables, next_id)?; // step 6a
@@ -775,51 +782,6 @@ fn register_pair_type(
     )
 }
 
-// --- Step 4c: Result ADT (primitives) ---
-
-/// Seed `(Result a b)` with `Ok`/`Err` data constructors into the `primitives`
-/// module, modelled on [`register_option_type`].
-///
-/// Tag order is **Ok=0 / Err=1** (declaration order). Both ctors carry one data
-/// field → heap-allocated (no nullary ctor).
-fn register_result_type(
-    symbol_tables: &dashmap::DashMap<ModuleFullPath, SessionSymbolTable>,
-    next_id: &AtomicU32,
-) -> Result<(), CranelispError> {
-    let primitives_path = ModuleFullPath::from("primitives");
-    let result_a = fresh_type_id(next_id);
-    let result_b = fresh_type_id(next_id);
-    let result_fqtn = primitives_fqtn("Result");
-    let mut primitives = symbol_tables
-        .get_mut(&primitives_path)
-        .ok_or_else(|| missing_bootstrap_module(&primitives_path, "installing `Result`"))?;
-    register_synth_adt(
-        &mut primitives,
-        &result_fqtn,
-        &["a", "b"],
-        &[result_a, result_b],
-        Some("Success or failure — (Ok val) or (Err err)"),
-        &[
-            SynthCtor {
-                name: "Ok",
-                fields: vec![SynthField {
-                    name: "val",
-                    ty: Type::Var(result_a),
-                }],
-                docstring: Some("Success value"),
-            },
-            SynthCtor {
-                name: "Err",
-                fields: vec![SynthField {
-                    name: "err",
-                    ty: Type::Var(result_b),
-                }],
-                docstring: Some("Failure value"),
-            },
-        ],
-    )
-}
-
 // --- Step 5: IO type (primitives) ---
 
 /// Seed `primitives/IO` with type parameter `a` and no constructor, like `Vec`
@@ -941,20 +903,19 @@ fn register_pure_primitive(
     )
 }
 
-// --- Step 6b: race/select combinators (primitives) ---
+// --- Step 6b: the select combinator and sleep (primitives) ---
 //
-// The user-facing control combinators (S96 Chunk C, slice 7; spec §10.12.8,
-// design `io-trampoline.md §16` / `reactor.md §2.15`). Like `bind`, both are
-// slot-less host-promised `RustPrimitive` entries: typecheck's classifier
+// The user-facing control combinator (spec §10.12.8, design
+// `io-trampoline.md §16` / `reactor.md §2.15`). Like `bind`, `select` is a
+// slot-less host-promised `RustPrimitive` entry: typecheck's classifier
 // (`resolve_primitive_jit_name`) accepts `PrimitiveExtern` as
-// `ResolvedCall::BuiltinFn { name }`, and the backend name-matches `race`/`select`
-// at its `BuiltinFn` apply-dispatch arm (`apply.rs`, the `bind` precedent) — NO
-// inferred AST marker (`io-trampoline.md §16.2`). They never touch the GOT, so
-// they need no slot.
+// `ResolvedCall::BuiltinFn { name }`, and the backend name-matches it at its
+// `BuiltinFn` apply-dispatch arm (`apply.rs`, the `bind` precedent). It never
+// touches the GOT, so it needs no slot.
 //
-// `timeout` is deliberately NOT seeded here — it is a derived `.cl` stdlib
-// composition (`timeout d io = race io (sleep d)`, §2.18) owned by the C4 wave;
-// seeding it as a builtin would duplicate that derivation.
+// `race` and `timeout` are library definitions over `select` and `sleep`
+// (`design/int/s130-src-defects.md` §6.2); seeding either here would put a
+// second definition in scope.
 fn register_combinators(
     symbol_tables: &dashmap::DashMap<ModuleFullPath, SessionSymbolTable>,
     next_id: &AtomicU32,
@@ -962,16 +923,6 @@ fn register_combinators(
     let primitives_path = ModuleFullPath::from("primitives");
     let io_fqtn = primitives_fqtn("IO");
     let vec_fqtn = primitives_fqtn("Vec");
-
-    // race : forall a. IO a -> IO a -> IO a — the binary first-to-complete race.
-    let ra = fresh_type_id(next_id);
-    let io_ra = Type::ADT(io_fqtn.clone(), vec![Type::Var(ra)]);
-    let race_ty = Type::Fn(vec![io_ra.clone(), io_ra.clone()], Box::new(io_ra.clone()));
-    let race_scheme = Scheme {
-        type_vars: vec![ra],
-        constraints: HashMap::new(),
-        ty: race_ty,
-    };
 
     // select : forall a. Vec (IO a) -> IO a — the n-ary generalisation over a
     // branch list (the `[..]` literal is a `Vec`); returns the winner's value.
@@ -990,13 +941,6 @@ fn register_combinators(
         .ok_or_else(|| missing_bootstrap_module(&primitives_path, "installing IO combinators"))?;
     insert_primitive(
         &mut primitives,
-        "race",
-        race_scheme,
-        vec!["a", "b"],
-        "Race two IO actions: the first to complete wins; the loser is cancelled",
-    )?;
-    insert_primitive(
-        &mut primitives,
         "select",
         select_scheme,
         vec!["branches"],
@@ -1005,13 +949,12 @@ fn register_combinators(
 
     // sleep : Int -> IO Int — the runtime timer poll leaf (S96 Chunk C4, slice 7;
     // spec §10.12.8, `reactor.md §2.18`). `(sleep d)` arms the reactor's timer and
-    // resumes (with `0`) after `d` MILLISECONDS. Like `race`/`select`/`bind` it is a
+    // resumes (with `0`) after `d` MILLISECONDS. Like `select`/`bind` it is a
     // slot-less host-promised `RustPrimitive` name-matched at the backend's `BuiltinFn`
     // apply arm (`compile_sleep`, the non-GOT runtime-symbol `code_ptr` path) — it
     // never touches the GOT. Monomorphic (no type vars): the result inner type is
     // `Int` (the language has no `Unit` type; `0` is the discarded result). It is the
-    // one leaf the derived `timeout = race (map-io Some io) (map-io (fn [_] None)
-    // (sleep d))` stdlib composition builds on.
+    // one leaf the library's `timeout` builds on.
     let sleep_ty = Type::Fn(
         vec![Type::Int],
         Box::new(Type::ADT(primitives_fqtn("IO"), vec![Type::Int])),
@@ -1448,6 +1391,52 @@ mod tests {
         .unwrap();
     }
 
+    // spec: tests/plan/s130-evidence-delta.md Y5 (row R18-1;
+    // design/int/s130-src-defects.md §14) — the seeded `macros/SexpStr` view
+    // is built from the stamped body: `macros/Sexp` on the construction and
+    // `String` on its field reference, not the `Int` placeholder.
+    #[test]
+    fn seeded_sexp_str_view_carries_its_stamped_types() {
+        let (tables, next_id) = fresh_tables();
+        mount_synthetic_modules(&tables, &next_id).expect("bootstrap mount");
+        let macros = tables.get(&ModuleFullPath::from("macros")).unwrap();
+        let Some(Binding {
+            declaration: Decl::Callable(callable),
+            ..
+        }) = ctor_entry(&macros, "SexpStr")
+        else {
+            panic!("macros/SexpStr must be a seeded constructor");
+        };
+        let Life::Concrete {
+            realization: Realization::Body { view, .. },
+            ..
+        } = &callable.arm.life
+        else {
+            panic!("SexpStr must install a concrete body view");
+        };
+        let cranelisp_types::MonoExpr::ConstrADT { ty, fields, .. } = &view.body else {
+            panic!("SexpStr's view is a construction, got {:?}", view.body);
+        };
+        assert_eq!(
+            *ty,
+            cranelisp_types::ConcreteType::ADT(macros_fqtn("Sexp"), vec![]),
+            "the construction carries macros/Sexp"
+        );
+        let [field] = fields.as_slice() else {
+            panic!("SexpStr has one field, got {fields:?}");
+        };
+        assert!(
+            matches!(
+                field,
+                cranelisp_types::MonoExpr::Var {
+                    ty: cranelisp_types::ConcreteType::String,
+                    ..
+                }
+            ),
+            "the field reference carries String, got {field:?}"
+        );
+    }
+
     #[test]
     fn mounts_macros_sexp_and_slist() {
         let (tables, next_id) = fresh_tables();
@@ -1589,34 +1578,19 @@ mod tests {
         );
     }
 
-    // S96 Chunk C, slice 7 — `race`/`select` are seeded as slot-less
-    // host-promised `RustPrimitive` entries in `primitives` (so typecheck resolves
-    // them to `BuiltinFn` and the backend name-matches them, the `bind` precedent),
-    // public, with their §10.12.8 schemes. `timeout` is deliberately NOT seeded (a
-    // C4 stdlib derivation). RED on revert: without `register_combinators` the
-    // entries are absent.
+    // `select` is seeded as a slot-less host-promised `RustPrimitive` entry in
+    // `primitives` (so typecheck resolves it to `BuiltinFn` and the backend
+    // name-matches it, the `bind` precedent), public, with its §10.12.8
+    // scheme. `race` and `timeout` are library definitions
+    // (`design/int/s130-src-defects.md` §6.2): neither is seeded, so a library
+    // `race` is the only one in scope.
     #[test]
-    fn mounts_race_select_combinators() {
+    fn mounts_select_and_no_race() {
         let (tables, next_id) = fresh_tables();
         mount_synthetic_modules(&tables, &next_id).expect("bootstrap mount");
         let prims = tables.get(&ModuleFullPath::from("primitives")).unwrap();
-
-        // race : IO a -> IO a -> IO a — slot-less PrimitiveExtern, public, binary.
-        match prims.get("race") {
-            Some(Binding {
-                declaration: Decl::Callable(callable),
-                visibility,
-                ..
-            }) => {
-                assert!(matches!(callable.arm.life, Life::HostPromised));
-                assert_eq!(*visibility, Visibility::Public);
-                match &callable.arm.scheme.ty {
-                    Type::Fn(params, _) => assert_eq!(params.len(), 2, "race is binary"),
-                    other => panic!("race must be a Fn type, got {other:?}"),
-                }
-            }
-            other => panic!("race must be a PrimitiveExtern Def, got {other:?}"),
-        }
+        assert!(prims.get("race").is_none(), "race is the library's");
+        assert!(prims.get("timeout").is_none(), "timeout is the library's");
 
         // select : Vec (IO a) -> IO a — slot-less PrimitiveExtern, public, unary.
         match prims.get("select") {
@@ -1726,7 +1700,7 @@ mod tests {
     }
 
     #[test]
-    fn mounts_pair_and_result_in_primitives() {
+    fn mounts_pair_in_primitives() {
         let (tables, next_id) = fresh_tables();
         mount_synthetic_modules(&tables, &next_id).expect("bootstrap mount");
         let prims = tables.get(&ModuleFullPath::from("primitives")).unwrap();
@@ -1778,39 +1752,19 @@ mod tests {
             }
             other => panic!("Pair should be a got-slotted ctor Def, got {other:?}"),
         }
-        assert!(matches!(
-            prims.get("Result"),
-            Some(Binding {
-                declaration: Decl::Type(TypeRecord::Defined { .. }),
-                ..
-            })
-        ));
-        // Ok=tag 0, Err=tag 1 (declaration order — the combinator assumes this).
-        match ctor_entry(&prims, "Ok") {
-            Some(Binding {
-                declaration: Decl::Callable(callable),
-                ..
-            }) => match &callable.origin {
-                CallableOrigin::Ctor {
-                    tag, field_count, ..
-                } => {
-                    assert_eq!(*tag, 0);
-                    assert_eq!(*field_count, 1);
-                }
-                _ => panic!("Ok should be a Constructor"),
-            },
-            other => panic!("Ok should be a Def, got {other:?}"),
-        }
-        match ctor_entry(&prims, "Err") {
-            Some(Binding {
-                declaration: Decl::Callable(callable),
-                ..
-            }) => match &callable.origin {
-                CallableOrigin::Ctor { tag, .. } => assert_eq!(*tag, 1),
-                _ => panic!("Err should be a Constructor"),
-            },
-            other => panic!("Err should be a Def, got {other:?}"),
-        }
+    }
+
+    // spec: design/int/s130-src-defects.md §6.1 — `Result` is the library's
+    // (`stdlib/fn/result.cl`): `primitives` holds no `Result` and no `Ok` or
+    // `Err` constructor.
+    #[test]
+    fn primitives_holds_no_result() {
+        let (tables, next_id) = fresh_tables();
+        mount_synthetic_modules(&tables, &next_id).expect("bootstrap mount");
+        let prims = tables.get(&ModuleFullPath::from("primitives")).unwrap();
+        assert!(prims.get("Result").is_none());
+        assert!(ctor_entry(&prims, "Ok").is_none());
+        assert!(ctor_entry(&prims, "Err").is_none());
     }
 
     // spec: design/int/bind-chain-analysis.md §3.1 — the identities the
@@ -1837,7 +1791,7 @@ mod tests {
 
     // spec: spec/12-runtime.md §12.7.3 — `catch-runtime-error` is removed: the
     // bootstrap mounts no such primitive, so a reference is an unbound name
-    // (S123 packet row P1). `Result` itself stays a seeded type.
+    // (S123 packet row P1). `Option` stays a seeded type, the control.
     #[test]
     fn bootstrap_mounts_no_catch_runtime_error() {
         let (tables, next_id) = fresh_tables();
@@ -1845,8 +1799,8 @@ mod tests {
         let prims = tables.get(&ModuleFullPath::from("primitives")).unwrap();
         assert!(prims.get("catch-runtime-error").is_none());
         assert!(
-            prims.get("Result").is_some(),
-            "control: Result is still seeded"
+            prims.get("Option").is_some(),
+            "control: Option is still seeded"
         );
     }
 
@@ -1887,7 +1841,6 @@ mod tests {
         let expected = std::collections::BTreeSet::from([
             "primitives/bind: HostPromised".to_string(),
             "primitives/pure: HostPromised".to_string(),
-            "primitives/race: HostPromised".to_string(),
             "primitives/select: HostPromised".to_string(),
         ]);
         assert_eq!(
@@ -1900,8 +1853,8 @@ mod tests {
     fn next_type_id_advances_monotonically() {
         let (tables, next_id) = fresh_tables();
         mount_synthetic_modules(&tables, &next_id).expect("bootstrap mount");
-        // SList(1) + Option(1) + Pair(2) + Result(2)
-        // + bind(2) + pure(1) + race(1) + select(1) = 11 fresh vars.
-        assert_eq!(next_id.load(Ordering::SeqCst), 11);
+        // SList(1) + Option(1) + Pair(2) + bind(2) + pure(1) + select(1)
+        // = 8 fresh vars.
+        assert_eq!(next_id.load(Ordering::SeqCst), 8);
     }
 }

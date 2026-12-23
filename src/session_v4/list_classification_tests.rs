@@ -155,7 +155,11 @@ fn list_user_definitions_classifies_and_excludes_imports() {
         crate::repl::test_support::install_macro_fixture(
             &mut st,
             "m",
-            Sexp::Symbol("m".to_string(), Span::SYNTHETIC),
+            Sexp::Symbol(
+                "m".to_string(),
+                Span::SYNTHETIC,
+                cranelisp_types::ReferenceScope::Enclosing,
+            ),
             Vec::new(),
             Visibility::Public,
         );
@@ -207,7 +211,7 @@ fn list_user_definitions_classifies_and_excludes_imports() {
 
 // spec: repl/spec.md §3.3 (negative) — `/list` shows USER definitions only.
 // Evaluating a bare top-level expression synthesises an internal zero-arg
-// `Defn` named `__expr` (see `wrap_exprs_as_defns`); that wrapper MUST NOT
+// `Defn` named `(expression)` (see `wrap_exprs_as_defns`); that wrapper MUST NOT
 // leak into the listing — it is a compiler artifact, not a user definition,
 // and is filtered exactly like `$`-mangled internal names. Pins the seam
 // (`worker::is_internal_listing_name`) at the int surface that `handle_list`
@@ -218,9 +222,9 @@ fn list_user_definitions_excludes_synthetic_expr_wrapper() {
     let user = ModuleFullPath::from("user");
 
     if let Some(mut st) = s.shared.symbol_tables.get_mut(&user) {
-        // The synthetic `__expr` wrapper — a Public zero-arg UserFn, exactly
+        // The synthetic `(expression)` wrapper — a Public zero-arg UserFn, exactly
         // as `wrap_exprs_as_defns` builds it for a bare top-level Expr.
-        install_user_fn(&mut st, "__expr", Type::Int);
+        install_user_fn(&mut st, cranelisp_types::EXPRESSION_WRAPPER, Type::Int);
         // A `$`-mangled mono variant — also an internal artifact.
         install_user_fn(
             &mut st,
@@ -235,8 +239,8 @@ fn list_user_definitions_excludes_synthetic_expr_wrapper() {
     let has = |name: &str| defs.iter().any(|d| d.name.as_ref() == name);
 
     assert!(
-        !has("__expr"),
-        "negative: the synthetic `__expr` wrapper MUST NOT appear in /list \
+        !has(cranelisp_types::EXPRESSION_WRAPPER),
+        "negative: the synthetic `(expression)` wrapper MUST NOT appear in /list \
              (repl/spec.md §3.3 — not a user definition)"
     );
     assert!(

@@ -35,6 +35,9 @@
 //! loop; one accept→handle→send→recur cycle per request, synchronous platform
 //! effects).
 
+#[path = "helpers/mod.rs"]
+mod helpers;
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -180,6 +183,12 @@ fn spawn_linked_server(port: u16) -> ServerGuard {
         .env("CRANELISP_PLATFORM_PATH", root.join("target").join("debug"))
         .env("CRANELISP_LIB", root.join("stdlib"))
         .output()
+        .inspect(|out| {
+            helpers::e2e::assert_no_concrete_instance_demand(
+                &String::from_utf8_lossy(&out.stdout),
+                &String::from_utf8_lossy(&out.stderr),
+            )
+        })
         .expect("link scratch exemplar web entry");
     assert!(
         link.status.success(),

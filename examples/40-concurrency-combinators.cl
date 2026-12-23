@@ -40,12 +40,17 @@
 ;;   export CRANELISP_NO_ENV=1 CRANELISP_LIB= CRANELISP_PLATFORM_PATH=../target/debug
 ;;   ../target/debug/cranelisp --run 40-concurrency-combinators.cl
 ;;
-;; sleep/race/select are primitives builtins and need no platform DLL.
+;; sleep and select are primitives and need no platform DLL. race is a
+;; library function; we build it here from select, without importing stdlib.
 ;; CRANELISP_NO_LENIENT=1 disables inferred parallelism, but does not affect
 ;; these explicit combinators.
 
-;; The combinators live in the `primitives` module alongside pure/bind.
-(import [primitives [pure bind sleep race select Option None Some div-i64]])
+;; select takes a vector of actions with the same result type. The binary
+;; race is just the two-element case; cancellation belongs to select.
+(import [primitives [pure bind sleep select Option None Some div-i64]])
+
+(defn race [left right]
+  (select [left right]))
 
 
 ;; === Branch helpers ===

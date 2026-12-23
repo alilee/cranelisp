@@ -3,6 +3,32 @@
 Owner: `spec`. The user decides open normative questions; proposals are
 non-normative.
 
+## S130 ruling batch — dispositions
+
+Framed on 2026-12-13 under [Sprint 130 scope item 1](../sprints/SPRINT.md#settling-target)
+and its [Phase 2 decisions D1–D5](../sprints/SPRINT.md#user-decisions-on-review-7-2026-12-13-verbatim).
+The ruled items below were transcribed on 2026-12-13 from [Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-the-s130-language-batch-2026-12-13-verbatim).
+S130-Q2 was closed on 2026-12-14; S130-Q4 remains open; S130-Q3 has an open name/result
+sub-question. Proposals remain non-normative.
+Architectural costs are attributed to
+[the architecture review §2](../sprints/s130-architecture-review.md#2-what-each-language-answer-would-mean).
+This is the presentation order; existing question identifiers are retained.
+
+| Order | Question | Record |
+|---|---|---|
+| 1 | ACT-0985: permitted; closed | [S127-Q2 decision 4](#decision-4-caller-chosen-method-variable-bounds) |
+| 2 | ACT-1128: 1,024-callable-slot minimum; closed; reference table conforms | [S130-Q1](#s130-q1-what-module-capacity-is-promised-and-can-it-be-renewed) |
+| 3 | ACT-1119: `deftype-` defines an opaque type; closed | [S130-Q2](#s130-q2-may-a-public-type-have-private-constructors) |
+| 4 | ACT-1120: whole-string scalar ordering settled; name/result open | [S130-Q3](#s130-q3-which-scalar-ordering-primitive-if-any-is-offered) |
+| 5 | ACT-1009: deferred; action stays open | [S125-Q11](#s125-q11-what-does-explicit-restoration-of-a-modules-last-known-good-state-restore) |
+| 6 | ACT-0972: rest-marker representation | [S130-Q4](#s130-q4-what-language-visible-value-represents-a-rest-marker) |
+| 7 | S129 L-7: source-order confirmations, then result; closed | [S130-Q5](#s130-q5-what-does-a-successful-mixed-repl-begin-echo) |
+| 8 | S129 §5.13.2: all-failure stop rule confirmed; closed | [S130-Q6](#s130-q6-does-every-per-member-failure-stop-later-begin-members) |
+
+`sprint` routes the transcribed obligations to `arch`, `design` and `qa` as
+scheduled. The new [S130-Q7](#s130-q7-may-a-module-level-capacity-refusal-omit-a-position)
+is open; no presentation exemption is adopted by its proposal.
+
 The S123-Q1–Q11 user rulings of
 2026-11-15 are recorded in their normative homes: runtime §12.4.3 and §12.7,
 IO §10.10.1, modules §8.9.3, and REPL §0.5.6, §0.8, §14.9 and §16.
@@ -278,7 +304,7 @@ Examples use the [explicit scope convention](index.md#example-scope) and
 | CL27 | Bare primitive names, including scalar types, `parse-int`, `str-concat`, Vec and arithmetic primitives | §2–§10 examples; §9.11.2; §12 examples; A; B; REPL examples | Prelude re-exports or explicit imports are needed for bare names, although qualified primitive paths are independent | **Language** — §3.1 and §8.9.1 explicitly provide qualified access without imports. This row records scope assumptions, not a new required primitive catalog. |
 | CL28 | Quasiquote / unquote-splicing and concatenation | §9.4, §9.7.0; §11.4; Q12 | Compiler-seeded `macros` constructors and compiler-provided concatenation; prior library-helper dependency removed by Q12 | **Language** — Q12 and §9.7.0 explicitly require library-independent splicing. CL19 records the separately ruled public helper. |
 | CL29 | `quote-sexp`, Sexp / SList constructors | §8.9.2; §9.1, §9.5, §9.11.1; B.6 | Compiler provision, but bare constructor and helper names in samples require imports; qualified expansion references are already specified | **Language** — §8.9.2 and §9.1 explicitly provide compiler-seeded macro data; §9.11.1 identifies the primitive. |
-| CL30 | `trace-show-tree` | §4.12.8; §11.5 | `core.trace` display helpers over the compiler-seeded `Trace` ADT | **Library** — §4.12.8 explicitly identifies this as a stdlib display function; §11.5 describes it. The trace form itself is language-provided. |
+| CL30 | `trace-show-tree` | §4.12.8; §11.5 | `core.tracing` display helpers over the compiler-seeded `Trace` ADT | **Library** — §4.12.8 explicitly identifies this as a stdlib display function; §11.5 describes it. The trace form itself is language-provided. |
 | CL31 | `timeout` | §10.12.8–§10.12.10; §12.4.4; C.3.2 | A documented stdlib derivation from `race`, `sleep` and `Option`, while §12.4.4 calls it part of the language IO model | **Library** — select between an effect mapped to `primitives/Some` and a timer mapped to `primitives/None`, using core IO operations. |
 | CL32 | `race`, `select`, `sleep` | §10.12.8–§10.12.10; §12.4.4; C.3.2 | IO first-completion composition and timer support | **Library** for `race`, `(primitives/select [a b])`, by the user ruling of 2026-11-22; removal of today's built-in is carried. **Language** for `primitives/select` and `primitives/sleep`. |
 | CL33 | `discover-here`, `format-test-run`, `failures-only`, `test-passed?` | A.3; REPL §16.3, §16.5 | Optional testing library sugar and presentation functions over compiler discovery | **Library** — REPL §16 expressly makes these conveniences optional. |
@@ -584,7 +610,10 @@ The user's answer:
 records the entry model, ordering and normalization: a REPL turn follows the
 existing file entries; a REPL-entered `begin` member's position is its place
 in the `begin`. On the next save, those members and the module specs of a
-multi-module `import` become separate forms. S125-Q8 below retains the
+multi-module `import` added in the session become separate forms. The later
+user ruling, 2026-12-17, “Q67: A”, limits import splitting and structural
+section ordering to forms added in the session; §15.4 rule 5 preserves the
+other hand-written text. S125-Q8 below retains the
 prohibition on hand-written top-level `begin` in file source. Files that are
 only loaded are never rewritten. The file is “a faithful record of the authored entries, in the
 order entered”.
@@ -655,65 +684,26 @@ dispatch.
 
 ## S125-Q10: What happens to an earlier import when a later turn declares a same-named child?
 
-**Closed — user ruling, 2026-11-27:** "(mod q) after (import [q]) should be an error ambiguous import."
-Source: [ACT-0995](../sprints/actions/ACT-0995-repl-later-submodule-declaration-resolution.md).
-
-[§8.11.2.1](08-modules.md#81121-bare-name-precedence-current-module-relative-submodule-wins)
-requires the later child declaration to be rejected as an ambiguous import.
-This covers the action's scenario in module `user`: an earlier
-`(import [q [g]])` resolves to root `q`, then a later turn proposes `(mod q)`
-for child `user.q`. The declaration is rejected rather than accepted with
-retargeted imports or retained per-turn resolutions.
-[REPL §15.4](../repl/spec/15-session-persistence.md#154-regeneration-integrity)
-and [§18](../repl/spec/18-redefinition.md#18-redefinition-semantics--guarded-publication-and-stable-identities)
-refer to this restriction; persistence ordering and redefinition permissions
-do not authorize that declaration.
-
-Verified against the action's `refers_to` specifications: language
-§8.11.2.1 and REPL §15.4, §15.6 and §18. Opened
-`design/int/int.md`'s REPL-turn-order residual and
-`src/process_form/form_dispatch.rs::record_submodule_on_symbol_table`;
-these remain design and source-read leads, not newly executed evidence.
-The companion decisions are recorded in S125-Q10-R1 below.
-
-**Handoff.** `sprint` returns the ruling to `design` on `src/` and `qa` for
-implementation and evidence through ACT-0995. Closing this ruling does not
-close that action's delivery obligations. Traceability annotations are left
-untouched under this dispatch.
+**Superseded — 2026-12-14 by [S130-Q11](#s130-q11-dotted-import-under-a-declared-child).**
+The 2026-11-27 ruling was, verbatim: "(mod q) after (import [q]) should be an error ambiguous import."
+Under D, the declaration creates no short alias and does not retarget the
+import; that import is no reason to refuse the declaration.
+Current authority: [§8.11.2.1](08-modules.md#81121-module-path-ambiguity).
+`sprint` routes retirement of ACT-0995's refusal work to its owners.
 
 ## S125-Q10-R1: Root addressing and child-declaration lifetime after the ambiguous-import refusal
 
-**Closed — user ruling, 2026-11-27:** "1 agreed" to both recommendations:
-
-- No root-addressing form is added. When child `M.q` captures bare `q`, the
-  user removes the collision to address root `q`.
-- A turn refused by the ambiguous-import error changes nothing and keeps no
-  proposed child declaration.
-
-Normative home:
-[§8.11.2.1](08-modules.md#81121-bare-name-precedence-current-module-relative-submodule-wins).
-This replaces that section's former advice to address the root by its own path;
-it does not introduce a new spelling. The refused-turn rule is confined to
-this ambiguous-import refusal.
-
-Authority: the Phase 5 checkpoint ruling recorded in
-[the archived Sprint 125 record](../sprints/archive/sprint-125.md#phase-approvals).
-[REPL §15.4](../repl/spec/15-session-persistence.md#154-regeneration-integrity)
-and [§18](../repl/spec/18-redefinition.md#18-redefinition-semantics--guarded-publication-and-stable-identities)
-refer to the language rule.
-
-**Handoff.** `sprint` routes both companion rulings through
-[ACT-0995](../sprints/actions/ACT-0995-repl-later-submodule-declaration-resolution.md)
-to `design` on `src/`, with `qa` reassessing evidence and `test` recording the
-minimal refusal reproduction and its unchanged-state checks before `dev`
-implements it. The action's open-companion passage and the evidence delta
-§26.2's exclusions require their owners' updates; closing this question does
-not close those delivery obligations. The two new obligations are marked
-uncovered; the existing bare-name precedence evidence is unchanged.
+**Superseded — 2026-12-14 by [S130-Q11](#s130-q11-dotted-import-under-a-declared-child).**
+The 2026-11-27 ruling was "1 agreed" to no root-addressing bypass and no
+session or backing-file change on an ambiguous-import refusal. D removes
+that refusal and its child-capture premise: the ordinary top-level path
+already addresses root `q`, and the child is `M.q`. No new syntax is needed.
+This disposition changes no other refusal's state-preservation guarantee.
 
 ## S125-Q11: What does explicit restoration of a module's last known good state restore?
 
-**Deferred — user ruling, 2026-11-27:** "defer as long as there is an action."
+**Deferred — user ruling, 2026-12-13:** "this is a low priority feature to defer for now"
+([Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-the-s130-language-batch-2026-12-13-verbatim)). Previously deferred on 2026-11-27: "defer as long as there is an action."
 Deferred to the existing
 [ACT-1009](../sprints/actions/ACT-1009-repl-restore-last-known-good.md);
 no normative change is made. The contract questions below remain for that
@@ -739,14 +729,32 @@ and the effect on saved work and dependents:
   recovery to one module and keeps source and runtime aligned, but recovery
   may fail against changed dependencies. Decide what happens if this session
   has never compiled that module successfully, including after startup failure.
+  **Architectural cost (§2.5):** binary only if the session already holds the
+  required state; a prior published generation not retained by the lifecycle
+  returns to `arch` for a types lifecycle operation.
 - **Restore a last successfully compiling program checkpoint, including the
   affected dependency set.** This can recover a mutually compatible set of
   sources, but rolls back more work and needs a clear checkpoint boundary and
   availability policy, including whether checkpoints survive restart.
+  **Architectural cost (§2.5):** wider snapshot/recovery work; the same
+  retained-generation gate applies. The review gives no size for a whole-program
+  or persistent checkpoint; `arch` assesses that contract if selected.
 - **Restore runtime state while leaving the failed file in place.** This keeps
   the saved edit immediately available but deliberately separates source and
   runtime; it would require a user-approved exception to the current lock and
   no-fallback policy, plus a rule for subsequent saves and regeneration.
+  **Architectural cost (§2.5):** binary recovery if held state suffices;
+  otherwise the types lifecycle gate applies. Retained compiled owners alone
+  do not establish that a restorable generation exists.
+
+**S130 source verification.** Before reframing ACT-1009, opened all its
+`refers_to` sources: REPL §14.4–§14.6 and §15.2–§15.6,
+`src/repl/commands.rs` (`handle_mod` and failed-load handling), and
+`src/session_v4/lifecycle.rs` (`install_fresh_generation`, `displace_table`,
+`reset_module_session_state`). The specifications still restore current saved
+source and preserve failed edits; the lifecycle retains compiled owners and a
+rebuild reference, not a specified recovery operation. Reopened this entry
+and architecture review §2.5. No recovery command spelling is selected.
 
 For either source-restoring choice, should the operation preserve the failed
 saved edit separately before replacing it, or explicitly discard it? Preserving
@@ -760,12 +768,16 @@ leaving the session locked while any other module still fails, or is recovery
 all-or-nothing across the chosen checkpoint? A failed restoration also needs a
 defined outcome for the attempted files and the remaining lock.
 
-**Handoff.** `sprint` retains ACT-1009 for the deferred work and obtains these
-user decisions when it resumes, before `spec` changes the normative contract.
+**Handoff.** `sprint` retains ACT-1009 outside S130 as low-priority work.
+A future ruling must settle these contract questions before normative edits.
 `design` on `src/` then chooses snapshot representation and command realization,
 and `qa` allocates recovery and edit-preservation evidence.
 Current failed-reload behavior and `/reset` are unchanged; this question does
 not authorize implementation or automatic file replacement.
+
+**Verdict:** deferred by the quoted 2026-12-13 ruling; no normative change.
+The recovery boundary, edit preservation, buffers, availability and failed
+recovery remain unsettled for ACT-1009, outside S130.
 
 ## S125-Q12: What happens when a macro clause raises an otherwise unspecified hardware trap?
 
@@ -859,7 +871,7 @@ or change to requirement prose or coverage annotations.
 | Lead and verified provenance | Existing answer and governing text | Handoff through `sprint` |
 |---|---|---|
 | ACT-0985 item 2: an expanded `begin` places an `impl` before its type | Forward reference is permitted within the same non-macro cluster. [§9.6](09-macros.md#96-multi-form-expansion-begin) treats emitted forms as separate top-level forms; [§9.12](09-macros.md#912-bootstrapping-order) explicitly includes macro-generated definitions in registration before body checking. [§5.13.1–§5.13.2](05-definitions.md#5131-functions-types-traits-and-implementations) and [§8.10.4](08-modules.md#8104-definition-execution-order) apply the forward-reference rule to the fully expanded cluster. This does not admit a forward reference needed during macro execution. | `qa` reassesses the action's refusal expectation and cited negative test; `test` owns any test repair. No new normative question. |
-| ACT-0985 item 4: a constraint on a non-`Self` trait-method variable | The original reading applies §3.3.2's rigidity to a caller-chosen variable after substituting `self`. [S127-Q2](#s127-q2-one-method-constraint-rule-for-ordinary-and-higher-kinded-traits) now distinguishes such variables from a declared impl-fixed binder (§7.3.6); determining the latter is not forbidden body narrowing. The legality/spelling of a bound on the former remains the unruled decision 4, carried by ACT-0985. | Return the separate question through `sprint` to the user; `qa` allocates rigidity or refusal-diagnostic evidence after the decision. |
+| ACT-0985 item 4: a constraint on a non-`Self` trait-method variable | The original reading applies §3.3.2's rigidity to a caller-chosen variable after substituting `self`. [S127-Q2](#s127-q2-one-method-constraint-rule-for-ordinary-and-higher-kinded-traits) now distinguishes such variables from a declared impl-fixed binder (§7.3.6); determining the latter is not forbidden body narrowing. Decision 4 now permits a bound on the former under §3.3.2; §3.9.2 records the rule. | `sprint` routes the settled decision to `design`(typecheck); `qa` allocates acceptance/rigidity evidence. |
 | Binary design: top-level `(primitives/pure (primitives/pure 1))` | [REPL §1.2.1](../repl/spec/01-display-format.md#121-io-expression-results) executes the outer action, then displays its returned payload under type `a`. Here that payload is `(primitives/IO primitives/Int)`, displayed as `#io` under [REPL §1.5](../repl/spec/01-display-format.md#15-value-display) and [§12.9.1](12-runtime.md#1291-format-by-type). The output is `Executing IO…` followed by `:(primitives/IO primitives/Int) #io`. It does not recursively execute the returned IO value. A result-owner refusal is an implementation/design mismatch, not an alternative display contract. | `design` on `src/` reconciles the reported result-owner restriction; `qa` allocates evidence. |
 | Binary design: a private dependency index drops macros and consequently cannot index an importer until the dependency is loaded or cached | [REPL §17.19 R10](../repl/spec/17a-agent-language-awareness.md#1719-importable-symbol-search--search--pillar-3) forbids omission merely because a dependency is unloaded or compiling. The expansion allowance and [§17.19.5](../repl/spec/17a-agent-language-awareness.md#17195-robustness--searching-the-library-must-never-crash-the-repl) explicitly retain that limit. An import naming a macro is not itself execution of expansion; dropping that name privately does not authorize session-dependent omission of otherwise indexable ordinary definitions. Actual definitions whose indexing requires expansion remain within the allowance. | `design` on `src/` reconciles the private-index design with R10; complete semantic indexing still waits on ACT-0952, not on this question. |
 | Backend design: unary `pure` has no partial application | [§10.2.3](10-io.md#1023-examples) agrees with [§4.6.3](04-expressions.md#463-auto-currying): fewer supplied arguments produce a residual closure, with no positive minimum on the supplied count. [§2.3.6](02-grammar.md#236-function-application) permits zero supplied arguments. For unary `pure`, `n = 1`, `k = 0`: `(primitives/pure)` is the zero-supplied-argument partial application; `(primitives/pure x)` is full application. A bare function value is a separate use. | `design` on backend/typecheck and `qa` reassess the no-partial-form premise against the general rule; a proposed exclusion of zero-argument currying would require a separate user-approved semantic change. |
@@ -1296,11 +1308,11 @@ source history, case table, alternatives, measured counts and the user's ruling.
 Its action is deleted. All S127-Q1 comparison questions are settled; this is
 not a claim of implementation readiness. `sprint` should next invoke `arch`
 and the affected `design` surfaces for the settled comparison and the
-S127-Q3 route rulings, then `qa` for evidence reassessment. S127-Q2 remains open.
+S127-Q3 route rulings, then `qa` for evidence reassessment. S127-Q2 decision 4 was subsequently closed by the 2026-12-13 ruling below.
 
 ## S127-Q2: One method-constraint rule for ordinary and higher-kinded traits
 
-**Settled for decisions 1–3 — user ruling, 2026-12-07.** The user answered the
+**Closed — decisions 1–3 ruled 2026-12-07; decision 4 ruled 2026-12-13.** The user answered the
 four-decision proposal, verbatim:
 
 > agreed - this resolve this to the spec and tests, but leave implementation.
@@ -1315,6 +1327,13 @@ variables; [S124-Q11](#s124-q11-must-multi-parameter-collection-traits-be-expres
 is revised only to that extent. Implementation is carried to a later sprint;
 specification and failing evidence are the present scope.
 
+**Decision 3 revised, 2026-12-16.** Written bare bounds on traits with a
+declared parameter are refused in every bound position; impl-fixed arguments
+must be written explicitly. Inferred requirements remain. See
+[S130-Q10](#s130-q10-applied-bound-on-an-impl-target-argument) for the ruling
+and normative homes, and [S130-Q8](#s130-q8-display-of-a-bound-with-a-lone-binding-variable)
+for the lone binding-variable display ruling.
+
 ### Normative homes
 
 | Adopted decision | Authoritative home |
@@ -1323,20 +1342,36 @@ specification and failing evidence are the present scope.
 | 2. Impl determination, shared binding, overlap agreement and replacement compatibility | [§7.3.6](07-traits.md#736-inline-constraints-on-type-arguments), §7.3–§7.3.5; [§5.4](05-definitions.md#54-trait-implementation-impl) and §5.4.5; §5.3.4 and §7.1.6; [REPL §18.6–§18.7](../repl/spec/18-redefinition.md#186-trait-declaration-re-establishment) |
 | 3. Constraint meaning, inference, propagation, checking and display | [§3.3.2](03-types.md#332-a-constraint-is-a-checkable-claim-at-a-quantified-position), §3.4–§3.5.1, §3.9.2–§3.9.3; [§7.4](07-traits.md#74-method-resolution-static-dispatch), §7.8 and §7.10; [REPL §1.4](../repl/spec/01-display-format.md#14-type-display) |
 
-### Unruled decision 4: caller-chosen method-variable bounds
+### Decision 4: caller-chosen method-variable bounds
 
-[ACT-0985](../sprints/actions/ACT-0985-typecheck-forward-reference-and-hkt-intake.md)
-remains open. The adopted impl-fixed binder does not decide whether a
-caller-chosen non-`self` method variable may carry a bound such as `:Disp :b`.
-A target bound such as `Eq` in `(impl Lookup (Vec :Eq t) …)` is not that case.
-The user's ruling did not adopt or defer decision 4. Its rigidity-versus-refusal
-diagnostic allocation remains with `qa` after the user decides, as recorded in
-[evidence delta §8.6](../tests/plan/s127-evidence-delta.md#86-act-0985-item-4-and-the-s127-phase-3-second-intake).
+**Closed — user ruling, 2026-12-13:** "A" ([Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-the-s130-language-batch-2026-12-13-verbatim)).
+A constraint on a caller-chosen non-`self` method variable is permitted under
+§3.3.2's rigidity. The normative home is
+[§3.9.2](03-types.md#392-trait-constraint-annotations); it distinguishes this
+variable from an impl-fixed binder. Its coverage annotation is invalidated.
+ACT-0985's question is settled; `sprint` routes closure of the action and
+`qa`'s acceptance/rigidity evidence allocation.
 
-**Recommended next invocation:** `sprint` routes the adopted obligations to
-`arch` for cross-crate contracts and compatibility and to `qa` for reassessment
-and failing-test allocation, then `test` for that evidence. Keep ACT-0985's
-separate question with the user; implementation stays carried.
+**Problem and source verification.** Before reframing ACT-0985, opened all
+four `refers_to` sources: language §3.3.2 and §3.9.2, typecheck inference
+§4.3, and S127 evidence delta §8.6. The general constraint rule holds a
+caller-chosen constrained variable abstract; the design describes that rule
+for impl-method bodies, but the evidence records refusal of all four attempted
+trait-method spellings before body checking. The adopted impl-fixed binding
+does not settle this independent method variable. Also opened architecture
+review §2.1 for the cost and sequencing below.
+
+| Option | Language consequence | Architectural cost (§2.1) |
+|---|---|---|
+| A. Permit a constraint on a caller-chosen non-`self` method variable | A method can accept any caller-selected type satisfying its declared bound. Its default/impl body may use the bound's interface but may not narrow that variable to a concrete type; caller instantiation remains valid under §3.3.2. Existing constraint annotations would apply at this position | Typecheck interior; `TraitMethodSig.params` already carries the written parameters. Applied bounds use IV-1; no additional public-API row |
+| B. Refuse constraints at that position | An explicit restriction of the general annotation rule is needed. Bare method variables and the settled impl-fixed rule remain distinct; refusal must identify the offending declaration rather than an empty module or internal placeholder | Typecheck interior, plus frontend if the refusal is syntactic; no additional row beyond IV-1 |
+
+**Verdict:** A. `arch` and `design`(typecheck) include bound readers in IV-1;
+`qa` allocates acceptance and body-rigidity evidence, including valid caller
+instantiation. The observed refusal is a wrong reject under the ruling.
+
+**Recommended next invocation:** `sprint` routes these settled obligations to
+`arch`, `design`(typecheck) and `qa` within Phase 3.
 
 ## S127-Q3: REPL lock after an on-demand load fails
 
@@ -1560,3 +1595,860 @@ The normative allocation rule is [§C.6.2](appendix-c-nfr.md#c62-allocation-pres
 layout in [§12.1.4](12-runtime.md#1214-algebraic-data-types) carry the corresponding
 qualification. Their invalidated coverage annotations return through `sprint`
 to `qa` for reassessment and `test` for evidence changes.
+
+## S130-Q1: What module capacity is promised, and can it be renewed?
+
+**Closed — final capacity decisions, 2026-12-13, verbatim:**
+
+> define the requirement as 1024 callable so it is including the factor
+
+On row TS-1 (retired slots not persisted):
+
+> build now
+
+On the in-session residual:
+
+> agreed - no tracking/recompiling yet
+
+Authority: [Sprint 130 capacity decisions](../sprints/SPRINT.md#user-decisions-on-the-capacity-floor-2026-12-13-verbatim).
+These refine the earlier 1,024-callable-symbol ruling. The normative home is
+[Appendix C §C.8](appendix-c-nfr.md#c8-implementation-limits); §C.8.1 records
+reference conformance, the accepted residual and TS-1's scheduled correction.
+
+**Source verification.** Opened [architecture review §2.2](../sprints/s130-architecture-review.md#22-act-1128-the-module-definition-cap),
+including its counting table, retirement paths and TS-1 measurements, and the
+verbatim decisions in the active sprint. The floor includes the multiplicative
+factor: arities, macro clauses, generated callables and instances each count
+as their own slot. The fixed 1,024-slot table therefore conforms; it does not
+promise 1,024 written definitions. The final ruling supersedes the earlier
+pending-conformance disposition.
+
+`qa` reassesses the uncovered §C.8 obligations and TS-1 evidence. The
+capacity-diagnostic carrier remains row MC-1; its position-free presentation
+question is [Q-0004](../sprints/questions/next/Q-0004-unlocated-capacity-refusal.md).
+ACT-1128's separate generated-chain performance work remains with `dev` on
+`src/`.
+
+## S130-Q2: May a public type have private constructors?
+
+**Closed — user ruling, 2026-12-14:** "Q1 C - no need for opaque presentation".
+Authority and probe evidence: [Sprint 130, Q-0001](../sprints/SPRINT.md#user-rulings-on-open-questions).
+The selected C was offered by `sprint` in conversation; it is not the earlier
+Appendix D alternative C (public deconstruction).
+
+User's framing, verbatim: "Q1: what is the meaning of a private type that is returned? does this make an opaque type? (deftype- Grid [:Int cell]) (defn make-grid [x] (Grid x)) (defn get-grid [g] (cell g))"
+
+**Normative homes:** [§5.2](05-definitions.md#52-type-definition-deftype--deftype-)
+defines `deftype-` opacity and ordinary display;
+[§5.2.6](05-definitions.md#526-generated-accessors) qualifies accessor
+availability; [§5.11](05-definitions.md#511-visibility) and
+[§8.7.2–§8.7.3](08-modules.md#872-private-definitions) distinguish the type
+name from private constructors, generated readers and constructor patterns.
+All constructors follow the same privacy rule; no new syntax or per-case
+selection is introduced. Subtree access and the existing private-name
+re-export rules are unchanged. The ruling requires no separate choice of
+syntax, field-reader visibility or outside constructor-pattern access.
+
+**Source verification and handoffs.** Opened the original request
+[ACT-1119](../sprints/actions/ACT-1119-export-a-type-without-its-constructor.md),
+its `refers_to` sources (§5.2, §5.11 and `exemplar/grid.cl`), and
+[architecture review §2.3](../sprints/s130-architecture-review.md#23-act-1119-a-type-exported-without-its-constructor).
+The public generic `Grid` declaration and validation-at-use workaround explain
+the request; the earlier whole-type-privacy premise is superseded by this
+ruling. `arch` must size this exact contract rather than the former proposal
+for new constructor-visibility syntax. `qa` must reassess type-name access,
+private value/pattern/accessor uses, ordinary display and import-closure
+consequences, including negative directions. Changed coverage is marked
+uncovered; scheduling belongs to `qa`. The build is not added to S130.
+
+**Propagation verification (2026-12-14).** Re-read §5.2 and §8.7.2–§8.7.3
+before aligning §2.2.2, §7.11.1, §5.14, Appendix A's `deftype` reference and
+§8.4.0 with this ruling. The type name remains publicly nameable; constructor
+and generated-accessor privacy does not by itself hide the type's impls.
+Affected coverage claims are invalidated for `qa` to reassess. The coordinator
+already carries the `docs` reassessment of `user/guide/modules.md` in its wave.
+
+**Document check (2026-12-14, propagation follow-up).** Ran
+`python3 .agents/tools/check_documents.py --root . --config standing-documents.toml`:
+538 documents, 7 unsuppressed findings at 14 locations, exit 1. All findings
+belong to `qa` in `tests/plan/s130-evidence-delta.md`: deleted-question
+references to Q-0053 (3 locations), Q-0054 (3), Q-0056 (3), and four withdrawn
+binary-design anchors (5 locations). Route these repairs to `qa`; no finding
+names a file changed by this dispatch.
+
+**Glob reading (2026-12-14, Phase 3).** Opened §5.2, §8.3.2 and
+§8.7.2–§8.7.3 and the Q-0001 ruling in the sprint plan. The ruling makes
+the type name public; §8.3.2 imports all public names. Consequently
+`(import [m [*]])` imports an opaque type's name for type positions, without
+importing its private constructor or generated accessors. A product type's
+shared type/constructor spelling does not change that distinction (§5.2).
+No further user decision is open. Repaired §8.3.2's blanket description of
+`-` forms as private under the quoted Q-0001 ruling; the public-only glob
+rule itself is unchanged. The repaired sentence is marked uncovered for
+`qa` to reassess the glob leg of G1 through `sprint`.
+
+## S130-Q3: Which scalar-ordering primitive, if any, is offered?
+
+**Capability closed; name/result open — user ruling, 2026-12-13:**
+"A - we need future spec sections for string and numeric primitive types."
+Authority: [Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-the-s130-language-batch-2026-12-13-verbatim). Whole-string scalar ordering is normative in
+[§3.1](03-types.md#31-primitive-types), with new coverage left uncovered.
+The future type sections belong to ACT-1146 and are outside this transcription.
+
+**Problem and source verification.** Before framing
+[ACT-1120](../sprints/actions/ACT-1120-scalar-ordering-primitive-for-ord-string.md),
+opened both `refers_to` sources: stdlib plan §6.3 and Appendix A §A.3's string
+primitive table. The plan requests an ordering or code-point primitive; the
+table offers equality and scalar indexing but neither operation. Opened
+language §3.1's Unicode-scalar string model and architecture review §2.4.
+The requirement question is primitive capability; `Ord String` itself remains
+library work, and Appendix A is a non-normative reference.
+
+| Option | Language/library consequence | Architectural cost (§2.4) |
+|---|---|---|
+| A. Offer whole-string lexicographic ordering by Unicode scalar value | The first differing scalar decides order; a proper prefix precedes the longer string. This is numeric scalar order, without locale collation or normalization. The library can build `Ord String` directly | One primitives declaration and body beside `str-eq`; UTF-8 byte comparison implements this order, so no decoding entry is needed. No baselined Rust item; fixture seed and Appendix A follow. Cache step because slot assignments can move |
+| B. Expose a scalar's numeric code point | The library can compose lexicographic ordering and other scalar algorithms. The ruling must specify the input (one-scalar string or string/index), result and empty/out-of-range/multiple-scalar behavior; no `Char` type is presumed | A primitive entry has the same declaration/cache implications, but §2.4 costs A only. Code-point extraction and the chosen result contract need assessment by `arch` |
+| C. Offer neither now | No new primitive; the requested library implementation remains blocked on this missing capability | No architecture change; retain the action with a reason if deferred |
+
+**Verdict:** A for the capability. No primitive row is written in Appendix A
+until the following sub-question is ruled; ACT-1120 remains open for that
+contract.
+
+### S130-Q3a: What name and result contract does string ordering use?
+
+**Open — proposal for the user, 2026-12-13.**
+
+**Proposed contract:** `primitives/str-compare`, type
+`(Fn [primitives/String primitives/String] primitives/Int)`, returns a negative
+integer when the first string precedes the second, zero when they are equal,
+and a positive integer when it follows. Only the sign is guaranteed; callers
+must not depend on a particular nonzero magnitude. Empty strings and proper
+prefixes follow the settled lexicographic rule. Equal means the same scalar
+sequence; there is no normalization or locale collation.
+
+The `compare` name and sign contract follow
+[Clojure's `compare`](https://clojure.github.io/clojure/clojure.core-api.html#clojure.core/compare);
+the `str-` prefix follows the existing string primitive family (`str-eq`,
+`str-concat`). The scalar ordering is the ruled Cranelisp contract, not an
+adoption of Clojure's underlying string comparison implementation.
+
+| Choice | Tradeoff |
+|---|---|
+| A. `str-compare` with the sign-only `Int` contract above (proposed) | Supplies all three outcomes in one call and follows Clojure's comparison convention |
+| B. `str-compare` returning exactly `-1`, `0`, or `1` | Gives canonical results, but adds a magnitude guarantee beyond Clojure's sign convention |
+| C. `str-lt?`, `(Fn [String String] Bool)` | A direct predicate; clients need equality or a second comparison to distinguish all three outcomes |
+
+**Question for the user:** adopt A, B, or C, or name a different exact contract?
+After the ruling, `spec` writes the Appendix A row; `sprint` routes the exact
+contract to `arch` and `qa`, and the `Ord String` consequence to `dev` on
+`stdlib/`.
+
+## S130-Q4: What language-visible value represents a rest marker?
+
+**Open — ACT-0972, 2026-12-13.**
+
+**Problem and source verification.** Before framing
+[ACT-0972](../sprints/actions/ACT-0972-structural-rest-marker-reader-form.md),
+opened all five `refers_to` sources: lexical §1.4.8, macros §9.1.2 and §9.2.2,
+`crates/cranelisp-types/src/sexp.rs`, frontend `reader.rs::read_ampersand` and
+`defmacro.rs::parse_param_sequence`. Both spellings (`&rest`, `& rest`) produce
+one symbol, `SexpSym("&rest")`, including quoted data and macro arguments;
+parameter parsing strips the prefix. No dedicated rest case exists in the
+reader's `Sexp`. Ampersand remains reserved, not an ordinary identifier
+character. Opened architecture review §2.6 for migration cost.
+
+| Option | Language consequence | Architectural cost (§2.6) |
+|---|---|---|
+| A. Keep the current symbol encoding | Existing macros that inspect `SexpSym` keep working; the marker is recognized by its payload spelling. Both source spellings stay equivalent | No migration; this is current approved behavior, not a defect |
+| B. Give the marker a dedicated structural `Sexp` constructor carrying its parameter name | Macros can distinguish a rest marker by shape. The ruling must choose constructor name, payload type and field label; a String name or a symbol-valued `Sexp` payload are candidates, not adopted schemas. Quote/quasiquote, splice transport, macro matching, display and persistence must preserve the one-marker form | Types case and appended marshal tag; seeded `Sexp` constructor; intrinsics release/balance arms; frontend reader/quasiquote/parameter parsing; binary marshal/expand/format/pretty-print; cache step, no platform ABI step. Five crates; annotation precedent occurs in 21 source files outside tests |
+
+B breaks macros inspecting `(SexpSym "&rest")` and exhaustive `Sexp` matches;
+ordinary rest-parameter declarations keep their spelling. If B is selected,
+also decide whether old *constructed* symbol values still count as markers or
+are refused, so compatibility does not remain implicit. §2.6 costs the structural
+migration, not an additional compatibility mechanism.
+
+**Verdict:** open. The question does not reopen the two source spellings or
+ampersand reservation. D4 leaves build scope for the Phase 3 → 4 checkpoint;
+`arch` recommends building outside S130. A representation ruling alone does
+not authorize that build. `sprint` routes the exact schema and compatibility
+answer to `arch` before implementation and to `qa` for consumer evidence.
+
+## S130-Q5: What does a successful mixed REPL begin echo?
+
+**Closed — user ruling, 2026-12-13:** "A" ([Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-the-s130-language-batch-2026-12-13-verbatim)).
+[REPL §1.3](../repl/spec/01-display-format.md#13-definition-results) now
+requires confirmations of each installed definition in source order, followed
+by the input's expression result. The order left open in the proposal is now stated explicitly: source-order
+confirmations before the result.
+The section's coverage annotation is invalidated.
+
+**Problem and source verification.** Opened S129 evidence delta §21.4 and its
+§19.9 L-7 control table: `(begin (defn a [] 1))` echoes the definition, while
+`(begin (defn a [] 1) 5)` shows only the expression value. The definition is
+installed in both. Opened REPL §1.3's definition confirmation and §15.1/§15.4's
+persistence rules. They do not explicitly settle mixed-input echo policy;
+persistence is separately required and is already L-7's defect. This question
+is limited to a successful input, not error-path feedback or persistence.
+
+| Option | User-visible consequence | Architectural cost (review §1.1) |
+|---|---|---|
+| A. Echo each installed definition as well as the input's expression result | The mixed example confirms `a` using §1.3 and shows `5` using the expression format. More output, with confirmation of every definition; the ruling must specify ordering, for example definition confirmations in source order before the input result | Binary/REPL only, no crate-boundary change; the review gives no finer estimate for carrying both outcomes |
+| B. Show only the expression result when a successful input mixes definitions and expressions | Retains the observed output; definition-only input still confirms definitions. The mixed-input exception to §1.3 becomes explicit, and clients use introspection to see what was installed | Binary/REPL only, no crate-boundary change; no new output carrier required by this choice |
+
+**Verdict:** A. `sprint` routes the display obligation to `design`(int)'s
+L-7 work and to `qa` for evidence reassessment. Persistence and failure-path
+feedback are unchanged by this ruling.
+
+## S130-Q6: Does every per-member failure stop later begin members?
+
+**Closed — user ruling, 2026-12-13:** "yes" ([Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-the-s130-language-batch-2026-12-13-verbatim)).
+The existing [language §5.13.2](05-definitions.md#5132-repl-input-boundary-and-begin-clusters)
+all-failure stop rule stands. No normative prose or coverage annotation
+changes; `qa` allocates evidence for its existing second clause.
+
+**Problem and source verification.** Opened S129 evidence delta §21.4 and
+§20.6, and language §5.13.2. The current rule already says that members after
+a failing member MUST NOT be processed, whatever the failure kind. The
+non-module-load case has no cell; that is an evidence gap, not normative
+silence. Earlier completed members remain effective, and a failed non-macro
+definition cluster still publishes nothing. The separate macro-error retention
+residual is not expanded into this question.
+
+For a type error in an expression member, consider
+`(begin (defn before [] 1) (primitives/add-i64 true 1)
+(defmacro after [] (macros/SexpInt 2)))`. The question is whether the later
+macro may become available, not whether the earlier definition survives.
+An expression separates the earlier definition from the failure; a failed
+member *inside* an atomic definition cluster is a different publication case.
+
+| Option | Language consequence | Architectural cost (review §1.1) |
+|---|---|---|
+| A. Retain the current all-failure stop rule | A type, expansion or other reported per-member failure prevents later members from being processed, just as a module-load failure does. No normative change; `qa` allocates evidence of the existing second clause | Binary/REPL only; no crate-boundary change. The review gives no implementation estimate or claim that the gap is a proven defect |
+| B. Narrow the rule to module-load failures and continue after other recoverable per-member refusals | Later members may take effect despite an earlier error. This reverses the present second clause for the chosen failures; the user must name which reported failures permit continuation and how later diagnostics/results are presented. It cannot promise continuation after a process-ending fault | Same boundary scope; revised control flow/feedback requires `src/` design assessment, not sized by the review |
+
+**Verdict:** A confirmed by "yes". No narrowing of the rule is adopted.
+`sprint` routes the evidence gap to `qa`; failed-cluster publication and
+earlier-member retention keep their existing contracts.
+
+**Q-0022 retired — decided by existing text, 2026-12-13.** Opened language
+[§5.13.2](05-definitions.md#5132-repl-input-boundary-and-begin-clusters)
+and binary design [§11.2, Loads](../design/int/s130-src-defects.md#112-one-stop-decided-before-any-non-macro-effect)
+and [§11.8](../design/int/s130-src-defects.md#118-no-load-survives-from-after-the-stop).
+The stop rule leaves no module loaded solely by members after the stop:
+in `(begin (primitives/add-i64 true 1) (extra/value))`, `extra` remains
+unloaded if only the later member required it. Retaining that load would
+require an exception the existing rule does not grant. No new ruling,
+normative edit or coverage change is needed. `sprint` routes the design and
+evidence-plan references to their owners; `qa` allocates evidence against
+the existing rule.
+
+## S130-Q7: May a module-level capacity refusal omit a position?
+
+**Open — `design`(int) presentation question, 2026-12-13.**
+
+**Problem and source verification.** Opened
+[`design`(int)'s S130 band §5](../design/int/s130-src-defects.md#5-the-module-capacity-diagnostic),
+including §5.3's locator and §5.4's rendering, row MC-1 in architecture review
+§3.8, and [REPL §5.1 item 2](../repl/spec/05-error-presentation.md#51-error-format).
+The proposed locator uses the failing callable's key or the attempt's sole
+authored form when available. Otherwise it leaves a capacity refusal at module
+level with no position; generated keys in a multi-form file and exhaustion at
+publication can reach this case. §5.1 currently exempts only a file-level
+missing-`main` refusal from its position requirement. The design does not
+authorize a second exemption.
+
+| Option | Observable consequence and tradeoff |
+|---|---|
+| A. Add an exemption for an unlocated module-level capacity refusal beside missing `main` in §5.1 item 2 | The refusal identifies the module, category and capacity without inventing a position. Some capacity refusals have no source position; `qa` allocates both located and position-free cases |
+| B. Keep §5.1 unchanged | Every capacity refusal must be located. `sprint` returns the unresolved cases to `arch` and `design`(int) for a carrier/location solution and its cost; the present design cannot claim conformance for them |
+
+**Question for the user:** does an unlocated module-level capacity refusal
+join §5.1 item 2's position-free exemption beside missing `main` (A), or must
+it be located (B)? No exemption or change to existing annotations is made
+pending the ruling. `sprint` obtains the answer and routes it to `spec`,
+`arch`, `design`(int) and `qa` within the current phase.
+
+## S130-Q8: Display of a bound with a lone binding variable
+
+**Closed — A, user ruling, 2026-12-16.** The REPL prints the binding
+variable even when it occurs nowhere else: `:(user/Lookup a) b`, not bare
+`:user/Lookup b`. This follows from the user's bare-bound ruling below,
+verbatim: "yes, refuse both bare forms this sprint". Authority:
+[Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-open-questions),
+entry “Bare requirement on a trait declared with a parameter is refused;
+Q-0005 follows”. The normative home is
+[REPL §1.4](../repl/spec/01-display-format.md#14-type-display).
+
+Sources opened before transcription: that sprint entry, the ruled Q-0005,
+language §3.9.2 and §7.8, and REPL §1.4. The example now writes
+`(defn g [:(Lookup a) s] true)` and displays
+`:(Fn [:(user/Lookup a) b] primitives/Bool) user/g`.
+Affected coverage is invalidated; `qa` reassesses the lone-variable and
+no-bare-bound directions, and `test` updates evidence. The question file is
+retired after transcription. Q-0015's standalone annotated-name decision and
+Q-0016's constructor-variable display decision remain open.
+
+## S130-Q9: A bound type variable inside a type expression
+
+**Closed — user ruling, 2026-12-13**, verbatim: "Q13 A", recorded in
+[Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-open-questions).
+Alternative A permits trait bounds on type variables inside type expressions,
+including function types, with the bound rules of the surrounding position.
+The normative homes are [§2.4](02-grammar.md#24-type-expressions),
+[§3.9.4](03-types.md#394-bounds-inside-type-expressions) and
+[REPL §1.4](../repl/spec/01-display-format.md#14-type-display).
+Concrete bound subjects are not admitted, and nested bounds do not introduce
+rank-2 polymorphism. The resolved question file is retired to Git history.
+
+## S130-Q10: Applied bound on an impl target argument
+
+**Closed — A, user rulings, 2026-12-16.** Authority:
+[Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-open-questions),
+entries “Q-0014” and “Bare requirement on a trait declared with a parameter
+is refused; Q-0005 follows”. The user ruled, verbatim:
+
+> Q14: A is right. the example syntax in B is wrong though: second (allowed) example should be `impl Ready (Wrap :(Lookup a) t)` :Lookup is not valid.
+
+After `sprint` presented the reversal of S127-Q2's bare `:Lookup` rule and
+the same question for `(Functor f)`, the user confirmed, verbatim:
+
+> yes, refuse both bare forms this sprint
+
+An applied bound is allowed on an `impl` target's type argument. A trait
+whose head declares a parameter cannot be used bare as a bound in any
+position. For an impl-fixed parameter, write `:(Lookup a) s` or
+`:(Lookup Int) s`. For a constructor parameter, the requirement is inferred;
+there is no written bound form today (`:(Functor f) x` remains refused).
+A refusal explains what the writer can write, without prescribing exact
+wording. Parameterless bounds such as `:Display x` and `impl` heads are
+unchanged, including `(impl Lookup IntBox …)`.
+
+Normative homes: [§3.9.2](03-types.md#392-trait-constraint-annotations),
+[§7.3.6](07-traits.md#736-inline-constraints-on-type-arguments) and
+[§7.8](07-traits.md#78-constrained-polymorphism-interaction).
+This reverses only S127-Q2's permission to omit the impl-fixed argument in a
+written bound; unannotated method use still infers and propagates the relation.
+
+Sources opened before transcription: both sprint entries, ruled Q-0014 and
+Q-0005, language §3.9.2, §7.3.6 and §7.8, REPL §1.4 and open Q-0015/Q-0016.
+Affected coverage is invalidated. `sprint` routes implementation to the bound
+readers' owners, `qa` reassesses all bound positions and `test` updates the
+old bare-bound fixtures and discriminating refusal evidence. The question
+file is retired after transcription. Constructor-variable display and any
+future written spelling remain Q-0016's unresolved subject.
+
+**Generic-wrapper reconciliation (2026-12-16).** The approved rule leaves a
+`Functor` requirement unwritten because it is inferred; the working definition
+put to the user was `(defn lift [g x] (fmap g x))`. This authorizes the
+generic-wrapper support now stated in §7.8 and linked from §3.7.6, replacing
+§7.8.3's contrary `map-inc` limitation. Both wrappers may be called at
+different implementing constructors in one program; a concrete call must
+satisfy the inferred requirement. The lack of a written bound form and the
+first-class limitation remain. These normative changes map to the same
+2026-12-16 bare-bound ruling, not to implementation behavior alone.
+Affected coverage is invalidated; through `sprint`, `qa` reassesses the
+constructor-requirement claims and `test` supplies positive evidence at two
+implementing constructors and refusal evidence for a missing implementation.
+Q-0016's display question remains open.
+
+The withdrawn, `arch`-owned Q-0012, which retained bare `Lookup` bounds, has
+been retired by its owner.
+
+## S130-Q11: Dotted import under a declared child
+
+**Closed — replacement user ruling, 2026-12-14:** "D".
+Authority: [Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-open-questions).
+The user's preceding context, verbatim:
+
+> I'm re-thinking and maybe we just go to child module name shadows project modules, which shadow library modules. whichever way, there is a chance that some interaction between the repl and the filesystem could frustrate name clarity and module consistency. what's the simple answer here?
+
+`sprint` recommended alternative D: no implicit child shorthand; a declaration
+establishes the child and its visibility but installs no short alias. Every
+written module path in imports, exports, qualified references and module-name
+REPL commands starts at the top level, subject to explicitly declared aliases.
+A child is reached by its full path or an alias the writer declares explicitly.
+`super` remains the explicit relative reference to the parent. No new syntax.
+The user answered "D" to that recommendation.
+
+**Superseded:** "Q51 C" and its 13 December clarification ("q52 - this the
+wrong interpretation of illegal. the (mod q) conflicts with root q and is
+therefore ambiguous and illegal."), including both the initial use-site
+ambiguity transcription and the subsequent conflicting-declaration refusal.
+The 27 November refusal of `(mod q)` after `(import [q])` and the no-bypass
+rule in S125-Q10 / S125-Q10-R1 are also superseded. A same-named top-level
+module, loaded or merely resolvable, no longer makes a child declaration
+illegal. The earlier child-wins rule is superseded too.
+
+Normative homes: language [§8.2.1](08-modules.md#821-public-submodule-declaration),
+[§8.3.8](08-modules.md#838-super-import),
+[§8.5.4](08-modules.md#854-auto-loading),
+[§8.6.6](08-modules.md#866-qualified-name-resolution-order),
+[§8.11.2–§8.11.2.1](08-modules.md#8112-module-resolution-search-order);
+REPL [§3.5](../repl/spec/03-slash-commands.md#35-exports-module-public-api),
+[§3.9](../repl/spec/03-slash-commands.md#39-mod--namespace-switch-and-turn-environment-parity),
+[§15.4](../repl/spec/15-session-persistence.md#154-regeneration-integrity),
+[§17.5.1](../repl/spec/17-embedded-agent.md#1751-reading-a-module-preamble-doc)
+and [§18](../repl/spec/18-redefinition.md#18-redefinition-semantics--guarded-publication-and-stable-identities).
+
+**Question dispositions.** Opened Q-0050 and Q-0053 and their cited normative
+homes before disposition. Both are moot under D and their files are deleted:
+no import is retargeted by a later declaration, and no child-declaration
+collision check needs a policy on fileless modules. Q-0056's stdlib renames
+are moot too: `num.num` and `core.io` remain legal; `arch` owns its deletion
+(the file was already absent when inspected in this dispatch). Q-0052's
+mount-prefix question remains moot: no implicit second prefix exists.
+Q-0055's macro example is disposed in S130-Q12 below.
+Q-0054, on a superseded compile's notification, is independent of D and is
+closed in the follow-up below.
+
+**Earlier pending points.** One-versus-two collision diagnostics no longer
+applies: there is no collision refusal to report. The earlier `M.platform`
+example is superseded by [Q-0065](#q-0065-platform-is-an-illegal-source-module-name):
+that source-module name is illegal. The existing REPL
+[§14.5](../repl/spec/14-file-watching.md#145-module-state-on-error) lock
+triggers do not include a failed `/doc` or `/exports` on-demand load; its
+`/mod` and save/startup rules are unchanged. D settles path interpretation,
+not a new lock trigger. No extra lock requirement is transcribed.
+
+**Parent-reference and prelude readings (2026-12-14, Phase 3).** Opened
+§8.3.8, §8.6.6 step 3, §8.8.1, §8.11.2.1, the D ruling in the sprint
+plan, the evidence delta's §10 and architecture interfaces row MP-1d.
+§8.11.2.1 expressly applies the parent reference of §8.3.8 to qualified
+references and module-name REPL commands; §8.6.6 also delegates to that
+expansion. The top-level MUST-error rule therefore governs `super/f` and
+`/mod super` as well as imports. A top-level `super.cl` cannot supply the
+missing parent for those spellings. This does not decide whether a file
+of that name may exist or be reached through a different spelling.
+No normative repair or new user question is needed for this reading.
+Through `sprint`, return the recorded residual to `arch` and its grading
+and evidence allocation to `qa`; this reading does not approve a design.
+
+The last sentence of §8.8.1 retained the superseded child-wins rule.
+Repaired it under the quoted D ruling: declaring a child `prelude` supplies
+no short alias and cannot itself redirect the written path `prelude`.
+The declaration still does not suppress the implicit import. Explicit alias
+rules remain §8.11.2.1's; the repair introduces no special prelude exception.
+The repaired sentence is marked uncovered for `qa` to reassess through
+`sprint`. No further user decision is open.
+
+**Three-reading document check.** Checked at `cacc2f7a` plus the Phase 3
+working tree, 2026-12-14. Ran
+`python3 .agents/tools/check_documents.py --root . --config standing-documents.toml`:
+539 documents, zero findings, zero unverified references, exit 0.
+The scoped whitespace check also passed. Only §8.3.2 and §8.8.1 prose and
+these Appendix D records were changed by this dispatch; no design or test
+file was edited and no commit was made.
+
+### Q-0054 follow-up: Superseded compilation attempts
+
+**Closed — user ruling, 2026-12-14:** "A, queue model".
+Authority and verbatim user model: [Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-open-questions),
+entry Q-0054. Opened that entry, the question's Verdict and REPL §14.2–§14.3
+before transcription and question deletion.
+
+Normative homes: REPL [§14.2](../repl/spec/14-file-watching.md#142-eager-recompilation)
+and [§14.3](../repl/spec/14-file-watching.md#143-notification-format).
+An unstarted superseded attempt is discarded; a started one finishes without
+publishing, before its replacement starts. Its result and diagnostics are not
+reported. Queue handling and removal of mid-pass cancellation points belong
+to binary `design`, rather than the REPL notification contract. The question
+file is deleted under its lifecycle; the sprint plan preserves the verdict.
+
+**Handoff.** `sprint` routes the changed §14.2–§14.3 obligations to `qa` for
+coverage reassessment and `test` for evidence. The affected §14.3 coverage claim
+is invalidated; existing claims on unchanged formatting and failure cases do
+not establish superseded-attempt suppression. Binary `design` is concurrently
+revising its one-in-flight mechanism. `qa` must replace the three deleted-question
+links in its S130 evidence delta (lines 872, 1965 and 2002 at transcription) with
+the normative homes above; this dispatch does not edit `tests/`.
+
+**Document check (2026-12-14).** Ran
+`python3 .agents/tools/check_documents.py --root . --config standing-documents.toml`:
+exit 1; 539 documents, 7 unsuppressed findings at 14 locations; no findings
+in the changed specification files. All findings are in QA's S130 evidence
+delta and return to `sprint` for `qa`: missing Q-0053, Q-0054 and Q-0056
+question targets (lines 753/1644/1999, 872/1965/2002 and 768/1692/2000,
+respectively), and stale binary-design anchors for §6.9.1 (1522/1562),
+§6.9.3 (1011), §6.9.4 (1631) and §6.9.5 (1650). These remain unresolved;
+the dispatch excludes edits to the evidence plan and design.
+
+### Implicit-child-shorthand census (2026-12-14)
+
+Read-only source census: searched `mod`/`mod-`, import/export paths, qualified
+references and module commands throughout `stdlib/`, `examples/`, `exemplar/`,
+`user/`, `repl/` and `tests/`; opened the candidate programs and their callers.
+Counts below name source locations to repair, not expanded runtime/mode cells
+or repeated assertion strings. No builds or tests were run. Full paths,
+explicit aliases, `super`, peer imports and child file paths are not shorthand.
+This replaces the declaration-collision census: declarations need no renames.
+
+| Surface | Count and files | Owner handoff |
+|---|---|---|
+| stdlib | **4 export paths in 2 files**: `stdlib/core.cl` exports `syntax`, `io`, `trace`; `stdlib/seq.cl` exports `lazy` | `dev` stdlib: use `core.syntax`, `core.io`, `core.tracing`, `seq.lazy` |
+| examples | **0** shorthand uses; the module lessons already use `main.math`, `main.shapes`, `main.traits` and `super` | `training`: no source rewrite identified |
+| exemplar | **0** shorthand uses; no child declarations | `dev` exemplar: no direct rewrite; stdlib repairs affect its dependencies |
+| user docs | **2 passages in 1 file**, `user/guide/modules.md`: the implicit `helpers/answer` permission and the root/child collision warning | `docs`: full `app.helpers/answer` or explicit alias; replace obsolete refusal/no-bypass advice |
+| REPL docs | **0** shorthand uses outside the normative spec; the archived `ring4p.demo` already names `user.host.internal` | `test`: no demo rewrite identified; normative spec sections above are transcribed here |
+| tests | **21 function/helper locations in 7 files**, detailed below | `qa` reassesses intent and allocation; `test` repairs source and dependent assertion/provenance text |
+
+Test source locations:
+
+| File | Locations requiring full child paths, explicit aliases, or revised child-wins expectations |
+|---|---|
+| `tests/spec_08_modules.rs` (**11**) | `inline_mod_extracts_backing_file_and_rewrites_parent`, `inline_mod_extraction_is_idempotent_on_rerun`: `child/helper` → `app.child/helper` (also the persisted-source assertion); `project_root_shadows_stdlib`: `helper/val` → `main.helper/val`; `qualified_name_to_undeclared_registered_child_resolves_to_root_module`: its declared-child pattern/value controls must explicitly name `a.q` to keep exercising the child; `import_and_export_of_undeclared_file_backed_child_resolve_to_root_module`: four declared-child legs must name `a.q`, including the source of explicit alias `qq`; `bare_mod_decl_resolves_nested_child_for_entry_main` and `bare_mod_decl_neg_does_not_resolve_sibling_file`: `child/answer` → `main.child/answer`; `import_mod_target_qualified_and_bare_equiv`: replace automatic `child/val` with a declared alias or test its refusal; `bare_relative_submodule_reexport_resolves`: export `shell.child`; `s124_child_project` and `s124_declared_child_project_module_override_control`: import `m.t`, not `t` |
+| `tests/spec_07_traits.rs` (**5**) | `qualified_impl_trait_reference_resolves_canonical_home_and_dispatches`, `qualified_impl_trait_reference_neg_does_not_mint_written_qualifier_into_method_name`: import/reference `user.tlib` or explicitly alias it (the second also has `/info tlib/Show`); `qualified_hkt_impl_trait_reference_resolves_canonical_home_and_dispatches`, `hkt_impl_pairing_head_qualified_resolves_to_slot1_trait_accepts_and_dispatches`: `fmt` → `user.fmt` or explicit alias; `hkt_impl_pairing_head_qualified_different_module_same_named_trait_rejected_not_registered_neg`: `other/Functor` → `user.other/Functor`, including the diagnostic expectation, so rejection still discriminates trait identity |
+| `tests/repl_introspection.rs` (**1**) | `info_type_impls_include_local_and_imported_traits_in_canonical_order`: import and impl reference `user.foreign` or explicit alias |
+| `tests/examples.rs` (**1**) | `multi_file_nested_directory_example_runs_with_documented_exit`: `math/square`, `util/double` → `main.math/square`, `main.util/double` |
+| `tests/cache.rs` (**1**) | `cache_compiler_self_and_child_qualified_references_restore_warm`: `util/two` → `a.util/two` |
+| `tests/search.rs` (**1**) | `s124_child_index_session`: import `m.t`, not `t`; its shared callers retain the library-child/project-file discrimination |
+| `tests/repl_lifecycle.rs` (**1**) | `dual_name_session`'s `/mod y` stays top-level under D even when `user.y` is declared. `mod_bare_name_resolves_declared_submodule_over_root_module` must change that expectation or explicitly target `/mod user.y`; its no-declaration twin already expects root `y` |
+
+**Handoff.** `sprint` should next route D to `arch`/affected `design` surfaces,
+then `qa` and `test`, plus the stdlib/docs owners above. QA owns the band:
+it is deliberately untouched under this dispatch, including obsolete collision
+and shorthand claims inside annotations. Reassess every normative home listed
+above, the former condition-76/96 refusal cells, cached and later-root cases,
+command targets and alias controls; an existing trace is not evidence for D.
+
+## S130-Q12: Which module resolves a qualified path introduced by a macro?
+
+**Closed as moot — reaffirmed 2026-12-14 under D.** The user ruled
+Q-0055 "A" on 13 December alongside the clarification of Q51 C. Its
+macro example asked which of root `q` and an implicit child shorthand `q`
+would resolve the generated qualifier. Under D, the child declaration is
+legal but creates no implicit alias: the written `q` starts at the top level.
+The competing child reading is absent. This records no broader macro-hygiene
+or qualified-name identity change. The earlier explanation based on an
+illegal declaration is superseded; `sprint` routes this disposition to
+`arch`/`design` and `qa` for the former C12 allocation.
+
+## S130 display lead answered by existing text
+
+REPL §1.4's example `:(Fn [:num.num/Num a :a] a)` conflicts with that
+section's rule that type variables are bare lowercase names. Language §2.4
+also defines `type_var` as a lowercase symbol, with no `:a` type production.
+The consistent spelling is `:(Fn [:num.num/Num a a] a)`. No new language
+choice is needed. The example is left unchanged pending the user's exact
+edit approval under the spec memory's normative edit gate; `sprint` receives
+that handoff.
+
+
+## Q-0057: Binding context of macro-template names
+
+**Closed — user ruling, 2026-12-14, verbatim:** "Q57. B".
+User framing, verbatim: "I think the question here turns on whether, in principle, macros generate symbols for compilation, or whether they assemble named closures."
+Authority: [Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-open-questions),
+entry Q-0057, and the question's Verdict, opened before transcription and
+question deletion at `cacc2f7a` plus the Phase 3 working tree.
+
+B selects binding where the macro is defined: names the macro author writes
+as template references keep that context, including free bare symbols,
+qualified symbols, explicit aliases and `super`. A caller's same-spelled
+binding or alias cannot redirect them; absence in the defining context does
+not permit caller fallback. Caller arguments and deliberately introduced
+bindings/declarations keep caller context; references bound by an introduced
+binding follow that binding. `x#` keeps its existing freshness rule.
+This replaces the general "unhygienic by default" rule, while preserving
+caller visibility and the existing dependency/definition-order restrictions.
+
+Normative homes:
+[§9.8](09-macros.md#98-hygiene) owns the binding-context rule and exceptions;
+[§9.4.2](09-macros.md#942-quasiquote-semantics) applies it to template symbols
+and argument insertion;
+[§9.3.4](09-macros.md#934-macro-availability-and-definition-order) and
+[§9.3.6](09-macros.md#936-qualified-macro-references) apply it to expansion
+references and macro re-expansion;
+[§8.3.8](08-modules.md#838-super-import),
+[§8.6.6](08-modules.md#866-qualified-name-resolution-order) and
+[§8.11.2.1](08-modules.md#81121-module-path-ambiguity) defer to that context
+for parent and alias resolution;
+[§8.12.3](08-modules.md#8123-macro-hygiene) applies the rule to importing
+modules, and [§9.14](09-macros.md#914-limitations) limits its capture warning
+to deliberately introduced bindings and caller-supplied forms.
+Every changed obligation in this
+transcription derives from Q-0057 B as stated in its Verdict; no further
+normative sub-choice was needed. The ruled question file is deleted under
+its lifecycle. This closes the question, not implementation or coverage.
+
+**Handoffs through `sprint`.** `arch` and binary `design` assess the full
+principle, including bare-symbol caller preference, qualified aliases,
+`super`, argument preservation, introduced bindings and re-expansion, and
+any API/cache compatibility effects. `qa` reassesses the invalidated claims;
+`test` allocates distinguishing same-spelled caller locals/definitions/imports,
+conflicting and absent caller aliases, different parents, missing defining
+names, caller arguments through `~`/`~@`, deliberate capture, gensym and
+visibility controls across modes. This edit makes no claim that those cells
+already exist or pass.
+
+`docs` should reassess [the macro guide](../user/guide/macros.md#introduce-temporary-names-carefully):
+its broad ordinary-template-name capture advice needs the distinction between
+free references and introduced bindings. `training` should reassess
+[the macro lesson](../examples/27-macros.cl), including its deliberate
+`doubled` binding and argument/gensym examples; deliberate capture remains
+permitted. These files were opened read-only and are not changed here.
+The follow-up transcription aligns §8.12.3 and §9.14 with the same ruling and
+invalidates their coverage. A search of `spec/` and `repl/spec/` found no other
+passage asserting the superseded general caller-context rule. No design or
+test file is edited by this transcription.
+
+
+## Q-0059: Impl target variables remain abstract in method bodies
+
+**Closed — user ruling, 2026-12-15, verbatim:** "Q59 - I'm not happy with this example: (impl Show (Opt a) (defn show [o] (match o [(Som v) v Non 0]))) ;; Accepted: the body may infer a as Int. this claims to be an implementation of Show for (Opt a) but it only works for (Opt Int). I think that should be an error."
+
+Authority: [Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-open-questions),
+entry Q-0059, and the question's Verdict, both opened before transcription at
+`cacc2f7a` plus the Phase 5 working tree. The reading recorded by `sprint` and
+stated to the user holds impl target variables abstract in method bodies,
+whether bare or constrained; a body that forces one to a particular type is
+refused. The parameter rule in §3.3 row 2 is unchanged.
+
+Normative homes: [§3.3](03-types.md#33-type-variables) identifies the impl
+target as a quantified position; §3.3.1–§3.3.2 distinguish target variables
+from the existing parameter rules; [§7.3.5](07-traits.md#735-kind-checking-of-impl-targets)
+owns the target-variable body-checking obligation. Every normative change in
+this transcription maps to the Q-0059 ruling and its recorded reading.
+Affected coverage is invalidated, preserving previous covering sets.
+The ruled question file is deleted under its lifecycle; this closes the
+question, not implementation or evidence.
+
+**Handoffs through `sprint`.** Typecheck `design` incorporates the rule into
+the current correction. `qa` reassesses the invalidated claims and allocates
+bare and constrained target refusal checks and valid polymorphic/call-site
+controls; `test` supplies the evidence. No design or test file is edited here.
+A read-only search of `user/` and `examples/`, including the parametric impls
+in the trait guide and ADT-traits lesson, found no passage teaching that an
+impl body may narrow its target variable. Their constrained examples delegate
+to the payload's trait operation rather than forcing its type.
+
+
+## Q-0058: Display of scoped macro-template references
+
+**Closed — user ruling, 2026-12-15, verbatim:** "Q58 C".
+User framing, verbatim: "Q58: can the FQ name be shown since it is bound?"
+Authority: [Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-open-questions),
+entry Q-0058, and the question's Verdict, both opened before transcription
+and deletion at `cacc2f7a` plus the Phase 5 working tree.
+
+C displays a scoped template reference as the fully qualified name it resolves
+to in its defining module. Where no single name is available yet, including
+several candidates awaiting argument types or an unloaded defining module,
+it displays the spelling preceded by `; read in module <module>`, naming that
+occurrence's reading module. The rule applies to `/expand` and every displayed
+expanded form. Saved source keeps its authored spelling; the cache is unaffected.
+
+Normative home: [REPL §11.1](../repl/spec/11-macro-introspection.md#111-expand-command).
+[§9.13](09-macros.md#913-repl-integration) links to that display contract and
+aligns its example. §9.8 governs binding, not display, and is unchanged.
+Every changed display obligation and example maps to Q-0058 C; affected
+coverage is marked uncovered with prior covering sets retained. The question
+file is deleted under its lifecycle; implementation and evidence remain open.
+
+**Handoffs through `sprint`.** Binary `design` sizes the display work in the
+Wave 3e stamping step; `arch` reviews any formatter interface delta. `qa`
+reassesses the invalidated coverage and allocates resolved-name and fallback
+checks; `test` implements them, including distinct occurrences' reading modules
+and controls for authored source and ordinary symbol/signature displays.
+No design or test file is edited here.
+
+## Q-0018: Declared trait head on the primary REPL line
+
+**Closed — user ruling, 2026-12-15, verbatim:** "Q18: A".
+User framing, verbatim: "Q18: how does that compare to how a defn with trait constraint is presented?"
+Authority: [Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-open-questions),
+entry Q-0018, and the question's Verdict and alternative A, opened before
+transcription and deletion at `cacc2f7a` plus the Phase 5 working tree.
+
+A places the declared head after `; deftrait` on the primary line, exactly
+`:user/Lookup ; deftrait (Lookup [a])` or
+`:user/Functor ; deftrait (Functor f)`. A docstring's first line follows
+the head with ` - `. The same format applies to definition confirmation,
+bare-name entry and shared symbol inspection. Plain traits keep their
+existing output; the head stays outside the type annotation and the related
+symbol sections remain unchanged. The optional fully-qualified-head tweak
+was not selected.
+
+Normative home: [REPL §4.1.4](../repl/spec/04-self-documentation.md#414-traits-deftrait).
+[§1.1](../repl/spec/01-display-format.md#11-universal-output-format),
+§1.3, §1.4 and [§3.8](../repl/spec/03-slash-commands.md#38-sig-output--same-primary-line-as-bare-lookup)
+refer to that format. Every changed obligation maps to Q-0018 A; affected
+coverage is marked uncovered with previous covering sets retained.
+The question file is deleted under its lifecycle; this records the requirement,
+not implementation or evidence acceptance.
+
+**Handoffs through `sprint`.** `qa` reassesses the invalidated claims and
+`test` supplies exact-display evidence across the three surfaces, including
+docstring placement, the two binder forms and unchanged plain traits.
+`docs` updates the two samples opened read-only in
+[trait/impl diagnostics](../user/errors/trait-impl-diagnostics.md): the blocks
+starting at lines 307 and 327 currently show `:user/Functor ; deftrait` at
+lines 309 and 329, omitting `(Functor f)`. No design, test or user file is
+edited here.
+
+
+## Q-0060: Trace display module name
+
+**Closed — user ruling, 2026-12-15, verbatim:** "Q60: core.tracing".
+Authority: [Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-open-questions),
+entry Q-0060, and the question's Verdict and alternative A, opened before
+transcription and deletion at `cacc2f7a` plus the Phase 5 working tree.
+
+The reference standard-library display module is renamed `core.tracing`.
+The language rule stands: module names and module aliases are binders
+([§5 binder positions](05-definitions.md) and
+[§8.3.4](08-modules.md#834-alias-import)), so
+[§2.9](02-grammar.md#29-reserved-words) refuses reserved words there.
+There is no module-name exception for `trace`. The language's `trace` form
+and compiler-seeded `Trace` ADT are unchanged. The optional-library references
+in §3.2.4, §4.12.8, §11.5 and Appendix D use the renamed module.
+The module-name and alias refusal coverage is marked uncovered; no language
+requirement is changed by this rename.
+
+**Handoffs through `sprint`.** `dev` on `stdlib/` renames the display module
+and its self-test module alongside frontend enforcement; `qa` reassesses
+module-name and alias evidence and `test` supplies the missing checks.
+`docs` updates [the tracing guide](../user/guide/tracing.md): the prose at
+line 54 and imports at lines 59 and 75 still use the retired module path.
+
+## Q-0061: Import-alias targets before export-mount targets
+
+**Closed — user ruling, 2026-12-15, verbatim:** "Q61: A".
+Authority: [Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-open-questions),
+entry Q-0061, and the question's Verdict and alternative A, opened before
+transcription and deletion at `cacc2f7a` plus the Phase 5 working tree.
+
+Imports, then mounts is the language rule: a module resolves import-alias
+targets in written order, then export-mount targets in written order. A target
+reads only through earlier routes in that sequence, never itself or a later
+route, regardless of source interleaving between the two kinds.
+
+Normative home: [§8.11.2.1](08-modules.md#81121-module-path-ambiguity).
+The new obligation and examples map to Q-0061 A and are marked uncovered;
+the previous section coverage description is retained. Opened binary
+[design §6.9.7](../design/int/int.md#697-the-c6-hang-two-keys-for-one-import),
+“The route order”: its imports-then-mounts order agrees with the ruling.
+This is document comparison, not execution evidence.
+
+**Handoffs through `sprint`.** `qa` allocates evidence for order within each
+kind, both directions across kinds, and exclusion of self and later routes;
+`test` reassesses existing claims and supplies missing checks. Binary `design`
+updates §6.9.7's pending-question wording to cite this ruling. Neither
+implementation nor evidence acceptance is asserted here.
+
+
+## Q-0062: REPL numeric span unit
+
+**Closed — user ruling, 2026-12-15, verbatim:** "Q62: B".
+Authority: [Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-open-questions),
+entry Q-0062, and the question's Verdict and alternative B, opened before
+transcription and deletion at `cacc2f7a` plus the Phase 5 working tree.
+
+Normative home: [REPL §5.1](../repl/spec/05-error-presentation.md#51-error-format).
+Numeric spans count Unicode scalar values, zero-based with an exclusive end;
+file/line/column remains an alternative. The changed location obligation maps
+to Q-0062 B and is marked uncovered with its former covering set retained.
+The display-format section names no span unit and needs no change.
+
+**Handoffs through `sprint`.** Binary `design` sizes source-aware conversion
+for REPL presentation; this ruling does not change internal byte spans.
+`qa` reassesses the invalidated location claim and allocates non-ASCII evidence;
+`test` reassesses its existing claims and supplies the missing checks, including
+the zero-based start, exclusive end and scalar-value unit. No implementation
+or evidence acceptance is asserted here.
+
+## Q-0063: Pending I/O deadlines — withdrawn as a language question
+
+**Withdrawn — user, 2026-12-16, verbatim:** "Q63: why is this a language feature? wouldn't the program write a race or the platform provide a timeout if bailing out of the io was a requirement?"
+Authority: [Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-open-questions),
+entry “Q-0063 withdrawn”, and the question's Verdict, both opened before
+transcription and deletion.
+
+No new language rule is introduced. A deadline on pending I/O belongs to the
+program (for example, `race` against a timer) or to a platform operation.
+Existing composition is described in [§10.12.8–§10.12.10](10-io.md#10128-structured-control-combinators--race--select--timeout);
+the separate [§12.7.5 deadlock condition](12-runtime.md#1275-error-message-format)
+requires no runnable strand, no pending I/O and no armed timer. The language
+and REPL specifications state no default I/O timeout or server mode; no
+normative prose or coverage annotation changes are needed.
+
+**Handoff through `sprint`.** Removal of the runtime's default no-progress
+timeout is separate implementation work authorized for S130 (user, verbatim:
+"yes do this sprint."). Its delivery, evidence and any implementation guidance
+belong to the runtime and user-facing owners; this disposition does not assert
+that removal is complete.
+
+
+
+## Q-0064: Missing entry file keeps the placeholder position
+
+**Closed provisionally — user ruling, 2026-12-16, verbatim:** "Q64: B for now."
+Authority opened before transcription: [Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-open-questions),
+entry Q-0064, and the question's Verdict and alternative B. The ruling is
+provisional by its own words, “for now”; it may be raised again.
+
+Normative home: [REPL §5.5](../repl/spec/05-error-presentation.md#55-compiler-stage-diagnostics-name-user-facing-subjects),
+referenced by [§5.1](../repl/spec/05-error-presentation.md#51-error-format)
+and [§0.5.5](../repl/spec/00-cli-invocation.md#055-error-handling).
+A missing entry file retains line 1, column 1 and the empty numeric span
+`0..0` under `--run`, `--link` and `--test`. Both the missing-file diagnostic
+and the second “the test run stopped…” line under `--test` retain these
+placeholders. They name the expected file's start rather than an existing
+source form. The refusal, missing-file naming and unsuccessful exit remain
+unchanged. Every normative delta maps to Q-0064 B; the new position obligation
+is marked uncovered, and invalidated section/location annotations retain
+their former covering sets. The question file is deleted after transcription.
+
+**Handoffs through `sprint`.** `qa` reassesses the location claims and allocates
+evidence for the placeholders in all three batch modes, including both
+`--test` lines; `test` supplies that evidence. No behavior change is requested
+and no evidence acceptance is asserted. The independent capacity-refusal
+position question (Q-0004) remains open.
+
+
+## Q-0065: `platform` is an illegal source-module name
+
+**Closed — user ruling, 2026-12-16, verbatim:** "platform is an illegal name for a module".
+The full verdict records "Q65: platform is an illegal name for a module".
+Authority opened before transcription: [Sprint 130 user rulings](../sprints/SPRINT.md#user-rulings-on-open-questions),
+entry Q-0065, and Q-0065's Verdict. The question file is deleted under its
+lifecycle after transcription; its alternatives were not selected.
+
+Normative home: [§8.1.2](08-modules.md#812-no-inline-module-declaration),
+with references in [§5 binder positions](05-definitions.md),
+[§2.9](02-grammar.md#29-reserved-words),
+[§8.9.3](08-modules.md#893-platform-modules),
+[§8.11](08-modules.md#811-search-paths) and
+[REPL §15.2](../repl/spec/15-session-persistence.md#152-session-restore).
+Every changed obligation maps to Q-0065 and the dispatched transcription
+scope. Coverage for the new name refusal and its changed claims is marked
+uncovered; previous covering sets are retained where invalidated.
+
+The exact source-module component `platform` is prohibited, including when
+file-derived, top-level, the entry, or a declared child. Refusal occurs when
+requested or selected as the entry, not merely because an unused file exists.
+The latter follows the existing loading/reachability rules in §8.1.1 and
+§8.11.2. The diagnostic identifies the illegal source-module name. Names
+such as `platform_x` and `platform-x` remain legal. Native `(platform x)`
+still registers synthetic `platform.x`; no source parent named `platform`
+is legal, so an ordinary source `platform.x` cannot compete with it.
+REPL save/startup failures use the existing §14.5/§15.2.3 rules, including
+the save-route exception; no new lock trigger is introduced.
+
+**Reconciliation.** The 2026-11-15 ruling in §8.9.3 protects accepted names
+from restrictions introduced to avoid internal encoding collisions. It still
+requires distinct internal identities for distinct accepted names. It does
+not override this later prohibition. The earlier spec reading that a
+file-derived `platform` conformed, including the question's assertion that
+`platform/x.cl` could be a valid source module, is superseded. The ruling is
+specific to `platform`: it does not decide whether other reserved words are
+illegal when derived from files. Their existing binder restrictions remain;
+no blanket file-name ban is transcribed.
+
+**Handoffs through `sprint`.** `arch` and binary/frontend `design` reconcile
+identity and loading designs; `qa` reassesses the invalidated claims and
+allocates entry, top-level and child refusal, both load orders, unused-file
+and legal-prefix controls, and REPL save/startup evidence; `test` supplies
+that evidence. Other reserved words' file-derived status remains undecided
+by this ruling and is returned to the coordinator if it needs a decision.
+No implementation or evidence acceptance is asserted here.

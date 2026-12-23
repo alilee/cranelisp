@@ -184,7 +184,8 @@ selects modules and resolves no name.
 
 - **Edges from module `m`:**
   - each `imports` entry and each `exports` entry, resolved through
-    `imports::DeclaredChildren` built from `m`'s recorded `submodules`. This is
+    `imports::SpecResolver` built from `m`'s recorded `submodules`, imports
+    and exports. This is
     the settled-table reader row of [int.md §6.9](int.md#69-bare-module-names-in-import-and-export);
   - each `submodules` declaration, taken as its derived child path;
   - the prelude, when `m`'s implicit-prelude bit (`SharedState.prelude_fallback`)
@@ -776,8 +777,9 @@ RED against it; the others arrived green with the seam they test.
      selected.
   3. A child of a library parent whose file is the project-root candidate is
      not selected.
-  4. A bare import resolved through `DeclaredChildren` selects the declared
-     child, not root `q`, and vice versa.
+  4. A bare import `q` resolved through `SpecResolver` selects root `q`,
+     not a declared child `m.q`, and the full path `m.q` selects the child
+     (int §6.9, ruling "D").
   5. A cycle terminates, and each module is visited once.
   6. An admitted edge to an absent table returns `Err` naming the module.
   7. Classifier cases: `stdlib.foo` at `{root}/stdlib/foo.cl` is project; `foo`

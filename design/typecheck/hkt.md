@@ -29,8 +29,8 @@ registers, checks, implements and dispatches such traits.
 - `free_vars` includes the head id, so the ordinary occurs check sees a
   constructor variable wherever it appears.
 - There is no kind annotation. A constructor variable's arity is its usage-derived
-  arity ([declaration kind](#51-kind-derivation-at-declaration-consumers-read-type_params), item 4). A trait has at most one constructor variable (spec §7.12.1);
-  code indexes `type_params[0]` on that basis.
+  arity ([declaration kind](#51-kind-derivation-at-declaration-consumers-read-the-head), item 4). A trait has at most one constructor variable (spec §7.12.1);
+  `TraitHead::Constructor` holds exactly that one.
 
 ## 2. Unification
 
@@ -67,7 +67,7 @@ higher-kinded declaration to `register_hkt_trait`:
 1. A higher-kinded method with a default body is rejected (spec §7.1.5; the
    method-tail classification is `s116-method-signature-resolution.md`).
 2. A parenthesized head whose constructor variable is never applied is rejected
-   ([declaration kind](#51-kind-derivation-at-declaration-consumers-read-type_params), item 1).
+   ([declaration kind](#51-kind-derivation-at-declaration-consumers-read-the-head), item 1).
 3. Each constructor variable gets a fresh `TypeId`.
 4. Each method records `hkt_param_index`: the first parameter whose type applies a
    constructor variable (`spec/03-types.md` §3.7.6). The result is written once onto the stored
@@ -79,35 +79,39 @@ higher-kinded declaration to `register_hkt_trait`:
 5. Each method scheme quantifies the constructor ids and the method's ordinary
    variables, and constrains each constructor id to the trait's `FQTraitName`.
 6. Methods install through the trait-method funnel with the trait's visibility; the
-   `TraitDecl` binding carries `type_params` and the indexed methods.
+   trait binding carries the head and the indexed methods.
 
 ## 5. Implementation registration
 
-### 5.1 Kind derivation at declaration; consumers read `type_params`
+### 5.1 Kind derivation at declaration; consumers read the head
 
-Kind is a property of the declaration, derived once at registration and recorded on
-`TraitDeclInfo.type_params` (spec §7.1, §7.2.1):
+Kind is a property of the declaration, derived once at registration and recorded as the
+variant of `TraitDeclInfo.head`, the closed `TraitHead` (spec §7.1, §7.2.1):
 
-| `deftrait` head | Constructor variable applied somewhere? | Kind | `type_params` |
+| `deftrait` head | Constructor variable applied somewhere? | Kind | `TraitHead` |
 |---|---|---|---|
-| bare `Name` (methods use `self`) | no variable | `*` (conventional) | empty |
-| `(Name f)` | yes | `* -> *` (higher-kinded) | `[f]` |
+| bare `Name` (methods use `self`) | no variable | `*` (conventional) | `Plain` |
+| `(Name [a])` | an impl-fixed binder, not a constructor variable | `*` (conventional) | `ImplFixed(a)` ([traits §3.3.1](traits.md#331-declaration)) |
+| `(Name f)` | yes | `* -> *` (higher-kinded) | `Constructor(f)` |
 | `(Name f)` | never | malformed — rejected at `deftrait` | never registers |
 
 1. **The never-applied head is rejected at the declaration.** The diagnostic names
    the fix: a trait that returns the implementing type uses the bare head and
    `self`. Because such a trait never registers, no impl of it, no unresolved-var
    display and no codegen leak can follow from it.
-2. **Non-empty `type_params` ⟺ higher-kinded, exactly.** Impl validation (§5.4)
-   and dispatch (§6) read `type_params`; neither re-scans
+2. **`Constructor` ⟺ higher-kinded, exactly.** Impl validation (§5.4)
+   and dispatch (§6) read the variant; neither re-scans
    method signatures to rediscover kind (Principle 24). A second, usage-derived kind
    test is the mistake this rule exists to prevent: two such tests diverged once, and
    a never-applied head then registered as a conventional trait.
-3. **Routing depends on `type_params` alone.** Every declaration that passes item 1
-   with non-empty `type_params` goes through `register_hkt_trait`.
+3. **Routing depends on the variant alone.** Every `Constructor` declaration that passes
+   item 1 goes through `register_hkt_trait`.
 4. **Expected constructor arity** is the argument count of the constructor
    variable's first applied occurrence, in parameters then result (`con_var_arity`).
    Item 1 guarantees one exists for every registered higher-kinded trait.
+
+The head is a closed variant, not a list of parameters, because a list cannot tell a
+constructor variable from the impl-fixed binder of `(deftrait (Lookup [a]) …)`.
 
 ### 5.2 Self type for a higher-kinded impl method
 
@@ -145,19 +149,15 @@ the declared kind already answers it.
 
 1. **Resolve slot 1 as a trait reference** to its canonical identity
    (`qualified-trait-impl.md`).
-2. **Read the kind from the declaration:** `type_params` non-empty ⟺
-   higher-kinded ([declaration kind](#51-kind-derivation-at-declaration-consumers-read-type_params)).
-3. **Validate the slot-1 echo — shape and spelling.** Both bits are checked here,
-   against the declaration from step 2, at the impl form's location:
-   - *Shape.* A higher-kinded trait needs `head_con_var: Some(_)`; a conventional
-     trait needs `None`. Each mismatch names the form the declaration requires.
-   - *Spelling (higher-kinded only).* The written variable must equal the declared
-     one, `type_params[0]`. `(impl (Functor g) …)` against `(deftrait (Functor f) …)`
-     passes the shape bit, so checking shape alone would accept it. The diagnostic
-     names both spellings and the verbatim head to write.
+2. **Read the kind from the declaration:** a `Constructor` head ⟺
+   higher-kinded ([declaration kind](#51-kind-derivation-at-declaration-consumers-read-the-head)).
+3. **Validate the slot-1 head: its shape.** Checked here, against the declaration from
+   step 2, at the impl form's location. A higher-kinded trait needs `head_con_var: Some(_)`;
+   a conventional trait needs `None`. Each mismatch names the form the declaration requires.
 
-   The constructor variable is a **binder**, so it is matched by spelling. Trait
-   names are **references**, matched by resolved identity (step 4, Case 2).
+   The variable's spelling may differ from the declaration's
+   ([language §7.3](../../spec/07-traits.md#73-trait-implementation)). **Designed, not in source:**
+   [below](#541-the-constructor-variable-may-be-spelled-differently).
 4. **Interpret slot 2 strictly by the known kind.**
    - **Conventional (Case 1).** Slot 2 is a type. When its head resolves to a type
      constructor, it must be applied to exactly that constructor's declared arity.
@@ -193,7 +193,7 @@ the declared kind already answers it.
         item 4. The written spelling decides nothing, so a user type named `Float` is
         a constructor ([traits §3 step 2](traits.md#registration-pipeline), T-0985).
      4. *Wrong arity* (`(Functor Pair)` for an arity-1 variable): the constructor's
-        declared parameter count must equal the expected arity ([declaration kind](#51-kind-derivation-at-declaration-consumers-read-type_params), item 4).
+        declared parameter count must equal the expected arity ([declaration kind](#51-kind-derivation-at-declaration-consumers-read-the-head), item 4).
 
      On success the effective target becomes `Named(Constructor)`. Every downstream
      step — method presence, default generation, method checking and the `$Type`
@@ -208,6 +208,62 @@ the declared kind already answers it.
 implementing type is rejected by the occurrence rule (spec §7.1.1, [trait declaration](traits.md#2-trait-declaration));
 a higher-kinded impl on a primitive is rejected by the kind check (`spec/07-traits.md` §7.2.3).
 Neither diagnostic may stand in for the other.
+
+#### 5.4.1 The constructor variable may be spelled differently
+
+**Built, 2026-12-17; not yet accepted** (cell HK2, grade B, green;
+[S130 evidence delta §13.42](../../tests/plan/s130-evidence-delta.md)). Required by language
+[§5.4.4](../../spec/05-definitions.md#544-higher-kinded-implementation),
+[§7.3](../../spec/07-traits.md#73-trait-implementation) and
+[§7.3.4](../../spec/07-traits.md#734-higher-kinded-implementation).
+
+**The fault.** `(deftrait (Fu h) …)` in place of `(deftrait (Fu f) …)` is the same interface
+and is accepted. The saved `(impl (Fu f) (Fu Box) …)` then differs in spelling, so the next
+start refuses the file and locks.
+
+**The change is one comparison removed.** In `traits/impl_check.rs::prepare_trait_impl`, two
+parenthesized heads agree whatever their variables are. With one variable in each head, and
+the trait already resolved by identity, equal shape *is* equality up to renaming.
+
+*Nothing else reads the written variable,* by reading:
+
+- a method's signature is the trait's, resolved with the **declaration's** variable
+  (`hkt_impl_method_signature`);
+- a method's body has no scope for either spelling. `:(f a) x` in a written method is
+  "unknown type `f`", observed on `cranelisp-src-in1`, 2026-12-17. `:(Box a) x` is accepted;
+- `authored_label` reads only that the head has a variable, not which.
+
+| Asked | Answer |
+|---|---|
+| An `impl` in another module | The check reads the declaration and the form alone, so it needs no edit, whether it is loaded or loaded later |
+| What is saved | Each form as it was entered. Nothing is rewritten |
+| Cache | No step. No stored shape changes, a label is the same for every spelling, and a module refused before was never stored. An edited trait's dependents are checked again as today |
+| Public API | +0. `TraitImpl::head_con_var` stays: its presence is the shape. Its comment in `cranelisp-types` says that the spelling is validated, and changes |
+| Size | Small: about fifteen lines removed |
+
+**Tests.** The rows are in
+`crates/cranelisp-typecheck/src/traits/impl_check/constructor_variable_tests.rs`. The module
+test that asserted the old rule is gone; HB1 is
+`crates/cranelisp-typecheck/src/traits/impl_check/constructor_variable_tests.rs::hb1_another_spelling_is_the_same_implementation`.
+End to end, HK2's accepting leg is
+`tests/spec_07_traits.rs::hkt_impl_echo_renamed_convar_accepted`
+([S130 evidence delta §13.71](../../tests/plan/s130-evidence-delta.md)).
+The refusals of another shape and of another trait stay.
+
+**Grade.** *No implementation is refused for its variable's spelling:* **structural** once the
+comparison is gone: no other code has both spellings. *Shape and trait are still required:*
+**measured,** by the rows.
+
+| Row | Observes |
+|---|---|
+| HB1 | `(impl (Functor g) (Functor Option) …)` for a declared `(Functor f)`: accepted, with the method types and record of the `f` spelling. Also where `g` is the name of a variable of the method's own, `(Functor a)` beside `:(f a)` |
+| HB2 | Refused still, each with its own text: the bare head; a parenthesized head on a conventional trait; another trait in slot 1; another in the pairing; a constructor of another arity; each with a renamed variable where the head has one |
+| HB3 | The trait entered again with `h`, then the old `impl` form again: a replacement of one record and one shell, not a second |
+| HB4 | The trait in one module, renamed, and the `impl` in another, checked again from its text: accepted |
+
+*Detection proof,* each alone: the comparison restored (HB1, HB3, HB4, and HK2); every
+parenthesized head accepted whatever the declared kind (HB2's conventional leg); the
+signature resolved with the written variable (HB1's renamed legs).
 
 ## 6. Method resolution
 
@@ -235,7 +291,7 @@ Neither diagnostic may stand in for the other.
 | Invariant | Grade |
 |---|---|
 | `TyConApp` never reaches codegen. | Structural: the lifecycle's concreteness predicate rejects it at settlement. |
-| Kind has one source, `type_params`. | Asserted with a named falsifier: a new consumer that inspects method signatures to decide kind. Evidence: the §7.2.1 and §7.3.5 rejection cells in `tests/spec_07_traits.rs`. |
+| Kind has one source, the `TraitHead` variant. | Asserted with a named falsifier: a new consumer that inspects method signatures to decide kind. Evidence: the §7.2.1 and §7.3.5 rejection cells in `tests/spec_07_traits.rs`. |
 | `hkt_param_index` is computed once, at declaration. | Asserted with a named falsifier: a dispatch or impl site recomputing it from signatures. |
 | A head bind cannot capture a rigid variable. | Structural at the unification seam (`unify_var`). |
 

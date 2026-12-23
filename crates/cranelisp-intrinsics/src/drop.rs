@@ -30,6 +30,12 @@
 //!   be heap-typed by context); Effect holds a thunk + token; Bind has
 //!   inner IO + continuation closure; Par has N branches)
 //!
+//! `drain_discharge` (`runtime/drain_discharge`) is the per-thread release
+//! drain: a final release whose discharge owns children hands it over rather
+//! than running it beneath another discharge, so release stack use does not
+//! grow with a value's depth (`ownership-and-disposal.md` §4.1). The IO tree
+//! and closure releases go through it.
+//!
 //! Integration: each complex-heap extern (`sconcat`, `quote_sexp`,
 //! `str_join`, `cranelisp_run_io`) calls the appropriate consume function
 //! on its heap arguments before returning. The TraceCall consumer
@@ -595,20 +601,15 @@ pub fn consume_vec_of_string(handle: Owned) {
 /// Consume an IO ADT tree.
 ///
 /// On the last reference, every field the node's tag declares is discharged
-/// (`ownership-and-disposal.md` §6 table) and the node is freed.
+/// (`ownership-and-disposal.md` §6 table) and the node is freed, through this
+/// thread's release drain, so stack use does not grow with the tree's depth.
 ///
 /// `handle` must hold a live IO node block.
 pub fn consume_io_tree(handle: Owned) {
-    let ptr = handle.into_raw();
-    // SAFETY: `atomic_dec_rc` requires a valid heap base with `rc > 0`; `ptr`
-    // is a live IO node per this fn's contract. This call releases the
-    // caller's one reference.
-    let old_rc = unsafe { atomic_dec_rc(ptr) };
-    if old_rc != 1 {
+    let Some(ptr) = take_last_reference(handle) else {
         return;
-    }
-    std::sync::atomic::fence(Ordering::Acquire);
-    free_io_node_with_disposition(ptr, IoDisposition::Structural);
+    };
+    drain_discharge(ptr, free_io_node);
 }
 
 fn io_fields(tag: IoTag, disposition: IoDisposition) -> &'static [IoField] {
@@ -734,6 +735,94 @@ pub(crate) extern "C" fn free_io_node(ptr: i64) {
 }
 
 // ---------------------------------------------------------------------------
+// The release drain (`ownership-and-disposal.md` §4.1, row DG-1)
+// ---------------------------------------------------------------------------
+
+/// Releases what a block at count zero owns, then frees it.
+pub(crate) type Discharge = extern "C" fn(i64);
+
+#[derive(Clone, Copy)]
+struct PendingDischarge {
+    block: i64,
+    discharge: Discharge,
+}
+
+type DrainRecord = Vec<PendingDischarge>;
+
+std::thread_local! {
+    /// The record of this thread's active drain, or null. Const-initialised
+    /// with no destructor, so it is readable at every point of the thread's
+    /// life, its teardown included.
+    static ACTIVE_DRAIN: std::cell::Cell<*mut DrainRecord> =
+        const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
+/// The outermost drain's extent: restores the thread's previous cell value on
+/// exit, before the record it published is freed.
+struct DrainExtent {
+    previous: *mut DrainRecord,
+}
+
+impl Drop for DrainExtent {
+    fn drop(&mut self) {
+        ACTIVE_DRAIN.set(self.previous);
+    }
+}
+
+/// Run `discharge(block)` on this thread before the outermost drain returns.
+///
+/// With no drain active on the thread, this call is the drain: it runs the
+/// discharge, then every pair recorded meanwhile, last recorded first, and
+/// returns when none remain. With a drain active, it records the pair and
+/// returns at once. The drain reads nothing of `block`; the caller has taken
+/// its count to zero and fenced, or hands a word its `discharge` owns.
+#[unsafe(export_name = "runtime/drain_discharge")]
+pub(crate) extern "C" fn drain_discharge(block: i64, discharge: Discharge) {
+    let pending = PendingDischarge { block, discharge };
+    match ACTIVE_DRAIN.try_with(std::cell::Cell::get) {
+        Ok(active) if active.is_null() => run_drain(pending),
+        Ok(active) => {
+            // SAFETY: a non-null cell names the outermost drain's live record
+            // on this thread (`run_drain`), which holds no reference to it
+            // across a discharge call, so this is the only one.
+            let record = unsafe { &mut *active };
+            record.push(pending);
+            #[cfg(test)]
+            DRAIN_PEAK.set(DRAIN_PEAK.get().max(record.len()));
+        }
+        Err(_) => discharge(block),
+    }
+}
+
+fn run_drain(first: PendingDischarge) {
+    let mut record = DrainRecord::new();
+    let record: *mut DrainRecord = &mut record;
+    let _extent = DrainExtent {
+        previous: ACTIVE_DRAIN.replace(record),
+    };
+    #[cfg(test)]
+    DRAIN_PEAK.set(0);
+    let mut next = Some(first);
+    while let Some(PendingDischarge { block, discharge }) = next {
+        discharge(block);
+        // SAFETY: `record` is this frame's live record; the borrow ends
+        // before the next discharge, which may append through the cell.
+        next = unsafe { (*record).pop() };
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static DRAIN_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The record peak of this thread's most recent outermost drain.
+#[cfg(test)]
+fn last_drain_peak() -> usize {
+    DRAIN_PEAK.get()
+}
+
+// ---------------------------------------------------------------------------
 // Spine-transferred IO-node release (ownership-and-disposal.md §6, §7)
 // ---------------------------------------------------------------------------
 
@@ -771,53 +860,39 @@ pub fn dec_shallow_io(handle: Owned) {
 // Closure consumption
 // ---------------------------------------------------------------------------
 
-/// Consume a closure: atomically dec RC, and if last ref invoke the
-/// embedded drop glue function pointer (which dec's each heap-typed
-/// capture) before deallocating.
+/// Consume a closure: on the last reference, its capture glue releases each
+/// counted capture and the box is freed.
 ///
-/// This mirrors the backend's `emit_closure_dec_inline`.
+/// A box with capture glue is discharged through this thread's release drain,
+/// so a chain of closures capturing closures releases at any depth. This
+/// mirrors the backend's closure release.
 ///
 /// `handle` must hold a live closure block.
 pub fn consume_closure(handle: Owned) {
-    let ptr = handle.into_raw();
-    // SAFETY: per this fn's contract `ptr` is a live closure base, and the dec
-    // below has not
-    // run — the caller's reference still holds the allocation. Every closure
-    // has the `HeapClosure` layout, so the drop-glue word is an in-bounds,
-    // 8-aligned cell present on every closure, capture-carrying or not. Reading
-    // it before the dec is what leaves the glue pointer available on the
-    // last-ref path, after the allocation is freed below.
-    let drop_glue_ptr = unsafe { heap_access::read_i64(ptr, CLOSURE_DROP_GLUE_OFFSET) };
-
-    // SAFETY: `atomic_dec_rc` requires a valid heap base with `rc > 0`; `ptr`
-    // is a live closure per this fn's contract. This call releases the
-    // caller's one reference.
-    let old_rc = unsafe { atomic_dec_rc(ptr) };
-    if old_rc != 1 {
+    let Some(ptr) = take_last_reference(handle) else {
         return;
+    };
+    // SAFETY: this thread holds the last reference to a live closure; every
+    // closure has the `HeapClosure` layout, whose glue word is in bounds.
+    if unsafe { heap_access::read_i64(ptr, CLOSURE_DROP_GLUE_OFFSET) } == 0 {
+        // SAFETY: the last reference is released and the box owns nothing.
+        unsafe { alloc::dealloc(ptr as *mut u8) };
+    } else {
+        drain_discharge(ptr, discharge_closure);
     }
-    std::sync::atomic::fence(Ordering::Acquire);
+}
 
-    // If the closure has captures, call the backend-generated drop-glue
-    // function (signature: fn(closure_ptr) -> ()).
-    if drop_glue_ptr != 0 {
-        // SAFETY: a non-zero `drop_glue_ptr` at offset 24 is, by the Decision-11
-        // closure layout the `# Safety` contract assumes, a pointer to a
-        // backend-generated drop-glue function with signature
-        // `extern "C" fn(i64)` — the same shape being transmuted to, so the call
-        // ABI matches. The code it points at is JIT- or object-resident for the
-        // lifetime of the module that emitted the closure, which outlives this
-        // closure instance, and we are on the last-ref path so the captures it
-        // decs are still live and solely ours.
-        let drop_fn: extern "C" fn(i64) =
-            unsafe { std::mem::transmute(drop_glue_ptr as *const ()) };
-        drop_fn(ptr);
-    }
-    // SAFETY: reached only with `old_rc == 1` — this thread dropped the last
-    // reference, so no other holder can observe the closure, and the Acquire
-    // fence above orders prior owners' writes before the free. `atomic_dec_rc`
-    // does not free, so `ptr` is still the un-freed `alloc_with_rc` base, and
-    // the drop glue (which reads the captures through `ptr`) has already run.
+/// The closure discharge: call the box's capture glue, then free the box.
+extern "C" fn discharge_closure(ptr: i64) {
+    // SAFETY: the drain hands over a closure box at count zero whose glue word
+    // `consume_closure` read as non-zero.
+    let glue = unsafe { heap_access::read_i64(ptr, CLOSURE_DROP_GLUE_OFFSET) };
+    // SAFETY: a non-zero glue word is the backend-generated capture glue,
+    // `extern "C" fn(i64)`, whose code lives as long as the module that built
+    // the closure, which outlives the release in progress.
+    let release_captures: extern "C" fn(i64) = unsafe { std::mem::transmute(glue as *const ()) };
+    release_captures(ptr);
+    // SAFETY: the captures are released; the box is solely owned at count zero.
     unsafe { alloc::dealloc(ptr as *mut u8) };
 }
 

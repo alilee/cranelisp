@@ -29,28 +29,49 @@
 //! through `user.cl` correctly.
 
 #[path = "helpers/e2e.rs"]
-mod e2e;
+pub(crate) mod e2e;
+mod helpers {
+    pub(crate) use crate::e2e;
+}
 
 use e2e::{Cranelisp, PreludeVariant};
+use std::os::unix::fs::PermissionsExt;
+
+#[path = "helpers/s130_save.rs"]
+mod s130_save;
 
 fn s124_refused_save_seed() -> e2e::CrOutput {
-    Cranelisp::new()
+    let out = Cranelisp::new()
         .user("(defn old [] 1)\n(mod nested (defn child [] 1))\n")
-        .stdin("(defn f [] 1)\n(f)\n/quit\n")
+        .stdin("/sh chmod a-w . user.cl\n(defn f [] 1)\n(f)\n/quit\n")
         .output()
         .assert_ok()
-        .assert_stdout_contains(":primitives/Int 1")
+        .assert_stdout_contains(":primitives/Int 1");
+    std::fs::set_permissions(&out.tmpdir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        out.tmpdir.join("user.cl"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    assert!(
+        transcript(&out).contains("Permission denied"),
+        "{}",
+        transcript(&out)
+    );
+    out
 }
 
 // spec: repl/spec/15-session-persistence.md §15.2 — T-REFUSED-SAVE-CACHE
 // defect: class=artifact-underkey locus=src/session_v4/lifecycle.rs::flush_final_persist found=S124 owner=/dev
 #[test]
 fn s124_refused_save_cached_restart_survives_call_and_next_turn() {
+    // Restart claim unproven: the entry is always compiled. The unsaved-artifact
+    // plant stayed green (plant-save-artifact.log); retain this as a control.
     let first = s124_refused_save_seed();
     let saved = first.read_tmp("user.cl");
     assert!(
         !saved.contains("(defn f "),
-        "inline-mod guard must refuse the seed's save: {saved}"
+        "unwritable source must refuse the seed's save: {saved}"
     );
     assert!(first.tmp_exists(".cranelisp-cache"), "cache seed exists");
     let seed_diagnostics = transcript(&first);
@@ -84,15 +105,10 @@ fn s124_refused_save_cached_restart_survives_call_and_next_turn() {
 // spec: repl/spec/15-session-persistence.md §15.2 — T-REFUSED-SAVE-CACHE cold control
 #[test]
 fn s124_refused_save_cold_restart_refuses_unsaved_function_control() {
-    let first = Cranelisp::new()
-        .user("(defn old [] 1)\n(mod nested (defn child [] 1))\n")
-        .stdin("(defn f [] 1)\n(f)\n/quit\n")
-        .output()
-        .assert_ok()
-        .assert_stdout_contains(":primitives/Int 1");
+    let first = s124_refused_save_seed();
     assert!(
         !first.read_tmp("user.cl").contains("(defn f "),
-        "inline-mod guard must refuse the save"
+        "unwritable source must refuse the save"
     );
     s124_cold_session(first)
         .stdin("(f)\n/quit\n")
@@ -1027,30 +1043,21 @@ fn persist_bug0220_cache_restored_userfns_survive_repl_edit_regen() {
 //   clobbered by source regeneration. FIXME(/int 0343).
 #[test]
 fn mod_submodule_body_survives_source_regeneration() {
-    // Pre-existing backing file carrying a non-empty `(mod test …)` body.
+    let body = "\n  ;; child note\n  (defn g [] 2)";
     let out = Cranelisp::new()
-        .repl()
-        .file("user.cl", "(defn f [] 1)\n(mod test\n  (defn g [] 2))\n")
-        // Define a new symbol so the REPL regenerates `user.cl` on exit.
+        .with_prelude(PreludeVariant::None)
+        .user(&format!("(defn f [] 1)\n(mod test{body})\n"))
         .stdin("(defn h [] 3)\n/quit\n")
-        .output();
-    assert!(
-        out.status.success(),
-        "session should exit cleanly: stderr={}",
-        out.stderr
-    );
-
-    // CORRECT: the submodule's definition is still on disk after regeneration.
-    // Today this FAILS — `(mod test …)` is collapsed to a bare `(mod test)`
-    // and `(defn g [] 2)` is destroyed (committed source would be corrupted).
-    let regenerated = out.read_tmp("user.cl");
-    assert!(
-        regenerated.contains("(defn g [] 2)") || regenerated.contains("defn g"),
-        "regenerated user.cl MUST preserve the `(mod test …)` submodule body \
-         `(defn g [] 2)` (spec/08-modules.md §8.2.2 + repl/spec.md §15.4 \
-         round-trip correctness); the body was clobbered:\n{}",
-        regenerated
-    );
+        .output()
+        .assert_ok();
+    assert_eq!(out.read_tmp("user/test.cl"), body);
+    assert!(out.read_tmp("user.cl").contains("(mod test)"));
+    assert!(!out.read_tmp("user.cl").contains("(defn g"));
+    out.run_again()
+        .stdin("(user.test/g)\n/quit\n")
+        .output()
+        .assert_ok()
+        .assert_stdout_contains(":primitives/Int 2");
 }
 
 // =============================================================================
@@ -2124,7 +2131,7 @@ const SHOW_TRAIT: &str = "(deftrait Show (show [self] primitives/Int))";
 const SPANNING_BEGIN: &str = "(begin (deftype Token MkToken) (impl Show Token (defn show [_] 41)))";
 const G: &str = "(defn g [] 1)";
 
-fn assert_spanning_begin_written_once(session: e2e::CrOutput) {
+fn assert_spanning_begin_written_once(session: e2e::CrOutput, file_loaded: bool) {
     let saved = session.read_tmp("user.cl");
     let count = |form: &str| saved.matches(form).count();
     assert_eq!(
@@ -2146,7 +2153,14 @@ fn assert_spanning_begin_written_once(session: e2e::CrOutput) {
         count("(impl Show Token (defn show [_] 41))") == 1,
         "impl member written once",
     );
-    legs.check(!saved.contains("(begin"), "saved source has no (begin");
+    if file_loaded {
+        legs.check(
+            saved == format!("{SHOW_TRAIT}\n\n{SPANNING_BEGIN}\n\n{G}\n"),
+            "file-loaded begin kept byte for byte, once, no member outside it",
+        );
+    } else {
+        legs.check(!saved.contains("(begin"), "saved source has no (begin");
+    }
 
     std::fs::remove_dir_all(session.tmpdir.join(".cranelisp-cache")).expect("rm .cranelisp-cache");
     let restarted = session
@@ -2187,10 +2201,10 @@ fn persist_repl_begin_spanning_sections_written_once() {
         "precondition: the spanning `begin` MUST be admitted; stdout:\n{}",
         first.stdout
     );
-    assert_spanning_begin_written_once(first);
+    assert_spanning_begin_written_once(first, false);
 }
 
-// spec: spec/09-macros.md §9.6 — SHOULD-level legacy-file leniency; repl/spec/15-session-persistence.md §15.4 — next save dissolves the begin.
+// spec: spec/09-macros.md §9.6 — SHOULD-level legacy-file leniency; repl/spec/15-session-persistence.md §15.4 — an unrelated save keeps the file-loaded begin byte for byte.
 // defect: class=authored-order-loss locus=src/save.rs found=S125 owner=/dev
 #[test]
 fn persist_file_loaded_begin_spanning_sections_written_once() {
@@ -2210,7 +2224,7 @@ fn persist_file_loaded_begin_spanning_sections_written_once() {
         first.stdout,
         first.stderr
     );
-    assert_spanning_begin_written_once(first);
+    assert_spanning_begin_written_once(first, true);
 }
 
 // =============================================================================
@@ -2364,12 +2378,18 @@ fn s129_mixed_begin_definitions_reach_the_backing_file() {
         );
         (out, saved)
     });
-    let [(control, control_saved), (success, success_saved), (macros, macro_saved), (error, error_saved)] =
-        sessions;
+    let [
+        (control, control_saved),
+        (success, success_saved),
+        (macros, macro_saved),
+        (error, error_saved),
+    ] = sessions;
     assert!(
         control.status.success()
             && !transcript(&control).contains("Error:")
-            && control_saved.lines().any(|line| line.starts_with("(defn a ")),
+            && control_saved
+                .lines()
+                .any(|line| line.starts_with("(defn a ")),
         "precondition: definition-only begin writes a standalone defn a\n{}\nsaved:\n{control_saved}",
         transcript(&control)
     );
@@ -5764,13 +5784,9 @@ fn restart_evaluating_x_one(session: e2e::CrOutput) -> e2e::CrOutput {
 /// `prelude` and `x` as whole words.
 fn names_prelude_x_cycle(text: &str) -> bool {
     text.lines().any(|line| {
-        let words: Vec<&str> = line
-            .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
-            .collect();
-        line.to_lowercase().contains("circular")
-            && words.contains(&"prelude")
-            && words.contains(&"x")
-    })
+        line.trim_end()
+            .ends_with("circular dependency detected: x -> prelude -> x")
+    }) && (text.contains("[errors: x.cl]") || text.contains("module 'x' failed:"))
 }
 
 // spec: spec/08-modules.md §8.8.1 and §8.10.2 — a save of `prelude.cl` adding
@@ -5857,7 +5873,7 @@ fn prelude_save_importing_opted_out_module_reloads_like_restart_control() {
 
 // spec: spec/08-modules.md §8.8.1 and §8.10.2 — a REPL turn in `prelude`
 // entering `(import [x [one]])`, where `x.cl` does not reference `prelude`,
-// closes `prelude -> x -> prelude`. The turn MUST be refused naming the cycle
+// closes `x -> prelude -> x`. The turn MUST be refused naming the cycle
 // and not written to `prelude.cl`; `(x/one)` in `user` still gives 3.
 #[test]
 fn mod_prelude_import_of_module_without_opt_out_neg_refused_as_cycle() {
@@ -5871,7 +5887,9 @@ fn mod_prelude_import_of_module_without_opt_out_neg_refused_as_cycle() {
         "precondition: `(x/one)` gives 3",
     );
     legs.check(
-        names_prelude_x_cycle(turn(3)),
+        turn(3)
+            .trim_end()
+            .ends_with("circular dependency detected: x -> prelude -> x"),
         "the import turn is refused naming the cycle of `prelude` and `x`",
     );
     legs.check(
@@ -6867,13 +6885,23 @@ fn w4_deleted_file_restored_is_reloaded() {
     out.assert_ok().assert_stdout_contains(":primitives/Int 7");
 }
 
-// spec: repl/spec/14-file-watching.md §14.9 — live definitions survive deletion without regeneration; also proves Stage::Remove removed the fixture.
+// spec: repl/spec/14-file-watching.md §14.9 — a deleted live file is replaced after the next expression turn, without a definition.
 #[test]
 fn w4_removed_file_without_definition_control() {
-    let out = w4_deleted_then(&[]);
-    assert!(
-        !out.tmp_exists("user.cl"),
-        "staged removal must leave user.cl absent\n{}",
+    let out = w4_deleted_then(&[e2e::Stage::Observe(|root| {
+        let saved = std::fs::read(root.join("user.cl")).map_err(|e| e.to_string())?;
+        if saved == b"(defn g [] 1)\n" {
+            Ok(())
+        } else {
+            Err(format!(
+                "next expression must replace the whole file: {saved:?}"
+            ))
+        }
+    })]);
+    assert_eq!(
+        out.read_tmp("user.cl"),
+        "(defn g [] 1)\n",
+        "{}",
         transcript(&out)
     );
     assert_eq!(
@@ -7992,4 +8020,791 @@ fn s125_w7_r5_macro_call_without_written_definition_control() {
     s125_w7_macro_call_takeover_restarts(
         "(defmacro two [] '(begin (defn p [] 1) (defn q [] 2)))\n",
     );
+}
+
+// spec: repl/spec/15-session-persistence.md §15.1, §15.4
+// defect: class=partial-record-update locus=src/eval.rs found=S130 owner=/dev
+#[test]
+fn s130_multi_form_line_definition_reaches_the_backing_file() {
+    let mut failures = Vec::new();
+    for input in ["(defn a [] 1) 5", "5 (defn a [] 1)"] {
+        let o = Cranelisp::new()
+            .env("CRANELISP_NO_LENIENT", "1")
+            .user("(defn seed [] 1)\n")
+            .stdin(&format!("{input}\n(a)\n/quit\n"))
+            .output();
+        let saved = o.read_tmp("user.cl");
+        if !o.stdout.contains(":primitives/Int 1")
+            || !saved.contains("(defn a [] 1)")
+            || !saved.contains("(defn seed [] 1)")
+        {
+            failures.push(format!("{}\n{saved}", transcript(&o)));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// spec: spec/07-traits.md §7.1.6; repl/spec/18-redefinition.md §18.6; repl/spec/15-session-persistence.md §15.2
+// defect: class=partial-record-update locus=crates/cranelisp-typecheck/src/traits/registry found=S130 owner=/dev
+#[test]
+fn retrait_survives_a_restart() {
+    let mut failures = Vec::new();
+    for remove in ["", ".cranelisp-cache", ".cranelisp-cache/user.meta.json"] {
+        let o = Cranelisp::new()
+            .env("CRANELISP_NO_LENIENT", "1")
+            .user(
+                r#"(deftype A [:primitives/Int v])
+(deftrait Dt "first doc" (dt "m one" [x] 1))
+(impl Dt A)
+"#,
+            )
+            .stdin(
+                r#"(deftrait Dt "second doc" (dt "m two" [x] 2))
+/quit
+"#,
+            )
+            .output();
+        let saved = o.read_tmp("user.cl");
+        if !saved.contains("second doc") || saved.contains("first doc") {
+            failures.push(format!("saved: {saved}"));
+        }
+        if !remove.is_empty() {
+            let path = o.tmpdir.join(remove);
+            if path.is_dir() {
+                std::fs::remove_dir_all(path).unwrap();
+            } else {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        let o = o
+            .run_again()
+            .env("CRANELISP_NO_LENIENT", "1")
+            .stdin("(dt (A 0))\nDt\n/quit\n")
+            .output();
+        if !o.stdout.contains(":primitives/Int 2")
+            || !o.stdout.contains("second doc")
+            || o.stdout.contains("first doc")
+        {
+            failures.push(format!("{remove}: {}", transcript(&o)));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+fn s130_full_table() -> e2e::CrOutput {
+    let mut turns = String::from("(defn q [] 1)\n");
+    for n in 0..=cranelisp_types::GOT_TABLE_SIZE {
+        turns.push_str(if n % 2 == 0 {
+            "(defn q [] \"s\")\n"
+        } else {
+            "(defn q [] 1)\n"
+        });
+    }
+    turns.push_str("(defn fresh [] 1)\n/quit\n");
+    Cranelisp::new()
+        .env("CRANELISP_NO_LENIENT", "1")
+        .user("")
+        .stdin(&turns)
+        .output()
+}
+
+// spec: spec/appendix-c-nfr.md §C.8.1; repl/spec/15-session-persistence.md §15.2.1
+// defect: class=session-state-persisted locus=crates/cranelisp-types/src/module.rs found=S130 owner=/arch
+#[test]
+fn restart_returns_a_module_filled_by_redefinitions() {
+    let first = s130_full_table();
+    assert!(
+        transcript(&first).contains("no free slot"),
+        "table must be full: {}",
+        transcript(&first)
+    );
+    let saved = first.read_tmp("user.cl");
+    let expected = if saved.contains("\"s\"") {
+        ":primitives/String \"s\""
+    } else {
+        ":primitives/Int 1"
+    };
+    let second = first
+        .run_again()
+        .env("CRANELISP_NO_LENIENT", "1")
+        .stdin("(defn fresh [] 1)\n(fresh)\n(q)\n/quit\n")
+        .output();
+    assert!(
+        second.stdout.contains("user/fresh ; defn")
+            && second.stdout.contains(":primitives/Int 1")
+            && second.stdout.contains(expected)
+            && !transcript(&second).to_lowercase().contains("error"),
+        "{}",
+        transcript(&second)
+    );
+}
+
+// spec: repl/spec/05-error-presentation.md §5.1, §5.5
+// defect: class=wrong-diagnostic locus=src/ found=S130 owner=/dev
+#[test]
+fn entered_definition_past_capacity_is_located_at_the_entered_form() {
+    let o = s130_full_table();
+    let t = transcript(&o);
+    let diagnostic = t
+        .lines()
+        .find(|l| l.contains("no free slot"))
+        .expect("full table refuses");
+    assert!(
+        diagnostic.contains(&cranelisp_types::GOT_TABLE_SIZE.to_string())
+            && !diagnostic.contains("module error")
+            && !diagnostic.contains("type error")
+            && !t.contains("in expansion of")
+            && (diagnostic.contains(" at 0..13:") || diagnostic.contains("user.cl:")),
+        "{t}"
+    );
+}
+
+// spec: spec/08-modules.md §8.11.2.1; repl/spec/15-session-persistence.md §15.4; repl/spec/18-redefinition.md §18
+// defect: class=wrong-scope-lookup locus=src/ found=S130 owner=/dev
+#[test]
+fn s130_child_declared_at_the_prompt_changes_no_path() {
+    let mut failures = Vec::new();
+    for cold in [false, true] {
+        let first = Cranelisp::new().env("CRANELISP_NO_LENIENT", "1").user("").file("q.cl", "(mod r)\n(defn g [] 99)\n(defn top-only [] 99)\n").file("q/r.cl", "(defn h [] 99)\n").file("user/q.cl", "(defn g [] 11)\n(defn child-only [] 11)\n")
+ .stdin("(import [q [g]])\n(import [q.r [h]])\n(g)\n(h)\n(mod q)\n(g)\n(h)\n(q/g)\n/exports q\n/mod q\n/mod user\n(user.q/g)\n/mod user.q\n/quit\n").output();
+        let saved = first.read_tmp("user.cl");
+        let ts = turns(&first.stdout);
+        let ok = [3, 4, 6, 7, 8]
+            .iter()
+            .all(|&i| ts.get(i).is_some_and(|t| t.contains(":primitives/Int 99")))
+            && ts
+                .get(9)
+                .is_some_and(|t| t.contains("top-only") && !t.contains("child-only"))
+            && first.stdout.contains("; q> ")
+            && first.stdout.contains("; user.q> ")
+            && saved.contains("(mod q)")
+            && saved.contains("(import [q [g]])")
+            && saved.contains("(import [q.r [h]])");
+        if !ok {
+            failures.push(format!("{}\n{saved}", transcript(&first)));
+        }
+        let cr = if cold {
+            s124_cold_session(first)
+        } else {
+            first.run_again().env("CRANELISP_NO_LENIENT", "1")
+        };
+        let next = cr.stdin("(g)\n(h)\n(q/g)\n(user.q/g)\n/quit\n").output();
+        if next.stdout.matches(":primitives/Int 99").count() != 3
+            || !next.stdout.contains(":primitives/Int 11")
+            || transcript(&next).to_lowercase().contains("error")
+        {
+            failures.push(transcript(&next));
+        }
+    }
+    let o = Cranelisp::new()
+        .env("CRANELISP_NO_LENIENT", "1")
+        .user("")
+        .file("user/q.cl", "(defn g [] 11)\n")
+        .stdin("(mod q)\n(q/g)\n(user.q/g)\n/quit\n")
+        .output();
+    if !o.stdout.contains("not found") || !o.stdout.contains(":primitives/Int 11") {
+        failures.push(transcript(&o));
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// spec: spec/08-modules.md §8.11.2.1; repl/spec/15-session-persistence.md §15.2
+// defect: class=wrong-scope-lookup locus=src/ found=S130 owner=/dev
+#[test]
+fn s130_top_level_module_arriving_in_a_session_captures_no_child_path() {
+    let o = Cranelisp::new()
+        .env("CRANELISP_NO_LENIENT", "1")
+        .user("(mod q)\n")
+        .file("user/q.cl", "(defn g [] 11)\n")
+        .staged_output(&[
+            e2e::Stage::Line("(user.q/g)"),
+            e2e::Stage::Line("(q/g)"),
+            e2e::Stage::Write("q.cl", b"(defn g [] 99)\n"),
+            e2e::Stage::Line("(q/g)"),
+            e2e::Stage::Line("(user.q/g)"),
+            e2e::Stage::Line("(defn marker [] 1)"),
+            e2e::Stage::Line("/quit"),
+        ]);
+    let ts = turns(&o.stdout);
+    let before = ts.get(2).copied().unwrap_or("");
+    let ok = before.contains("not found")
+        && !before.contains(":primitives/Int 11")
+        && ts.get(3).is_some_and(|t| t.contains(":primitives/Int 99"))
+        && ts.get(4).is_some_and(|t| t.contains(":primitives/Int 11"))
+        && ts.get(5).is_some_and(|t| t.contains("user/marker ; defn"));
+    let first = transcript(&o);
+    let o = o
+        .run_again()
+        .env("CRANELISP_NO_LENIENT", "1")
+        .stdin("(q/g)\n(user.q/g)\n/quit\n")
+        .output();
+    assert!(
+        ok && o.stdout.contains(":primitives/Int 99")
+            && o.stdout.contains(":primitives/Int 11")
+            && !transcript(&o).to_lowercase().contains("error"),
+        "{first}\n{}",
+        transcript(&o)
+    );
+}
+
+// spec: spec/08-modules.md §8.3.8
+#[test]
+fn s130_saved_super_import_still_names_the_parent() {
+    let first = Cranelisp::new()
+        .env("CRANELISP_NO_LENIENT", "1")
+        .user("")
+        .file("a.cl", "(mod b)\n(defn f [] 7)\n")
+        .file(
+            "a/b.cl",
+            "(import [(x a) []])\n(import [super [f]])\n(defn k [] (f))\n",
+        )
+        .file("x.cl", "(defn f [] 99)\n")
+        .stdin("/mod a.b\n(k)\n(defn marker [] 1)\n(k)\n/quit\n")
+        .output();
+    let first_text = transcript(&first);
+    let first_ok = first.stdout.matches(":primitives/Int 7").count() == 2
+        && !first_text.to_lowercase().contains("error");
+    let next = first
+        .run_again()
+        .env("CRANELISP_NO_LENIENT", "1")
+        .stdin("/mod a.b\n(k)\n/quit\n")
+        .output();
+    let next_text = transcript(&next);
+    let next_ok =
+        next.stdout.contains(":primitives/Int 7") && !next_text.to_lowercase().contains("error");
+    let out = next
+        .run_again()
+        .env("CRANELISP_NO_LENIENT", "1")
+        .file(
+            "entry.cl",
+            "(import [a.b [k]])\n(defn main [] (primitives/pure (k)))\n",
+        )
+        .run("entry.cl")
+        .output();
+    assert!(
+        first_ok && next_ok && out.status.code() == Some(7),
+        "{first_text}\n{next_text}\n{}",
+        transcript(&out)
+    );
+}
+
+// spec: spec/08-modules.md §8.8.1, §8.10.2; repl/spec/14-file-watching.md §14.5–§14.6.
+// defect: class=wrong-reject locus=src/session_v4/lifecycle.rs::run_reload_plan found=S130 owner=/dev
+// A closing save formerly disagreed with restart; restoring the opt-out must
+// release the lock and permit definitions again.
+#[test]
+fn watch_prelude_cycle_matches_restart_and_recovers_after_opt_out_restored() {
+    const OPTED_OUT: &str = "(import [prelude []])\n(defn one [] 1)\n";
+    const CLOSED: &str = "(defn one [] 1)\n";
+    let live = Cranelisp::new()
+        .prelude("(export [x [one]])\n(defn two [] 2)\n")
+        .file("x.cl", OPTED_OUT)
+        .cli_flag("--no-cache")
+        .staged_output(&[
+            e2e::Stage::Line("(import [prelude [two]])"),
+            e2e::Stage::Line("(import [x [one]])"),
+            e2e::Stage::Line("(one)"),
+            e2e::Stage::Observe(|root| {
+                let source =
+                    std::fs::read_to_string(root.join("user.cl")).map_err(|e| e.to_string())?;
+                if source.contains("(import [prelude [two]])")
+                    && source.contains("(import [x [one]])")
+                {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "imports must persist before the closing save: {source}"
+                    ))
+                }
+            }),
+            e2e::Stage::Write("x.cl", CLOSED.as_bytes()),
+            e2e::Stage::LineUntilOutput("", "circular dependency"),
+            e2e::Stage::Line("(one)"),
+            e2e::Stage::Observe(|root| {
+                std::fs::copy(root.join("user.cl"), root.join("restart-user.txt"))
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }),
+            e2e::Stage::Write("x.cl", OPTED_OUT.as_bytes()),
+            e2e::Stage::LineUntilOutput("", "[updated: prelude.cl]"),
+            e2e::Stage::Line("(one)"),
+            e2e::Stage::Line("(two)"),
+            e2e::Stage::Line("(defn recovered [] 7)"),
+            e2e::Stage::Line("/quit"),
+        ]);
+    let live_text = transcript(&live);
+    let t = prompted_turns(&live.stdout);
+    let cycle_notice = t
+        .iter()
+        .copied()
+        .find(|turn| turn.contains("circular dependency detected"))
+        .unwrap_or("");
+    let (before_cycle, _) = live
+        .stdout
+        .split_once("circular dependency detected")
+        .unwrap_or((&live.stdout, ""));
+    assert!(
+        before_cycle.contains(":primitives/Int 1"),
+        "acyclic control: {live_text}"
+    );
+    assert!(
+        cycle_notice.contains("circular dependency detected")
+            && !cycle_notice.contains("not found in module"),
+        "the closing save must be observed as a cycle: {live_text}"
+    );
+    let live_refusal = t
+        .iter()
+        .copied()
+        .find(|turn| turn.contains("the session is locked"))
+        .unwrap_or("")
+        .to_owned();
+    let recovery = live
+        .stdout
+        .split_once("[updated: prelude.cl]")
+        .map(|(_, recovery)| recovery)
+        .unwrap_or("");
+    let recovered = recovery.contains(":primitives/Int 1")
+        && recovery.contains(":primitives/Int 2")
+        && recovery.contains("user/recovered ; defn")
+        && !recovery.contains("[errors:");
+    let restart_user = live.read_tmp("restart-user.txt");
+    let restart = live
+        .run_again()
+        .user(&restart_user)
+        .file("x.cl", CLOSED)
+        .cli_flag("--no-cache")
+        .stdin("(one)\n/quit\n")
+        .output();
+    let restart_text = transcript(&restart);
+    let r = prompted_turns(&restart.stdout);
+    let restart_refusal = r
+        .iter()
+        .copied()
+        .find(|turn| turn.contains("the session is locked"))
+        .unwrap_or("");
+    let failed_files = |refusal: &str| {
+        ["x.cl", "prelude.cl", "user.cl"]
+            .into_iter()
+            .filter(|file| names_file(refusal, file))
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        refusal_names(restart_refusal, &["x.cl"]) && failed_files(restart_refusal) == ["x.cl"],
+        "restart control must refuse only x: {restart_text}"
+    );
+    let mut legs = Legs::default();
+    legs.check(
+        refusal_names(&live_refusal, &["x.cl"])
+            && failed_files(&live_refusal) == failed_files(restart_refusal),
+        "closing save must refuse the same modules as restart",
+    );
+    legs.check(
+        recovered,
+        "opening save must release the lock, restore both calls and permit definitions",
+    );
+    legs.assert_all(&format!("live:\n{live_text}\nrestart:\n{restart_text}"));
+}
+
+// spec: spec/08-modules.md §8.1.1; repl/spec/14-file-watching.md §14.5–§14.6; repl/spec/15-session-persistence.md §15.2.3.
+// defect: class=wrong-diagnostic locus=src/process_form/entry.rs found=S130 owner=/dev
+// QA: tests/plan/s130-evidence-delta.md §13.23, DE2.
+#[test]
+fn s130_de2_dotted_startup_neg_pending_entry_reported_as_failed_and_save_recovers() {
+    let mut failures = Vec::new();
+    for ancestor_failed in [true, false] {
+        let ancestor = if ancestor_failed {
+            "(mod b)\n("
+        } else {
+            "(mod b)\n"
+        };
+        let entry = if ancestor_failed {
+            "(defn f [] 7)\n"
+        } else {
+            "(defn f [] 7)\n("
+        };
+        let (failed, pending, repaired) = if ancestor_failed {
+            ("a.cl", "b.cl", "(mod b)\n")
+        } else {
+            ("b.cl", "a.cl", "(defn f [] 7)\n")
+        };
+        let out = Cranelisp::new()
+            .with_prelude(PreludeVariant::None)
+            .env("CRANELISP_NO_LENIENT", "1")
+            .cli_flag("--no-cache")
+            .repl()
+            .cli_flag("a.b")
+            .file("a.cl", ancestor)
+            .file("a/b.cl", entry)
+            .staged_output(&[
+                e2e::Stage::Line("(f)"),
+                e2e::Stage::Write(
+                    if ancestor_failed { "a.cl" } else { "a/b.cl" },
+                    repaired.as_bytes(),
+                ),
+                e2e::Stage::LineUntilOutput("", &format!("[updated: {failed}]")),
+                e2e::Stage::Line("(f)"),
+                e2e::Stage::Line("919191"),
+                e2e::Stage::Line("/quit"),
+            ]);
+        let text = transcript(&out);
+        let t = prompted_turns(&out.stdout);
+        let startup = t.first().copied().unwrap_or("");
+        let refusal = t
+            .iter()
+            .copied()
+            .find(|s| s.contains("the session is locked"))
+            .unwrap_or("");
+        let marker = format!("[updated: {failed}]");
+        let recovery = out.stdout.split_once(&marker).map(|(_, s)| s).unwrap_or("");
+        let mut legs = Legs::default();
+        legs.check(out.status.code() == Some(0), "session exits normally");
+        legs.check(
+            startup.matches(&format!("[errors: {failed}]")).count() == 1
+                && !startup.contains(&format!("[errors: {pending}]")),
+            "startup reports only the failing file, once",
+        );
+        legs.check(
+            refusal_names(refusal, &[failed])
+                && !names_file(refusal, pending)
+                && !refusal.contains(":primitives/Int 7"),
+            "lock names the failing file, not the pending dependency",
+        );
+        legs.check(
+            recovery.contains(":primitives/Int 7")
+                && recovery.contains(":primitives/Int 919191")
+                && !recovery.contains("the session is locked")
+                && !recovery.contains("[errors:"),
+            "repair releases the lock and compiles the entry",
+        );
+        if !legs.0.is_empty() {
+            failures.push(format!(
+                "ancestor_failed={ancestor_failed}: {text}\n{:?}",
+                legs.0
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[path = "helpers/s130_reload.rs"]
+mod s130_reload;
+
+#[path = "helpers/s130.rs"]
+mod s130_name_evidence;
+
+fn s130_mn1_session(helper: bool, unchanged: bool, main: bool) -> e2e::CrOutput {
+    s130_mn1_setup(helper, unchanged, main).output()
+}
+
+fn s130_mn1_setup(helper: bool, unchanged: bool, main: bool) -> Cranelisp {
+    use s130_name_evidence as e;
+    let setup = if helper {
+        "(import [names [target]])\n(defmacro mk [] `(defn ~(target) [] 7))"
+    } else {
+        "(defmacro mk [] `(defn foo [] 7))"
+    };
+    let change = if unchanged {
+        ""
+    } else if helper {
+        "/mod names\n(defn target [] (macros/SexpSym \"bar\"))\n/mod user"
+    } else {
+        "(defmacro mk [] `(defn bar [] 7))"
+    };
+    e::bare()
+        .file("names.cl", "(defn target [] (macros/SexpSym \"foo\"))\n")
+        .stdin(&format!(
+            "{setup}\n(mk)\n(foo)\n{}\n{change}\n/quit\n",
+            if main {
+                "(defn main [] (primitives/pure (foo)))"
+            } else {
+                ""
+            }
+        ))
+}
+
+// spec: repl/spec/15-session-persistence.md §15.4; repl/spec/18-redefinition.md §18.8 — MN1, re-expansion defines the next start's names, independent of cache.
+// defect: class=null-got-slot locus=src/session_v4/lifecycle.rs::preload_entry_slot_assignments found=S130 owner=/dev
+#[test]
+fn s130_mn1_restart_uses_file_expansion_without_stale_callable() {
+    use s130_name_evidence as e;
+    let mut evidence = e::Evidence::default();
+    for helper in [false, true] {
+        for unchanged in [false, true] {
+            for no_cache in [false, true] {
+                let o = s130_mn1_session(helper, unchanged, false);
+                evidence.leg(
+                    &format!("MN1 setup helper={helper} unchanged={unchanged}"),
+                    o.status.success() && e::clean(&e::text(&o)) && e::value(&o.stdout, 7),
+                    &o,
+                );
+                let mut o = o;
+                for start in 1..=2 {
+                    let mut cr = o.run_again();
+                    if no_cache {
+                        cr = cr.cli_flag("--no-cache");
+                    }
+                    o = cr.stdin("(foo)\n(bar)\n/quit\n").output();
+                    let foo = e::turn(&o, 0);
+                    let bar = e::turn(&o, 1);
+                    let ok = o.status.success()
+                        && if unchanged {
+                            e::value(foo, 7) && bar.contains("undefined variable: bar")
+                        } else {
+                            foo.contains("undefined variable: foo") && e::value(bar, 7)
+                        };
+                    evidence.leg(&format!("MN1 helper={helper} unchanged={unchanged} no_cache={no_cache} start={start}"),ok,&o);
+                }
+            }
+        }
+        for mode in ["run", "link"] {
+            for no_cache in [false, true] {
+                let o = s130_mn1_session(helper, false, true);
+                evidence.leg(
+                    &format!("MN1 {mode} setup helper={helper}"),
+                    o.status.success() && e::clean(&e::text(&o)),
+                    &o,
+                );
+                if no_cache && mode == "link" && o.tmp_exists(".cranelisp-cache") {
+                    std::fs::remove_dir_all(o.tmpdir.join(".cranelisp-cache")).unwrap();
+                }
+                let mut cr = o.run_again();
+                if no_cache && mode != "link" {
+                    cr = cr.cli_flag("--no-cache");
+                }
+                let o = if mode == "run" {
+                    cr.run("user.cl").output()
+                } else {
+                    cr.link("user.cl").output()
+                };
+                eprintln!(
+                    "MN1 observed {mode} helper={helper} no_cache={no_cache}: {}\n{}",
+                    o.status,
+                    e::text(&o)
+                );
+                evidence.leg(
+                    &format!("MN1 {mode} helper={helper} no_cache={no_cache}"),
+                    o.status.code() == Some(1) && e::text(&o).contains("undefined variable: foo"),
+                    &o,
+                );
+            }
+        }
+    }
+    evidence.finish();
+}
+
+fn s130_unspellable_names(types: bool) {
+    use s130_name_evidence as e;
+    let mut ev = e::Evidence::default();
+    for (name, typed, poly) in [
+        ("q$r", false, false),
+        ("q$r", false, true),
+        ("qr", false, false),
+        ("T$a", true, false),
+        ("T$c", true, false),
+        ("Tc", true, false),
+    ]
+    .into_iter()
+    .filter(|(_, typed, _)| *typed == types)
+    {
+        let definition = if typed {
+            format!("(begin (deftype ~(macros/SexpSym \"{name}\") J) (defn keep [] 0))")
+        } else {
+            format!(
+                "(defn ~(macros/SexpSym \"{name}\") [x] {})",
+                if poly {
+                    "7"
+                } else {
+                    "(primitives/add-i64 x 6)"
+                }
+            )
+        };
+        let valid = !name.contains('$');
+        let call = if typed {
+            "(match J [J 7])".to_owned()
+        } else {
+            "(ck)".to_owned()
+        };
+        let setup = format!(
+            "(defmacro md [] `{definition})\n(defmacro ck [] `(~(macros/SexpSym \"{name}\") 1))"
+        );
+        for mode in ["repl", "run", "link"] {
+            let o = if mode == "repl" {
+                e::bare()
+                    .stdin(&format!(
+                        "{setup}\n/sh cp user.cl before.cl\n(md)\n{}\n919191\n/quit\n",
+                        &call
+                    ))
+                    .output()
+            } else {
+                let cr = e::bare().user(&format!(
+                    "{setup}\n(md)\n(defn main [] (primitives/pure 7))\n"
+                ));
+                if mode == "run" {
+                    cr.run("user.cl").output()
+                } else {
+                    cr.link("user.cl").output()
+                }
+            };
+            let t = e::text(&o);
+            if valid {
+                ev.leg(
+                    &format!("MN control {mode}"),
+                    e::clean(&t)
+                        && o.status.code() == Some(if mode == "run" { 7 } else { 0 })
+                        && (mode != "repl" || e::value(&o.stdout, 7)),
+                    &o,
+                );
+            } else {
+                ev.leg(
+                    &format!("MN refusal {name} poly={poly} {mode}"),
+                    t.contains(name)
+                        && t.contains("not a valid name for a definition")
+                        && (mode != "repl"
+                            || (e::preserved(&o)
+                                && e::value(&o.stdout, 919191)
+                                && !e::value(&o.stdout, 7)
+                                && e::text(&o).contains("undefined variable")))
+                        && o.status.code() == Some(if mode == "repl" { 0 } else { 1 }),
+                    &o,
+                );
+            }
+            if mode == "repl" {
+                let mut o = o;
+                for no_cache in [false, true] {
+                    let cr = o.run_again();
+                    let cr = if no_cache {
+                        cr.cli_flag("--no-cache")
+                    } else {
+                        cr
+                    };
+                    o = cr
+                        .stdin(&format!(
+                            "{}\n/quit\n",
+                            if valid { &call } else { "919191" }
+                        ))
+                        .output();
+                    ev.leg(
+                        &format!("MN restart {name} no_cache={no_cache}"),
+                        o.status.success()
+                            && e::clean(&e::text(&o))
+                            && e::value(&o.stdout, if valid { 7 } else { 919191 }),
+                        &o,
+                    );
+                }
+            }
+        }
+    }
+    ev.finish();
+}
+
+// spec: spec/01-lexical.md §1.4.9 — MN1: a generated q$r is refused and qr remains usable after restart.
+// defect: class=silent-accept locus=crates/cranelisp-frontend/src/ast_builder found=S130 owner=/dev
+#[test]
+fn s130_mn1_macro_made_dollar_name_restarts_agree() {
+    s130_unspellable_names(false);
+}
+
+// spec: spec/01-lexical.md §1.4.9 — MN2: the generated T$a and T$c types are refused before any implementation can use them.
+// defect: class=silent-accept locus=crates/cranelisp-frontend/src/ast_builder found=S130 owner=/dev
+#[test]
+fn s130_mn2_impl_record_collision_is_refused_or_preserved() {
+    s130_unspellable_names(true);
+}
+
+#[path = "helpers/s130_macros.rs"]
+mod s130_macros;
+
+#[path = "helpers/s130_inline_alias.rs"]
+mod s130_inline_alias;
+
+// spec: repl/spec/15-session-persistence.md §15.4; repl/spec/18-redefinition.md §18.8 — §29's changed expansions remain absent at four-worker restarts.
+// defect: class=null-got-slot locus=src/session_v4/lifecycle.rs::preload_entry_slot_assignments found=S130 owner=/dev
+#[test]
+fn s130_mn1_four_workers_sixty_fresh_twenty_cached() {
+    use s130_name_evidence as e;
+    let mut ev = e::Evidence::default();
+    for helper in [false, true] {
+        for mode in ["repl", "run", "link"] {
+            e::four_worker_starts(
+                || {
+                    let o = e::four_workers(s130_mn1_setup(helper, false, mode != "repl")).output();
+                    assert!(
+                        o.status.success() && e::clean(&e::text(&o)) && e::value(&o.stdout, 7),
+                        "MN1 setup: {}",
+                        e::text(&o)
+                    );
+                    o.run_again()
+                },
+                |cr| match mode {
+                    "run" => cr.run("user.cl").output(),
+                    "link" => cr.link("user.cl").output(),
+                    _ => cr.stdin("(foo)\n(bar)\n/quit\n").output(),
+                },
+                |i, cached, o| {
+                    ev.leg(
+                        &format!("MN1 four helper={helper} {mode} cached={cached} start={i}"),
+                        o.status.code() == Some(if mode == "repl" { 0 } else { 1 })
+                            && e::text(o).contains("undefined variable: foo")
+                            && (mode != "repl" || e::value(e::turn(o, 1), 7)),
+                        o,
+                    )
+                },
+                true,
+            );
+        }
+    }
+    ev.finish();
+}
+
+#[path = "helpers/s130_part_p.rs"]
+mod s130_part_p;
+
+// spec: repl/spec/14-file-watching.md §14.9; repl/spec/15-session-persistence.md §15.4 — EK1: a cached definition keeps its source when a macro's argument is not well formed as code, so a deleted file is written whole.
+// defect: class=enumeration-miss locus=src/save.rs::entry_keys found=S130 owner=/dev
+// QA: tests/plan/s130-evidence-delta.md §13.215 item 8.
+#[test]
+fn s130_ek1_cached_definition_keeps_its_source() {
+    use s130_name_evidence as e;
+    let mut ev = e::Evidence::default();
+    for (label, argument) in [("ill-formed", "(if 1 2)"), ("control", "(if true 1 2)")] {
+        let f = format!("(defn f [] (drop-it {argument}))");
+        let lib = format!("(import [h [drop-it]])\n\n{f}\n\n(defn k [] 5)\n");
+        let seed = e::bare()
+            .file("h.cl", "(defmacro drop-it [e] (quote 7))\n")
+            .file("lib.cl", &lib)
+            .user("(import [lib [f k]])\n")
+            .stdin("(k)\n/quit\n")
+            .output();
+        assert!(
+            e::clean(&e::text(&seed))
+                && e::value(&seed.stdout, 5)
+                && seed.read_tmp("lib.cl") == lib,
+            "EK1 {label} setup: {}",
+            e::text(&seed)
+        );
+        let o = seed
+            .run_again()
+            .env("CRANELISP_MODULE_TRACE", "1")
+            .stdin("(f)\n/info lib/f\n/sh rm lib.cl\n(k)\n/quit\n")
+            .output();
+        ev.leg(
+            &format!("EK1 {label} cache hit and value"),
+            o.stderr.contains("cache hit (.meta valid) for lib") && e::value(e::turn(&o, 0), 7),
+            &o,
+        );
+        ev.leg(
+            &format!("EK1 {label} /info shows the source"),
+            e::turn(&o, 1).contains(&f),
+            &o,
+        );
+        ev.leg(
+            &format!("EK1 {label} deleted file is written whole"),
+            e::value(e::turn(&o, 3), 5)
+                && !e::text(&o).contains("failed to save")
+                && o.tmp_exists("lib.cl")
+                && o.read_tmp("lib.cl") == lib,
+            &o,
+        );
+    }
+    ev.finish();
 }

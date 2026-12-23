@@ -786,3 +786,59 @@ fn callable_and_accessor_coexistence_colour_off_carries_no_sgr_neg() {
         out.stdout
     );
 }
+
+// spec: repl/spec/01-display-format.md §1.3
+// defect: class=unrecorded-value locus=src/ found=S129 owner=/dev
+#[test]
+fn mixed_input_confirms_each_definition_then_the_result() {
+    let mut errors = Vec::new();
+    for (input, expected) in [
+        (
+            "(begin (defn a [] 1) 5)",
+            vec![":(Fn [] primitives/Int) user/a ; defn", ":primitives/Int 5"],
+        ),
+        (
+            "(defn b [] 2) 6",
+            vec![":(Fn [] primitives/Int) user/b ; defn", ":primitives/Int 6"],
+        ),
+        (
+            "(begin (defn c [] 1) (defn d [] 2) 7)",
+            vec![
+                ":(Fn [] primitives/Int) user/c ; defn",
+                ":(Fn [] primitives/Int) user/d ; defn",
+                ":primitives/Int 7",
+            ],
+        ),
+        (
+            "(begin (defn e [] 1) (defn g [] 2))",
+            vec![
+                ":(Fn [] primitives/Int) user/e ; defn",
+                ":(Fn [] primitives/Int) user/g ; defn",
+            ],
+        ),
+        ("5", vec![":primitives/Int 5"]),
+    ] {
+        let o = Cranelisp::new()
+            .env("CRANELISP_NO_LENIENT", "1")
+            .stdin(&format!("{input}\n/quit\n"))
+            .output();
+        let lines: Vec<_> = answer_lines(&o.stdout)
+            .into_iter()
+            .filter(|l| l.starts_with(':'))
+            .collect();
+        if lines != expected {
+            errors.push(format!(
+                "{input}: {lines:?}, wanted {expected:?}\n{}",
+                o.stdout
+            ));
+        }
+    }
+    let o = Cranelisp::new()
+        .env("CRANELISP_NO_LENIENT", "1")
+        .stdin("(begin (defn broken [] (primitives/add-i64 true 1)))\n5\n/quit\n")
+        .output();
+    if o.stdout.contains("user/broken ; defn") {
+        errors.push(o.stdout);
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}

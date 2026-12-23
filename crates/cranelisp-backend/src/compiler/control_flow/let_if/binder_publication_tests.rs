@@ -44,6 +44,7 @@ fn module_path() -> ModuleFullPath {
 
 fn var(name: &str, span: Span, ty: Type) -> Expr {
     Expr::Var {
+        scope: cranelisp_types::ReferenceScope::Enclosing,
         name: Symbol::from(name),
         span,
         resolved_call: None,

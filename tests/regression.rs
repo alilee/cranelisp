@@ -1968,6 +1968,12 @@ fn run_program_at(cwd: &Path, entry: &str) -> std::process::Output {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .output()
+        .inspect(|out| {
+            e2e::assert_no_concrete_instance_demand(
+                &String::from_utf8_lossy(&out.stdout),
+                &String::from_utf8_lossy(&out.stderr),
+            )
+        })
         .expect("failed to invoke binary")
 }
 
@@ -2046,15 +2052,19 @@ fn assert_single_file_cache_reuse_no_crash(program_body: &str, label: &str, expe
     assert_eq!(first.status.code(), Some(expected), "{}", first.stderr);
     let second = first
         .run_again()
-        .run("program.cl")
+        .file(
+            "driver.cl",
+            "(import [program []])\n(defn main [] (program/main))\n",
+        )
+        .run("driver.cl")
         .env("CRANELISP_MODULE_TRACE", "1")
         .output();
     assert_no_signal_crash(label, &second, e2e::OutputContract::Batch);
     assert!(
         second
             .stderr
-            .contains("module-trace: entry metadata preloaded for program"),
-        "entry metadata must be restored: {}",
+            .contains("module-trace: cache hit (.meta valid) for program"),
+        "entry module must be a named cache hit: {}",
         second.stderr
     );
     assert_eq!(second.status.code(), Some(expected), "{}", second.stderr);
@@ -2615,6 +2625,12 @@ fn run_repl_in_tmpdir(cwd: &Path, stdin_input: &str) -> std::process::Output {
     }
     child
         .wait_with_output()
+        .inspect(|out| {
+            e2e::assert_no_concrete_instance_demand(
+                &String::from_utf8_lossy(&out.stdout),
+                &String::from_utf8_lossy(&out.stderr),
+            )
+        })
         .expect("failed to read REPL output")
 }
 
@@ -2669,6 +2685,12 @@ fn run_repl_in_tmpdir_no_stdlib(cwd: &Path, stdin_input: &str) -> std::process::
     }
     child
         .wait_with_output()
+        .inspect(|out| {
+            e2e::assert_no_concrete_instance_demand(
+                &String::from_utf8_lossy(&out.stdout),
+                &String::from_utf8_lossy(&out.stderr),
+            )
+        })
         .expect("failed to read REPL output")
 }
 
@@ -2961,7 +2983,15 @@ fn wave6_run_tests_batched_html_completes_without_crash() {
         let stdin = child.stdin.as_mut().expect("stdin");
         let _ = stdin.write_all(input.as_bytes());
     }
-    let out = child.wait_with_output().expect("wait subprocess");
+    let out = child
+        .wait_with_output()
+        .inspect(|out| {
+            e2e::assert_no_concrete_instance_demand(
+                &String::from_utf8_lossy(&out.stdout),
+                &String::from_utf8_lossy(&out.stderr),
+            )
+        })
+        .expect("wait subprocess");
 
     let exit = out.status.code();
     let combined = format!(
@@ -3047,6 +3077,12 @@ fn wave6_exemplar_solver_full_run_does_not_stack_overflow() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
+        .inspect(|out| {
+            e2e::assert_no_concrete_instance_demand(
+                &String::from_utf8_lossy(&out.stdout),
+                &String::from_utf8_lossy(&out.stderr),
+            )
+        })
         .expect("failed to invoke binary");
 
     assert!(
@@ -4647,7 +4683,8 @@ fn constructor_wrapped_in_lambda_applied_indirectly_works() {
 // paths declare the same `__lambda_…__` name with incompatible signatures).
 #[test]
 fn race_with_inline_bind_lambda_branch_compiles_under_lenient() {
-    let source = r#"(import [primitives [pure bind race]])
+    let source = r#"(import [primitives [pure bind select]])
+(defn race [a b] (primitives/select [a b]))
 (defn main [] (race (bind (primitives/pure 0) (fn [_] (primitives/pure 111))) (primitives/pure 222)))
 "#;
     Cranelisp::new()

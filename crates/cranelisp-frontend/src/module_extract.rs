@@ -16,15 +16,16 @@
 //! them to construct a structural-decl store they'll never use.
 //!
 //! Per BC invariant #3 (`super` resolved at frontend), the
-//! `containing_module` parameter is mandatory: neither an
-//! `ImportSpec.module_path` nor an `ExportSpec.module_path` contains the
-//! literal `"super"` past this boundary. All `super`-resolution happens
-//! against the parsing module's own path per spec §8.3.8.
+//! `containing_module` parameter is mandatory: each specifier is read through
+//! [`ModuleReference::read`] against the parsing module's own path (spec
+//! §8.3.8), so a spec's `module` is `Parent` of the resolved parent path or
+//! `Path` as written, and no spec holds the spelling `super`.
 
 use crate::ast_builder::{HeadKind, StructuralKind, classify_head};
+use crate::reader::SymbolSpelling;
 use cranelisp_types::{
     CranelispError, ErrorLocation, ExportSpec, ImportEntry, ImportNames, ImportSpec, ModDecl,
-    ModuleFullPath, ModuleName, PlatformSpec, Sexp, Span, Visibility,
+    ModuleFullPath, ModuleName, ModuleReference, PlatformSpec, Sexp, Span, Visibility,
 };
 
 /// Extracted module-level declarations from top-level S-expressions.
@@ -63,8 +64,9 @@ pub struct ExtractedDeclarations {
     /// `Visibility::Private`).
     pub mod_decls: Vec<ModDecl>,
     /// `(import [...])` declarations in source order. Per BC invariant
-    /// #3 (`super` resolved at frontend), no `ImportSpec.module_path`
-    /// contains the literal `"super"` past this boundary.
+    /// #3 (`super` resolved at frontend), each spec's `module` records the
+    /// specifier form written: `Parent` of the resolved parent path for
+    /// `super`, `Path` otherwise. No spec holds the spelling `super`.
     pub import_specs: Vec<ImportSpec>,
     /// `(export [...])` declarations in source order, parsed by the same
     /// pair parser as imports: `super` is resolved, and a `(path alias)`
@@ -89,11 +91,11 @@ pub struct ExtractedDeclarations {
 ///
 /// - `containing_module` — the path of the module whose source provides
 ///   `sexps`. **Required** because BC invariant #3 mandates `super`
-///   resolution at parse time: no `ImportSpec` or `ExportSpec` module path
-///   carries the literal `"super"` past the frontend boundary. Per spec
-///   §8.3.8, inside `a.b.c` the form `(import [super [...]])` resolves to `a.b`.
-///   The path is needed to do that rewrite. It is also preserved on the
-///   returned `ExtractedDeclarations.path`.
+///   resolution at parse time: inside `a.b.c` the form
+///   `(import [super [...]])` reads as `ModuleReference::Parent` of `a.b`
+///   (spec §8.3.8), and `super` in a top-level module is a located error. No
+///   `ImportSpec` or `ExportSpec` holds the spelling `super`. The path is also
+///   preserved on the returned `ExtractedDeclarations.path`.
 /// - `sexps` — the parsed source forms in source order.
 ///
 /// # Returns
@@ -118,7 +120,7 @@ pub fn extract_module_declarations(
                 // `"mod" | "mod-" | "import" | "export" | "platform"` — a head
                 // added to `classify_head` alone would otherwise be rejected by
                 // `build_form` as "must be peeled" while never being peeled here.
-                if let Sexp::Symbol(head, _) = &elems[0]
+                if let Sexp::Symbol(head, _, _) = &elems[0]
                     && let HeadKind::StructuralDecl(kind) = classify_head(head)
                 {
                     match kind {
@@ -130,7 +132,7 @@ pub fn extract_module_declarations(
                             let pairs =
                                 parse_pair_form(elems, *span, containing_module, PairForm::Import)?;
                             import_specs.extend(pairs.into_iter().map(|pair| ImportSpec {
-                                module_path: pair.module_path,
+                                module: pair.module,
                                 alias: pair.alias,
                                 names: pair.names,
                                 span: pair.span,
@@ -140,7 +142,7 @@ pub fn extract_module_declarations(
                             let pairs =
                                 parse_pair_form(elems, *span, containing_module, PairForm::Export)?;
                             export_specs.extend(pairs.into_iter().map(|pair| ExportSpec {
-                                module_path: pair.module_path,
+                                module: pair.module,
                                 alias: pair.alias,
                                 names: pair.names,
                                 span: pair.span,
@@ -188,6 +190,9 @@ fn parse_mod_decl(
     }
 
     let name = expect_symbol(&elems[1], "mod declaration name")?;
+    // A module name is a binder (spec §5 binder positions), so a reserved word
+    // is refused here (spec §2.9).
+    crate::ast_builder::reject_reserved_binder_name(&name, elems[1].span())?;
 
     // spec §5.8: the module name MUST be a simple symbol — "not qualified, not
     // dotted". A `/` (module qualifier) or `.` (dotted path) in a `mod`/`mod-`
@@ -196,11 +201,12 @@ fn parse_mod_decl(
     // declaration head), so it enforces its own simple-symbol rule at this seam
     // and rejects `.` as well as `/` (design/frontend/binder-head-reject.md §8).
     // Covers both `mod` and `mod-` (single shared parser).
-    if name.contains('/') || name.contains('.') {
+    if !is_simple_module_name(&name) {
         return Err(CranelispError::ModuleError {
             message: format!(
-                "'{name}' is not a valid module name — a `mod`/`mod-` head must be a \
-                 simple symbol, not qualified (`/`) or dotted (`.`) (spec §5.8)"
+                "'{}' is not a valid module name — a `mod`/`mod-` head must be a \
+                 simple symbol, not qualified (`/`) or dotted (`.`) (spec §5.8)",
+                crate::ast_builder::shown_definition_name(&name)
             ),
             location: ErrorLocation::from_span_file(elems[1].span(), None),
         });
@@ -246,7 +252,7 @@ impl PairForm {
 /// One parsed `module-spec names-list` pair, before it is wrapped in the
 /// form's record (`ImportSpec` or `ExportSpec`).
 struct DeclPair {
-    module_path: ModuleFullPath,
+    module: ModuleReference,
     alias: Option<ModuleName>,
     names: ImportNames,
     span: Span,
@@ -268,8 +274,7 @@ fn module_err(message: String, span: Span) -> CranelispError {
 /// `(export [module-spec names-list ...])` into its pairs, in source order.
 ///
 /// `containing_module` is the path of the module whose source contains the
-/// form; it is required to rewrite `super` to the parent module path (spec
-/// §8.3.8), for both forms.
+/// form; each specifier is read against it (spec §8.3.8), for both forms.
 fn parse_pair_form(
     elems: &[Sexp],
     span: Span,
@@ -293,41 +298,53 @@ fn parse_pair_form(
     let mut pairs = Vec::new();
     let mut i = 0;
     while i < items.len() {
-        let (module_path, alias, mod_span) = parse_module_spec(&items[i], containing_module, form)?;
+        let spec = parse_module_spec(&items[i], containing_module, form)?;
         i += 1;
         let Some(names_sexp) = items.get(i) else {
             return Err(module_err(
-                format!("{noun}: missing names list after module '{module_path}'"),
+                format!("{noun}: missing names list after module '{}'", spec.written),
                 span,
             ));
         };
         let names = parse_names_list(names_sexp, form)?;
         i += 1;
         pairs.push(DeclPair {
-            module_path,
-            alias,
+            module: spec.module,
+            alias: spec.alias,
             names,
-            span: mod_span.merge(names_sexp.span()),
+            span: spec.span.merge(names_sexp.span()),
         });
     }
     Ok(pairs)
 }
 
+/// One parsed module specifier.
+struct ModuleSpec {
+    /// The module, as read by [`ModuleReference::read`].
+    module: ModuleReference,
+    /// The path as written, for diagnostics that name the module.
+    written: String,
+    alias: Option<ModuleName>,
+    span: Span,
+}
+
 /// Parse a module specifier: a module path, `super`, or `(path alias)`.
 ///
-/// The path is a reference and may be dotted. `super` is rewritten here to the
-/// parent of `containing_module` (spec §8.3.8): inside `a.b.c` it is `a.b`, and
-/// in a root module it is a located error. No returned path is the literal
-/// `"super"` (BC invariant 3). The alias is a binder (spec §8.3.4, which covers
-/// export mount aliases too) and rejects a qualified or dotted spelling.
+/// The written path, bare or the first half of `(path alias)`, is read
+/// through [`ModuleReference::read`], the one reading of a written module path
+/// (`design/frontend/modules.md` §3.1): `super` is `Parent` of the containing
+/// module's parent, any other spelling a `Path` as written, and `super` in a
+/// top-level module, which names no module, is a located error here. The
+/// alias is a binder (spec §8.3.4, which covers export mount aliases too) and
+/// rejects a qualified or dotted spelling.
 fn parse_module_spec(
     sexp: &Sexp,
     containing_module: &ModuleFullPath,
     form: PairForm,
-) -> Result<(ModuleFullPath, Option<ModuleName>, Span), CranelispError> {
+) -> Result<ModuleSpec, CranelispError> {
     let noun = form.noun();
-    let (written_path, alias, span) = match sexp {
-        Sexp::Symbol(name, span) => (name.clone(), None, *span),
+    let (written, alias, span) = match sexp {
+        Sexp::Symbol(name, span, _) => (name.clone(), None, *span),
         Sexp::List(elems, span) => {
             if elems.len() != 2 {
                 return Err(module_err(
@@ -341,6 +358,7 @@ fn parse_module_spec(
             }
             let module = expect_symbol(&elems[0], "module path in alias")?;
             let alias = expect_symbol(&elems[1], "alias name")?;
+            crate::ast_builder::reject_reserved_binder_name(&alias, elems[1].span())?;
             crate::ast_builder::reject_qualified_binder_head(&alias, elems[1].span())?;
             (module, Some(ModuleName::from(alias)), *span)
         }
@@ -356,23 +374,21 @@ fn parse_module_spec(
         }
     };
 
-    let module_path = if written_path == "super" {
-        match containing_module.as_ref().rsplit_once('.') {
-            Some((parent, _)) => parent.to_string(),
-            None => {
-                return Err(module_err(
-                    format!(
-                        "'super' {noun} used in top-level module '{}' (no parent)",
-                        containing_module.as_ref()
-                    ),
-                    span,
-                ));
-            }
-        }
-    } else {
-        written_path
+    let Some(module) = ModuleReference::read(containing_module, &written) else {
+        return Err(module_err(
+            format!(
+                "'{written}' {noun} used in top-level module '{}' (no parent)",
+                containing_module.as_ref()
+            ),
+            span,
+        ));
     };
-    Ok((ModuleFullPath::from(module_path), alias, span))
+    Ok(ModuleSpec {
+        module,
+        written,
+        alias,
+        span,
+    })
 }
 
 /// Parse a names list (spec §8.3, §8.3.11; design/frontend/modules.md §2.1).
@@ -395,7 +411,7 @@ fn parse_names_list(sexp: &Sexp, form: PairForm) -> Result<ImportNames, Cranelis
     };
     match items.as_slice() {
         [] => Ok(ImportNames::None),
-        [Sexp::Symbol(only, _)] if only == "*" => Ok(ImportNames::Glob),
+        [Sexp::Symbol(only, _, _)] if only == "*" => Ok(ImportNames::Glob),
         _ => items
             .iter()
             .map(|item| parse_entry(item, form))
@@ -418,7 +434,7 @@ fn parse_names_list(sexp: &Sexp, form: PairForm) -> Result<ImportNames, Cranelis
 /// splitter. Anything else is a located module error at the element.
 fn parse_entry(item: &Sexp, form: PairForm) -> Result<ImportEntry, CranelispError> {
     match item {
-        Sexp::Symbol(written, span) => {
+        Sexp::Symbol(written, span, _) => {
             if let Some(parent) = written.strip_suffix(".*") {
                 return parse_member_glob(parent, written, *span, form);
             }
@@ -505,7 +521,7 @@ fn parse_rename(parts: &[Sexp], span: Span, form: PairForm) -> Result<ImportEntr
         ));
     };
     let rename_symbol = |sexp: &Sexp, role: &str| match sexp {
-        Sexp::Symbol(name, span) => Ok((name.clone(), *span)),
+        Sexp::Symbol(name, span, _) => Ok((name.clone(), *span)),
         other => Err(module_err(
             format!(
                 "{noun}: the {role} of a renamed entry `(source local)` must be a symbol, got {}",
@@ -526,6 +542,7 @@ fn parse_rename(parts: &[Sexp], span: Span, form: PairForm) -> Result<ImportEntr
         ));
     }
     reject_qualified_entry_source(&source, source_span, form)?;
+    crate::ast_builder::reject_reserved_binder_name(&local, local_span)?;
     crate::ast_builder::reject_qualified_binder_head(&local, local_span)?;
     Ok(ImportEntry::Name {
         source: source.into(),
@@ -547,17 +564,21 @@ fn parse_platform(elems: &[Sexp], span: Span) -> Result<PlatformSpec, CranelispE
     }
 
     let name = expect_symbol(&elems[1], "platform declaration name")?;
+    // A platform name is a binder (spec §5 binder positions, §5.10), so a
+    // reserved word is refused here (spec §2.9).
+    crate::ast_builder::reject_reserved_binder_name(&name, elems[1].span())?;
 
     // The platform name composes the `platform.<name>` module path, so a
     // qualified (`/`) or dotted (`.`) name would corrupt that composition — it
     // MUST be a simple symbol. Same simple-symbol guard as the `mod`/`mod-` head
     // (spec §5.8 model; §5.10 needs the "not qualified, not dotted" wording,
     // tracked in FIXME 0660 / /spec rider). Same diagnostic family.
-    if name.contains('/') || name.contains('.') {
+    if !is_simple_module_name(&name) {
         return Err(CranelispError::ModuleError {
             message: format!(
-                "'{name}' is not a valid platform name — a `platform` head must be a \
-                 simple symbol, not qualified (`/`) or dotted (`.`) (spec §5.10)"
+                "'{}' is not a valid platform name — a `platform` head must be a \
+                 simple symbol, not qualified (`/`) or dotted (`.`) (spec §5.10)",
+                crate::ast_builder::shown_definition_name(&name)
             ),
             location: ErrorLocation::from_span_file(elems[1].span(), None),
         });
@@ -570,10 +591,17 @@ fn parse_platform(elems: &[Sexp], span: Span) -> Result<PlatformSpec, CranelispE
 // helpers
 // ---------------------------------------------------------------------------
 
+/// Whether a declared module's or platform's name is a simple symbol source can
+/// spell (spec §1.4.9, §5.8, §5.10): not qualified, not dotted, not an operator.
+fn is_simple_module_name(name: &str) -> bool {
+    !name.contains(['/', '.'])
+        && crate::ast_builder::spelled_definition_name(name) == Some(SymbolSpelling::Word)
+}
+
 /// Extract a string from a Symbol sexp, or return an error.
 fn expect_symbol(sexp: &Sexp, context: &str) -> Result<String, CranelispError> {
     match sexp {
-        Sexp::Symbol(name, _) => Ok(name.clone()),
+        Sexp::Symbol(name, _, _) => Ok(name.clone()),
         other => Err(CranelispError::ModuleError {
             // Render the offending form via its canonical single-line source
             // form (`Sexp::format_flat`) — NOT `{:?}`, which would leak a Debug

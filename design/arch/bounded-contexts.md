@@ -56,7 +56,7 @@ expansion.
 - Synthetic-span allocation for compiler-generated forms.
 
 **Out of scope.** Type inference (typecheck); macro recognition and execution
-(binary, through the types resolution primitive and `MacroExpander`); module
+(binary, over the types resolution primitive); module
 loading (binary); code generation (backend); language definition (`spec`).
 
 **What crosses the boundary.** Source text in; `Sexp`, AST values, `ParsedEntry`
@@ -73,10 +73,13 @@ recognition and execution live elsewhere.
 2. **No code generation, no macro recognition or execution.** The frontend never
    names backend, primitives or intrinsics, looks up no macro entry and calls no
    compiled clause.
-3. **`super` is resolved at parse.** Neither `ImportSpec.module_path` nor
-   `ExportSpec.module_path` contains a literal `super` after parsing;
-   resolution uses the parsing module's own path. Spec §8.4 gives exports the
-   import grammar, so one specifier parser serves both.
+3. **`super` is resolved at parse, and stays told apart.** A spec's module
+   is a `ModuleReference`: `Parent` holds the resolved parent path, `Path` a
+   written one, and no spec holds the spelling `super`. The parser reads the
+   written path through `cranelisp_types::ModuleReference::read`, the one
+   reader of that spelling, with the parsing module's own path. Spec §8.4
+   gives exports the import grammar, so one specifier parser serves both
+   ([row MP-1c](interfaces.md#a-specs-module-is-a-typed-reference-row-mp-1c)).
 4. **Synthetic spans are unique** within a session (`next_synthetic_span` is
    monotonic).
 5. Retired — the expansion fixpoint bound is the binary's expand loop
@@ -190,8 +193,10 @@ the unioned `View` read surface is types-owned because it has several.
    non-empty set marks a constrained template, monomorphised at its uses.
 7. **Error rollback is the staging drop.** There is no snapshot/restore
    primitive. The type-variable counter is monotonic and is not rolled back.
-8. **A missing module surfaces as `CheckError::Gap`** — the only cross-module
-   concern typecheck has. It never blocks, schedules, loads or registers a
+8. **A missing module, or a member absent from another module, surfaces as
+   `CheckError::Gap`** — the only cross-module concern typecheck has. The
+   binary decides from live state whether to load or to report the member
+   absent. It never blocks, schedules, loads or registers a
    module. It follows module aliases; it does not populate them.
 9. **No session or scheduler dependency** — a pure function of its inputs.
 10. **Module locality ([Principle 17](principles/17-module-locality-in-typecheck.md)).**
@@ -204,7 +209,7 @@ the unioned `View` read surface is types-owned because it has several.
     the accessor only. This is the structural precondition of invariant 2.
 11. **Typecheck never sees a macro invocation.** Recognition, execution and
     checkpoint publication are the binary's, over the types resolution
-    primitive and `MacroExpander`; `check_forms` receives fully expanded
+    primitive and its own executor; `check_forms` receives fully expanded
     non-macro forms and holds no expander (§6;
     [macro availability](macro-availability-model.md),
     [macro expansion ownership](macro-expansion-ownership.md)).
@@ -524,6 +529,7 @@ populations, each with one source of its call convention:
 | `vec-set-copy-scalar`, `vec-push-copy-scalar` | Borrow the source Vec; the element is a word the Vec stores and never reads; return a fresh Vec |
 | `vec-push-grow` | Takes the uniquely owned Vec and the new element, with its reference when it is counted; returns the same Vec |
 | `runtime/dealloc`, `runtime/vec_drop_scalar`, `runtime/vec_drop_counted`, `runtime/free_io_node`, `cranelisp_ivar_dealloc` | Teardown tails, called only after the caller's decrement reached zero; they free the allocation rather than release a reference. `runtime/vec_drop_counted` first releases each live element through the element glue it is passed |
+| `runtime/drain_discharge` | Takes a word and the discharge that releases what it owns; an emitted caller passes a zero-count block's base. The entry reads nothing through the word. Each pair's discharge runs exactly once, on the calling thread, before that thread's outermost drain returns, last recorded first. It is callable whenever the runtime can release a value on the thread, thread teardown included |
 | `runtime/rc_dec_check` | Reads the count word; no ownership effect |
 
 The backend selects the scalar or the counted Vec entry, and the `_int`,
@@ -732,7 +738,9 @@ and restore among them, take no counted heap argument.
     has a named owner.** The header stays two words, so there is no generic deep
     release of an untyped word: `consume_shallow` is shallow and each
     `consume_*` owns one known layout. Generated values are released by
-    backend's type-directed glue at any depth. Replacement inside generated code
+    backend's type-directed glue at any depth: glue hands a nested release to
+    the thread's drain, `runtime/drain_discharge`, so stack use does not grow
+    with a value's depth. Replacement inside generated code
     (a tail-call parameter overwrite) releases the superseded value through the
     same glue unless ownership moves forward. A forced `Pure` retains its
     payload for the result while the node keeps its own reference, so a repeated
@@ -1001,8 +1009,8 @@ and watcher state cannot cross-contaminate.
   types table executes ([symbol-table lifecycle](symbol-table-lifecycle.md)).
   Candidate work is isolated until publication
   ([design](../int/int.md#67-public-candidate-exposure--the-export-closure-gate)).
-- **Macro execution and source-ordered checkpoints.** The binary implements
-  `MacroExpander` and owns the expansion loop that runs before `check_forms`.
+- **Macro execution and source-ordered checkpoints.** The binary owns
+  macro execution and the expansion loop that runs before `check_forms`.
   Each direct or expansion-produced `defmacro` is prepared, compiled and
   published as one module-local checkpoint before later forms expand. A failed
   checkpoint exposes nothing; a successful one survives later failures.
@@ -1308,7 +1316,9 @@ newtypes; spans, errors and warnings; shared constants. Narrative companion:
   check it atomically.
 - **Module aliases are session-level**, keyed by owner and name through the one
   types key function, and looked up by a referring-module-scoped walk
-  ([scoped module aliases](module-alias-scoped-lookup.md)). Module path,
+  ([scoped module aliases](module-alias-scoped-lookup.md)). The walk is also
+  the one reading of a written module path: `super` is the referring
+  module's parent through no alias, and no module in a top-level one. Module path,
   in-module symbol and receiver-pinned type name remain three distinct keying
   domains.
 - **Resolution is a types-owned query.** `ResolutionScope` performs the import,
@@ -1341,6 +1351,16 @@ newtypes; spans, errors and warnings; shared constants. Narrative companion:
     resolve differently. A wrong grant there is silent, because the callee is
     gone. The pass's design names each such case with its falsifier, and the
     claim stays asserted until each falsifier runs as a committed test.
+- **A reference says where it is read.** `Sexp::Symbol`, `Expr::Var`,
+  `SymbolRef`, `TypeRef` and `TraitRef` carry a `ReferenceScope`: the
+  enclosing context, or a named module's top level. `Sexp` carries it on
+  every symbol because a macro handles a form as data; only a reference
+  position reads it. The scope is part of equality and no part of printing
+  ([macro expansion ownership §1.1](macro-expansion-ownership.md#11-whose-names-an-expansion-holds)).
+- **After typecheck a variable is its verdict.** `MonoExpr::Var` holds a
+  `VarRef` and no spelling, so no reader of a monomorphic body can decide
+  local or global from a name
+  ([safety register R26](safety-invariants.md#4-the-foundational-invariant-register)).
 - **The type decides how a sum-type value is held.** Types derives one
   representation case for each sum type from its constructors and one private
   inline policy; every producer and reader in every context asks it, and none
@@ -1357,6 +1377,13 @@ newtypes; spans, errors and warnings; shared constants. Narrative companion:
   without a position would let any producer exempt itself and pass those
   guards unlocated. The one refusal the spec exempts is carried outside the
   type (§6, known architectural constraints).
+- **An error's presented position is fixed once, against its own text.**
+  A span is a byte range of the producer's text. `CranelispError::locate_in`
+  records the line, the column and the span in Unicode scalar values together,
+  where that text is in hand, and the first text wins. `Display` prints the
+  scalar span from then on, so presentation converts nothing and reads no
+  file. The binary is the one caller and owes the right text
+  ([row EL-2](interfaces.md#an-errors-position-is-fixed-in-its-text-row-el-2)).
 - **Trait implementations split by placement.** The discovery shell lives in the
   trait's defining module under a keyed name and points at the writer's module,
   which holds the method bodies and their slots. Importers follow the trait
@@ -1386,8 +1413,7 @@ newtypes; spans, errors and warnings; shared constants. Narrative companion:
   or the `test-support` feature, and the production baseline is generated
   without it.
 - **Marker traits** (`CodeStore`, `LinkerStore`) keep this crate ignorant of
-  backend and runtime concrete state; `MacroExpander` is the execution callback
-  the binary implements.
+  backend and runtime concrete state.
 
 **Out of scope.** Anything that would invert the dependency graph (Cranelift,
 JIT or linker types, the concrete code carrier); orchestration; runtime

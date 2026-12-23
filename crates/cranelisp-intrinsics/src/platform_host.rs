@@ -58,7 +58,9 @@ pub(crate) fn host_callbacks() -> HostCallbacks {
 ///
 /// A later registration of the same key replaces this one. The replaced
 /// owner is dropped after the map is unlocked, and a release already running
-/// keeps its own clone until it returns. The map is never cleared.
+/// keeps its own clone until its work is done: it has returned and the
+/// thread's drain has discharged every pair it recorded. The map is never
+/// cleared.
 ///
 /// # Safety
 ///
@@ -158,9 +160,37 @@ pub(crate) extern "C" fn release(base: i64, type_key: *const u8, type_key_len: u
             as *const AtomicI64)
     };
     count.store(1, Ordering::Relaxed);
+    let pending = Box::new(PendingRelease {
+        base,
+        release,
+        retention,
+    });
+    crate::drop::drain_discharge(Box::into_raw(pending) as i64, run_pending_release);
+}
+
+/// A release the callback hands to the drain with the retention that keeps
+/// its code mapped. It is not a heap block: the drain carries its address.
+struct PendingRelease {
+    base: i64,
+    release: extern "C" fn(i64),
+    /// Held, never read: dropped with the box, after the release's pairs.
+    #[allow(dead_code)]
+    retention: Retention,
+}
+
+/// Runs inside a drain. Records the retention's drop before it enters the
+/// release, so every pair the release records is discharged first.
+extern "C" fn run_pending_release(pending: i64) {
+    // SAFETY: `pending` is the box `release` leaked; it lives until
+    // `drop_pending_release`, recorded next, takes it back.
+    let PendingRelease { base, release, .. } = *unsafe { &*(pending as *const PendingRelease) };
+    crate::drop::drain_discharge(pending, drop_pending_release);
     release(base);
-    // The release's code stays mapped until it has returned.
-    drop(retention);
+}
+
+extern "C" fn drop_pending_release(pending: i64) {
+    // SAFETY: the box `release` leaked, taken back once, after its release.
+    drop(unsafe { Box::from_raw(pending as *mut PendingRelease) });
 }
 
 #[cfg(test)]

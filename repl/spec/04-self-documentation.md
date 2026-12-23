@@ -122,9 +122,32 @@ Constructor names under `match:` are unqualified bare names. Trait names under `
 | related trait impls | [Tested+Neg tests/repl_introspection::bare_type_lookup_includes_match_section] |
 
 #### 4.1.4 Traits (deftrait)
-<!-- coverage: [Tested tests/repl_introspection::bare_trait_lookup_includes_defn_section] -->
+<!-- coverage: [Uncovered S130 — was tests/repl_introspection::bare_trait_lookup_includes_defn_section] -->
 
 Primary line plus related symbols. Classification `deftrait`. Related symbols show method names under `defn:` and implementing types under `impl:`. The examples illustrate display layout, not required library contents or operator placement.
+
+For a trait with declared parameters, the primary line MUST put its declared
+head immediately after `; deftrait`, separated by one space. The head uses
+the unqualified trait name and declared parameter spelling, preserving the
+brackets of an impl-fixed parameter: `(Lookup [a])` versus `(Functor f)`.
+If a docstring is present, its first line MUST follow the head with ` - `.
+A plain trait keeps its existing primary line, without an appended head.
+This format applies to definition confirmation (§1.3), bare-name entry and
+the shared symbol-inspection display, including `/sig` (§3.8).
+[Uncovered S130 — was tests/repl_introspection::bare_trait_lookup_includes_defn_section]
+
+For example, the primary lines for parameterised traits are:
+
+```clojure
+user> Lookup
+:user/Lookup ; deftrait (Lookup [a])
+user> Functor
+:user/Functor ; deftrait (Functor f)
+```
+
+With the docstring `Map over a constructor`, the latter primary line is
+`:user/Functor ; deftrait (Functor f) - Map over a constructor`.
+Plain-trait examples retain their existing layout:
 
 ```
 user> Display

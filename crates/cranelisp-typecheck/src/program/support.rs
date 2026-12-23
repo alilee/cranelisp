@@ -1,5 +1,5 @@
 use super::*;
-use cranelisp_types::Scheme;
+use cranelisp_types::{Scheme, is_macro_clause_name};
 
 /// The callee identity a collector reads: the canonical `FQSymbol` of the
 /// `VarRef::Global` verdict recorded at `callee_span`, or `None` for a local
@@ -163,20 +163,42 @@ pub(crate) fn for_each_child_expr_mut(expr: &mut Expr, mut f: impl FnMut(&mut Ex
 }
 
 /// Rename the bare `Expr::Var` at exactly `target_span` to `new_name`
-/// (FIXME 0374 — fn-value-argument monomorphisation). Used to redirect a
-/// polymorphic fn-value reference (`mk`) to its minted concrete mono instance
-/// (`mk$Int`) in a stored AST so the backend's `compile_fn_as_value` takes the
-/// concrete (slotted) instance's GOT slot. Matches on span identity so only the
-/// exact fn-value occurrence is renamed, never another use of the same name.
+/// (FIXME 0374 — fn-value-argument monomorphisation), so a definition's
+/// stored AST spells the instance its verdict names. Matches on span
+/// identity so only the exact fn-value occurrence is renamed, never another
+/// use of the same name.
 pub(crate) fn rename_var_at_span(expr: &mut Expr, target_span: Span, new_name: &Symbol) {
-    if let Expr::Var { name, span, .. } = expr
+    // The new name is a storage key of the current module, so the renamed
+    // reference is read there (typecheck §3.10).
+    if let Expr::Var {
+        name, span, scope, ..
+    } = expr
         && *span == target_span
     {
         *name = new_name.clone();
+        *scope = cranelisp_types::ReferenceScope::Enclosing;
         return;
     }
     for_each_child_expr_mut(expr, |child| {
         rename_var_at_span(child, target_span, new_name)
+    });
+}
+
+/// Drop the trait resolution of the `Expr::Var` at exactly `reference`, whose
+/// verdict now names a concrete instance.
+pub(crate) fn clear_value_resolution_at_span(expr: &mut Expr, reference: Span) {
+    if let Expr::Var {
+        span,
+        resolved_call,
+        ..
+    } = expr
+        && *span == reference
+    {
+        *resolved_call = None;
+        return;
+    }
+    for_each_child_expr_mut(expr, |child| {
+        clear_value_resolution_at_span(child, reference)
     });
 }
 
@@ -225,8 +247,8 @@ pub(super) fn annotate_expr_from_maps(
     }
 
     // Set resolved_call on Apply nodes (call position) AND Var nodes (value
-    // position — spec §7.6 trait-method-as-value, resolved by
-    // `resolve_value_position_trait_methods`) from method_resolutions.
+    // position — spec §7.6 trait-method-as-value, settled by
+    // `retry_trait_uses`) from method_resolutions.
     match expr {
         Expr::Apply {
             resolved_call,
@@ -327,11 +349,11 @@ pub(crate) fn build_concrete_codegen_view(
                 apply_refs,
             ) {
                 Ok(mono_body) => mono_body,
-                Err(cranelisp_types::ViewBuildError::NotConcrete(reason)) => {
+                Err(cranelisp_types::ViewBuildError::NotConcrete(_)) => {
                     return Err(CranelispError::TypeError {
                         message: format!(
-                            "ambiguous type in codegen view of `{name}`: residual {reason:?} \
-                             remains after parameter defaulting"
+                            "ambiguous type in codegen view of `{name}`: a residual type \
+                             variable remains after parameter defaulting"
                         ),
                         location: ErrorLocation::from_span(defaulted.span),
                     });
@@ -403,7 +425,7 @@ pub(crate) fn default_residual_parameters(
             Type::Var(id) if below_root && !parameter_vars.contains(id) => {
                 if constrained.contains(id) {
                     return Err(CranelispError::TypeError {
-                        message: format!("cannot default constrained residual type variable t{id}"),
+                        message: "cannot default a constrained residual type variable".to_string(),
                         location: ErrorLocation::from_span(span),
                     });
                 }
@@ -486,7 +508,7 @@ pub(crate) fn annotate_variant_from_maps(
 /// (e.g., `Double.double$Int`, `Num.+$Int`, `Countable.count-plus$Int`).
 ///
 /// This is used to distinguish annotated defns produced by `check_impl_method`
-/// from user-written or REPL-synthetic defns (`__expr`), so that the
+/// from user-written or REPL-synthetic defns, so that the
 /// "skip re-inference" fast path only applies to trait impl methods.
 pub(super) fn is_trait_impl_mangled_name(name: &str) -> bool {
     // Trait-impl mangled names contain exactly one '.' followed by a '$'
@@ -502,20 +524,6 @@ pub(super) fn is_trait_impl_mangled_name(name: &str) -> bool {
     false
 }
 
-/// Returns true if `name` is a synthesised macro-clause defn — the
-/// `__macro_{macro}_clause_{idx}` shape produced by
-/// `cranelisp_frontend::synthesize_macro_clause_defn`. Typecheck checks each
-/// clause body as an ordinary `defn`; this predicate recovers the "I am inside
-/// a macro clause body" context from the defn name alone, so no clause-body
-/// flag has to be threaded through the inference signatures.
-pub(super) fn is_macro_clause_defn_name(name: &str) -> bool {
-    // Shape: __macro_{macro}_clause_{idx}. The `_clause_` infix plus the
-    // `__macro_` prefix together are specific enough to never collide with a
-    // user-authored or REPL-synthetic defn name (which never carry the
-    // double-underscore `__macro_` prefix from the frontend synthesiser).
-    name.starts_with("__macro_") && name.contains("_clause_")
-}
-
 /// Enrich a bare "undefined variable" body-resolution error into the §6
 /// macro-availability diagnostic when the failing resolution happened inside a
 /// `defmacro` clause body.
@@ -529,6 +537,9 @@ pub(super) fn is_macro_clause_defn_name(name: &str) -> bool {
 /// diagnostic, preserving the offending symbol name (callers substring-match on
 /// it) and naming the dependency-module rule.
 ///
+/// The clause is known by its key alone, so no flag has to be threaded through
+/// the inference signatures.
+///
 /// Any non-undefined-variable error (or an error against a non-macro-clause
 /// defn) passes through unchanged.
 pub(super) fn enrich_macro_clause_resolution_error(
@@ -536,7 +547,7 @@ pub(super) fn enrich_macro_clause_resolution_error(
     err: CranelispError,
 ) -> CranelispError {
     const PREFIX: &str = "undefined variable: ";
-    if !is_macro_clause_defn_name(defn_name) {
+    if !is_macro_clause_name(defn_name) {
         return err;
     }
     if let CranelispError::TypeError { message, location } = &err
@@ -609,42 +620,6 @@ pub(crate) fn mangle_type(ty: &Type) -> String {
     }
 }
 
-/// Check if two concrete types are compatible (for overload resolution).
-pub(super) fn types_compatible(a: &Type, b: &Type) -> bool {
-    match (a, b) {
-        (Type::Int, Type::Int)
-        | (Type::Bool, Type::Bool)
-        | (Type::String, Type::String)
-        | (Type::Float, Type::Float) => true,
-        (Type::Fn(p1, r1), Type::Fn(p2, r2)) => {
-            p1.len() == p2.len()
-                && p1
-                    .iter()
-                    .zip(p2.iter())
-                    .all(|(a, b)| types_compatible(a, b))
-                && types_compatible(r1, r2)
-        }
-        (Type::ADT(n1, a1), Type::ADT(n2, a2)) => {
-            n1 == n2
-                && a1.len() == a2.len()
-                && a1
-                    .iter()
-                    .zip(a2.iter())
-                    .all(|(a, b)| types_compatible(a, b))
-        }
-        (Type::TyConApp(id1, a1), Type::TyConApp(id2, a2)) => {
-            id1 == id2
-                && a1.len() == a2.len()
-                && a1
-                    .iter()
-                    .zip(a2.iter())
-                    .all(|(a, b)| types_compatible(a, b))
-        }
-        (Type::Var(_), _) | (_, Type::Var(_)) => true, // Unresolved — assume compatible
-        _ => false,
-    }
-}
-
 /// The outcome of matching an overloaded call's concrete args against the
 /// registered variants of its base name.
 pub(crate) enum OverloadSelection<'v> {
@@ -656,9 +631,8 @@ pub(crate) enum OverloadSelection<'v> {
     Ambiguous(usize),
 }
 
-/// Select the overload variant whose parameter types are ALL `types_compatible`
-/// with `concrete_args` (arity filter + per-arg compatibility zip + unique
-/// match). This is the ONE overload-selection predicate (Principle 7),
+/// Select the overload variant whose parameter tuple unifies as a whole with
+/// `concrete_args` (monomorphisation §11.4), requiring a unique match. This is the ONE overload-selection predicate (Principle 7),
 /// consumed by BOTH `resolve_pending_overloads` (the drain — unifies the
 /// `Unique` winner, errors on `NoMatch`/`Ambiguous`) and
 /// `collect_pending_overload_result_vars` (the pre-drain read-only benign-var
@@ -671,11 +645,7 @@ pub(crate) fn select_unique_overload_variant<'v>(
     let matches: Vec<&(Vec<Type>, Type, Symbol)> = variants
         .iter()
         .filter(|(param_types, _ret, _mangled)| {
-            param_types.len() == concrete_args.len()
-                && param_types
-                    .iter()
-                    .zip(concrete_args.iter())
-                    .all(|(p, a)| types_compatible(p, a))
+            crate::overlap::parameter_tuples_unify(param_types, concrete_args)
         })
         .collect();
     match matches.as_slice() {

@@ -54,10 +54,18 @@
 use std::sync::atomic::AtomicPtr;
 use std::sync::{Arc, LazyLock};
 
-use cranelisp_types::{GOT_TABLE_SIZE, GotTable, ModuleFullPath, SymbolTable};
+use cranelisp_types::{GOT_TABLE_SIZE, GotTable, LinkerSymbol, ModuleFullPath, SymbolTable};
 
 pub(crate) mod abi_facts;
 pub(crate) mod adt;
+
+/// The slab's link symbol, written once for its export and its `GotTable`.
+/// It is a macro because `export_name` takes no `const`.
+macro_rules! primitives_got_symbol {
+    () => {
+        "__cranelisp_got_primitives"
+    };
+}
 
 /// The writable static slab backing the synthetic `primitives` module's GOT,
 /// exported under the canonical link-time symbol `__cranelisp_got_primitives`.
@@ -94,7 +102,7 @@ pub(crate) mod adt;
 /// The `cranelisp_init_primitives()` startup hook (`cranelisp-exe-bundle`)
 /// forces `PRIMITIVES_TABLE`'s `LazyLock` before user code runs, populating
 /// `UserExtern` slots with their harvested wrapper addresses.
-#[unsafe(export_name = "__cranelisp_got_primitives")]
+#[unsafe(export_name = primitives_got_symbol!())]
 pub static PRIMITIVES_GOT_SLAB: [AtomicPtr<u8>; GOT_TABLE_SIZE] =
     [const { AtomicPtr::new(std::ptr::null_mut()) }; GOT_TABLE_SIZE];
 
@@ -135,7 +143,10 @@ fn build_primitives_table() -> SymbolTable<(), ()> {
     // so the primitives GOT base is a link-time symbol and
     // `--link`-mode extern-primitive dispatch resolves at `ld` time. The slab
     // is process-static; exactly one `GotTable` is built over it here.
-    table.got = Arc::new(GotTable::with_static_backing(&PRIMITIVES_GOT_SLAB));
+    table.got = Arc::new(GotTable::with_static_backing(
+        &PRIMITIVES_GOT_SLAB,
+        LinkerSymbol::from(primitives_got_symbol!()),
+    ));
 
     let declarations = declarations::declarations();
     let _shims = declarations::harvest_shims(&declarations);

@@ -3,8 +3,13 @@
 **Status: current contract, implemented.** `arch` ruled it at S121 Phase 3; it
 is realized in `cranelisp-types`, `cranelisp-typecheck` and the binary.
 Alias-only import registration (spec §8.3.6), the last functional gap, was
-repaired in `bc675d86`. One obligation remains, a rustdoc repair `arch` owns
-(§5).
+repaired in `bc675d86`.
+
+**S130.** The walk reads `super` and may answer no module (§2.2). The
+user's ruling "D" retired the submodule short name
+([boundary types, row MP-1](interfaces.md#module-path-ambiguity-row-mp-1)):
+a child declaration installs no alias, and no writer in source writes one
+(§3).
 
 This document states how module aliases are keyed, written and looked up across
 crates. Exact signatures and caller obligations are the rustdoc of
@@ -33,13 +38,14 @@ The contract below states that model as keyed reads.
 ### 2.1 Storage — one key shape, one mint
 
 - Every alias entry is stored under `<owner>.<name>`, where `owner` is the
-  **declaring** module. This covers import aliases (§8.3.4, §8.3.6), export
-  mounts (§8.4.4) and submodule short names (§8.2.5).
+  **declaring** module. This covers import aliases (§8.3.4, §8.3.6) and
+  export mounts (§8.4.4). A child declaration (§8.2.5) installs no entry: a
+  written path to a child starts at the top level.
 - `cranelisp_types::module_alias_key` is the one key mint. An empty owner yields
   the bare alias.
 - `ModuleAliases` is the session-level map. It is derived state: the same
   writers rebuild it at restore from the persisted table fields that record
-  the declarations: `imports`, `submodules` and `exports`. The map is **not serialized**, so aliases
+  the declarations: `imports` and `exports`. The map is **not serialized**, so aliases
   themselves have no cache-schema contact.
 - A `ModuleAliases` newtype with a private interior was declined (Principle 6).
   It is the named successor if a writer ever appears outside the writer
@@ -48,12 +54,24 @@ The contract below states that model as keyed reads.
 ### 2.2 Lookup — a scoped segment walk of keyed probes
 
 `substitute_module_alias(module_aliases, referring_module, module_path)` applies
-§8.6.6 as keyed reads, with no iteration over the map:
+§8.6.6 as keyed reads, with no iteration over the map. It answers
+`Option<ModuleFullPath>`.
+
+**`super` is read first, and through no alias** (§8.3.8, §8.11.2.1).
+`ModuleReference::read` is the one reader of that spelling, as a whole path
+only. In a module with a parent the walk answers the parent, even beside an
+alias named like the parent's leading segment. In a top-level module it
+answers `None`: the path names no module, and a top-level `super.cl` does
+not supply one. A caller given `None` has no path in hand, so it looks up,
+loads and reports no module named `super`; `resolve` reports
+`ResolveError::NoParentModule`, which is not the load-and-retry signal.
+
+Any other path is walked:
 
 1. **Leading segment, referring scope.** Probe
    `module_alias_key(referring_module, first_segment)`. This makes `u/helper`
-   resolve after `(import [(main.util u) []])`, and `util/x` after
-   `(mod util)`, from the declaring module and only from it.
+   resolve after `(import [(main.util u) []])`, from the declaring module and
+   only from it.
 2. **Segment walk.** After any substitution, and for each further dot segment,
    probe `module_alias_key(resolved_prefix, next_segment)`. On a hit,
    substitute the entry's target for the matched prefix and continue. This is
@@ -61,10 +79,16 @@ The contract below states that model as keyed reads.
    §8.6.6's multi-hop "walks the alias chain" by construction. The shared
    `CHAIN_FOLLOW_DEPTH_LIMIT` bounds the walk: an alias cycle refuses rather
    than spins.
-3. **One visibility rule.** A probe whose owner equals `referring_module`
-   admits any visibility, because a module always sees its own declarations,
-   including its own private aliases spelled in full. Any other probe admits
-   `Visibility::Public` only (export mounts).
+3. **One visibility rule.** The leading probe admits any visibility: a
+   module sees its own import aliases. Every later probe admits
+   `Visibility::Public` only (export mounts), whoever reads, the owning module
+   included. A written path starts at the top level (§8.11.2.1), so a
+   module's own import alias `a` has no claim on its full path `m.a`, which
+   names its child `a`: the alias's key and the child's path are one text.
+   Until 2026-12-17 a later probe whose owner was the referring module
+   admitted a private entry, and `m.a/c` written in `m` read the alias's
+   target (cell AL3,
+   `tests/helpers/s130_inline_alias.rs::s130_al3_alias_cannot_capture_inner_component_of_full_path`).
 4. **No match → unchanged.** The path falls through to ordinary module
    resolution, so an *undeclared* alias stays the located
    `module '<x>' … not found` error. A blanket accept-before-slash is never
@@ -72,8 +96,9 @@ The contract below states that model as keyed reads.
 
 Precedence follows the spec:
 
-- An alias declared by the referring module shadows a same-named real module,
-  because §8.6.6 substitutes aliases before module lookup.
+- An import alias or mount declared by the referring module shadows a
+  same-named real module, because §8.6.6 substitutes aliases before module
+  lookup.
 - Duplicate-alias, duplicate-mount and mount-vs-submodule collisions are
   declaration-time §8.6.4-family errors owned by the definition seam: the
   binary's writer for that alias family (§3), which alone sees every
@@ -89,22 +114,24 @@ Precedence follows the spec:
 
 - `cranelisp-types` owns the map type, the key format (the mint) and the walk.
 - Writers own only *which* aliases exist. The binary declares them (imports,
-  submodule declarations and their restore); nothing else inserts.
+  export mounts and their restore); nothing else inserts.
 - Consumers own only the referring module they pass.
 - No caller re-derives the key format or re-walks segments (Principle 24
   corollary — the resolution product travels; Principle 7 — one mint).
 
 ## 3. Writers and consumers
 
-Writers verified against source on 2026-11-18 (`1790531f`); consumers on 2026-09-25.
+Writers verified against source on 2026-12-17 (the uncommitted S130 tree);
+consumers on 2026-09-25. Neither writer installs a `mod` declaration's
+short name: a child is reached by its full path or by an alias its parent
+declares (row MP-1).
 
 | Site | Kind | Notes |
 |---|---|---|
-| `src/imports.rs::install_import_alias` | writer — import aliases | The one import-alias writer; the named (`install_imports`), name-less (`handle_import`) and restore (`install_declared_aliases`) routes all call it. Writes `Private` entries; an alias the module also mounts to the same module stays the mount's `Public` entry. Keys through `module_alias_key`. |
-| `src/imports.rs::install_export_mount` | writer — export mounts (§5.1) | The one mount writer; the fresh (`src/process_form/dependency.rs`) and restore (`install_declared_aliases`) routes both call it. Writes `Public` entries. Keys through `module_alias_key`. |
-| `src/process_form/dependency.rs::register_submodule_alias` | writer — submodule short names, fresh | Keys through `module_alias_key`. |
-| `src/imports.rs::install_declared_aliases` | writer — submodule short names, restore | Keys through `module_alias_key`. |
-| `crates/cranelisp-types/src/resolve.rs::substitute_module_alias` | consumer (types-internal) | The one walk; the scope's qualified lookups call it with the query's current module. |
+| `src/imports.rs::ModuleRoutes::check_import_alias`, `CheckedRoute::write` | writer — import aliases | The check returns a `CheckedRoute` and the route's `write` is the one writer; only the check makes a route, so no alias is written unchecked. The fresh route (`install_imports`) and the restore route (`install_declared_aliases`) both call it. Writes `Private` entries; an alias the module also mounts to the same module stays the mount's `Public` entry, and the check returns nothing to write. Keys through `module_alias_key`. |
+| `src/imports.rs::ModuleRoutes::check_export_mount`, `CheckedRoute::write` | writer — export mounts (§5.1) | The same check and writer for a mount; the fresh route (`install_exports`) and the restore route both call it. Writes `Public` entries. Keys through `module_alias_key`. |
+| `src/imports.rs::install_declared_aliases` | restore route of both writers | Resolves each import and export spec through `SpecResolver`, and calls the two checks above and writes what they return; a `mod` declaration writes no entry. |
+| `crates/cranelisp-types/src/resolve.rs::substitute_module_alias` | consumer (types-internal) | The one walk; the scope's qualified lookups call it with the query's current module. Twelve callers across types, typecheck and the binary were counted at `cacc2f7a` ([S130 review §3.10](../../sprints/s130-architecture-review.md#310-row-mp-1-module-path-ambiguity)); each handles `None` in its own step. |
 | `crates/cranelisp-typecheck/src/checker.rs::normalize_self_qualified` | consumer | Passes the checker's current module. |
 | `src/process_form/macro_resolution.rs::recognize` | consumer — FQ-autoload boundary | Passes the module whose form is being processed. |
 | `src/repl/mod.rs::resolve_symbol_arg` | consumer | Passes the session's current module. |
@@ -134,7 +161,12 @@ is [alias-only import registration](../../tests/plan/s122-evidence-delta.md#alia
   - `referring_module_may_traverse_its_private_full_path_mount`;
   - `alias_walk_refuses_more_than_the_shared_depth_limit`;
   - `qualified_resolution_uses_referring_module_alias`;
-  - `referring_alias_precedes_same_spelled_real_module`.
+  - `referring_alias_precedes_same_spelled_real_module`;
+  - `a_written_module_path_reads_as_the_parent_a_path_or_no_module`;
+  - `the_walk_reads_super_as_the_parent_under_an_alias_named_like_the_parent`;
+  - `the_walk_answers_no_module_for_super_in_a_top_level_module`;
+  - `a_super_qualifier_resolves_in_a_child_and_is_refused_in_a_top_level_module`;
+  - `a_parentless_super_macro_head_is_a_hard_error`.
 - **Binary unit tier** (`src/process_form/tests.rs`):
   `alias_only_import_registers_alias_without_loading` and
   `null_import_registers_no_alias_and_loads_nothing`.
@@ -153,13 +185,13 @@ is [alias-only import registration](../../tests/plan/s122-evidence-delta.md#alia
   - two referring modules binding one alias name to different targets (unit
     tier only);
   - a bare submodule short-name reference (`(mod util)` then `util/x`),
-    fresh and warm.
+    fresh and warm. Ruling "D" makes this a refusal; its cells are in the
+    [S130 evidence delta](../../tests/plan/s130-evidence-delta.md).
 
-## 5. Outstanding obligation — `module_alias_key` rustdoc
+## 5. Writer families
 
-The rustdoc on `module_alias_key` describes the alias walk rather than the
-mint and contains a broken sentence. `arch` owns that source-rustdoc repair.
-It needs no public-API signature change.
+The `module_alias_key` rustdoc repair this section once held is done: the
+rustdoc states the mint (read 2026-12-15).
 
 ### 5.1 Export mounts
 

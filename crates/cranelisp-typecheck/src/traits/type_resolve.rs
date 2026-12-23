@@ -1,6 +1,6 @@
 use cranelisp_types::{
-    CranelispError, ErrorLocation, Span, Symbol, TraitDecl, TraitDeclInfo, TraitMethodKind,
-    TypeExpr, TypeName,
+    CranelispError, ErrorLocation, Span, Symbol, TraitDecl, TraitDeclInfo, TraitHead,
+    TraitMethodKind, TypeExpr, TypeName,
 };
 
 // ---------------------------------------------------------------------------
@@ -16,26 +16,32 @@ pub(super) fn impl_target_name(target: &cranelisp_types::TypeExpr) -> Option<&Ty
     target.head_ref().map(|r| &r.name)
 }
 
+/// The impl target's head reference, as written with its scope (spec §5.4
+/// guarantees a head on an impl target).
+pub(super) fn impl_target_ref(target: &cranelisp_types::TypeExpr) -> &cranelisp_types::TypeRef {
+    target
+        .head_ref()
+        .expect("spec §5.4: impl target lowers to Named or Applied")
+}
+
 /// Extract the head TypeName, panicking if absent — for sites where spec
 /// §5.4 guarantees a head name on the impl target.
 pub(super) fn impl_target_name_or_panic(target: &cranelisp_types::TypeExpr) -> &TypeName {
     impl_target_name(target).expect("spec §5.4: impl target lowers to Named or Applied")
 }
 
-/// The spelling under which an impl target's head resolves from
-/// `current_module`. A head qualified by another module keeps `module/name`,
-/// so that module decides it and an absent one becomes a `Type` gap (spec
-/// §8.5.4 edge 1). A bare or self-qualified head is the bare name, which keeps
-/// an in-cluster type visible through staging, as `resolve_type_expr_ctx` does.
-pub(super) fn impl_target_head_spelling(
-    target: &TypeExpr,
-    current_module: &cranelisp_types::ModuleFullPath,
+/// The spelling under which an impl target's head resolves from its
+/// referring module (the module compiled, or a template's own module). A head
+/// qualified by another module keeps `module/name`, so that module decides it
+/// and an absent one becomes a `Type` gap (spec §8.5.4 edge 1). A bare or
+/// self-qualified head is the bare name, which keeps an in-cluster type
+/// visible through staging, as `resolve_type_expr_ctx` does.
+pub(crate) fn impl_target_head_spelling(
+    head: &cranelisp_types::TypeRef,
+    referring: &cranelisp_types::ModuleFullPath,
 ) -> TypeName {
-    let head = target
-        .head_ref()
-        .expect("spec §5.4: impl target lowers to Named or Applied");
     match &head.module {
-        Some(module) if module != current_module => {
+        Some(module) if module != referring => {
             TypeName::from(format!("{module}/{}", head.name).as_str())
         }
         _ => head.name.clone(),
@@ -49,13 +55,15 @@ pub(super) fn impl_target_head_spelling(
 ///
 /// `TraitDeclInfo`/`TraitMethodSig`/`TypeExpr` carry no `PartialEq` derive
 /// (they live in `cranelisp-types`), so the match compares the surface that
-/// uniquely identifies a declaration: trait name, type-parameter list, and each
+/// uniquely identifies a declaration: trait name, the head's role, and each
 /// method's name + parameter arity. A retry re-submits the identical parsed
 /// decl, so all three agree; a conflicting redeclaration differs in at least
-/// one (a method renamed, added, dropped, or its arity changed).
+/// one (a method renamed, added, dropped, or its arity changed). A binder's
+/// spelling is not part of the interface (spec §7.1.6), so only the head's
+/// variant is compared.
 pub(super) fn trait_decl_matches(existing: &TraitDeclInfo, incoming: &TraitDecl) -> bool {
     existing.name == incoming.name
-        && existing.type_params == incoming.type_params
+        && std::mem::discriminant(&existing.head) == std::mem::discriminant(&incoming.head)
         && existing.methods.len() == incoming.methods.len()
         && existing
             .methods
@@ -78,12 +86,18 @@ pub(super) fn trait_decl_matches(existing: &TraitDeclInfo, incoming: &TraitDecl)
 /// Callers MUST have discriminated the kind first: a higher-kinded method (§7.2)
 /// is EXEMPT and never reaches this predicate (`register_trait_decl` routes the
 /// applied-con_var head to `register_hkt_trait` before the check).
-pub(super) fn method_mentions_self(method: &cranelisp_types::TraitMethodSig) -> bool {
-    method
-        .params
-        .iter()
-        .any(|(_, p)| type_expr_mentions_self(p))
-        || method_result_constraint(method).is_some_and(type_expr_mentions_self)
+///
+/// A parameter annotation `reads_as_bound` judges a bound, `:(Lookup self) b`,
+/// types its parameter with a fresh variable: its arguments type no value, so
+/// `self` written there is not an occurrence (traits §3.3.1).
+pub(super) fn method_mentions_self(
+    method: &cranelisp_types::TraitMethodSig,
+    reads_as_bound: impl Fn(&cranelisp_types::TypeRef) -> bool,
+) -> bool {
+    method.params.iter().any(|(_, p)| match p {
+        TypeExpr::Applied(head, _) if reads_as_bound(head) => false,
+        _ => type_expr_mentions_self(p),
+    }) || method_result_constraint(method).is_some_and(type_expr_mentions_self)
 }
 
 pub(super) fn method_result_constraint(
@@ -115,7 +129,23 @@ fn type_expr_mentions_self(texpr: &cranelisp_types::TypeExpr) -> bool {
         TypeExpr::FnType(params, ret) => {
             params.iter().any(type_expr_mentions_self) || type_expr_mentions_self(ret)
         }
-        TypeExpr::Named(_) | TypeExpr::TypeVar(_) | TypeExpr::Bounds(_) => false,
+        // A bound's arguments type no value, so `:(Lookup self) b` is not an
+        // occurrence (traits §3.3.1); its subject is a type variable.
+        TypeExpr::Named(_)
+        | TypeExpr::TypeVar(_)
+        | TypeExpr::Bounds(_)
+        | TypeExpr::BoundedVar(..) => false,
+    }
+}
+
+/// The constructor variables of a trait head: the one variable of a
+/// higher-kinded `(Functor f)` head, none for a `Plain` or `ImplFixed` head.
+/// An impl-fixed binder is not a constructor variable and does not alias the
+/// implementing type.
+pub(crate) fn constructor_params(head: &TraitHead) -> Vec<Symbol> {
+    match head {
+        TraitHead::Constructor(con) => vec![con.clone()],
+        TraitHead::Plain | TraitHead::ImplFixed(_) => Vec::new(),
     }
 }
 

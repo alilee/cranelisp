@@ -160,7 +160,7 @@ fn child_reads_the_environment_without_an_install() {
         return;
     }
     assert_eq!(value(Switch::Degree), Some("7"));
-    assert!(!is_set(Switch::DriveMode));
+    assert!(!is_set(Switch::ReactorBackstopMs));
 }
 
 // spec: design/intrinsics/process-lifecycle.md §2.1 — without an install, the
@@ -180,7 +180,10 @@ fn child_installs_then_reads_only_the_capture() {
     }
     install_values(&[(Switch::Degree, "3")]);
     assert_eq!(value(Switch::Degree), Some("3"));
-    assert!(!is_set(Switch::DriveMode), "launch environment leaked");
+    assert!(
+        !is_set(Switch::ReactorBackstopMs),
+        "launch environment leaked"
+    );
     // A capture after the install re-exports the installed set.
     assert_eq!(
         decode(&capture_runtime_switches()),
@@ -196,7 +199,7 @@ fn an_installed_capture_replaces_the_launch_environment() {
         "child_installs_then_reads_only_the_capture",
         &[
             ("CRANELISP_DEGREE", "7"),
-            ("CRANELISP_DRIVE_MODE", "server"),
+            ("CRANELISP_REACTOR_BACKSTOP_MS", "1500"),
         ],
     ));
 }

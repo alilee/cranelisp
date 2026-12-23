@@ -286,7 +286,7 @@ A lambda captures the values of all free variables referenced in its body -- var
 Top-level function names and builtins are NOT captured -- they are accessed via direct calls or the global function table.
 
 ### 4.5.2 Parameter Type Annotations
-<!-- coverage: [Tested+Neg tests/spec_03_types::annotated_params_int, tests/qualified_binder_expansion_0670::fn_param_qualified_binder_rejected_neg] -->
+<!-- coverage: [S130 — partial: Tested+Neg tests/spec_03_types::annotated_params_int, tests/qualified_binder_expansion_0670::fn_param_qualified_binder_rejected_neg — a concrete annotation and the binder rule; a trait annotation on a lambda parameter is refused today and its cell is allocated (S130 evidence delta §3.13, cell L1)] -->
 
 Lambda parameters support optional type annotations using the `:Type name` syntax:
 
@@ -909,7 +909,7 @@ The `Trace` value returned by `(trace expr)` is an ordinary ADT value. It can be
 
 ```clojure
 ;; Non-normative library rendering example; assumes this module is supplied.
-(import [core [trace [*]]])  ; optional library module; not required for trace
+(import [core [tracing [*]]])  ; optional library module; not required for trace
 
 (defn fib [n]
   (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))

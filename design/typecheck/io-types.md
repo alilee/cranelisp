@@ -33,7 +33,7 @@ defects 1105–1108 (cells in `tests/spec_10_io.rs`) close when it lands.
 `IO` rule. Spec §6.1 (S125-Q6) requires every `match` to have at least one
 constructor-pattern arm, for every scrutinee type. No constructor of `IO` can be
 written, so every `match` on `IO` is refused, with no IO-specific mechanism
-(spec §10.1.1). The rule is scheduled for S126 and is not yet in source
+(spec §10.1.1). The rule is not yet in source
 ([`typecheck.md` §12](typecheck.md#12-designed-changes-not-yet-in-source)). Until it
 lands, `(match io [_ 0])` and `(match io [x x])` still type.
 

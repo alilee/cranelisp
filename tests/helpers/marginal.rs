@@ -594,6 +594,10 @@ fn run_child(spec: &Child, instrument: Instrument, timeout: Duration, role: &str
         }
     }
     let out = child.wait_with_output().expect("collect child output");
+    super::e2e::assert_no_concrete_instance_demand(
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+    );
     let mut elapsed = started.elapsed();
     let mut stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let mut stderr = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -626,6 +630,10 @@ fn run_child(spec: &Child, instrument: Instrument, timeout: Duration, role: &str
             run.env(k, v);
         }
         let produced_out = run.output().expect("run produced executable");
+        super::e2e::assert_no_concrete_instance_demand(
+            &String::from_utf8_lossy(&produced_out.stdout),
+            &String::from_utf8_lossy(&produced_out.stderr),
+        );
         elapsed = started.elapsed();
         stdout = String::from_utf8_lossy(&produced_out.stdout).into_owned();
         stderr = String::from_utf8_lossy(&produced_out.stderr).into_owned();

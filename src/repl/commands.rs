@@ -5,8 +5,55 @@
 use super::format::*;
 use super::*;
 use crate::code_facts::{BodyCode, NamedBody, OwnerCode};
+use crate::source_text::SourceText;
 use cranelisp_backend::FunctionArtifacts;
-use cranelisp_types::{ConcreteType, Life, Realization};
+use cranelisp_types::{ConcreteType, Life, Realization, ReferenceScope};
+
+/// The words the frontend reads as syntax at a list's head, which an
+/// expansion's display keeps as written there and nowhere else
+/// (`design/int/expansion-qualification-scope.md` §5.11): language §2.9's
+/// reserved words, then the other heads `classify_head` and
+/// `build_list_expr` dispatch on.
+const SYNTAX_HEADS: [&str; 27] = [
+    "defn",
+    "defn-",
+    "deftype",
+    "deftype-",
+    "deftrait",
+    "deftrait-",
+    "impl",
+    "defmacro",
+    "defmacro-",
+    "mod",
+    "mod-",
+    "import",
+    "export",
+    "platform",
+    "let",
+    "if",
+    "fn",
+    "match",
+    "trace",
+    "begin",
+    "lambda",
+    "quote",
+    "quasiquote",
+    "unquote",
+    "unquote-splicing",
+    "par-let",
+    "anon-fn",
+];
+
+/// How a symbol is read where it stands in an expanded form (§5.11).
+#[derive(Clone, Copy)]
+enum Reading {
+    /// An expression position: a `Module` symbol is a reference.
+    Expression,
+    /// Inside an annotation, as the frontend reads a type.
+    Type,
+    /// Quoted data, printed as written.
+    Data,
+}
 
 /// A command that shows one concrete compiled body (REPL §3.10).
 #[derive(Clone, Copy)]
@@ -115,7 +162,7 @@ fn parse_body_arg(arg: &str) -> Option<BodyArg<'_>> {
     else {
         return None;
     };
-    let Sexp::Symbol(_, name_span) = subject.as_ref() else {
+    let Sexp::Symbol(_, name_span, _) = subject.as_ref() else {
         return None;
     };
     let source = |span: Span| arg.get(span.start as usize..span.end as usize);
@@ -170,6 +217,19 @@ pub(crate) enum ModReport {
     RecompileFailed(String),
 }
 
+/// What a failed load of a module-name argument leaves behind
+/// (`design/int/int.md` §8.5.2, *Failure*).
+#[derive(Debug, Clone, Copy)]
+enum FailedArgumentLoad {
+    /// `/mod`: the failed load's record, which locks the session (REPL §3.9,
+    /// §14.5).
+    Record,
+    /// `/doc` and `/exports`: a code turn's outcome — what the load
+    /// registered is discarded, nothing is recorded, and the session stays
+    /// unlocked.
+    Discard,
+}
+
 /// Classification of an imported symbol for category-based display.
 pub(crate) enum ImportClass {
     Macro,
@@ -195,6 +255,15 @@ pub(crate) fn classify_definition(entry: &Binding<Code>) -> ImportClass {
 /// The docstring a declaration carries, whatever its kind — the one reader
 /// `/doc` uses. Builtin docstrings live on the `primitives` entry itself
 /// (`PrimitiveDef.docstring`), never in a parallel int-side table (FIXME 0308).
+/// REPL §3.9's unknown-module error for an argument whose qualifier names no
+/// module: `super` written in a top-level module (spec §8.3.8).
+fn unknown_qualifier_module(argument: &str) -> String {
+    let qualifier = argument
+        .rsplit_once('/')
+        .map_or(argument, |(module, _)| module);
+    format!("unknown module '{qualifier}'")
+}
+
 fn declaration_docstring(entry: &Binding<Code>) -> Option<&str> {
     match &entry.declaration {
         Decl::Callable(callable) => callable.docstring.as_deref(),
@@ -226,6 +295,11 @@ impl CompilerSession {
         }
         let symbols = self.resolve_candidates(name, SpecialFormTail::Consulted);
         if symbols.is_empty() {
+            // `super/f` in a top-level module names no module (spec §8.3.8):
+            // REPL §3.9's unknown-module error, not an unknown symbol.
+            if self.resolve_symbol_arg(name).is_none() {
+                return format!("error: {}", unknown_qualifier_module(name));
+            }
             return format!("error: unknown symbol '{name}'");
         }
         render(&self.format_symbol_lines_doc(&symbols))
@@ -235,24 +309,29 @@ impl CompilerSession {
     /// (§3.1, §11.2.4, §4.1.11). A candidate's docstring lives on its own
     /// defining entry — a bare re-exported primitive (`add-i64`) resolves to
     /// the `primitives` definition that carries it.
-    pub(crate) fn handle_doc(&self, name: &str) -> String {
+    pub(crate) fn handle_doc(&mut self, name: &str) -> String {
         if name.is_empty() {
             return "usage: /doc <name>".to_string();
         }
         let candidates = self.resolve_candidates(name, SpecialFormTail::Consulted);
         if candidates.is_empty() {
-            // §17.5.1 / spec §8.16.4 — `/doc <module>` reads a module's preamble
-            // (the leading `;;` block) when the name resolves to a module rather
-            // than a symbol. The module's `module_preamble` is the durable record
-            // a Document-mode `set-preamble` edit writes (S89 Cluster C); this is
-            // the human read-back path (the harvester reads the same field).
-            let module_path = cranelisp_types::ModuleFullPath::from(name);
-            if let Some(table) = self.shared.symbol_tables.get(&module_path)
-                && let Some(preamble) = table.module_preamble.as_ref()
+            // §17.5.1 / spec §8.16.4 — with no definition of the name,
+            // `/doc <module>` reads the module's preamble (the leading `;;`
+            // block, recorded as `module_preamble`). A module with no
+            // preamble answers a line distinct from "not found".
+            let module_path = match self.module_argument(name, FailedArgumentLoad::Discard) {
+                Ok(path) => path,
+                Err(report) => return format!("error: {report}"),
+            };
+            return match self
+                .shared
+                .symbol_tables
+                .get(&module_path)
+                .and_then(|table| table.module_preamble.clone())
             {
-                return format!("{name} (module): \"{preamble}\"");
-            }
-            return format!("error: unknown symbol '{name}'");
+                Some(preamble) => format!("{name} (module): \"{preamble}\""),
+                None => format!("{name} (module): no preamble"),
+            };
         }
         // One declaration answers under the name the user wrote; several are
         // told apart by their canonical identity, the only thing that
@@ -286,7 +365,7 @@ impl CompilerSession {
 
         for (name, entry) in table_ref.all_symbols() {
             // §3.3: internal compiler artifacts are not user definitions —
-            // `$`-mangled names and the synthetic `__expr` top-level-expression
+            // `$`-mangled names and the synthetic `(expression)` top-level-expression
             // wrapper are excluded (shared predicate so the filter cannot drift
             // from the synthesis site).
             if crate::worker::is_internal_listing_entry(name.as_ref(), entry) {
@@ -419,7 +498,9 @@ impl CompilerSession {
         // §17.6.1 / FIXME 0487: accept a module-qualified argument (the cascade
         // report's own FQ names) — resolve to (home, bare); the token scan +
         // reverse-index target both key off the bare name.
-        let (home, bare) = self.resolve_symbol_arg(sym);
+        let Some((home, bare)) = self.resolve_symbol_arg(sym) else {
+            return unknown_qualifier_module(sym);
+        };
         // §17.6.1: a genuinely-unbound name is distinguished from a bound-but-
         // unreferenced one — report `unbound symbol '<sym>'` (consistent with
         // §4.1.10) rather than silently reporting no references.
@@ -444,14 +525,19 @@ impl CompilerSession {
     /// in annotations — that carry no `callees` edge). Union + dedup.
     ///
     /// NOTE (FIXME 0507 Issue 2 / F3): `ReverseIndex::build` excludes
-    /// `__macro_*` clause defns as callers (the 0491 gate-exempt rule), so a
+    /// macro clauses as callers (the 0491 gate-exempt rule), so a
     /// persistent macro-clause reference to `target` is NOT surfaced by the
     /// callable feed. The token-scan leg only covers referents whose
     /// introspection body was recorded — macro clauses generally are not — so
     /// macro-clause references remain a `/refs` gap. Left for the 0507 drain
     /// (the design's textual-scan-must-cover-macro-clauses leg), not patched by
     /// weakening the 0491 exclusion here.
-    fn collect_referers(&self, home: &ModuleFullPath, bare: &str, tests_only: bool) -> Vec<String> {
+    pub(crate) fn collect_referers(
+        &self,
+        home: &ModuleFullPath,
+        bare: &str,
+        tests_only: bool,
+    ) -> Vec<String> {
         let mut referers: Vec<String> = Vec::new();
         // Callable referents via the reverse index (skip for `/tests-for`,
         // whose token scan admits only test functions).
@@ -492,7 +578,9 @@ impl CompilerSession {
         if sym.is_empty() {
             return "Usage: /tests-for <symbol-name>".to_string();
         }
-        let (home, bare) = self.resolve_symbol_arg(sym);
+        let Some((home, bare)) = self.resolve_symbol_arg(sym) else {
+            return unknown_qualifier_module(sym);
+        };
         if !self.symbol_is_bound(&bare) {
             return format!("unbound symbol '{sym}'");
         }
@@ -511,62 +599,95 @@ impl CompilerSession {
     /// Bare `/mod` returns to the entry module.
     pub(crate) fn handle_mod(&mut self, name: &str) -> Option<ModReport> {
         let target = if name.is_empty() {
-            self.shared.entry_module.clone()
-        } else {
-            self.resolve_mod_target(name)
-        };
-        if !self.shared.symbol_tables.contains_key(&target) {
-            let loaded_before = self.loaded_modules();
-            if let Err(refusal) = self.load_mod_target(&target) {
-                // A failed load does not switch, even when only an ancestor
-                // failed and the target compiled; what it registered in a
-                // failed module's subtree, the target included, is unloaded
-                // with it (`design/int/s127-module-load-drive.md` §2.3,
-                // *`/mod`: the lock stays*).
-                return Some(ModReport::Refused(
-                    match self.unload_failed_subtrees(&loaded_before) {
-                        Ok(()) => refusal,
-                        Err(error) => format!("{refusal}\n{error}"),
-                    },
-                ));
+            let entry = self.shared.entry_module.clone();
+            if !self.shared.symbol_tables.contains_key(&entry) {
+                if !self.has_module_file(&entry) {
+                    return Some(ModReport::Refused(format!("Module '{entry}' not found.")));
+                }
+                let loaded_before = self.loaded_modules();
+                if let Err(refusal) =
+                    self.load_module_argument(&entry, &loaded_before, FailedArgumentLoad::Record)
+                {
+                    return Some(ModReport::Refused(refusal));
+                }
             }
-        }
+            entry
+        } else {
+            match self.module_argument(name, FailedArgumentLoad::Record) {
+                Ok(target) => target,
+                Err(refusal) => return Some(ModReport::Refused(format!("{refusal}."))),
+            }
+        };
         let failure = self.recompile_cache_installed_module(&target);
         self.set_current_module(target);
         failure.map(ModReport::RecompileFailed)
     }
 
-    /// The module `name` names from the current module, by the one
-    /// bare-module-name resolver over its declared children
-    /// (`design/int/int.md` §6.9). Import aliases are not module names.
-    fn resolve_mod_target(&self, name: &str) -> ModuleFullPath {
-        let current = self.current_module_path();
-        let spelling = ModuleFullPath::from(name);
-        match self.shared.symbol_tables.get(&current) {
-            Some(table) => {
-                crate::imports::DeclaredChildren::of(&current, &table.submodules).resolve(&spelling)
-            }
-            None => spelling,
+    /// The module a module-name argument of `/mod`, `/exports` or `/doc`
+    /// names, loaded (`design/int/int.md` §8.5.2). The name is read from the
+    /// top level through the current module's explicit aliases and `super`,
+    /// by the walk a qualified argument takes; a module not yet loaded is
+    /// loaded. `Err` is the report to print, naming `name`.
+    fn module_argument(
+        &mut self,
+        name: &str,
+        on_failure: FailedArgumentLoad,
+    ) -> Result<ModuleFullPath, String> {
+        let not_found = || format!("Module '{name}' not found");
+        let Some(target) = cranelisp_types::substitute_module_alias(
+            &self.shared.module_aliases,
+            &self.current_module_path(),
+            &ModuleFullPath::from(name),
+        ) else {
+            return Err(not_found());
+        };
+        if self.shared.symbol_tables.contains_key(&target) {
+            return Ok(target);
         }
+        if !self.has_module_file(&target) {
+            let refused = crate::pipeline::refused_module_file(
+                &target,
+                &self.shared.project_root,
+                &self.lib_dirs(),
+            );
+            return Err(refused.map_or_else(not_found, |file| {
+                crate::pipeline::refused_module_message(&target, &file)
+            }));
+        }
+        let loaded_before = self.loaded_modules();
+        self.load_module_argument(&target, &loaded_before, on_failure)?;
+        Ok(target)
     }
 
-    /// Load `target` through the language's load-on-reference: the module
-    /// search, the dependency drive and the eval thread's wait. Returns the
-    /// refusal to report when no file backs it or its load fails.
-    ///
-    /// A failed load runs the failed load's record over the modules it left
-    /// `Failed` (`design/int/repl-lifecycle.md` §1.3.1): the target stands
-    /// failed for a failure in its own source, its file failing to parse
-    /// included, and waits when a dependency standing failed refused it.
-    fn load_mod_target(&mut self, target: &ModuleFullPath) -> Result<(), String> {
-        if !self.has_module_file(target) {
-            return Err(format!("Module '{target}' not found."));
-        }
-        self.load_module_by_reference(target)
-            .map_err(|mut failure| {
+    /// Load `target`, whose file the module search finds, for a module-name
+    /// argument, and settle a failure as `on_failure` directs. A failed load
+    /// does not answer the module, even when only an ancestor failed and the
+    /// target compiled (`design/int/s127-module-load-drive.md` §2.3).
+    fn load_module_argument(
+        &mut self,
+        target: &ModuleFullPath,
+        loaded_before: &std::collections::HashSet<ModuleFullPath>,
+        on_failure: FailedArgumentLoad,
+    ) -> Result<(), String> {
+        let Err(mut failure) = self.load_module_by_reference(target) else {
+            return Ok(());
+        };
+        let refusal = failure.error.to_string();
+        match on_failure {
+            FailedArgumentLoad::Record => {
+                // What the load registered in a failed module's subtree, the
+                // target included, is unloaded with it.
                 self.record_failed_load(&mut failure.reset);
-                failure.error.to_string()
-            })
+                match self.unload_failed_subtrees(loaded_before) {
+                    Ok(()) => Err(refusal),
+                    Err(error) => Err(format!("{refusal}\n{error}")),
+                }
+            }
+            FailedArgumentLoad::Discard => {
+                self.discard_turn_loads(loaded_before);
+                Err(refusal)
+            }
+        }
     }
 
     /// Whether the module search finds a source file for `target`.
@@ -628,6 +749,9 @@ impl CompilerSession {
         if name.is_empty() {
             return "usage: /source <name>".to_string();
         }
+        if self.introspection_key(name).is_none() {
+            return crate::style::error_line(&unknown_qualifier_module(name));
+        }
         if let Some(intr) = self.get_introspection(name) {
             if let Some(ref src) = intr.source {
                 return render(&code_block_doc(
@@ -650,6 +774,9 @@ impl CompilerSession {
         if name.is_empty() {
             return "usage: /sexp <name>".to_string();
         }
+        if self.introspection_key(name).is_none() {
+            return crate::style::error_line(&unknown_qualifier_module(name));
+        }
         if let Some(intr) = self.get_introspection(name)
             && let Some(ref sexp) = intr.sexp
         {
@@ -665,6 +792,9 @@ impl CompilerSession {
     pub(crate) fn handle_ast(&self, name: &str) -> String {
         if name.is_empty() {
             return "usage: /ast <name>".to_string();
+        }
+        if self.introspection_key(name).is_none() {
+            return crate::style::error_line(&unknown_qualifier_module(name));
         }
         if let Some(intr) = self.get_introspection(name)
             && let Some(ref defn) = intr.ast
@@ -998,8 +1128,17 @@ impl CompilerSession {
     /// Parse, expand and typecheck one expression without compiling,
     /// executing, committing or loading anything (repl spec §3).
     pub(crate) fn typecheck_only(&mut self, expr_src: &str) -> Result<Type, CranelispError> {
-        let sexps = cranelisp_frontend::parse(expr_src)?;
-        let sexp = match sexps.as_slice() {
+        let input = SourceText::of_input(expr_src);
+        self.type_of_input(&input)
+            .map_err(|error| input.located(error))
+    }
+
+    fn type_of_input(
+        &mut self,
+        input: &std::sync::Arc<SourceText>,
+    ) -> Result<Type, CranelispError> {
+        let read = std::sync::Arc::clone(input).read()?;
+        let sexp = match &**read.forms() {
             [] => {
                 return Err(CranelispError::ParseError {
                     message: "empty expression".into(),
@@ -1015,7 +1154,7 @@ impl CompilerSession {
             }
         };
         let module = self.current_module_path();
-        cranelisp_types::ensure_module_exists(&self.shared.symbol_tables, &module);
+        crate::worker::debug_assert_has_table(&self.shared.symbol_tables, &module);
         // The compile walk runs on the compile thread, as a code turn's does
         // (`design/int/concurrency-architecture.md` §2.11).
         let parts = self.eval_compiler_parts();
@@ -1093,7 +1232,7 @@ impl CompilerSession {
     }
 
     /// The definition `source` names, unless it is an internal entry that no
-    /// name listing shows (generated instances, `__expr`). Takes its own table
+    /// name listing shows (generated instances, `(expression)`). Takes its own table
     /// guard: call it with none held.
     pub(crate) fn listable_definition(&self, source: &FQSymbol) -> Option<Binding<Code>> {
         let entry = self.resolve_to_definition(source)?;
@@ -1199,7 +1338,7 @@ impl CompilerSession {
     }
 
     /// /exports handler: list a module's public symbols.
-    pub(crate) fn handle_exports(&self, arg: &str) -> String {
+    pub(crate) fn handle_exports(&mut self, arg: &str) -> String {
         if arg.is_empty() {
             return "Usage: /exports <module-name>".to_string();
         }
@@ -1207,9 +1346,9 @@ impl CompilerSession {
         let mod_name = parts.next().unwrap_or("");
         let prefix_filter = parts.next().unwrap_or("").trim();
 
-        let module_path = match self.resolve_module_by_name(mod_name) {
-            Some(path) => path,
-            None => return format!("Module '{mod_name}' not found"),
+        let module_path = match self.module_argument(mod_name, FailedArgumentLoad::Discard) {
+            Ok(path) => path,
+            Err(report) => return report,
         };
 
         // Owned, so the table guard is released before `resolve_to_definition`
@@ -1244,7 +1383,7 @@ impl CompilerSession {
                 continue;
             };
             // §3.3: `$`-mangled internal names and the public synthetic
-            // `__expr` wrapper are not listed. Keyed on the exposed spelling.
+            // `(expression)` wrapper are not listed. Keyed on the exposed spelling.
             if crate::worker::is_internal_listing_entry(&name, &entry) {
                 continue;
             }
@@ -1302,35 +1441,297 @@ impl CompilerSession {
             return "usage: /expand <form>".to_string();
         }
         match self.expand_form_sexp(form_src) {
-            Ok(expanded) => format_sexp(&expanded),
+            Ok(expanded) => self.format_expansion(&expanded),
             Err(e) => crate::style::error_line(&e.to_string()),
+        }
+    }
+
+    /// The display of an expanded form (`repl/spec/11-macro-introspection.md`
+    /// §11.1): a symbol read in a template's module prints as the one full
+    /// name it resolves to there; with no single name, its spelling follows a
+    /// `; read in module m` comment line. Syntax keeps its spelling.
+    pub(crate) fn format_expansion(&self, sexp: &Sexp) -> String {
+        let mut out = String::new();
+        self.write_expansion(sexp, 0, &mut out);
+        out
+    }
+
+    fn write_expansion(&self, sexp: &Sexp, depth: usize, out: &mut String) {
+        self.write_read(sexp, (depth, 0), Reading::Expression, out);
+    }
+
+    /// Write `sexp`, read as `reading`, at nesting `depth` and quasiquote
+    /// depth `quasi`.
+    fn write_read(
+        &self,
+        sexp: &Sexp,
+        (depth, quasi): (usize, usize),
+        reading: Reading,
+        out: &mut String,
+    ) {
+        match sexp {
+            Sexp::Symbol(name, _, ReferenceScope::Module(module)) => {
+                let as_written = match reading {
+                    Reading::Data => true,
+                    Reading::Expression => name == "_",
+                    Reading::Type => {
+                        name == "self"
+                            || (!name.contains('/') && !crate::expander::starts_uppercase(name))
+                    }
+                };
+                if as_written {
+                    out.push_str(name);
+                } else {
+                    self.write_reference(module, name, depth, out);
+                }
+            }
+            Sexp::List(items, _) => self.write_list(items, (depth, quasi), reading, out),
+            Sexp::Bracket(items, _) => {
+                out.push('[');
+                self.write_items(items, (depth, quasi), reading, out);
+                out.push(']');
+            }
+            Sexp::Annotated { .. } => {
+                // A stacked run's annotations are all trait bounds, any case;
+                // a single annotation is a type.
+                let mut annotations = Vec::new();
+                let mut subject = sexp;
+                while let Sexp::Annotated {
+                    annotation,
+                    subject: inner,
+                    ..
+                } = subject
+                {
+                    annotations.push(annotation.as_ref());
+                    subject = inner;
+                }
+                let annotation_reading = match (reading, annotations.len()) {
+                    (Reading::Data, _) => Reading::Data,
+                    (_, 1) => Reading::Type,
+                    _ => Reading::Expression,
+                };
+                for annotation in annotations {
+                    out.push(':');
+                    self.write_read(annotation, (depth, quasi), annotation_reading, out);
+                    out.push(' ');
+                }
+                self.write_read(subject, (depth, quasi), reading, out);
+            }
+            other => out.push_str(&format_sexp(other)),
+        }
+    }
+
+    fn write_list(
+        &self,
+        items: &[Sexp],
+        (depth, quasi): (usize, usize),
+        reading: Reading,
+        out: &mut String,
+    ) {
+        out.push('(');
+        let quoted = match (reading, cranelisp_types::quote_head(items)) {
+            (Reading::Data, _) | (_, Some(cranelisp_types::QuoteHead::Quote)) => Some(quasi),
+            (_, Some(cranelisp_types::QuoteHead::Quasiquote)) => Some(quasi + 1),
+            (
+                _,
+                Some(
+                    cranelisp_types::QuoteHead::Unquote
+                    | cranelisp_types::QuoteHead::UnquoteSplicing,
+                ),
+            ) => None,
+            (_, None) => None,
+        };
+        match (quoted, items.split_first()) {
+            (Some(inner), Some((head, rest))) => {
+                out.push_str(&format_sexp(head));
+                for item in rest {
+                    out.push(' ');
+                    self.write_quoted(item, (depth + 1, inner), out);
+                }
+            }
+            (_, Some((head, rest))) => {
+                let head_reading = match (reading, head) {
+                    (Reading::Type, Sexp::Symbol(name, _, _)) if name == "Fn" => Reading::Data,
+                    (Reading::Type, _) => Reading::Type,
+                    (_, Sexp::Symbol(name, _, _)) if SYNTAX_HEADS.contains(&name.as_str()) => {
+                        Reading::Data
+                    }
+                    _ => reading,
+                };
+                self.write_read(head, (depth + 1, quasi), head_reading, out);
+                if !rest.is_empty() {
+                    out.push(' ');
+                }
+                self.write_items(rest, (depth + 1, quasi), reading, out);
+            }
+            (_, None) => {}
+        }
+        out.push(')');
+    }
+
+    /// Quoted data at quasiquote depth `quasi`: only a live unquote's body
+    /// is read again as an expression (§2.4).
+    fn write_quoted(&self, sexp: &Sexp, (depth, quasi): (usize, usize), out: &mut String) {
+        if let Sexp::List(items, _) = sexp
+            && quasi > 0
+            && let Some(
+                cranelisp_types::QuoteHead::Unquote | cranelisp_types::QuoteHead::UnquoteSplicing,
+            ) = cranelisp_types::quote_head(items)
+        {
+            out.push('(');
+            out.push_str(&format_sexp(&items[0]));
+            out.push(' ');
+            if quasi == 1 {
+                self.write_read(&items[1], (depth + 1, 0), Reading::Expression, out);
+            } else {
+                self.write_quoted(&items[1], (depth + 1, quasi - 1), out);
+            }
+            out.push(')');
+            return;
+        }
+        match sexp {
+            Sexp::List(items, _) => {
+                let inner = match cranelisp_types::quote_head(items) {
+                    Some(cranelisp_types::QuoteHead::Quasiquote) if quasi > 0 => quasi + 1,
+                    _ => quasi,
+                };
+                out.push('(');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(' ');
+                    }
+                    self.write_quoted(item, (depth + 1, inner), out);
+                }
+                out.push(')');
+            }
+            Sexp::Bracket(items, _) => {
+                out.push('[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(' ');
+                    }
+                    self.write_quoted(item, (depth + 1, quasi), out);
+                }
+                out.push(']');
+            }
+            // An annotated template keeps its live unquotes (§2.4).
+            Sexp::Annotated {
+                annotation,
+                subject,
+                ..
+            } => {
+                out.push(':');
+                self.write_quoted(annotation, (depth, quasi), out);
+                out.push(' ');
+                self.write_quoted(subject, (depth, quasi), out);
+            }
+            other => self.write_read(other, (depth, quasi), Reading::Data, out),
+        }
+    }
+
+    fn write_items(
+        &self,
+        items: &[Sexp],
+        (depth, quasi): (usize, usize),
+        reading: Reading,
+        out: &mut String,
+    ) {
+        for (index, item) in items.iter().enumerate() {
+            if index > 0 {
+                out.push(' ');
+            }
+            self.write_read(item, (depth, quasi), reading, out);
+        }
+    }
+
+    /// A template reference: its one full name at its module, or its
+    /// spelling after a `; read in module m` line.
+    fn write_reference(&self, module: &ModuleFullPath, name: &str, depth: usize, out: &mut String) {
+        match self.scoped_display_name(module, name) {
+            Some(full) => out.push_str(&full),
+            None => {
+                let indent = "  ".repeat(depth.max(1));
+                out.push_str(&format!(
+                    "\n{indent}; read in module {module}\n{indent}{name}"
+                ));
+            }
+        }
+    }
+
+    /// The full name a template's `name` resolves to at `module`'s top level,
+    /// the bare name of a root-module entry; `None` when there is no single
+    /// answer.
+    fn scoped_display_name(&self, module: &ModuleFullPath, name: &str) -> Option<String> {
+        let table = crate::expander::committed_view(&self.shared.symbol_tables, module)?;
+        let view: View<'_, Code, ()> = View::single(&table);
+        let prelude = ModuleFullPath::from(crate::expander::PRELUDE_MODULE);
+        let candidates = crate::expander::committed_scope(
+            &self.shared.symbol_tables,
+            &self.shared.module_aliases,
+            &self.shared.prelude_fallback,
+            module,
+            &view,
+            &prelude,
+        )
+        .resolve_candidates(name, Span::SYNTHETIC)
+        .ok()?;
+        match candidates.as_slice() {
+            [one] if one.canonical.module.as_ref().is_empty() => Some(name.to_string()),
+            [one] => Some(one.canonical.to_string()),
+            _ => None,
         }
     }
 
     /// Parse and expand a form through the compiled macros in the session.
     pub(crate) fn expand_form_sexp(&self, form_src: &str) -> Result<Sexp, CranelispError> {
-        let sexps = cranelisp_frontend::parse(form_src)?;
-        if sexps.is_empty() {
-            return Err(CranelispError::ParseError {
-                message: "empty form".into(),
-                location: ErrorLocation::from_span(Span::SYNTHETIC),
-            });
-        }
-        let sexp = sexps
-            .into_iter()
-            .next()
+        let input = SourceText::of_input(form_src);
+        self.expand_input(&input)
+            .map_err(|error| input.located(error))
+    }
+
+    fn expand_input(&self, input: &std::sync::Arc<SourceText>) -> Result<Sexp, CranelispError> {
+        let read = std::sync::Arc::clone(input).read()?;
+        let sexp = read
+            .forms()
+            .first()
+            .cloned()
             .ok_or_else(|| CranelispError::ParseError {
                 message: "empty form".into(),
                 location: ErrorLocation::from_span(Span::SYNTHETIC),
             })?;
+        self.expand_written(sexp)
+    }
+
+    /// Expand one written form with ids of its own, and pass it (§5.4). A
+    /// `begin` is walked as the compile walks it: each member is a written
+    /// form (`design/int/expansion-qualification-scope.md` §6.1).
+    fn expand_written(&self, form: Sexp) -> Result<Sexp, CranelispError> {
+        let is_begin = cranelisp_frontend::is_begin(&form);
+        match form {
+            Sexp::List(items, span) if is_begin => {
+                let mut members = items.into_iter();
+                let mut expanded: Vec<Sexp> = members.next().into_iter().collect();
+                for member in members {
+                    expanded.push(self.expand_written(member)?);
+                }
+                Ok(Sexp::List(expanded, span))
+            }
+            other => self.expand_one_written(other),
+        }
+    }
+
+    fn expand_one_written(&self, form: Sexp) -> Result<Sexp, CranelispError> {
         let module = self.current_module_path();
         let mut resolver = ReadOnlyMacroResolver {
             symbol_tables: &self.shared.symbol_tables,
             module_aliases: &self.shared.module_aliases,
             prelude_fallback: &self.shared.prelude_fallback,
+            expansion_ids: crate::expander::template_scope::ExpansionIds::new(&module, &form),
             current_module: module,
         };
-        crate::expander::expand_sexp_recursive(sexp, &mut resolver, 0, None)
+        let mut expanded = crate::expander::expand_sexp_recursive(form, &mut resolver, 0, None)?;
+        crate::expander::template_scope::pass_expansion(&mut expanded, &resolver.expansion_ids);
+        Ok(expanded)
     }
 
     /// Refuse a definition form given to `/time` or `/mem`
@@ -1343,9 +1744,11 @@ impl CompilerSession {
         use crate::process_form::MeasuredForm;
         const MAX_LOADS: usize = 100;
         let sexps = cranelisp_frontend::parse(src).ok()?;
+        let input = SourceText::of_input(src);
+        let refused = |error| crate::style::error_line(&input.located(error).to_string());
         let held = self.shared.scheduler.failed_modules();
         let module = self.current_module_path();
-        cranelisp_types::ensure_module_exists(&self.shared.symbol_tables, &module);
+        crate::worker::debug_assert_has_table(&self.shared.symbol_tables, &module);
         for sexp in &sexps {
             let mut loaded_before = self.loaded_modules();
             let mut loads = 0;
@@ -1362,7 +1765,7 @@ impl CompilerSession {
                     // a `begin` would publish the members before the failing
                     // one.
                     Ok(Err(error)) | Err(error) => {
-                        return Some(crate::style::error_line(&error.to_string()));
+                        return Some(refused(error));
                     }
                     Ok(Ok(MeasuredForm::Definition)) => {
                         let refusal = CranelispError::TypeError {
@@ -1372,7 +1775,7 @@ impl CompilerSession {
                             ),
                             location: ErrorLocation::from_span(sexp.span()),
                         };
-                        return Some(crate::style::error_line(&refusal.to_string()));
+                        return Some(refused(refusal));
                     }
                     Ok(Ok(MeasuredForm::Wait(dep))) => dep,
                 };
@@ -1398,7 +1801,7 @@ impl CompilerSession {
                     })
                 };
                 if let Err(error) = loaded {
-                    return Some(crate::style::error_line(&error.to_string()));
+                    return Some(refused(error));
                 }
                 loaded_before = self.loaded_modules();
             }
@@ -1497,7 +1900,7 @@ impl CompilerSession {
                 .scheduler
                 .wait_module_inmem_complete_blocking(&module)
         {
-            return crate::style::error_line(&error.to_string());
+            return crate::style::error_line(&CranelispError::from(error).to_string());
         }
         self.display_test_run(&[module])
     }
@@ -1772,13 +2175,13 @@ mod fq_arg_commands_tests {
             module: ModuleFullPath::from(module),
             symbol: Symbol::from(symbol),
         };
-        let other = s.introspection_key("one/aa");
-        let own = s.introspection_key("user/aa");
+        let other = s.introspection_key("one/aa").unwrap();
+        let own = s.introspection_key("user/aa").unwrap();
         assert_eq!(other, key("one", "aa"), "a name in another module");
         assert_eq!(own, key("user", "aa"), "a qualified name in user");
         assert_ne!(other, own, "the two modules' aa are distinct");
         assert_eq!(
-            s.introspection_key("aa"),
+            s.introspection_key("aa").unwrap(),
             own,
             "a bare name is the current module's"
         );
@@ -1789,7 +2192,7 @@ mod fq_arg_commands_tests {
     #[test]
     fn resolve_symbol_arg_bare_keeps_current_module() {
         let s = session();
-        let (home, bare) = s.resolve_symbol_arg("foo");
+        let (home, bare) = s.resolve_symbol_arg("foo").unwrap();
         assert_eq!(home, s.current_module_path());
         assert_eq!(bare, "foo");
     }
@@ -1798,10 +2201,49 @@ mod fq_arg_commands_tests {
     #[test]
     fn resolve_symbol_arg_qualified_splits_home_and_bare() {
         let s = session();
-        let (home, bare) = s.resolve_symbol_arg("m/mf");
+        let (home, bare) = s.resolve_symbol_arg("m/mf").unwrap();
         assert_eq!(home.as_ref(), "m");
         assert_eq!(bare, "mf");
     }
+    // `super` in a top-level module names no module: the argument resolves to
+    // nothing and `/refs` reports the unknown module (REPL §3.9), consulting
+    // no table named `super`. spec: spec/08-modules.md §8.3.8
+    #[test]
+    fn super_qualifier_in_a_top_level_module_names_no_module() {
+        let s = session();
+        assert_eq!(s.current_module_path().as_ref(), "user");
+        assert!(s.resolve_symbol_arg("super/f").is_none());
+        assert!(s.introspection_key("super/f").is_none());
+        assert_eq!(s.handle_refs("super/f"), "unknown module 'super'");
+        assert_eq!(s.handle_tests_for("super/f"), "unknown module 'super'");
+    }
+
+    // `super` in a top-level module: `/source`, `/sexp` and `/ast` report the
+    // unknown module naming `super`, not a missing record (int §6.9.2).
+    // Control: an ordinary unknown name keeps each command's own message.
+    // spec: spec/08-modules.md §8.3.8; repl/spec/03-slash-commands.md §3.9
+    #[test]
+    fn body_commands_report_super_in_a_top_level_module_as_unknown() {
+        let s = session();
+        for out in [
+            s.handle_source("super/f"),
+            s.handle_sexp_cmd("super/f"),
+            s.handle_ast("super/f"),
+        ] {
+            assert!(out.contains("unknown module 'super'"), "{out}");
+            assert!(!out.contains("available"), "{out}");
+        }
+        assert!(
+            s.handle_source("nope")
+                .contains("no source available for 'nope'")
+        );
+        assert!(
+            s.handle_sexp_cmd("nope")
+                .contains("no sexp available for 'nope'")
+        );
+        assert!(s.handle_ast("nope").contains("no AST available for 'nope'"));
+    }
+
     // The qualifier is alias-substituted (§8.6.6): a `(mod util)`-style bare
     // alias `u → real.mod` resolves the home.
     #[test]
@@ -1815,7 +2257,7 @@ mod fq_arg_commands_tests {
                 Span::SYNTHETIC,
             ),
         );
-        let (home, bare) = s.resolve_symbol_arg("u/helper");
+        let (home, bare) = s.resolve_symbol_arg("u/helper").unwrap();
         assert_eq!(home.as_ref(), "real.mod");
         assert_eq!(bare, "helper");
     }
@@ -1906,7 +2348,11 @@ mod fq_arg_commands_tests {
         install_m(&s, None);
         expose_import(&s, "mf", "m", "mf");
         let result = s
-            .check_bare_symbol_introspection(&Sexp::Symbol("mf".into(), Span::SYNTHETIC))
+            .check_bare_symbol_introspection(&Sexp::Symbol(
+                "mf".into(),
+                Span::SYNTHETIC,
+                cranelisp_types::ReferenceScope::Enclosing,
+            ))
             .expect("an imported fn describes at lookup");
         assert!(!result.is_defining());
         assert_eq!(result.ty(), None);
@@ -1944,7 +2390,11 @@ mod fq_arg_commands_tests {
             "§8.4.6 — a re-exported name is attributed to its defining module"
         );
         let lookup = s
-            .check_bare_symbol_introspection(&Sexp::Symbol("r/mf".into(), Span::SYNTHETIC))
+            .check_bare_symbol_introspection(&Sexp::Symbol(
+                "r/mf".into(),
+                Span::SYNTHETIC,
+                cranelisp_types::ReferenceScope::Enclosing,
+            ))
             .expect("a qualified re-exported name describes at the prompt");
         assert_eq!(
             s.handle_sig("r/mf"),
@@ -2073,7 +2523,7 @@ mod fq_arg_commands_tests {
     // symbol`). spec: §3.6 / §17.5.1
     #[test]
     fn handle_doc_accepts_fq_name() {
-        let s = session();
+        let mut s = session();
         install_m(&s, Some("doc mf"));
         let out = s.handle_doc("m/mf");
         assert!(!out.contains("unknown symbol"), "got: {out}");
@@ -2219,7 +2669,7 @@ mod type_command_tests {
         (s, root)
     }
 
-    // spec: design/int/result-owner.md §4.3.1 — `/type` reads `__expr`'s
+    // spec: design/int/result-owner.md §4.3.1 — `/type` reads `(expression)`'s
     // scheme result.
     #[test]
     fn type_reads_the_expression_scheme_result() {
@@ -2253,7 +2703,7 @@ mod type_command_tests {
     }
 
     // spec: repl/spec.md §3 — `/type` never evaluates or defines: the check
-    // leaves the live table exactly as it found it, `__expr` included (TY-U).
+    // leaves the live table exactly as it found it, `(expression)` included (TY-U).
     #[test]
     fn type_check_leaves_the_live_table_unchanged() {
         let (mut s, _root) = isolated_session();
@@ -2264,7 +2714,12 @@ mod type_command_tests {
             Ok(Type::Int)
         );
         assert_eq!(live_names(&s, "user"), before);
-        assert!(!before.iter().any(|name| name == "__expr"), "{before:?}");
+        assert!(
+            !before
+                .iter()
+                .any(|name| name == cranelisp_types::EXPRESSION_WRAPPER),
+            "{before:?}"
+        );
     }
 
     // spec: repl/spec.md §3 (S124 ruling, appendix D) — `/type` of a
@@ -2466,3 +2921,8 @@ mod measure_definition_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod expand_display_tests;
+#[cfg(test)]
+mod module_argument_tests;

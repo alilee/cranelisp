@@ -26,7 +26,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use cranelisp_types::{ApplyRef, MonoExpr, Pattern, ResolvedCall, Symbol};
+use cranelisp_types::{ApplyRef, MonoExpr, Pattern, ResolvedCall, Symbol, VarRef};
 
 use super::control_flow::find_free_vars;
 
@@ -90,7 +90,6 @@ pub(crate) fn callee_is_evaluated(
     callee: &MonoExpr,
     resolved_call: Option<&ResolvedCall>,
     dispatch: &ApplyRef,
-    resolves_locally: impl Fn(&Symbol) -> bool,
 ) -> bool {
     match resolved_call {
         Some(ResolvedCall::AutoCurry {
@@ -111,7 +110,7 @@ pub(crate) fn callee_is_evaluated(
         }
         Some(_) => false,
         None => match callee {
-            MonoExpr::Var { name, .. } => resolves_locally(name),
+            MonoExpr::Var { resolution, .. } => matches!(resolution, VarRef::Local { .. }),
             _ => true,
         },
     }
@@ -481,6 +480,15 @@ impl Builder {
         }
     }
 
+    /// The binder a reference denotes. Only a local reference consults the
+    /// binding environment; a global one is never a binder.
+    fn resolve_reference(&self, reference: &VarRef) -> Option<Res> {
+        match reference {
+            VarRef::Local { binder, .. } => self.resolve(binder),
+            VarRef::Global(_) => None,
+        }
+    }
+
     fn resolve(&self, name: &Symbol) -> Option<Res> {
         self.env
             .iter()
@@ -537,7 +545,7 @@ impl Builder {
             | MonoExpr::FloatLit { .. }
             | MonoExpr::BoolLit { .. }
             | MonoExpr::StringLit { .. } => {}
-            MonoExpr::Var { name, .. } => match self.resolve(name) {
+            MonoExpr::Var { resolution, .. } => match self.resolve_reference(resolution) {
                 None => {}
                 Some(Res::Capture) => {
                     self.plan.occurrences.insert(key, Occurrence::Capture);
@@ -625,10 +633,7 @@ impl Builder {
                 dispatch,
                 ..
             } => {
-                let evaluated =
-                    callee_is_evaluated(callee, resolved_call.as_deref(), dispatch, |name| {
-                        self.resolve(name).is_some()
-                    });
+                let evaluated = callee_is_evaluated(callee, resolved_call.as_deref(), dispatch);
                 if evaluated {
                     self.plan.evaluated_callees.insert(key);
                 }

@@ -102,12 +102,6 @@ is the generated type-layout artifact.
 
 ### 2.1 Open points
 
-- **Platform-name collision with the module-path escape image.** The
-  `platform.<name>` GOT symbol keeps a verbatim join rather than the escaped
-  mint, so a platform name beginning `d`, `h`, `u` or `_` can collide with a
-  contrived root-module spelling. The residual and its closure (loader-side name
-  validation) are recorded at
-  `crates/cranelisp-types/src/module.rs::got_data_symbol_name`.
 - **The GOT and layout-hash symbol names are formatted inline** on the emit and
   consume sides; only the manifest name has a shared helper (§5.5.5). Adding
   sibling helpers is an optional consolidation and a public-API change under the
@@ -139,9 +133,6 @@ is the generated type-layout artifact.
   schema, so a value whose key only the stale artifact holds ends the process
   at its last release. It fails stopped, in the one mode whose purpose is to
   regenerate the artifact.
-- **A rebuilt platform library does not invalidate a cached module**
-  ([ACT-1139](../../sprints/actions/ACT-1139-platform-rebuild-does-not-invalidate-the-cache.md)).
-  The layout-hash gate on the entry's `platform` form bounds it for layout.
 - **`--link` binds only a platform built with the compiler.** This is a
   constraint of the delivered link step, not a requirement it fails: no
   requirement states that a platform built apart from the compiler links.
@@ -456,6 +447,14 @@ mangle. The key is machine-written and machine-read; no person pastes it.
   headerless artifact yields an empty hash, which is how a first build is
   tolerated. A platform without a `schema:` arm
   exports no hash and is not gated.
+- **Which line is the header** (row LH-1). The header is the first line that
+  begins with `;; layout-hash:` at its first byte; its trimmed remainder is
+  the hash (`crates/cranelisp-platform/src/declare.rs::extract_layout_hash`).
+  - The marker anywhere else, indented or mid-line, is the author's text.
+  - The author owns the comment preamble above the generated region and must
+    not begin a line of it with the marker: such a line is the header.
+  - The generator writes the header at a line's start, so every generated
+    artifact reads as before.
 - **One generator, one hash routine, both in the compiler.** The host
   regenerates the schema from its live tables and hashes that
   (`crates/cranelisp-backend/src/schema.rs::compute_layout_hash`). The DLL's
@@ -809,6 +808,17 @@ ordinary modules, there is no schema literal to round-trip, and function
 pointers are re-established by re-running the load path (§6.4). The cache
 version history in `crates/cranelisp-backend/src/cache/mod.rs` records the
 removed field.
+
+A platform is a member of the dependency record of every module that reaches
+it, keyed by the interface the session staged for it: each effect's name,
+slot, signature, scheduling class and the other staged facts, in manifest
+order. A library rebuilt with an effect moved, retyped or reclassified
+therefore invalidates its cached importers with no source edit; the
+layout-hash gate (§5.5.4) alone does not, because it binds the library to its
+type modules and reads no cached object. The record and the key are private
+to the binary ([int §7.6.6](../int/int.md#766-platform-members-act-1139)).
+The cell `tests/cache.rs::rebuilt_platform_with_reordered_effects_rebuilds_its_importer_run`
+measures it.
 
 ### 6.6 Host callbacks and retired surface
 

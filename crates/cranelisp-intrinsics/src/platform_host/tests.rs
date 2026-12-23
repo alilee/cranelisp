@@ -509,3 +509,72 @@ fn the_c_door_registers_a_release_that_a_rust_registration_replaces() {
         "the replaced release is not called again"
     );
 }
+
+// --- Cell 9: in-flight retention under a drain ---------------------------
+
+const CELL9_KEY: &str = "intrinsics-test/Cell9";
+static CELL9_PAIR_RAN: AtomicBool = AtomicBool::new(false);
+static CELL9_OWNER_DROPPED: AtomicBool = AtomicBool::new(false);
+static CELL9_OWNER_DROPPED_AFTER_PAIR: AtomicBool = AtomicBool::new(false);
+
+/// The owner whose code a recorded pair names: it notes whether that pair had
+/// run when it was dropped.
+struct Cell9Owner;
+impl Drop for Cell9Owner {
+    fn drop(&mut self) {
+        CELL9_OWNER_DROPPED_AFTER_PAIR
+            .store(CELL9_PAIR_RAN.load(Ordering::SeqCst), Ordering::SeqCst);
+        CELL9_OWNER_DROPPED.store(true, Ordering::SeqCst);
+    }
+}
+
+extern "C" fn cell9_pending_discharge(base: i64) {
+    CELL9_PAIR_RAN.store(true, Ordering::SeqCst);
+    // SAFETY: the release took the block's count to zero; it owns nothing.
+    unsafe { crate::alloc::dealloc(base as *mut u8) };
+}
+
+/// A canonical release that defers: it decrements, then hands the block to
+/// the drain. It first replaces its own registration, so the callback's
+/// in-flight clone is the owner's last.
+extern "C" fn cell9_deferring_release(base: i64) {
+    unsafe { register_platform_release(CELL9_KEY, plain_release, owner()) };
+    assert_eq!(count_of(base).fetch_sub(1, Ordering::SeqCst), 1);
+    crate::drop::drain_discharge(base, cell9_pending_discharge);
+}
+
+/// Runs inside a drain: the platform's release of a handed-over block.
+extern "C" fn cell9_discharge_releasing_through_the_callback(block: i64) {
+    release_key(handed_over_block(), CELL9_KEY);
+    // SAFETY: a drain test block at count zero; it owns nothing.
+    unsafe { crate::alloc::dealloc(block as *mut u8) };
+}
+
+// spec: design/intrinsics/platform-host.md §4, §8 cell 9 — under a drain, the
+// callback's retention is dropped after the pair its release recorded has run
+#[test]
+fn a_release_deferred_by_a_drain_keeps_its_owner_until_the_pair_runs() {
+    unsafe { register_platform_release(CELL9_KEY, cell9_deferring_release, Arc::new(Cell9Owner)) };
+    let deallocs_before = crate::alloc::dealloc_count();
+    let outer = crate::alloc::alloc_with_rc(8) as i64;
+
+    crate::drop::drain_discharge(outer, cell9_discharge_releasing_through_the_callback);
+
+    assert!(
+        CELL9_PAIR_RAN.load(Ordering::SeqCst),
+        "the recorded pair ran"
+    );
+    assert!(
+        CELL9_OWNER_DROPPED.load(Ordering::SeqCst),
+        "the owner is dropped"
+    );
+    assert!(
+        CELL9_OWNER_DROPPED_AFTER_PAIR.load(Ordering::SeqCst),
+        "the owner outlives the pair that names its code"
+    );
+    assert_eq!(
+        crate::alloc::dealloc_count(),
+        deallocs_before + 2,
+        "the outer block and the released block are each freed once"
+    );
+}

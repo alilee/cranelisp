@@ -98,7 +98,7 @@ fn names_defined_by_module_completion_are_not_reported() {
         ),
         (
             "overload family of the cluster",
-            "(deftrait T (value [self] (pick self)))\n\
+            "(deftrait T (value [self] (pick 1)))\n\
              (defn pick ([:primitives/Int x] x) ([:primitives/String x] 0))",
         ),
         (
@@ -144,7 +144,7 @@ fn an_imported_overload_family_is_defined_in_a_default_body() {
         ("bare", &["pick"][..], "pick"),
         ("qualified", &[][..], "helpers/pick"),
     ] {
-        let source = format!("(deftrait T (value [self] ({call} self)))");
+        let source = format!("(deftrait T (value [self] ({call} 1)))");
         check_beside_helpers(family, imports, &source).unwrap_or_else(|e| panic!("{shape}: {e:?}"));
     }
     let source = "(deftrait T (value [self] (helpers/pikc self)))";
@@ -205,7 +205,7 @@ fn a_pattern_constructor_is_checked_at_the_declaration() {
     // selected through a scrutinee of that type (spec §6.2.1): defined. With
     // the type not imported either, it is undefined.
     let shapes = "(deftype S (Mk [:primitives/Int x]))";
-    let source = "(deftrait T (value [self] (match self [(Mk x) x _ 1])))";
+    let source = "(deftrait T (value [self] :primitives/Int (match self [(Mk x) x _ 1])))";
     check_beside_helpers(shapes, &["S"], source)
         .unwrap_or_else(|e| panic!("through the scrutinee's type: {e:?}"));
     let error = check_beside_helpers(shapes, &[], source).expect_err("no type in scope");

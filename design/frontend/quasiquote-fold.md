@@ -38,6 +38,11 @@ dispatch or annotated-node consumption.
   `Sexp::Annotated` remains one node — so desugar-then-build is order-safe and BC
   §1 invariant 9 is unaffected.
 - `build_form` desugars its one form, then dispatches.
+- **A `defmacro` form is the exception.** Its clause bodies
+  are folded to refuse what a clause refuses (§9.2), and the result is discarded:
+  the `DefmacroInfo` holds each body as written, as `parse_defmacro` gives it.
+  Clause synthesis chooses its locals from the written body and lowers it
+  ([clause synthesis §2](defmacro-synthesis.md#2-clause-synthesis)).
 
 The public `build_form` is the desugar composed with a private
 `build_form_inner` that assumes desugared input; `build_forms`' internal dispatch
@@ -62,7 +67,7 @@ Four facts hold it up, and each is worth an assertion:
    occurrence of the *word* becomes a string: `'quote` → `(macros/SexpSym "quote")`,
    where the token now sits inside a `Sexp::Str` and can never again be a head
    symbol.
-3. Auto-gensym (`x#`) and synthetic spans are minted **only** while rewriting a
+3. Generated names (`x#`) and synthetic spans are made **only** while rewriting a
    template. A second pass finds no template, mints nothing, and returns a
    bit-identical tree. This is what makes the fixpoint hold including spans
    rather than merely up to structure. The written spans that lowered containers
@@ -75,12 +80,8 @@ Four facts hold it up, and each is worth an assertion:
    emits is either constructor applications it built or an unquoted expression
    already folded.
 
-The practical consequence: int's macro-clause synthesis path already calls
-`expand_quasiquotes` on the tree it hand-builds, and the fold desugars it again.
-That second pass is a structural no-op. The explicit call is retained
-deliberately — it documents intent at the one site that constructs a
-compiler-generated `Sexp` — and idempotence is precisely what makes keeping it
-safe.
+Every production path folds a form once. The property is what makes a second pass
+harmless, whoever adds one.
 
 ## 3. Backstop — a surviving quote head is a bug
 
@@ -216,7 +217,7 @@ a tree no walk has counted since expansion. They bound themselves with
 - **The emitted tree.** The lowering computes the depth of what it emits, in the
   levels the gate will count. That is one for the container's constructor, one
   for each cons cell or `sconcat` before an element, and the element's own
-  emitted depth; a lowered atom is one level, and an unquoted or spliced
+  emitted depth; a lowered atom is one level (an `x#` two, §9.3), and an unquoted or spliced
   expression is none, because the lowering emits it as written. When a lowered container's depth passes the
   limit, the lowering refuses at that container's written span (§8.2). The
   innermost such container is found first, because depth is computed as each
@@ -300,6 +301,143 @@ list. The longest quoted or quasiquoted list in `stdlib/`, `examples/`,
 - *A vector literal passed to a list builder.* The vector literal is flat, but
   the builder would be a new `macros` primitive, a change to the surface spec
   §9.7 defines.
+
+## 9. Auto-gensym names
+
+**In source** (S130). The user answered D to
+[Q-0091](../../sprints/questions/ruled/Q-0091-one-generated-name-per-macro-call.md)
+and [Q-0096](../../sprints/questions/ruled/Q-0096-a-symbol-shaped-like-a-generated-name.md),
+and `arch` approved the interface as
+[row GM-2](../arch/interfaces.md#a-generated-name-is-made-in-the-macros-own-clause-row-gm-2).
+### 9.1 What the name belongs to
+
+An `x#` name belongs to one macro call. All uses of `x#` in one template share it;
+another template of the same call, and any other call, gets another name. A name baked
+into the compiled clause cannot do this (HY1): two calls share it, and so can two
+macros compiled by different processes.
+
+A local is met only inside the expanded form it was made in. A *definition* named
+from `foo#` is met again, by a later turn and by a cached importer, and language
+§9.6.1 expects an identical call to give the same names. So the name is a function of
+the written call, not of a process.
+
+### 9.2 Where `x#` is legal
+
+`x#` at the outer level of a template is legal only in a macro clause's body, outside
+any `fn`. Elsewhere it is a located error at the symbol. Templates stay legal
+everywhere.
+
+- *The reason.* Only a macro call has an identity to name from. And with no function
+  around it, nothing in a clause's body is evaluated twice, so each template is used
+  at most once in a call.
+- *The two cases are told apart by entry.* Clause synthesis lowers a clause;
+  `build_form` and `build_forms` lower every other form, and refuse. A `defmacro` form
+  given to those two is checked as a clause is (§1.1), so a dry run meets the same
+  refusals. A lowered clause never returns to them.
+- *`fn` is judged where it is code:* a list headed by a function head, in active
+  position, an unquote's body included. A `fn` that is template text,
+  `` `(fn [x#] x#) ``, is data, and its `x#` is legal.
+- *The function heads are the builder's:* `fn` and `lambda`. The language has only
+  `fn`, but `build_list_expr` also builds a function from `(lambda [x] …)`. A refusal
+  that named `fn` alone would let one template be used twice in a call, which is the
+  wrong value it exists to stop. The builder and the fold ask one predicate, so if the
+  spelling is withdrawn, or `#(…)` is built, both change together.
+- *Under a nested quasiquote* `x#` is data, and stays as written. It gets its meaning
+  when the code that holds it is itself compiled.
+- *A plain quote depends on where it stands.* A quote that is active code, `'x#` or one
+  inside an unquote, leaves `x#` as written. A quote in a template's own text is part of
+  that text (§4.1), so in `` `(f 'x#) `` the `x#` gives the generated name.
+
+### 9.3 One substitution
+
+In a clause's body the fold replaces `x#` by an expression that builds the final name:
+
+```clojure
+(macros/SexpSym (primitives/str-concat "x__auto_<n>_" CALL))
+```
+
+`n` is the template's place among the clause's templates. `CALL` is the clause's second
+parameter, a `:primitives/String` that every clause has, with or without an `x#`. It is
+one of [the clause's own locals](defmacro-synthesis.md#24-the-clauses-own-local-names),
+so it meets no name the clause holds. One call runs one clause,
+so `n` separates its templates, and `CALL` separates calls.
+
+- The macro receives the final name: matched, joined or turned into a string, it is the
+  text the expansion shows.
+- Nothing reads a macro's output for generated names.
+- The name reads back to one stem, one `n` and one `CALL`: they are cut at its last
+  `__auto_`. So two different sets never give one text. This rests on the two text
+  conditions on `CALL` below.
+- The lowered `x#` is two applications deep, one more than any other atom, and the
+  fold counts it so (§8.1).
+
+**What the binary supplies:** one string for each macro invocation, passed as an owned
+value. `synthesize_macro_clause_defn`'s rustdoc states its contract:
+
+- it is not empty, and holds symbol characters only;
+- it never holds `__auto_`, and starts with a letter or a digit. Without the second
+  condition, a `CALL` of `_auto_5_c` would give `x#` in template 0 and `x__auto_0#` in
+  template 5 of a call `c` the one text `x__auto_0__auto_5_c`;
+- it differs between two invocations made for one written form, and between different
+  written calls;
+- it is the same when one written call is expanded again.
+
+### 9.4 Consequences
+
+- *A helper that returned `` `g# ``* is refused where it is written. It takes the name
+  as an argument from the macro.
+- *One name used many times on purpose,* `` (let [n `g#] …) `` with `n` returned by a
+  function for each item, is one name. The refusal does not see it, and should not.
+- *A macro that produces a `defmacro`:* an inner-level `x#` belongs to the produced
+  macro's own calls. An outer-level one belongs to the producing call, so every call of
+  the produced macro shares it.
+- *A macro that produces a function holding a template with `x#`:* refused when the
+  produced form is built, as the written one is.
+
+### 9.4.1 A forged mark (HY2)
+
+There is no mark, so no text can be taken for one: a symbol a macro builds keeps its
+text whatever its form. A program that writes a final `x__auto_` name by hand can still
+meet one, as language §9.8.2 allows for any name it chooses.
+
+### 9.5 Rejected
+
+- *A process counter, or a clock, in the name:* a stored definition's name would differ
+  in each run, and an identical call would never give the same names.
+- *The call's identity as a hidden first element of the argument list:* the machine
+  signature stays, but every clause gains two matches, two dead arms and their nesting.
+- *A primitive that answers the current call:* a function could call it, so the refusal
+  would mean nothing, and it would be the first function that answers differently each time.
+
+### 9.6 Interface, order, rows and grade
+
+*Public API and cache:* [row GM-2](../arch/interfaces.md#a-generated-name-is-made-in-the-macros-own-clause-row-gm-2)
+holds the delta, its conditions and the schema step. In this crate:
+
+- `synthesize_macro_clause_defn` answers the finished clause: lowered, built and named
+  ([clause synthesis §2](defmacro-synthesis.md#2-clause-synthesis));
+- `expand_quasiquotes` is crate-private.
+
+*A form built before its macros are expanded* has an `x#` in a macro call's argument
+refused. The builder's contract is an expanded form; the binary's `design` disposes of
+the callers that pass another.
+
+*Outside any template* `x#` is not a name, and the builder refuses it with its own
+message. The message says that `x#` stands for a generated name, that it is written only
+in a template directly in the body of a `defmacro`, and that an ordinary name is wanted
+here. It does not say that the form is unsupported.
+
+| Row | Observes | Plant |
+|---|---|---|
+| AG1 | In one clause: one `x#` twice gives one expression, two templates give different ones, and synthesising the clause again gives the same. A clause whose body holds `clause0-call` gets another parameter name | `n` left out |
+| AG2 | `x#` is refused at its own span in a `defn`, at top level, in a `fn` and a `lambda` of a clause, and in a `fn` inside an unquote. Accepted: directly in a clause, in a template's own `fn` text, under a nested quasiquote or an active quote. A quote in a template's text gives the generated name. The clause cases are asked of clause synthesis and of `build_form` on the `defmacro` | the clause entry used for every form; the function test left out; the function test applied to template text |
+| AG2b | `build_form` on a `defmacro` whose body holds a template with `x#` answers the clauses `parse_defmacro` gives | the folded form handed on |
+
+The binary's rows and the end-to-end rows are `qa`'s to reallocate.
+
+**Grade.** *`x#` has a meaning only in a macro call:* **measured**, by AG2. *Two
+templates of one call never share a name, and no built text is renamed:* **structural**.
+*Two calls never share a name:* as strong as the binary's string.
 
 ## Cross-references
 

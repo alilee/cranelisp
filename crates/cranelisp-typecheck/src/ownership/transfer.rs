@@ -30,10 +30,10 @@ use std::collections::{HashMap, HashSet};
 
 use cranelisp_types::{
     ConcreteType, FQSymbol, Mode, ModeSummary, MonoExpr, MonoMatchArm, ParamFlow, Pattern,
-    ResultMode, Span, Symbol,
+    ResultMode, Span, Symbol, VarRef,
 };
 
-use super::classify::{CallClass, CopyClassifier, TerminalKind, classify_call};
+use super::classify::{CallClass, CalleeKey, CopyClassifier, TerminalKind, classify_call};
 
 /// The harvested dependency set (§13.3): every in-cluster callee whose summary
 /// an `Apply` classification consulted, at the grain consulted. Drives fixpoint
@@ -66,22 +66,22 @@ pub(crate) struct TransferResult {
     pub facts: SiteFacts,
     pub deps: DepSet,
     /// Callable names referenced in value position in this body (§8.3).
-    pub value_uses: HashSet<Symbol>,
+    pub value_uses: HashSet<FQSymbol>,
 }
 
 /// The callee-fact abstraction the transfer walk consults — the only coupling
 /// to the symbol table, kept behind a trait so the walk stays pure and
 /// unit-testable (§11).
 pub(crate) trait TransferEnv {
-    /// The terminal callable kind a callee `Var` name chain-resolves to — for
-    /// the classifier's `resolved_call == None` row. A local `let`/param
-    /// binding or an unresolved name yields `None` (⇒ Decision-24).
-    fn terminal_kind(&self, name: &Symbol) -> Option<TerminalKind>;
+    /// The terminal callable kind of a callee `Var`'s global verdict — for
+    /// the classifier's `resolved_call == None` row. An unresolved global
+    /// yields `None` (⇒ Decision-24); a local never reaches here.
+    fn terminal_kind(&self, global: &FQSymbol) -> Option<TerminalKind>;
     /// The callee summary + its FQ identity for a summarised call. `None` reads
     /// as ⊤ (the Decision-24 conservative point). The `FQSymbol` is recorded in
     /// the `DepSet` (in-cluster callees only re-enter; leaves/imports are
     /// boundary conditions).
-    fn summary_of(&self, name: &Symbol) -> Option<(FQSymbol, ModeSummary)>;
+    fn summary_of(&self, callee: &CalleeKey) -> Option<(FQSymbol, ModeSummary)>;
 }
 
 /// The context a sub-expression is evaluated in — determines how a param use
@@ -471,7 +471,7 @@ struct Walker<'e, E: TransferEnv> {
     param_copy: Vec<bool>,
     facts: SiteFacts,
     deps: DepSet,
-    value_uses: HashSet<Symbol>,
+    value_uses: HashSet<FQSymbol>,
     /// Fresh-aggregate bindings discovered to escape (used in a return / store /
     /// retained-arg context) during the enclosing `Let` body walk, with the
     /// escaping context. Drained per-`Let` after its body: the RHS is re-walked
@@ -559,7 +559,7 @@ impl<'e, E: TransferEnv> Walker<'e, E> {
                 Origin::Fresh
             }
 
-            MonoExpr::Var { name, .. } => self.walk_var(name, ctx),
+            MonoExpr::Var { resolution, .. } => self.walk_var(resolution, ctx),
 
             MonoExpr::Let { bindings, body, .. } => {
                 // §13.6(i) (F4): a scope frame saves each shadowed prior so the
@@ -812,7 +812,21 @@ impl<'e, E: TransferEnv> Walker<'e, E> {
         }
     }
 
-    fn walk_var(&mut self, name: &Symbol, ctx: UseCtx) -> Origin {
+    /// A variable's use, read from its verdict (row MH-1b): only a `Local`
+    /// verdict consults the binder map, so a global never takes a binder's
+    /// facts; a global is a value use of its identity, never a param use.
+    fn walk_var(&mut self, resolution: &VarRef, ctx: UseCtx) -> Origin {
+        let name = match resolution {
+            VarRef::Local { binder, .. } => binder,
+            VarRef::Global(global) => {
+                // A callable / global reference. In non-callee position this
+                // is a value-use (§8.3).
+                if !matches!(ctx, UseCtx::CalleePos) {
+                    self.value_uses.insert(global.clone());
+                }
+                return Origin::Fresh;
+            }
+        };
         if let Some(origin) = self.bindings.get(name).cloned() {
             // A bound name. Classify the use against EVERY param its origin
             // reaches (§19.3): a conditional binding branches, and widening only
@@ -835,11 +849,8 @@ impl<'e, E: TransferEnv> Walker<'e, E> {
             }
             origin
         } else {
-            // A free name = a callable / global reference. In non-callee
-            // position this is a value-use (§8.3).
-            if !matches!(ctx, UseCtx::CalleePos) {
-                self.value_uses.insert(name.clone());
-            }
+            // A local bound outside this body's walk (a capture the frame does
+            // not track): no parameter reaches it.
             Origin::Fresh
         }
     }
@@ -904,8 +915,8 @@ impl<'e, E: TransferEnv> Walker<'e, E> {
         self.walk(callee, UseCtx::CalleePos);
 
         match class {
-            CallClass::Summarised(name) => {
-                let summary = self.env.summary_of(&name);
+            CallClass::Summarised(callee_key) => {
+                let summary = self.env.summary_of(&callee_key);
                 if let Some((fq, _)) = &summary {
                     self.deps.insert(fq.clone());
                 }
@@ -1304,11 +1315,20 @@ fn enter_scope(
 
 fn collect_free(expr: &MonoExpr, bound: &mut HashSet<Symbol>, out: &mut HashSet<Symbol>) {
     match expr {
-        MonoExpr::Var { name, .. } => {
-            if !bound.contains(name) {
-                out.insert(name.clone());
+        // Only a local verdict no inner binder binds is a capture; a global is
+        // never one (row MH-1b).
+        MonoExpr::Var {
+            resolution: VarRef::Local { binder, .. },
+            ..
+        } => {
+            if !bound.contains(binder) {
+                out.insert(binder.clone());
             }
         }
+        MonoExpr::Var {
+            resolution: VarRef::Global(_),
+            ..
+        } => {}
         MonoExpr::IntLit { .. }
         | MonoExpr::FloatLit { .. }
         | MonoExpr::BoolLit { .. }

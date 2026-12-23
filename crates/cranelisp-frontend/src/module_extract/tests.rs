@@ -1,5 +1,5 @@
 use super::*;
-use cranelisp_types::{Sexp, Span, Visibility};
+use cranelisp_types::{ModuleReference, ReferenceScope, Sexp, Span, Visibility};
 
 /// Helper: parse source text into sexps via the reader.
 fn parse(src: &str) -> Vec<Sexp> {
@@ -22,6 +22,16 @@ fn name(source: &str, local: &str) -> ImportEntry {
 /// A plain entry: the written name binds itself.
 fn plain(n: &str) -> ImportEntry {
     name(n, n)
+}
+
+/// A spec's module written as a path.
+fn path(p: &str) -> ModuleReference {
+    ModuleReference::Path(ModuleFullPath::from(p))
+}
+
+/// A spec's module written `super`, read as the given parent.
+fn parent(p: &str) -> ModuleReference {
+    ModuleReference::Parent(ModuleFullPath::from(p))
 }
 
 fn member_glob(parent: &str) -> ImportEntry {
@@ -75,7 +85,7 @@ fn test_mod_inline() {
 fn test_import_specific_names() {
     let (ms, remaining) = extract("(import [core.option [Some None]])");
     assert_eq!(ms.import_specs.len(), 1);
-    assert_eq!(&*ms.import_specs[0].module_path, "core.option");
+    assert_eq!(ms.import_specs[0].module, path("core.option"));
     assert!(ms.import_specs[0].alias.is_none());
     assert_eq!(
         ms.import_specs[0].names,
@@ -89,7 +99,7 @@ fn test_import_specific_names() {
 fn test_import_glob() {
     let (ms, _) = extract("(import [core.math [*]])");
     assert_eq!(ms.import_specs.len(), 1);
-    assert_eq!(&*ms.import_specs[0].module_path, "core.math");
+    assert_eq!(ms.import_specs[0].module, path("core.math"));
     assert_eq!(ms.import_specs[0].names, ImportNames::Glob);
 }
 
@@ -99,7 +109,7 @@ fn test_import_glob() {
 fn test_import_member_glob() {
     let (ms, _) = extract("(import [core.fmt [Display.*]])");
     assert_eq!(ms.import_specs.len(), 1);
-    assert_eq!(&*ms.import_specs[0].module_path, "core.fmt");
+    assert_eq!(ms.import_specs[0].module, path("core.fmt"));
     assert_eq!(
         ms.import_specs[0].names,
         specific(&[member_glob("Display")])
@@ -111,7 +121,7 @@ fn test_import_member_glob() {
 fn test_import_alias() {
     let (ms, _) = extract("(import [(core.string str) [concat join]])");
     assert_eq!(ms.import_specs.len(), 1);
-    assert_eq!(&*ms.import_specs[0].module_path, "core.string");
+    assert_eq!(ms.import_specs[0].module, path("core.string"));
     assert_eq!(ms.import_specs[0].alias.as_ref().unwrap().as_ref(), "str");
     assert_eq!(
         ms.import_specs[0].names,
@@ -124,7 +134,7 @@ fn test_import_alias() {
 fn test_import_alias_only() {
     let (ms, _) = extract("(import [(core.option opt) []])");
     assert_eq!(ms.import_specs.len(), 1);
-    assert_eq!(&*ms.import_specs[0].module_path, "core.option");
+    assert_eq!(ms.import_specs[0].module, path("core.option"));
     assert_eq!(ms.import_specs[0].alias.as_ref().unwrap().as_ref(), "opt");
     assert_eq!(ms.import_specs[0].names, ImportNames::None);
 }
@@ -145,15 +155,15 @@ fn import_module_alias_qualified_rejected_bare_twin_accepts() {
     // Bare alias twin accepts — and the DOTTED module PATH is permitted (it is
     // a reference, not a binder).
     let (ms, _) = extract("(import [(core.string str) [concat]])");
-    assert_eq!(&*ms.import_specs[0].module_path, "core.string");
+    assert_eq!(ms.import_specs[0].module, path("core.string"));
     assert_eq!(ms.import_specs[0].alias.as_ref().unwrap().as_ref(), "str");
 }
 
-// spec: 08-modules §8.3.7 — super import rewritten to parent module path
+// spec: 08-modules §8.3.7 — super import read as the parent module
 //
-// Per the super-import arbitration (design/arch/super-import-arbitration.md),
-// `super` is rewritten at frontend capture time. After extraction,
-// `ImportSpec.module_path` never contains the literal string `"super"`.
+// `super` is read at extraction through `ModuleReference::read`
+// (design/frontend/modules.md §3.1): the spec's module is `Parent` of the
+// resolved parent path, never the spelling `super`.
 #[test]
 fn test_import_super_rewrites_to_parent() {
     let sexps = parse("(import [super [*]])");
@@ -161,7 +171,7 @@ fn test_import_super_rewrites_to_parent() {
         .expect("extraction failed");
     assert_eq!(ms.import_specs.len(), 1);
     // `super` inside `math.test` resolves to `math`.
-    assert_eq!(&*ms.import_specs[0].module_path, "math");
+    assert_eq!(ms.import_specs[0].module, parent("math"));
     assert_eq!(ms.import_specs[0].names, ImportNames::Glob);
 }
 
@@ -172,7 +182,7 @@ fn test_import_super_rewrites_nested_parent() {
     let (ms, _) = extract_module_declarations(&ModuleFullPath::from("app.handler.test"), &sexps)
         .expect("extraction failed");
     assert_eq!(ms.import_specs.len(), 1);
-    assert_eq!(&*ms.import_specs[0].module_path, "app.handler");
+    assert_eq!(ms.import_specs[0].module, parent("app.handler"));
 }
 
 // spec: 08-modules §8.3.7 — super at a top-level module is a compile-time error
@@ -203,17 +213,98 @@ fn test_import_super_at_root_errors() {
     }
 }
 
+// spec: 08-modules §8.3.8, §8.11.2.1 — the spec records which specifier form
+// was written (design/frontend/modules.md §3.1, §5 "Written form kept"):
+// inside `a.b`, `super` and the parent's own path name one module but are
+// different specs, under `import` and `export` alike, bare or aliased.
+#[test]
+fn specifier_keeps_the_written_form_super_parent_versus_path() {
+    let in_ab = |src: &str| {
+        extract_module_declarations(&ModuleFullPath::from("a.b"), &parse(src))
+            .expect("extraction failed")
+            .0
+    };
+    let ms = in_ab("(import [super [f] a [f] (super p) [f] (a q) [f] super.x [f]])");
+    let modules: Vec<_> = ms.import_specs.iter().map(|s| s.module.clone()).collect();
+    assert_eq!(
+        modules,
+        vec![
+            parent("a"),
+            path("a"),
+            parent("a"),
+            path("a"),
+            path("super.x")
+        ]
+    );
+    assert_eq!(
+        ms.import_specs[2].alias.as_ref().map(|a| a.as_ref()),
+        Some("p")
+    );
+
+    let ms = in_ab("(export [super [f] a [f]])");
+    let modules: Vec<_> = ms.export_specs.iter().map(|s| s.module.clone()).collect();
+    assert_eq!(modules, vec![parent("a"), path("a")]);
+}
+
+// spec: 02-grammar §2.9, 05-definitions §5 binder positions, 08-modules
+// §8.3.4, §8.3.5 — a module declaration's name, a module alias and a renamed
+// entry's local are binders, so each refuses every reserved word at the
+// binder, under `mod`, `mod-`, `import` and `export` alike (Q-0060).
+#[test]
+fn reserved_word_refused_at_every_module_phase_binder() {
+    let positions = [
+        "(mod W)",
+        "(mod- W)",
+        "(mod W (defn f [] 1))",
+        "(import [(m W) [f]])",
+        "(export [(m W) []])",
+        "(import [m [(f W)]])",
+        "(export [m [(f W)]])",
+        "(platform W)",
+    ];
+    for word in crate::ast_builder::RESERVED_BINDER_NAMES {
+        for position in positions {
+            let src = position.replace('W', word);
+            let err = extract_module_declarations(&ModuleFullPath::from("test"), &parse(&src))
+                .expect_err(&src);
+            assert!(
+                err.to_string()
+                    .contains(&format!("'{word}' is a reserved word")),
+                "`{src}`: {err}"
+            );
+            let span = err.span();
+            assert_eq!(
+                &src[span.start as usize..span.end as usize],
+                *word,
+                "`{src}`"
+            );
+        }
+    }
+    // Controls: a module, an alias and a local spelled beside a reserved word.
+    let (ms, _) = extract(
+        "(mod tracing) (mod- lambda) (import [(core.string begin) [(f matcher)]]) \
+         (platform tracing)",
+    );
+    assert_eq!(ms.platform_specs.len(), 1);
+    assert_eq!(ms.mod_decls[0].name.as_ref(), "tracing");
+    assert_eq!(ms.mod_decls[1].name.as_ref(), "lambda");
+    assert_eq!(
+        ms.import_specs[0].alias.as_ref().map(|a| a.as_ref()),
+        Some("begin")
+    );
+}
+
 // spec: 08-modules §8.3.8 — multiple modules in one import form
 #[test]
 fn test_import_multiple_modules() {
     let (ms, _) = extract("(import [core.option [Some None] core.math [*]])");
     assert_eq!(ms.import_specs.len(), 2);
-    assert_eq!(&*ms.import_specs[0].module_path, "core.option");
+    assert_eq!(ms.import_specs[0].module, path("core.option"));
     match &ms.import_specs[0].names {
         ImportNames::Specific(names) => assert_eq!(names.len(), 2),
         other => panic!("expected Specific, got {:?}", other),
     }
-    assert_eq!(&*ms.import_specs[1].module_path, "core.math");
+    assert_eq!(ms.import_specs[1].module, path("core.math"));
     assert_eq!(ms.import_specs[1].names, ImportNames::Glob);
 }
 
@@ -224,7 +315,7 @@ fn test_import_multiple_modules() {
 fn test_export_glob() {
     let (ms, _) = extract("(export [core [*]])");
     assert_eq!(ms.export_specs.len(), 1);
-    assert_eq!(&*ms.export_specs[0].module_path, "core");
+    assert_eq!(ms.export_specs[0].module, path("core"));
     assert_eq!(ms.export_specs[0].names, ImportNames::Glob);
 }
 
@@ -233,9 +324,9 @@ fn test_export_glob() {
 fn test_export_multiple() {
     let (ms, _) = extract("(export [core [*] primitives [vec-len]])");
     assert_eq!(ms.export_specs.len(), 2);
-    assert_eq!(&*ms.export_specs[0].module_path, "core");
+    assert_eq!(ms.export_specs[0].module, path("core"));
     assert_eq!(ms.export_specs[0].names, ImportNames::Glob);
-    assert_eq!(&*ms.export_specs[1].module_path, "primitives");
+    assert_eq!(ms.export_specs[1].module, path("primitives"));
     assert_eq!(ms.export_specs[1].names, specific(&[plain("vec-len")]));
 }
 
@@ -363,11 +454,14 @@ fn member_glob_with_empty_parent_is_rejected() {
     let at = |start| Span::new(start, start + 1);
     let form = Sexp::List(
         vec![
-            Sexp::Symbol("import".into(), at(1)),
+            Sexp::Symbol("import".into(), at(1), ReferenceScope::Enclosing),
             Sexp::Bracket(
                 vec![
-                    Sexp::Symbol("m".into(), at(9)),
-                    Sexp::Bracket(vec![Sexp::Symbol(".*".into(), at(12))], at(11)),
+                    Sexp::Symbol("m".into(), at(9), ReferenceScope::Enclosing),
+                    Sexp::Bracket(
+                        vec![Sexp::Symbol(".*".into(), at(12), ReferenceScope::Enclosing)],
+                        at(11),
+                    ),
                 ],
                 at(8),
             ),
@@ -387,7 +481,7 @@ fn member_glob_with_empty_parent_is_rejected() {
 fn export_specifier_carries_its_mount_alias() {
     let (ms, _) = extract("(export [(core.string str) [concat]])");
     let spec = &ms.export_specs[0];
-    assert_eq!(&*spec.module_path, "core.string");
+    assert_eq!(spec.module, path("core.string"));
     assert_eq!(spec.alias.as_ref().map(|a| a.as_ref()), Some("str"));
     assert_eq!(spec.names, specific(&[plain("concat")]));
 
@@ -424,7 +518,7 @@ fn super_is_rewritten_for_export_and_rejected_at_root_for_both_forms() {
     let sexps = parse("(export [super [x]])");
     let (ms, _) = extract_module_declarations(&ModuleFullPath::from("math.test"), &sexps)
         .expect("extraction failed");
-    assert_eq!(&*ms.export_specs[0].module_path, "math");
+    assert_eq!(ms.export_specs[0].module, parent("math"));
 
     for noun in ["import", "export"] {
         let src = format!("({noun} [super [x]])");
@@ -479,7 +573,7 @@ fn test_mixed_forms() {
 fn test_export_specific() {
     let (ms, _) = extract("(export [core.option [Option Some None]])");
     assert_eq!(ms.export_specs.len(), 1);
-    assert_eq!(&*ms.export_specs[0].module_path, "core.option");
+    assert_eq!(ms.export_specs[0].module, path("core.option"));
     assert_eq!(
         ms.export_specs[0].names,
         specific(&[plain("Option"), plain("Some"), plain("None")])
@@ -549,8 +643,8 @@ fn test_multiple_import_forms() {
         "#;
     let (ms, _) = extract(src);
     assert_eq!(ms.import_specs.len(), 2);
-    assert_eq!(&*ms.import_specs[0].module_path, "core.option");
-    assert_eq!(&*ms.import_specs[1].module_path, "core.math");
+    assert_eq!(ms.import_specs[0].module, path("core.option"));
+    assert_eq!(ms.import_specs[1].module, path("core.math"));
 }
 
 // -- platform declarations --
@@ -619,7 +713,7 @@ fn test_platform_not_in_remaining() {
     assert_eq!(remaining.len(), 1);
     // Verify the remaining form is the defn, not the platform
     if let Sexp::List(elems, _) = &remaining[0] {
-        if let Sexp::Symbol(head, _) = &elems[0] {
+        if let Sexp::Symbol(head, _, _) = &elems[0] {
             assert_eq!(head.as_str(), "defn");
         } else {
             panic!("expected defn symbol");
@@ -754,6 +848,78 @@ mod rendered_diagnostics {
         assert!(
             !m.contains("Span {"),
             "user-facing message leaks a Debug span struct dump: {m}",
+        );
+    }
+}
+
+// -- A declared module's name is a simple symbol source can spell (DN1, DN4) --
+
+/// `(head name)` with `name` put in by hand, so it may be any text.
+fn declaration(head: &str, name: &str) -> (Vec<Sexp>, Span) {
+    let name_span = Span::new(10, 14);
+    let sym = |text: &str, span| Sexp::Symbol(text.to_string(), span, ReferenceScope::Enclosing);
+    let form = Sexp::List(
+        vec![sym(head, Span::new(1, 9)), sym(name, name_span)],
+        Span::new(0, 15),
+    );
+    (vec![form], name_span)
+}
+
+// spec: 01-lexical.md §1.4.9, 05-definitions.md §5.8, §5.10 — a module or
+// platform name that source cannot spell as a simple symbol is refused at the
+// name; an operator is not a simple symbol
+#[test]
+fn a_declared_module_name_is_a_simple_symbol() {
+    for (head, what) in [
+        ("mod", "module"),
+        ("mod-", "module"),
+        ("platform", "platform"),
+    ] {
+        for (name, shown) in [
+            ("q$r", "q$r"),
+            ("$q", "$q"),
+            ("x#", "x#"),
+            ("+", "+"),
+            ("/", "/"),
+            ("a b", "a b"),
+            ("", ""),
+            ("a\nb", "a\\nb"),
+        ] {
+            let (forms, name_span) = declaration(head, name);
+            let err = extract_module_declarations(&ModuleFullPath::from("test"), &forms)
+                .expect_err(&format!("({head} {name}) must be refused"));
+            let message = err.message();
+            assert!(
+                message.contains(&format!("'{shown}' is not a valid {what} name"))
+                    && message.contains("a simple symbol"),
+                "({head} {name}): {message}"
+            );
+            assert_eq!(err.span(), name_span, "({head} {name})");
+        }
+        for name in ["qr", "_x", "a->b", "do!"] {
+            let (forms, _) = declaration(head, name);
+            extract_module_declarations(&ModuleFullPath::from("test"), &forms)
+                .unwrap_or_else(|e| panic!("({head} {name}): {e:?}"));
+        }
+    }
+}
+
+// spec: 01-lexical.md §1.4.9 — the same refusal for a written declaration
+#[test]
+fn a_written_marked_or_operator_module_name_is_refused() {
+    for src in [
+        "(mod $q)",
+        "(mod +)",
+        "(mod x#)",
+        "(platform $q)",
+        "(platform +)",
+    ] {
+        let err =
+            extract_module_declarations(&ModuleFullPath::from("test"), &parse(src)).expect_err(src);
+        assert!(
+            err.message().contains("a simple symbol"),
+            "{src}: {}",
+            err.message()
         );
     }
 }

@@ -559,7 +559,7 @@ fn timeout_counterfactual_mode_failures(source: &str) -> Vec<String> {
 fn stdlib_timeout_public_concrete_call_and_lambda_control_across_modes() {
     // Retained verbatim from docs' S121 timeout.cl artifact.
     const PUBLIC_SUBJECT: &str = "(import [core.io [timeout]])\n(import [primitives [pure bind sleep Some None]])\n(defn main [] (bind (timeout 10 (sleep 1000)) (fn [r] (match r [(Some v) (primitives/pure 1) None (primitives/pure 0)]))))\n";
-    const LAMBDA_CONTROL: &str = "(import [primitives [pure bind race sleep Some None]])\n(defn map-io [f io-val] (bind io-val (fn [x] (primitives/pure (f x)))))\n(defn timeout [d io] (race (map-io (fn [x] (Some x)) io) (map-io (fn [_] None) (sleep d))))\n(defn main [] (bind (timeout 10 (sleep 1000)) (fn [r] (match r [(Some v) (primitives/pure 1) None (primitives/pure 0)]))))\n";
+    const LAMBDA_CONTROL: &str = "(import [primitives [pure bind select sleep Some None]])\n(defn race [a b] (primitives/select [a b]))\n(defn map-io [f io-val] (bind io-val (fn [x] (primitives/pure (f x)))))\n(defn timeout [d io] (race (map-io (fn [x] (Some x)) io) (map-io (fn [_] None) (sleep d))))\n(defn main [] (bind (timeout 10 (sleep 1000)) (fn [r] (match r [(Some v) (primitives/pure 1) None (primitives/pure 0)]))))\n";
 
     let control_failures = timeout_mode_failures("lambda control", LAMBDA_CONTROL);
     let counterfactual_failures = timeout_counterfactual_mode_failures(PUBLIC_SUBJECT);
@@ -1690,4 +1690,73 @@ fn testing_no_longer_declares_the_runner_neg() {
         "{text}"
     );
     assert!(!text.contains("references `discover-tests`"), "{text}");
+}
+
+// spec: spec/08-modules.md §8.3, §8.6 — IM1 stdlib conformance: shared Some instances are not wildcard names.
+// defect: class=wrong-reject locus=src/imports.rs found=S130 owner=/dev
+#[test]
+fn s130_im1_default_prelude_some_and_trait_method_control() {
+    let mut failures = Vec::new();
+    for kind in ["Some", "+"] {
+        for mode in ["run", "link", "repl"] {
+            for twin in [false, true] {
+                let body = |n| {
+                    if kind == "Some" {
+                        format!("(let [v (Some 1)] {n})")
+                    } else {
+                        format!("(+ 1 {})", n - 1)
+                    }
+                };
+                let expr = if twin {
+                    "(primitives/str-len (a1))"
+                } else {
+                    "(primitives/add-i64 (a1) (b1))"
+                };
+                let cr = Cranelisp::new()
+                    .use_workspace_stdlib_for_stdlib_conformance_only()
+                    .file("a.cl", &format!("(defn a1 [] {})", body(11)))
+                    .file("b.cl", &format!("(defn b1 [] {})", body(13)))
+                    .file(
+                        "main.cl",
+                        &format!(
+                            "(import [a [*] b [*]])\n(defn main [] (primitives/pure {expr}))\n"
+                        ),
+                    );
+                let o = match mode {
+                    "run" => cr.run("main.cl").output(),
+                    "link" => cr.link_then_run("main.cl").output(),
+                    _ => cr
+                        .stdin(&format!("(import [a [*] b [*]])\n{expr}\n/quit\n"))
+                        .output(),
+                };
+                let text = format!("{}{}", o.stdout, o.stderr);
+                let ok = if twin {
+                    text.to_lowercase().contains("error")
+                        && text.to_lowercase().contains("mismatch")
+                        && !text.contains("types overlap")
+                } else if mode == "repl" {
+                    o.status.success()
+                        && text.contains(":primitives/Int 24")
+                        && !text.to_lowercase().contains("error")
+                } else {
+                    o.status.code() == Some(24)
+                };
+                eprintln!(
+                    "{} IM1 stdlib {kind} {mode} twin={twin}",
+                    if ok { "GREEN" } else { "RED" }
+                );
+                if !ok {
+                    failures.push(format!("{kind} {mode} twin={twin}: {}\n{text}", o.status));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+}
+
+// spec: spec/08-modules.md §8.8.1; repl/spec/00-cli-invocation.md §0.2.2 — a library test child receives the default prelude.
+#[test]
+fn s130_pr1_library_test_child_under_default_prelude() {
+    let out = stdlib_repl(&stdlib_selftest_recipe("compare.eq", "="));
+    assert!(stdlib_selftest_passes(&out), "{}{}", out.stdout, out.stderr);
 }

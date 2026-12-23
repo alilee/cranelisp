@@ -1,17 +1,17 @@
 > [REPL specification index](index.md)
 
 ## 5. Error Presentation
-<!-- coverage: [S122 — partial; see the subsections] -->
+<!-- coverage: [Uncovered S130 — numeric span convention in §5.1 and missing-entry placeholder in §5.5; was S122 — partial; see the subsections] -->
 
 ### 5.1 Error Format
-<!-- coverage: [Tested] -->
+<!-- coverage: [Uncovered S130 — numeric span convention and missing-entry placeholder; was Tested] -->
 
 The continuation requirements in §5.1–§5.2 apply to compiler and command errors. Primitive operation failures are ordinary typed values under [language §12.7](../../spec/12-runtime.md#127-error-model); resource exhaustion and defects follow its separate provisions.
 
 Compiler and command errors MUST display:
 
 1. The error category (parse error, type error, etc.) [Tested tests/repl_negative::type_error_arg_mismatch]
-2. The source location (file/line/column or character span), except for the file-level missing-`main` refusal in §5.5 [Tested+Neg tests/spec_10_io::batch_main_non_io_return_refusal_is_located_at_main, tests/spec_10_io::s124_main_location_arity_run, tests/spec_10_io::s124_main_location_macro_produced_run — each reads the line of the subject form and rejects `0..0`; tests/spec_10_io::s124_main_missing_definitions_run, tests/spec_10_io::s124_main_missing_empty_run — the missing-`main` refusal names the file and its category and carries no position]
+2. The source location (file/line/column or a numeric span counting Unicode scalar values, zero-based with an exclusive end), except for the file-level missing-`main` refusal in §5.5; a missing entry file uses the placeholder defined there [Uncovered S130 — was tests/spec_10_io::batch_main_non_io_return_refusal_is_located_at_main, tests/spec_10_io::s124_main_location_arity_run, tests/spec_10_io::s124_main_location_macro_produced_run — each reads the line of the subject form and rejects `0..0`; tests/spec_10_io::s124_main_missing_definitions_run, tests/spec_10_io::s124_main_missing_empty_run — the missing-`main` refusal names the file and its category and carries no position]
 3. A human-readable message [Tested tests/repl_negative::type_error_arg_mismatch]
 
 Compiler and command errors MUST be written to stdout (as part of the REPL conversation flow, visible in piped output and the showcase). Stderr is reserved for traces and diagnostic output. Compiler and command errors MUST NOT crash the REPL session — the user MUST be able to continue entering expressions after those errors. [Tested+Neg tests/repl_negative::type_error_arg_mismatch, tests/repl_negative::type_error_neg_stderr_empty_and_session_survives, tests/spec_07_traits::repl_concrete_impl_call_survives_later_parametric_impl, tests/spec_07_traits::repl_concrete_impl_call_survives_parametric_impl_only_begin]
@@ -105,7 +105,7 @@ self-documenting + no-silent-degradation** contract, which holds for every case,
 not on any single message's exact prose. [S115]
 
 ### 5.5 Compiler-Stage Diagnostics Name User-Facing Subjects
-<!-- coverage: [S126 — partial. Tested tests/spec_10_io::batch_main_non_io_return_refusal_is_located_at_main, tests/test_runner::s124_discover_batch_location_run, tests/test_runner::s124_discover_batch_location_link, tests/spec_09_macros::s125_1036_cold_written_location, tests/spec_09_macros::s125_1036_cached_written_location, tests/spec_09_macros::s126_meta_span_after_repl_backing_file_rewrite — the batch refusals carry the written form's location, a macro-produced function restored from the cache is located at its macro call, not at a synthetic offset, and a module whose file a REPL definition turn rewrote is located in the rewritten text, on the run after the rewrite and on a later cache hit. FIXME 0915's subject face is open: `__expr` or an instance key is the rendered noun] -->
+<!-- coverage: [Uncovered S130 — missing-entry placeholder; was S126 — partial. Tested tests/spec_10_io::batch_main_non_io_return_refusal_is_located_at_main, tests/test_runner::s124_discover_batch_location_run, tests/test_runner::s124_discover_batch_location_link, tests/spec_09_macros::s125_1036_cold_written_location, tests/spec_09_macros::s125_1036_cached_written_location, tests/spec_09_macros::s126_meta_span_after_repl_backing_file_rewrite — the batch refusals carry the written form's location, a macro-produced function restored from the cache is located at its macro call, not at a synthetic offset, and a module whose file a REPL definition turn rewrote is located in the rewritten text, on the run after the rewrite and on a later cache hit. FIXME 0915's subject face is open: `__expr` or an instance key is the rendered noun] -->
 
 §5.4 carried the self-documenting contract *down* to the reader. This section
 carries it *up* to the stages a user never names: monomorphisation, code
@@ -115,7 +115,9 @@ prompt itself can explain. Three requirements, each independent of any
 particular failure's cause:
 
 - **Located at the user's form.** A compiler-stage error MUST carry the span of
-  the form the user typed, per §5.1's location MUST. A degenerate `0..0` span
+  the form the user typed, per §5.1's location MUST, subject to the
+  missing-`main` and missing-entry-file exceptions below. Otherwise, a
+  degenerate `0..0` span
   satisfies the letter of "a character span" and none of its purpose: it points
   at nothing, and on a multi-form line the user cannot tell which form failed.
   Where the failing artifact is a synthesised body with no source of its own,
@@ -125,6 +127,14 @@ particular failure's cause:
   missing `main` without a form span. This is an exception to this section's
   form-span requirement and §5.1's source-location requirement; it does not
   apply to a refusal about an existing `main` definition.
+
+  **Missing-entry-file exception:** in `--run`, `--link` or `--test`, when
+  the resolved entry source file does not exist (§0.5.5), its diagnostic MUST
+  carry line 1, column 1 (`1:1`) and the empty numeric span `0..0`. Under
+  `--test`, both the missing-file diagnostic and the second “the test run
+  stopped…” line MUST carry these placeholders. They identify the expected
+  file's start, not an existing source form. This is an exception to the
+  form-span requirement above. [Uncovered S130 — Q-0064 placeholder position, including both `--test` lines; no former covering set]
 
 - **The subject is named as the user would write it.** The compilation subject
   in the message MUST be a name the user can type back at the prompt. Internal

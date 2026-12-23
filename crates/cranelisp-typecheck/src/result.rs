@@ -9,32 +9,28 @@
 
 use cranelisp_types::{
     CranelispError, DisplayInfo, ErrorLocation, GotExhausted, LifecycleError, ResolutionGap,
-    ResolveError, Span, Symbol, Warning,
+    ResolveError, SlotMintError, Span, Symbol, Warning,
 };
 
-/// The ONE typecheck mapping of module-local GOT exhaustion into the crate's
-/// error carrier (Principle 7). Every fallible `SymbolTable::allocate_got_slot`
-/// caller routes its `Err(GotExhausted)` through this helper — never a
-/// hand-rolled per-site `map_err` closure. The `GotExhausted` `Display` already
-/// names the module and the GOT capacity, so the resulting located
-/// `CodegenError` is self-explanatory; it is lifted to [`CheckError`] at the
-/// `check_forms` boundary (`form.rs::map_cranelisp_error`/`lift_error`) like
-/// every other `CranelispError` the passes raise.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn got_exhausted_error(e: GotExhausted) -> CranelispError {
-    CranelispError::CodegenError {
-        message: e.to_string(),
-        location: ErrorLocation::from_span(Span::SYNTHETIC),
-    }
-}
-
-/// Map a lifecycle-facade refusal into the crate's located internal/codegen
-/// failure carrier. User-program type errors are detected before these funnels;
-/// a refusal here is a violated typecheck→symbol-table invariant.
+/// Map a lifecycle-facade refusal into the crate's error carrier: the one
+/// mapping site (typecheck §8.4, row MC-1). A slot mint refused because the
+/// module's slot table is full keeps its kind, as
+/// [`CranelispError::ModuleCapacity`], whose `definition` names the key whose
+/// mint failed; typecheck does not locate it. Every other refusal is a
+/// violated typecheck→symbol-table invariant, carried as a codegen failure:
+/// user-program type errors are detected before these funnels.
 pub(crate) fn lifecycle_error(e: LifecycleError) -> CranelispError {
-    CranelispError::CodegenError {
-        message: e.to_string(),
-        location: ErrorLocation::from_span(Span::SYNTHETIC),
+    match e {
+        LifecycleError::SlotMint(SlotMintError::Exhausted(exhausted)) => {
+            CranelispError::ModuleCapacity {
+                exhausted,
+                location: ErrorLocation::from_span(Span::SYNTHETIC),
+            }
+        }
+        other => CranelispError::CodegenError {
+            message: other.to_string(),
+            location: ErrorLocation::from_span(Span::SYNTHETIC),
+        },
     }
 }
 
@@ -86,11 +82,16 @@ pub struct CheckResult {
     /// (`design/typecheck/return-poly-dispatch-signal.md`; carrier (A), 0611
     /// ratified — `design/arch/bounded-contexts.md` §2). EMPTY for every valid
     /// program. int applies it at the ONE entry/eval-boundary it owns — the
-    /// REPL `__expr` eval path and `src/exe.rs::validate_main` — emitting the
+    /// REPL eval path and `src/exe.rs::validate_main` — emitting the
     /// §3.11 ambiguity error instead of letting the residual leak to the
     /// backend GOT-slot path (Principle 19: typecheck carries no entry
     /// designation, so it records the signal; int applies it).
     pub unresolved_dispatch: Vec<UnresolvedDispatchSite>,
+    /// The span of an entered expression's root call whose result is not
+    /// concrete (`design/typecheck/traits.md` §7.0.9, row UV-1): evaluated,
+    /// it is the §3.11 ambiguity, which the binary applies; queried, it is
+    /// not. `None` for every form that is not the expression wrapper.
+    pub undecided_value: Option<Span>,
 }
 
 /// Typed error returned by `cranelisp_typecheck::check_forms`. Per
@@ -110,6 +111,11 @@ pub enum CheckError {
         message: String,
         location: ErrorLocation,
     },
+    /// The module's slot table had no free slot for a definition (row MC-1).
+    /// Typecheck does not locate it: `GotExhausted::definition` names the key
+    /// whose mint failed, from which the caller locates it. It is never a
+    /// resolution gap.
+    ModuleCapacity(GotExhausted),
 }
 
 impl std::fmt::Display for CheckError {
@@ -119,6 +125,7 @@ impl std::fmt::Display for CheckError {
             CheckError::TypeError { message, location } => {
                 write!(f, "type error at {}: {message}", location.span)
             }
+            CheckError::ModuleCapacity(exhausted) => write!(f, "{exhausted}"),
         }
     }
 }
@@ -194,15 +201,22 @@ mod tests {
         else {
             panic!("expected exhausted slot mint")
         };
-        let mapped = got_exhausted_error(exhausted);
-        match mapped {
-            CranelispError::CodegenError { message, .. } => {
-                assert!(
-                    message.contains("proj.widget"),
-                    "caller-side error names the exhausted module: {message}"
-                );
+        let expected = exhausted.clone();
+        match lifecycle_error(LifecycleError::SlotMint(SlotMintError::Exhausted(
+            exhausted,
+        ))) {
+            CranelispError::ModuleCapacity { exhausted, .. } => {
+                assert_eq!(exhausted, expected, "the kind and the refused key survive");
+                assert_eq!(exhausted.definition, Symbol::from("overflow"));
             }
-            other => panic!("expected a located CodegenError, got {other:?}"),
+            other => panic!("expected the module-capacity refusal, got {other:?}"),
         }
+        // Any other refusal maps as before.
+        assert!(matches!(
+            lifecycle_error(LifecycleError::MissingBinding {
+                symbol: Symbol::from("x")
+            }),
+            CranelispError::CodegenError { .. }
+        ));
     }
 }

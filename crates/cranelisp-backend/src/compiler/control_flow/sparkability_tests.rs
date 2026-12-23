@@ -12,7 +12,9 @@ use super::{
     find_sparkable_args, find_sparkable_args_with, find_sparkable_bindings,
     find_sparkable_bindings_with,
 };
-use cranelisp_types::{ConcreteType, FQTypeName, MonoExpr, Span, Symbol};
+use cranelisp_types::{
+    ConcreteType, FQSymbol, FQTypeName, ModuleFullPath, MonoExpr, Span, Symbol, VarRef,
+};
 use std::collections::HashSet;
 
 fn sym(s: &str) -> Symbol {
@@ -24,7 +26,10 @@ fn sym(s: &str) -> Symbol {
 fn callee_name(e: &MonoExpr) -> Option<&str> {
     match e {
         MonoExpr::Apply { callee, .. } => match callee.as_ref() {
-            MonoExpr::Var { name, .. } => Some(name.as_ref()),
+            MonoExpr::Var {
+                resolution: VarRef::Global(fq),
+                ..
+            } => Some(fq.symbol.as_ref()),
             _ => None,
         },
         _ => None,
@@ -41,7 +46,19 @@ fn var(name: Symbol) -> MonoExpr {
             binder: name.clone(),
             binding_span: cranelisp_types::Span::SYNTHETIC,
         },
-        name,
+        span: span(),
+        resolved_call: None,
+        ty: ConcreteType::Int,
+    }
+}
+
+/// A reference to the table function `user/{name}`.
+fn global(name: &str) -> MonoExpr {
+    MonoExpr::Var {
+        resolution: VarRef::Global(FQSymbol {
+            module: ModuleFullPath::from("user"),
+            symbol: sym(name),
+        }),
         span: span(),
         resolved_call: None,
         ty: ConcreteType::Int,
@@ -52,7 +69,7 @@ fn var(name: Symbol) -> MonoExpr {
 fn call(callee: &str) -> MonoExpr {
     MonoExpr::Apply {
         dispatch: cranelisp_types::ApplyRef::ViaCallee,
-        callee: Box::new(var(sym(callee))),
+        callee: Box::new(global(callee)),
         args: vec![],
         span: span(),
         resolved_call: None,
@@ -69,7 +86,7 @@ fn call(callee: &str) -> MonoExpr {
 fn call_with_arg(callee: &str, dep_var: &str) -> MonoExpr {
     MonoExpr::Apply {
         dispatch: cranelisp_types::ApplyRef::ViaCallee,
-        callee: Box::new(var(sym(callee))),
+        callee: Box::new(global(callee)),
         args: vec![var(sym(dep_var))],
         span: span(),
         resolved_call: None,
@@ -434,7 +451,7 @@ fn sparkable_args_literal_var_excluded() {
 fn heap_call(callee: &str, escapes: Option<bool>, confined: Option<bool>) -> MonoExpr {
     MonoExpr::Apply {
         dispatch: cranelisp_types::ApplyRef::ViaCallee,
-        callee: Box::new(var(sym(callee))),
+        callee: Box::new(global(callee)),
         args: vec![],
         span: span(),
         resolved_call: None,

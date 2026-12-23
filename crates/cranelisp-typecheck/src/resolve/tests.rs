@@ -1,4 +1,5 @@
 use super::*;
+use cranelisp_types::ReferenceScope;
 use cranelisp_types::{
     Binding, CallableOrigin, Decl, Expr, FQSymbol, FQTraitName, FQTypeName, ModuleFullPath,
     Realization, Scheme, TraitMethodRecord, TraitName, TypeDefInfo, TypeName, TypeRecord,
@@ -62,7 +63,13 @@ fn product_ctor_entry(name: &str, arity: usize) -> Entry {
     let view = cranelisp_types::MonoDefnVariant {
         name: Symbol::from(name),
         params: vec![],
-        body: cranelisp_types::MonoExpr::synthetic_local_from_expr(&body, &StdHashMap::new()),
+        body: cranelisp_types::MonoExpr::from_expr(
+            &body,
+            &StdHashMap::new(),
+            &StdHashMap::new(),
+            &StdHashMap::new(),
+        )
+        .expect("a typed literal has a view"),
         span: Span::SYNTHETIC,
         mode_summary: None,
     };
@@ -126,21 +133,38 @@ fn intrinsics_map() -> HashMap<&'static str, Entry> {
 }
 
 fn named(name: &str) -> TypeExpr {
-    TypeExpr::Named(TypeRef::new(None, TypeName::from(name)))
+    TypeExpr::Named(TypeRef::new(
+        None,
+        TypeName::from(name),
+        ReferenceScope::Enclosing,
+    ))
 }
 
 fn trait_method_entry(name: &str) -> Entry {
     Binding::new(
-        Decl::TraitMethod(TraitMethodRecord::new(
-            Scheme {
-                type_vars: vec![],
-                constraints: StdHashMap::new(),
-                ty: Type::Fn(vec![Type::Int], Box::new(Type::Int)),
-            },
-            vec![Symbol::from("x")],
-            None,
-            FQTraitName::new(ModuleFullPath::from("traits"), TraitName::from(name)),
-        )),
+        Decl::TraitMethod({
+            let trait_name =
+                FQTraitName::new(ModuleFullPath::from("traits"), TraitName::from(name));
+            let receiver = 0;
+            TraitMethodRecord::new(
+                Scheme {
+                    type_vars: vec![receiver],
+                    constraints: StdHashMap::from([(
+                        receiver,
+                        vec![cranelisp_types::TraitBound {
+                            trait_name: trait_name.clone(),
+                            binding: None,
+                        }],
+                    )]),
+                    ty: Type::Fn(vec![Type::Var(receiver)], Box::new(Type::Int)),
+                },
+                receiver,
+                vec![Symbol::from("x")],
+                None,
+                trait_name,
+            )
+            .expect("the scheme quantifies and bounds its receiver")
+        }),
         Visibility::Public,
     )
 }
@@ -168,11 +192,16 @@ fn named_type_ignores_same_spelling_trait_method_candidate() {
         ])
     };
     let ctx = TypeExprCtx {
+        module: &ModuleFullPath::from("test"),
+        qualified_home: &|_| None,
         resolve_candidates: &candidates,
         mint_free_var: None,
         self_type: None,
         self_params: &[],
         con_vars: ConVars::None,
+        bounds: crate::resolve::BoundPolicy::Refused(
+            crate::resolve::RefusedBoundPosition::Unadmitted,
+        ),
     };
     let got =
         resolve_type_expr(&named("Named"), &mut HashMap::new(), &ctx, Span::SYNTHETIC).unwrap();
@@ -202,14 +231,20 @@ fn named_type_reports_all_same_spelling_type_candidates() {
         ])
     };
     let ctx = TypeExprCtx {
+        module: &ModuleFullPath::from("test"),
+        qualified_home: &|_| None,
         resolve_candidates: &candidates,
         mint_free_var: None,
         self_type: None,
         self_params: &[],
         con_vars: ConVars::None,
+        bounds: crate::resolve::BoundPolicy::Refused(
+            crate::resolve::RefusedBoundPosition::Unadmitted,
+        ),
     };
-    let error =
-        resolve_type_expr(&named("Named"), &mut HashMap::new(), &ctx, Span::SYNTHETIC).unwrap_err();
+    let error = resolve_type_expr(&named("Named"), &mut HashMap::new(), &ctx, Span::SYNTHETIC)
+        .unwrap_err()
+        .expect_resolve();
     let ResolveError::Ambiguous { candidates, .. } = error else {
         panic!("expected filtered type ambiguity");
     };
@@ -236,13 +271,18 @@ fn resolve_via(
     span: Span,
 ) -> Result<Type, ResolveError> {
     let ctx = TypeExprCtx {
+        module: &ModuleFullPath::from("test"),
+        qualified_home: &|_| None,
         resolve_candidates,
         mint_free_var,
         self_type: None,
         self_params: &[],
         con_vars: ConVars::None,
+        bounds: crate::resolve::BoundPolicy::Refused(
+            crate::resolve::RefusedBoundPosition::Unadmitted,
+        ),
     };
-    resolve_type_expr(texpr, var_map, &ctx, span)
+    resolve_type_expr(texpr, var_map, &ctx, span).map_err(TypeExprError::expect_resolve)
 }
 
 // spec: 03-types §3.1 — resolve primitive type names to bare Type values
@@ -374,7 +414,7 @@ fn test_resolve_applied_valid() {
     let r = resolver(&map);
 
     let texpr = TypeExpr::Applied(
-        TypeRef::new(None, TypeName::from("Option")),
+        TypeRef::new(None, TypeName::from("Option"), ReferenceScope::Enclosing),
         vec![named("Int")],
     );
     let ty = resolve_via(&texpr, &mut var_map, &r, None, Span::SYNTHETIC).unwrap();
@@ -391,7 +431,7 @@ fn test_resolve_applied_arity_mismatch() {
     let r = resolver(&map);
 
     let too_many = TypeExpr::Applied(
-        TypeRef::new(None, TypeName::from("Option")),
+        TypeRef::new(None, TypeName::from("Option"), ReferenceScope::Enclosing),
         vec![named("Int"), named("Bool")],
     );
     assert!(matches!(
@@ -399,7 +439,10 @@ fn test_resolve_applied_arity_mismatch() {
         ResolveError::TypeNotFound { .. }
     ));
 
-    let too_few = TypeExpr::Applied(TypeRef::new(None, TypeName::from("Option")), vec![]);
+    let too_few = TypeExpr::Applied(
+        TypeRef::new(None, TypeName::from("Option"), ReferenceScope::Enclosing),
+        vec![],
+    );
     assert!(matches!(
         resolve_via(&too_few, &mut var_map, &r, None, Span::SYNTHETIC).unwrap_err(),
         ResolveError::TypeNotFound { .. }
@@ -414,7 +457,7 @@ fn test_resolve_applied_unknown_type() {
     let r = resolver(&map);
 
     let texpr = TypeExpr::Applied(
-        TypeRef::new(None, TypeName::from("Foo")),
+        TypeRef::new(None, TypeName::from("Foo"), ReferenceScope::Enclosing),
         vec![named("Int")],
     );
     assert!(resolve_via(&texpr, &mut var_map, &r, None, Span::SYNTHETIC).is_err());
@@ -430,7 +473,7 @@ fn test_resolve_applied_with_type_var() {
     let r = resolver(&map);
 
     let texpr = TypeExpr::Applied(
-        TypeRef::new(None, TypeName::from("Option")),
+        TypeRef::new(None, TypeName::from("Option"), ReferenceScope::Enclosing),
         vec![TypeExpr::TypeVar(Symbol::from("a"))],
     );
     let ty = resolve_via(&texpr, &mut var_map, &r, None, Span::SYNTHETIC).unwrap();
@@ -447,7 +490,7 @@ fn test_resolve_applied_multi_param() {
     let r = resolver(&map);
 
     let texpr = TypeExpr::Applied(
-        TypeRef::new(None, TypeName::from("Either")),
+        TypeRef::new(None, TypeName::from("Either"), ReferenceScope::Enclosing),
         vec![named("Int"), named("String")],
     );
     let ty = resolve_via(&texpr, &mut var_map, &r, None, Span::SYNTHETIC).unwrap();
@@ -484,7 +527,7 @@ fn test_resolve_applied_product_ctor_as_type() {
     let r = resolver(&map);
 
     let texpr = TypeExpr::Applied(
-        TypeRef::new(None, TypeName::from("Wrap")),
+        TypeRef::new(None, TypeName::from("Wrap"), ReferenceScope::Enclosing),
         vec![named("Int")],
     );
     let ty = resolve_via(&texpr, &mut var_map, &r, None, Span::SYNTHETIC).unwrap();
@@ -492,7 +535,7 @@ fn test_resolve_applied_product_ctor_as_type() {
 
     // Wrong arity on a product type still fails the arity gate.
     let bad = TypeExpr::Applied(
-        TypeRef::new(None, TypeName::from("Wrap")),
+        TypeRef::new(None, TypeName::from("Wrap"), ReferenceScope::Enclosing),
         vec![named("Int"), named("Bool")],
     );
     assert!(matches!(
@@ -536,7 +579,7 @@ fn test_resolve_applied_builtin_vec_one_arg() {
     let r = resolver(&map);
 
     let texpr = TypeExpr::Applied(
-        TypeRef::new(None, TypeName::from("Vec")),
+        TypeRef::new(None, TypeName::from("Vec"), ReferenceScope::Enclosing),
         vec![named("Int")],
     );
     let ty = resolve_via(&texpr, &mut var_map, &r, None, Span::SYNTHETIC).unwrap();
@@ -553,7 +596,7 @@ fn test_resolve_applied_builtin_vec_wrong_arity() {
     let r = resolver(&map);
 
     let too_many = TypeExpr::Applied(
-        TypeRef::new(None, TypeName::from("Vec")),
+        TypeRef::new(None, TypeName::from("Vec"), ReferenceScope::Enclosing),
         vec![named("Int"), named("Bool")],
     );
     assert!(matches!(
@@ -561,7 +604,10 @@ fn test_resolve_applied_builtin_vec_wrong_arity() {
         ResolveError::TypeNotFound { .. }
     ));
 
-    let zero = TypeExpr::Applied(TypeRef::new(None, TypeName::from("Vec")), vec![]);
+    let zero = TypeExpr::Applied(
+        TypeRef::new(None, TypeName::from("Vec"), ReferenceScope::Enclosing),
+        vec![],
+    );
     assert!(matches!(
         resolve_via(&zero, &mut var_map, &r, None, Span::SYNTHETIC).unwrap_err(),
         ResolveError::TypeNotFound { .. }
@@ -578,7 +624,7 @@ fn vec_arity_comes_from_its_declaration_not_its_name() {
     map.insert("Vec", vec_entry_with_params(Vec::new()));
     let r = resolver(&map);
     let texpr = TypeExpr::Applied(
-        TypeRef::new(None, TypeName::from("Vec")),
+        TypeRef::new(None, TypeName::from("Vec"), ReferenceScope::Enclosing),
         vec![named("Int")],
     );
     assert!(matches!(
@@ -751,7 +797,7 @@ fn u4_case_discrimination_lowercase_mints_uppercase_errors() {
     m2.insert("Option", typedef_entry("Option", 1));
     let r2 = resolver(&m2);
     let nested = TypeExpr::Applied(
-        TypeRef::new(None, TypeName::from("Option")),
+        TypeRef::new(None, TypeName::from("Option"), ReferenceScope::Enclosing),
         vec![named("Foo")],
     );
     assert!(matches!(
@@ -773,7 +819,7 @@ fn nested_applied_annotation_free_var_mints_and_corefers() {
     let mint = minter(500);
 
     let texpr = TypeExpr::Applied(
-        TypeRef::new(None, TypeName::from("Pair")),
+        TypeRef::new(None, TypeName::from("Pair"), ReferenceScope::Enclosing),
         vec![
             TypeExpr::TypeVar(Symbol::from("a")),
             TypeExpr::TypeVar(Symbol::from("a")),
@@ -852,11 +898,16 @@ fn ctx_self_type_substitutes() {
     let r = resolver(&map);
     let self_ty = Type::Int;
     let ctx = TypeExprCtx {
+        module: &ModuleFullPath::from("test"),
+        qualified_home: &|_| None,
         resolve_candidates: &r,
         mint_free_var: None,
         self_type: Some(self_ty.clone()),
         self_params: &[],
         con_vars: ConVars::None,
+        bounds: crate::resolve::BoundPolicy::Refused(
+            crate::resolve::RefusedBoundPosition::Unadmitted,
+        ),
     };
     let got = resolve_type_expr(&TypeExpr::SelfType, &mut var_map, &ctx, Span::SYNTHETIC).unwrap();
     assert_eq!(got, Type::Int);
@@ -870,14 +921,20 @@ fn ctx_self_type_none_errors() {
     let map: HashMap<&'static str, Entry> = HashMap::new();
     let r = resolver(&map);
     let ctx = TypeExprCtx {
+        module: &ModuleFullPath::from("test"),
+        qualified_home: &|_| None,
         resolve_candidates: &r,
         mint_free_var: None,
         self_type: None,
         self_params: &[],
         con_vars: ConVars::None,
+        bounds: crate::resolve::BoundPolicy::Refused(
+            crate::resolve::RefusedBoundPosition::Unadmitted,
+        ),
     };
-    let err =
-        resolve_type_expr(&TypeExpr::SelfType, &mut var_map, &ctx, Span::SYNTHETIC).unwrap_err();
+    let err = resolve_type_expr(&TypeExpr::SelfType, &mut var_map, &ctx, Span::SYNTHETIC)
+        .unwrap_err()
+        .expect_resolve();
     assert!(matches!(err, ResolveError::TypeNotFound { .. }));
 }
 
@@ -891,11 +948,16 @@ fn ctx_trait_type_param_aliases_self() {
     let mint = minter(700);
     let params = [Symbol::from("a")];
     let ctx = TypeExprCtx {
+        module: &ModuleFullPath::from("test"),
+        qualified_home: &|_| None,
         resolve_candidates: &r,
         mint_free_var: Some(&mint),
         self_type: Some(Type::Var(9)),
         self_params: &params,
         con_vars: ConVars::None,
+        bounds: crate::resolve::BoundPolicy::Refused(
+            crate::resolve::RefusedBoundPosition::Unadmitted,
+        ),
     };
     let got = resolve_type_expr(
         &TypeExpr::TypeVar(Symbol::from("a")),
@@ -924,11 +986,16 @@ fn ctx_sig_free_var_mints_and_corefers() {
     let r = resolver(&map);
     let mint = minter(800);
     let ctx = TypeExprCtx {
+        module: &ModuleFullPath::from("test"),
+        qualified_home: &|_| None,
         resolve_candidates: &r,
         mint_free_var: Some(&mint),
         self_type: Some(Type::Var(1)),
         self_params: &[],
         con_vars: ConVars::None,
+        bounds: crate::resolve::BoundPolicy::Refused(
+            crate::resolve::RefusedBoundPosition::Unadmitted,
+        ),
     };
     // (Fn [b b] c): first b mints 800, second b co-refers, c mints 801.
     let sig = TypeExpr::FnType(
@@ -958,11 +1025,16 @@ fn ctx_hkt_decl_con_var_interception() {
     let mint = minter(900);
     let cm = con_map(&[("f", 5)]);
     let ctx = TypeExprCtx {
+        module: &ModuleFullPath::from("test"),
+        qualified_home: &|_| None,
         resolve_candidates: &r,
         mint_free_var: Some(&mint),
         self_type: None,
         self_params: &[],
         con_vars: ConVars::Decl(&cm),
+        bounds: crate::resolve::BoundPolicy::Refused(
+            crate::resolve::RefusedBoundPosition::Unadmitted,
+        ),
     };
     // bare f
     let bare = resolve_type_expr(
@@ -975,7 +1047,7 @@ fn ctx_hkt_decl_con_var_interception() {
     assert_eq!(bare, Type::Var(5));
     // (f a)
     let applied = TypeExpr::Applied(
-        TypeRef::new(None, TypeName::from("f")),
+        TypeRef::new(None, TypeName::from("f"), ReferenceScope::Enclosing),
         vec![TypeExpr::TypeVar(Symbol::from("a"))],
     );
     let got = resolve_type_expr(&applied, &mut var_map, &ctx, Span::SYNTHETIC).unwrap();
@@ -993,6 +1065,8 @@ fn ctx_hkt_impl_con_var_substitutes_target() {
     let names = [Symbol::from("f")];
     let target = test_fqtn("Option");
     let ctx = TypeExprCtx {
+        module: &ModuleFullPath::from("test"),
+        qualified_home: &|_| None,
         resolve_candidates: &r,
         mint_free_var: Some(&mint),
         self_type: None,
@@ -1001,9 +1075,12 @@ fn ctx_hkt_impl_con_var_substitutes_target() {
             names: &names,
             target: &target,
         },
+        bounds: crate::resolve::BoundPolicy::Refused(
+            crate::resolve::RefusedBoundPosition::Unadmitted,
+        ),
     };
     let applied = TypeExpr::Applied(
-        TypeRef::new(None, TypeName::from("f")),
+        TypeRef::new(None, TypeName::from("f"), ReferenceScope::Enclosing),
         vec![TypeExpr::TypeVar(Symbol::from("a"))],
     );
     let got = resolve_type_expr(&applied, &mut var_map, &ctx, Span::SYNTHETIC).unwrap();
@@ -1022,14 +1099,20 @@ fn ctx_hkt_decl_unknown_named_errors_neg() {
     let mint = minter(1100);
     let cm = con_map(&[("f", 5)]);
     let ctx = TypeExprCtx {
+        module: &ModuleFullPath::from("test"),
+        qualified_home: &|_| None,
         resolve_candidates: &r,
         mint_free_var: Some(&mint),
         self_type: None,
         self_params: &[],
         con_vars: ConVars::Decl(&cm),
+        bounds: crate::resolve::BoundPolicy::Refused(
+            crate::resolve::RefusedBoundPosition::Unadmitted,
+        ),
     };
-    let err =
-        resolve_type_expr(&named("Ghosttype"), &mut var_map, &ctx, Span::SYNTHETIC).unwrap_err();
+    let err = resolve_type_expr(&named("Ghosttype"), &mut var_map, &ctx, Span::SYNTHETIC)
+        .unwrap_err()
+        .expect_resolve();
     match err {
         ResolveError::TypeNotFound { name, .. } => assert_eq!(name.as_ref(), "Ghosttype"),
         other => panic!("expected TypeNotFound(Ghosttype), got {other:?}"),
@@ -1048,6 +1131,8 @@ fn ctx_hkt_impl_unknown_named_errors_neg() {
     let names = [Symbol::from("f")];
     let target = test_fqtn("Option");
     let ctx = TypeExprCtx {
+        module: &ModuleFullPath::from("test"),
+        qualified_home: &|_| None,
         resolve_candidates: &r,
         mint_free_var: Some(&mint),
         self_type: None,
@@ -1056,9 +1141,13 @@ fn ctx_hkt_impl_unknown_named_errors_neg() {
             names: &names,
             target: &target,
         },
+        bounds: crate::resolve::BoundPolicy::Refused(
+            crate::resolve::RefusedBoundPosition::Unadmitted,
+        ),
     };
-    let err =
-        resolve_type_expr(&named("Ghosttype"), &mut var_map, &ctx, Span::SYNTHETIC).unwrap_err();
+    let err = resolve_type_expr(&named("Ghosttype"), &mut var_map, &ctx, Span::SYNTHETIC)
+        .unwrap_err()
+        .expect_resolve();
     match err {
         ResolveError::TypeNotFound { name, .. } => assert_eq!(name.as_ref(), "Ghosttype"),
         other => panic!("expected TypeNotFound(Ghosttype), got {other:?}"),
@@ -1078,6 +1167,8 @@ fn ctx_hkt_impl_known_named_resolves() {
     let names = [Symbol::from("f")];
     let target = test_fqtn("Option");
     let ctx = TypeExprCtx {
+        module: &ModuleFullPath::from("test"),
+        qualified_home: &|_| None,
         resolve_candidates: &r,
         mint_free_var: Some(&mint),
         self_type: None,
@@ -1086,6 +1177,9 @@ fn ctx_hkt_impl_known_named_resolves() {
             names: &names,
             target: &target,
         },
+        bounds: crate::resolve::BoundPolicy::Refused(
+            crate::resolve::RefusedBoundPosition::Unadmitted,
+        ),
     };
     let got = resolve_type_expr(&named("Color"), &mut var_map, &ctx, Span::SYNTHETIC).unwrap();
     assert_eq!(got, Type::ADT(test_fqtn("Color"), vec![]));
@@ -1100,11 +1194,16 @@ fn ctx_bare_scalar_outside_the_scope_is_unknown_in_a_sig_context() {
     let map: HashMap<&'static str, Entry> = HashMap::new(); // deliberately empty
     let r = resolver(&map);
     let ctx = TypeExprCtx {
+        module: &ModuleFullPath::from("test"),
+        qualified_home: &|_| None,
         resolve_candidates: &r,
         mint_free_var: None,
         self_type: Some(Type::Var(1)),
         self_params: &[],
         con_vars: ConVars::None,
+        bounds: crate::resolve::BoundPolicy::Refused(
+            crate::resolve::RefusedBoundPosition::Unadmitted,
+        ),
     };
     for n in ["Int", "Bool", "Float", "String"] {
         assert!(
@@ -1163,4 +1262,87 @@ fn trait_signature_scalar_resolves_through_the_scope() {
          (impl Tr primitives/Int (defn mk [x] (MkF x)))",
     )
     .expect("a user type spelled `Float` is that type in a trait signature");
+}
+
+type Candidates<'a> = dyn Fn(&TypeRef) -> Result<Vec<(Entry, FQSymbol)>, ResolveError> + 'a;
+
+/// A context over an empty scope for the refusal-naming cells (Z1).
+fn refusal_ctx<'a>(
+    resolve_candidates: &'a Candidates<'a>,
+    module: &'a ModuleFullPath,
+) -> TypeExprCtx<'a, ()> {
+    TypeExprCtx {
+        resolve_candidates,
+        module,
+        qualified_home: &|_| None,
+        mint_free_var: None,
+        self_type: None,
+        self_params: &[],
+        con_vars: ConVars::None,
+        bounds: crate::resolve::BoundPolicy::Refused(
+            crate::resolve::RefusedBoundPosition::Unadmitted,
+        ),
+    }
+}
+
+fn refusal_names(texpr: &TypeExpr, module: &str) -> (String, String) {
+    let map: HashMap<&'static str, Entry> = HashMap::new();
+    let r = resolver(&map);
+    let module = ModuleFullPath::from(module);
+    let ctx = refusal_ctx(&r, &module);
+    match resolve_type_expr(texpr, &mut HashMap::new(), &ctx, Span::SYNTHETIC)
+        .unwrap_err()
+        .expect_resolve()
+    {
+        ResolveError::TypeNotFound {
+            name, from_module, ..
+        } => (name.to_string(), from_module.to_string()),
+        other => panic!("expected TypeNotFound, got {other:?}"),
+    }
+}
+
+// spec: 02-grammar §2.4.3 — outside a trait or impl method signature `:self`
+// (a `defn` parameter, a `deftype` field) is refused under the spelling
+// written, in the module being checked; there is no `Self`.
+#[test]
+fn self_outside_a_signature_is_refused_by_its_written_name_in_the_context_module() {
+    assert_eq!(
+        refusal_names(&TypeExpr::SelfType, "user"),
+        ("self".to_string(), "user".to_string())
+    );
+}
+
+// spec: 03-types §3.9.3 — an unknown unqualified name (a `fn` parameter's
+// `:Nope`) names the module whose scope was searched.
+#[test]
+fn unknown_unqualified_type_names_the_context_module() {
+    assert_eq!(
+        refusal_names(&named("Nope"), "user"),
+        ("Nope".to_string(), "user".to_string())
+    );
+}
+
+// spec: 03-types §3.9.3 — an unbound lowercase name where no variable can be
+// minted names the context module.
+#[test]
+fn unbound_type_variable_names_the_context_module() {
+    assert_eq!(
+        refusal_names(&TypeExpr::TypeVar(Symbol::from("q")), "user"),
+        ("q".to_string(), "user".to_string())
+    );
+}
+
+// spec: 08-modules §8.6.1 — an unknown qualified name names its qualifier,
+// not the module being checked.
+#[test]
+fn unknown_qualified_type_names_its_qualifier() {
+    let texpr = TypeExpr::Named(TypeRef::new(
+        Some(ModuleFullPath::from("lib")),
+        TypeName::from("Nope"),
+        ReferenceScope::Enclosing,
+    ));
+    assert_eq!(
+        refusal_names(&texpr, "user"),
+        ("Nope".to_string(), "lib".to_string())
+    );
 }

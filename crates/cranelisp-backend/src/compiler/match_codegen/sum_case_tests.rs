@@ -42,6 +42,7 @@ fn run_match(
         .resolved_targets
         .insert(callee_span, main_symbol(scrutinee));
     let callee = Expr::Var {
+        scope: cranelisp_types::ReferenceScope::Enclosing,
         name: Symbol::from(scrutinee),
         span: callee_span,
         resolved_call: None,
@@ -75,6 +76,7 @@ fn run_match(
                 (
                     vec![Symbol::from("x")],
                     Expr::Var {
+                        scope: cranelisp_types::ReferenceScope::Enclosing,
                         name: Symbol::from("x"),
                         span: Span::new(base + 9, base + 10),
                         resolved_call: None,
@@ -93,7 +95,11 @@ fn run_match(
             };
             MatchArm {
                 pattern: Pattern::Constructor {
-                    name: SymbolRef::new(None, Symbol::from(arm.ctor)),
+                    name: SymbolRef::new(
+                        None,
+                        Symbol::from(arm.ctor),
+                        cranelisp_types::ReferenceScope::Enclosing,
+                    ),
                     bindings,
                     span: pattern_span,
                 },

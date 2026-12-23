@@ -20,6 +20,7 @@ fn test_trait_method_dispatch_inline_add() {
     let apply_span = Span::new(100, 110);
     let expr = Expr::Apply {
         callee: Box::new(Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("+"),
             span: Span::new(101, 102),
             resolved_call: None,
@@ -67,6 +68,7 @@ fn test_trait_method_dispatch_eq_bool() {
     let apply_span = Span::new(200, 210);
     let expr = Expr::Apply {
         callee: Box::new(Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("="),
             span: Span::new(201, 202),
             resolved_call: None,
@@ -143,6 +145,7 @@ fn platform_effect_dispatch_stamps_fn_name_on_bare_import_var_apply_path() {
             params: vec![],
             body: Expr::Apply {
                 callee: Box::new(Expr::Var {
+                    scope: cranelisp_types::ReferenceScope::Enclosing,
                     name: Symbol::from("crash"),
                     span: Span::SYNTHETIC,
                     resolved_call: None,
@@ -262,6 +265,7 @@ fn non_platform_effect_dispatch_does_not_stamp_field3() {
             params: vec![],
             body: Expr::Apply {
                 callee: Box::new(Expr::Var {
+                    scope: cranelisp_types::ReferenceScope::Enclosing,
                     name: Symbol::from("helper"),
                     span: Span::SYNTHETIC,
                     resolved_call: None,

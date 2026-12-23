@@ -192,6 +192,11 @@ pub fn intrinsics_table() -> &'static [IntrinsicEntry] {
             extern "C" fn(i64),
         ),
         catalog_row!(
+            "runtime/drain_discharge",
+            crate::drop::drain_discharge,
+            extern "C" fn(i64, extern "C" fn(i64)),
+        ),
+        catalog_row!(
             "runtime/run_io",
             crate::io::cranelisp_run_io,
             extern "C" fn(Owned) -> i64,

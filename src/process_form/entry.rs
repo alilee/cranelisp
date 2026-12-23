@@ -10,7 +10,9 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use cranelisp_types::{CranelispError, ErrorLocation, FQSymbol, ModuleFullPath, Sexp, Span};
+use cranelisp_types::{
+    CranelispError, ErrorLocation, FQSymbol, ModuleFullPath, ReferenceScope, Sexp, Span,
+};
 
 use super::form_walk::WalkTarget;
 use super::{AuthoredFacts, BuiltProgram, ModuleCompiler};
@@ -83,6 +85,15 @@ impl Open {
         self.entry.macro_heads.extend(recognised.macro_heads);
     }
 
+    /// The names of the macros the entry has checkpointed so far.
+    pub(super) fn checkpointed_names(&self) -> std::collections::HashSet<String> {
+        self.entry
+            .published
+            .iter()
+            .map(|fq| fq.symbol.to_string())
+            .collect()
+    }
+
     /// The entry checkpointed `name`.
     pub(super) fn checkpointed(&mut self, name: FQSymbol) {
         if !self.entry.published.contains(&name) {
@@ -106,16 +117,16 @@ impl Open {
 }
 
 /// Step 1: enter `call`, written as `authored`, whose output's forms are
-/// `emitted`. A call re-entering its live entry takes the entry's position.
-/// When every emitted form is a definition the output holds no call, so its
-/// key set is complete and §9.6.1's guard decides here, before anything
-/// publishes.
+/// `emitted`, with the ids its walk began (§6.1). A call re-entering its live
+/// entry takes the entry's position. When every emitted form is a definition
+/// the output holds no call, so its key set is complete and §9.6.1's guard
+/// decides here, before anything publishes.
 pub(super) fn enter(
     ctx: &ModuleCompiler,
     target: &mut WalkTarget<'_, '_>,
     call: MacroCall,
-    authored: &Sexp,
-    emitted: &[Sexp],
+    (authored, emitted): (&Sexp, &[Sexp]),
+    expansion_ids: crate::expander::template_scope::ExpansionIds,
 ) -> Result<Open, CranelispError> {
     let live = if target.attempt.replaces_module_records() {
         None
@@ -163,6 +174,8 @@ pub(super) fn enter(
             macros_used: Vec::new(),
             macro_heads: BTreeSet::new(),
             published: Vec::new(),
+            expansion_ids,
+            pending_checkpoints: Vec::new(),
         },
         kept_from: None,
         records_from: None,
@@ -258,6 +271,16 @@ pub(super) fn own_settled(ctx: &ModuleCompiler, module: &ModuleFullPath, entry: 
     own(ctx, module, entry, &joined(&entry.previous, &names));
 }
 
+/// The words of §9.6.1's refusal of a re-entry, by which the session knows
+/// the turn's save is withheld (`design/int/s130-src-defects.md` §22.4, rule 3).
+const REENTRY_REFUSED: &str = "which the call generated; only an expansion that keeps every \
+                               generated definition may replace them (spec §9.6.1)";
+
+/// Whether `error` is §9.6.1's refusal of a re-entry.
+pub(crate) fn is_reentry_refusal(error: &CranelispError) -> bool {
+    error.to_string().contains(REENTRY_REFUSED)
+}
+
 /// §9.6.1's guard: a re-entry whose key set drops a key its live entry
 /// owned (`previous`) is refused.
 /// The refusal names the definitions the re-entry drops and, apart from
@@ -295,8 +318,7 @@ fn guard(
     Err(CranelispError::TypeError {
         message: format!(
             "cannot re-enter this call of `{}`: its expansion no longer defines {}, \
-             which the call generated; only an expansion that keeps every generated \
-             definition may replace them (spec §9.6.1){kept}",
+             {REENTRY_REFUSED}{kept}",
             call.macro_name(),
             dropped.join(", ")
         ),
@@ -342,7 +364,11 @@ fn joined_forms(mut forms: Vec<Sexp>) -> Sexp {
     {
         return form;
     }
-    let mut items = vec![Sexp::Symbol("begin".to_string(), Span::SYNTHETIC)];
+    let mut items = vec![Sexp::Symbol(
+        "begin".to_string(),
+        Span::SYNTHETIC,
+        ReferenceScope::Enclosing,
+    )];
     items.extend(forms);
     Sexp::List(items, Span::SYNTHETIC)
 }

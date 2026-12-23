@@ -9,11 +9,6 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         form: &TopLevel,
         accumulator: &mut ModuleCheckAccumulator,
     ) -> Result<FormCheckResult, CranelispError> {
-        // FIXME 0488 sig c: settle forward-reference chains in already-determined
-        // polymorphic templates so this form's body is checked against tied
-        // schemes, not the stale under-tied ones a 0344 writeback froze before a
-        // forward-referenced helper's own body ran.
-        self.resettle_polymorphic_schemes(state, accumulator)?;
         match form {
             TopLevel::Defn(defn) => {
                 if defn.is_multi_sig() {
@@ -42,7 +37,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // causes spurious constrained-fn detection → null GOT → SIGSEGV.
         //
         // Gated on the `Trait.method$Type` name pattern to avoid false positives
-        // on REPL-transient `__expr` or regular user defns whose ast was
+        // on the REPL-transient wrapper or regular user defns whose ast was
         // annotated by a prior evaluation.
         if self.impl_method_checked(state, &defn.name) {
             return Ok(FormCheckResult::empty());
@@ -138,10 +133,25 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // Inside a recursive binding group the member's scheme waits for the
         // group's last member (`close_binding_group`): until then every
         // reference to it, from any member, is monomorphic (spec §3.10).
+        let mut body_spans = HashSet::new();
+        for variant in &defn.variants {
+            crate::program::collect_expr_spans(&variant.body, &mut body_spans);
+        }
         if let Some(group) = state.binding_group.as_mut() {
-            group.push((defn.name.clone(), fn_type));
+            group.push(crate::checker::GroupMember {
+                name: defn.name.clone(),
+                fn_type,
+                body_spans,
+            });
             return Ok(None);
         }
+        self.normalise_bounds(state, defn.span)?;
+        state.group_shared.clear();
+        let withheld = self
+            .queued_drain_work(state, &body_spans, &fn_type)
+            .withheld;
+        state.drain_withheld.extend(withheld);
+        let fn_type = self.apply_subst(state, &fn_type);
         let trial_scheme = self.generalize(state, &fn_type);
 
         // Generalise-before-cross-defn-use (FIXME 0344; S127 T-NARROW,
@@ -157,7 +167,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         self.current_symbol_table_mut(state)
             .update_declared_scheme(&defn.name, trial_scheme.clone())
             .map_err(crate::result::lifecycle_error)?;
-        Self::retain_body_constraints(state, &trial_scheme);
+        self.retain_body_constraints(state, &trial_scheme, &fn_type);
 
         if !trial_scheme.constraints.is_empty() {
             Ok(Some(defn.name.clone()))
@@ -178,17 +188,33 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
     pub(crate) fn close_binding_group(
         &self,
         state: &mut CheckState,
+        span: Span,
     ) -> Result<Vec<Symbol>, CranelispError> {
         let Some(members) = state.binding_group.take() else {
+            state.group_shared.clear();
+            self.judge_waiting_impls(state)?;
             return Ok(Vec::new());
         };
+        self.normalise_bounds(state, span)?;
+        state.group_shared.clear();
+        // An implementation that waited for the group is judged before any
+        // member is generalised (traits §7.0.11 rule 8, point 6).
+        self.judge_waiting_impls(state)?;
+        // Every member's work is withheld before any member is generalised.
+        for member in &members {
+            let withheld = self
+                .queued_drain_work(state, &member.body_spans, &member.fn_type)
+                .withheld;
+            state.drain_withheld.extend(withheld);
+        }
         let mut constrained = Vec::new();
-        for (name, fn_type) in members {
-            let scheme = self.generalize(state, &self.apply_subst(state, &fn_type));
+        for crate::checker::GroupMember { name, fn_type, .. } in members {
+            let fn_type = self.apply_subst(state, &fn_type);
+            let scheme = self.generalize(state, &fn_type);
             self.current_symbol_table_mut(state)
                 .update_declared_scheme(&name, scheme.clone())
                 .map_err(crate::result::lifecycle_error)?;
-            Self::retain_body_constraints(state, &scheme);
+            self.retain_body_constraints(state, &scheme, &fn_type);
             if !scheme.constraints.is_empty() {
                 constrained.push(name);
             }
@@ -196,15 +222,35 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         Ok(constrained)
     }
 
-    /// Keep a body's own scheme constraints past the next body's reset of
-    /// `active_constraints`, so finalize's generalisation publishes them. Each
-    /// is keyed by one of this body's quantified variables, which no later
-    /// sibling unifies: a sibling instantiates the written-back scheme.
-    fn retain_body_constraints(state: &mut CheckState, trial_scheme: &cranelisp_types::Scheme) {
-        for (var, traits) in &trial_scheme.constraints {
-            for fq_trait in traits {
-                state.body_constraints.add(*var, fq_trait.clone());
-            }
+    /// Keep a body's own bounds past the next body's reset of
+    /// `active_constraints`: those its scheme publishes, so finalize's
+    /// generalisation publishes them, and those on a variable the drain has
+    /// still to decide, so each is judged once it is (traits §7.0.7).
+    fn retain_body_constraints(
+        &self,
+        state: &mut CheckState,
+        scheme: &cranelisp_types::Scheme,
+        fn_type: &Type,
+    ) {
+        let mut kept = self.drain_withheld_vars(state);
+        kept.extend(scheme.type_vars.iter().copied());
+        kept.extend(cranelisp_types::free_vars(fn_type));
+        let bounds: Vec<(TypeId, cranelisp_types::TraitBound, Span)> = state
+            .active_constraints
+            .all_with_spans()
+            .filter_map(
+                |(subject, bound, span)| match apply(&state.subst, &Type::Var(subject)) {
+                    Type::Var(subject) if kept.contains(&subject) => Some((
+                        subject,
+                        crate::scheme::instantiate_bound(&state.subst, bound),
+                        span,
+                    )),
+                    _ => None,
+                },
+            )
+            .collect();
+        for (subject, bound, span) in bounds {
+            state.body_constraints.add(subject, bound, span);
         }
     }
 
@@ -319,15 +365,24 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                     .collect(),
                 Box::new(self.apply_subst(state, &registration.ret_ty)),
             );
-            let trial_scheme = self.generalize(state, &fn_type);
+            self.normalise_bounds(state, internal_defn.span)?;
+            let mut body_spans = HashSet::new();
+            crate::program::collect_expr_spans(&variant.body, &mut body_spans);
+            let withheld = self
+                .queued_drain_work(state, &body_spans, &fn_type)
+                .withheld;
+            state.drain_withheld.extend(withheld);
+            // A later clause's self-call may still pin this one's variables
+            // (spec §5.1.2), so none is quantified here. Only the drain reads
+            // a clause's scheme, after the whole family is registered.
+            let fn_type = self.apply_subst(state, &fn_type);
+            let undecided = cranelisp_types::free_vars(&fn_type);
+            let trial_scheme = self.generalize_withholding(state, &fn_type, &undecided);
 
-            // Generalise-before-cross-defn-use at the variant site, under the
-            // one rule for constrained and unconstrained schemes (FIXME 0344;
-            // S127 T-NARROW). Idempotent with `finalize`'s writeback.
             self.current_symbol_table_mut(state)
                 .update_declared_scheme(&internal_name, trial_scheme.clone())
                 .map_err(crate::result::lifecycle_error)?;
-            Self::retain_body_constraints(state, &trial_scheme);
+            self.retain_body_constraints(state, &trial_scheme, &fn_type);
 
             let callees = self.harvest_callees(state, &variant_mr, &user_fn_refs);
             body_handle.finish(annotated_variant, callees);
@@ -355,7 +410,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
     /// §3.3.1 MUST (a), rows 2/4/11). Rigidity lives ONLY on the CONSTRAINT
     /// path: `state.rigid_vars` is seeded (per body) from the param vars that
     /// ALREADY carry an asserted constraint at Pass-2 entry (`:C x`, recorded by
-    /// `resolve_bound_param` in Pass-1), so the body narrowing such a var to a
+    /// the parameter-annotation path in Pass-1), so the body narrowing such a var to a
     /// concrete type is a skolem escape (§3.3.2 MUST (b), row 6). All per-body
     /// inference state (scope, rigid set, lambda-written-var accumulator, scope
     /// frame) is torn down on EVERY exit — success or error — so a
@@ -390,15 +445,23 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         //   the body-check, so the body narrowing it to a concrete type — by
         //   ascription or by use — is a skolem escape (§3.3.2 MUST (b), row 6).
         //   These are exactly the param `Type::Var`s that ALREADY carry a
-        //   constraint at Pass-2 entry: `resolve_bound_param` recorded the
+        //   constraint at Pass-2 entry: the parameter-annotation path recorded the
         //   assertion during Pass-1 signature registration. A BARE `:a` param
         //   that merely ACCRUES a constraint from body use (row 7) is NOT here —
         //   its var carries no constraint until body inference runs, after this
         //   seeding, so it stays flexible (inferred-not-asserted).
         //
         // Every piece is SAVED here and restored on every exit below.
+        // A bound type variable of the signature (`:(Fn [:Disp a] …)`) is
+        // held abstract as its parameter twin is (traits §3.3.4).
         let mut rigid: HashSet<TypeId> = HashSet::new();
-        for pt in param_types {
+        for pt in param_types.iter().chain(
+            written_var_scope
+                .values()
+                .map(|id| Type::Var(*id))
+                .collect::<Vec<_>>()
+                .iter(),
+        ) {
             if let Type::Var(id) = self.apply_subst(state, pt)
                 && state.active_constraints.get(id).is_some()
             {
@@ -502,7 +565,12 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         })();
 
         let completed_frame = std::mem::replace(&mut state.body_frame, previous_frame);
+        state.hold_rigid_in(defn.body(), &completed_frame.rigid_vars);
         self.pop_scope(state);
+        state.body_references.push((
+            state.checking.clone(),
+            completed_frame.user_fn_refs.values().cloned().collect(),
+        ));
         result.map(|()| completed_frame.user_fn_refs)
     }
 

@@ -22,6 +22,7 @@ fn get_span() -> Span {
 fn vec_get_of(vec: Expr, elem: Type, idx: i64) -> (Expr, TestCheckResult) {
     let expr = Expr::Apply {
         callee: Box::new(Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("vec-get"),
             span: Span::new(101, 108),
             resolved_call: None,

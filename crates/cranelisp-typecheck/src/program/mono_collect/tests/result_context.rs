@@ -3,7 +3,7 @@ use super::*;
 pub(super) fn assert_instance_references(tc: &TestFixture, caller: &str, expected: &[Symbol]) {
     let view = main_codegen_view_of(tc, caller);
     let mut targets = Vec::new();
-    collect_resolved_targets(&view.body, &mut targets);
+    collect_resolved_targets(&view, &mut targets);
     for key in expected {
         let references = targets
             .iter()

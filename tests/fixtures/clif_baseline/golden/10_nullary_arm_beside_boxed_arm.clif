@@ -35,7 +35,7 @@ block1(v1: i64):
 ; === CLIF user::Box.items ===
 function %Box.items(i64) -> i64 system_v {
     sig0 = (i64) system_v
-    fn0 = colocated u0:59 sig0
+    fn0 = colocated u0:60 sig0
 
 block0(v0: i64):
     jump block1(v0)
@@ -108,9 +108,9 @@ function %control-loop(i64, i64, i64) -> i64 system_v {
     sig1 = (i64, i64, i64) -> i64 system_v
     sig2 = (i64) system_v
     sig3 = (i64) system_v
-    fn0 = colocated u0:59 sig0
-    fn1 = colocated u0:58 sig2
-    fn2 = colocated u0:59 sig3
+    fn0 = colocated u0:60 sig0
+    fn1 = colocated u0:59 sig2
+    fn2 = colocated u0:60 sig3
 
 block0(v0: i64, v1: i64, v2: i64):
     jump block1(v0, v1, v2)
@@ -212,13 +212,13 @@ function %control-step(i64, i64, i64) -> i64 system_v {
     sig11 = (i64) -> i64 system_v
     sig12 = (i64) system_v
     sig13 = (i64) -> i64 system_v
-    fn0 = colocated u0:63 sig2
-    fn1 = colocated u0:61 sig3
+    fn0 = colocated u0:66 sig2
+    fn1 = colocated u0:62 sig3
     fn2 = u0:0 sig5
-    fn3 = colocated u0:64 sig8
-    fn4 = colocated u0:59 sig9
+    fn3 = colocated u0:68 sig8
+    fn4 = colocated u0:60 sig9
     fn5 = u0:0 sig10
-    fn6 = colocated u0:61 sig12
+    fn6 = colocated u0:62 sig12
 
 block0(v0: i64, v1: i64, v2: i64):
     jump block1(v0, v1, v2)
@@ -403,9 +403,9 @@ function %item-at(i64, i64) -> i64 system_v {
     sig1 = (i64) -> i64 system_v
     sig2 = (i64) -> i64 system_v
     sig3 = (i64, i64) system_v
-    fn0 = colocated u0:59 sig0
+    fn0 = colocated u0:60 sig0
     fn1 = u0:0 sig1
-    fn2 = colocated u0:62 sig2
+    fn2 = colocated u0:63 sig2
     fn3 = u0:11 sig3
 
 block0(v0: i64, v1: i64):
@@ -609,16 +609,16 @@ function %set-item(i64, i64, i64) -> i64 system_v {
     sig7 = (i64) -> i64 system_v
     sig8 = (i64, i64) system_v
     sig9 = (i64) -> i64 system_v
-    fn0 = colocated u0:59 sig0
-    fn1 = colocated u0:62 sig1
-    fn2 = colocated u0:65 sig2
-    fn3 = u0:21 sig3
-    fn4 = colocated u0:62 sig4
+    fn0 = colocated u0:60 sig0
+    fn1 = colocated u0:63 sig1
+    fn2 = colocated u0:70 sig2
+    fn3 = u0:22 sig3
+    fn4 = colocated u0:63 sig4
     fn5 = u0:11 sig5
     fn6 = u0:0 sig6
-    fn7 = colocated u0:62 sig7
+    fn7 = colocated u0:63 sig7
     fn8 = u0:11 sig8
-    fn9 = colocated u0:62 sig9
+    fn9 = colocated u0:63 sig9
 
 block0(v0: i64, v1: i64, v2: i64):
     jump block1(v0, v1, v2)
@@ -725,9 +725,9 @@ function %subject-loop(i64, i64, i64) -> i64 system_v {
     sig1 = (i64, i64, i64) -> i64 system_v
     sig2 = (i64) system_v
     sig3 = (i64) system_v
-    fn0 = colocated u0:59 sig0
-    fn1 = colocated u0:58 sig2
-    fn2 = colocated u0:59 sig3
+    fn0 = colocated u0:60 sig0
+    fn1 = colocated u0:59 sig2
+    fn2 = colocated u0:60 sig3
 
 block0(v0: i64, v1: i64, v2: i64):
     jump block1(v0, v1, v2)
@@ -823,15 +823,15 @@ function %subject-step(i64, i64, i64) -> i64 system_v {
     sig9 = (i64) -> i64 system_v
     sig10 = (i64) system_v
     sig11 = (i64) system_v
-    fn0 = colocated u0:59 sig1
-    fn1 = colocated u0:63 sig2
-    fn2 = colocated u0:61 sig3
-    fn3 = colocated u0:59 sig4
+    fn0 = colocated u0:60 sig1
+    fn1 = colocated u0:66 sig2
+    fn2 = colocated u0:62 sig3
+    fn3 = colocated u0:60 sig4
     fn4 = u0:0 sig5
-    fn5 = colocated u0:64 sig7
+    fn5 = colocated u0:68 sig7
     fn6 = u0:0 sig8
-    fn7 = colocated u0:61 sig10
-    fn8 = colocated u0:59 sig11
+    fn7 = colocated u0:62 sig10
+    fn8 = colocated u0:60 sig11
 
 block0(v0: i64, v1: i64, v2: i64):
     jump block1(v0, v1, v2)

@@ -27,10 +27,10 @@
 use std::collections::{HashMap, HashSet};
 
 use cranelisp_types::{
-    Binding, CallableArmDraft, CallableArmId, CallableOrigin, CallableTarget, ConstrainedMeta,
-    CranelispError, Decl, Defn, DefnVariant, ErrorLocation, Expr, FQSymbol, JitSymbol, Life,
-    MethodResolutions, ModuleFullPath, ModuleStrategy, MonoDefn, ResolvedCall, Span, Subst, Symbol,
-    SymbolTable, TemplateBody, TemplateKind, TopLevel, Type, TypeId, Visibility, Warning, apply,
+    Binding, CallableArmDraft, CallableArmId, CallableOrigin, CallableTarget, CranelispError, Decl,
+    Defn, DefnVariant, ErrorLocation, Expr, FQSymbol, JitSymbol, Life, MethodResolutions,
+    ModuleFullPath, ModuleStrategy, MonoDefn, ResolvedCall, Span, Subst, Symbol, SymbolTable,
+    TemplateBody, TemplateKind, TopLevel, Type, TypeId, Visibility, Warning, apply,
 };
 
 use crate::result::CheckResult;
@@ -41,11 +41,16 @@ use crate::scheme::mono;
 
 mod body;
 mod callees;
+mod drain;
+pub(crate) use callees::{DispatchUse, PendingDispatch, SelectedMethod};
 mod finalize;
 pub(crate) use finalize::collect_expr_spans;
 mod mono_collect;
 mod order;
-pub(crate) use order::{ImplOrderNode, Reference, body_check_groups, free_references};
+pub(crate) use order::{
+    BodyGroup, BodyOrder, ImplOrderNode, Reference, Spellings, body_check_groups, callees_first,
+    free_references,
+};
 mod register;
 mod support;
 #[cfg(test)]
@@ -97,14 +102,61 @@ pub(crate) enum BodyTarget {
     MultiSignatureClause { group: Symbol, clause: usize },
 }
 
-/// A parameter's declared trait bound (`[:Ts x]`, spec §3.9.2), recorded at
-/// Pass 1 from the resolution that seeds its active constraint and discharged
-/// at settlement (`design/typecheck/typecheck.md` §9.2.1).
+/// A declared trait bound of a signature (`[:Ts x]`, or a bound type
+/// variable `:(Fn [:Ts a] …)`, spec §3.9.2), recorded at Pass 1 from the
+/// resolution that seeds its active constraint and discharged at settlement
+/// (`design/typecheck/typecheck.md` §9.2.1; traits §3.3.4).
 #[derive(Clone, Debug)]
 pub(crate) struct DeclaredBound {
-    pub(crate) param_index: usize,
-    pub(crate) param: Symbol,
-    pub(crate) trait_ref: cranelisp_types::FQTraitName,
+    /// The variable the bound is on.
+    pub(crate) subject: TypeId,
+    pub(crate) subject_name: BoundSubject,
+    pub(crate) bound: cranelisp_types::TraitBound,
+}
+
+/// A written bound outside a definition's signature, judged again once the
+/// cluster's types are settled, or at the end of an instance's recheck
+/// (traits §3.11).
+#[derive(Clone, Debug)]
+pub(crate) enum RecordedBound {
+    /// A `fn` parameter's (inference §4.6).
+    Lambda(DeclaredBound, Span),
+    /// A value's, whose type was undetermined where it stands, or which an
+    /// implementation of this cluster satisfied. `subject` names a bound type
+    /// variable.
+    Value {
+        bound: cranelisp_types::TraitBound,
+        ty: Type,
+        subject: Option<Symbol>,
+        span: Span,
+    },
+    /// A written method's parameter's, at a nominal type that does not refuse
+    /// it. `held` is what the signature gives the type's variables.
+    MethodParameter {
+        parameter: Symbol,
+        subject: TypeId,
+        bound: cranelisp_types::TraitBound,
+        held: crate::traits::HeldBounds,
+        span: Span,
+        conformance: Option<crate::checker::ImplMethodIdentity>,
+    },
+}
+
+/// What a declared bound's diagnostic names (traits §3.3.4, "A declared
+/// bound names its subject").
+#[derive(Clone, Debug)]
+pub(crate) enum BoundSubject {
+    Parameter(Symbol),
+    WrittenVariable(Symbol),
+}
+
+impl std::fmt::Display for BoundSubject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Parameter(name) => write!(f, "parameter `{name}`"),
+            Self::WrittenVariable(name) => write!(f, "type variable `{name}`"),
+        }
+    }
 }
 
 /// A definition's Pass-1 signature facts, carried into its ledger record.
@@ -145,6 +197,13 @@ pub(crate) struct RegisteredBody {
     /// In parameter order, then written order.
     pub(crate) declared_bounds: Vec<DeclaredBound>,
     pub(crate) span: Span,
+}
+
+impl RegisteredBody {
+    /// The body's function type, as registered: read under the substitution.
+    pub(crate) fn fn_type(&self) -> Type {
+        Type::Fn(self.param_types.clone(), Box::new(self.ret_ty.clone()))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -296,7 +355,39 @@ mod body_ledger {
             let BodyState::Checked { ast, callees } = &mut record.state else {
                 return None;
             };
-            Some(CheckedBodyMut { ast, callees })
+            Some(CheckedBodyMut {
+                ast,
+                callees,
+                is_definition: matches!(record.registration.target, BodyTarget::Direct(_)),
+            })
+        }
+
+        /// The checked body of the definition `name` that holds `reference`:
+        /// its one body, or the clause the reference is in.
+        pub(crate) fn checked_mut_for_definition(
+            &mut self,
+            name: &Symbol,
+            reference: Span,
+        ) -> Option<CheckedBodyMut<'_>> {
+            self.records.iter_mut().find_map(|record| {
+                let of_definition = match &record.registration.target {
+                    BodyTarget::Direct(_) => record.registration.publication_name == *name,
+                    BodyTarget::MultiSignatureClause { group, .. } => group == name,
+                };
+                let BodyState::Checked { ast, callees } = &mut record.state else {
+                    return None;
+                };
+                let holds = || {
+                    let mut spans = std::collections::HashSet::new();
+                    super::collect_expr_spans(&ast.body, &mut spans);
+                    spans.contains(&reference)
+                };
+                (of_definition && holds()).then_some(CheckedBodyMut {
+                    ast,
+                    callees,
+                    is_definition: matches!(record.registration.target, BodyTarget::Direct(_)),
+                })
+            })
         }
 
         pub(crate) fn rekey_publication(
@@ -439,6 +530,8 @@ mod body_ledger {
     pub(crate) struct CheckedBodyMut<'ledger> {
         pub(crate) ast: &'ledger mut DefnVariant,
         pub(crate) callees: &'ledger mut Vec<FQSymbol>,
+        /// The body is a definition's only one, not a family's clause.
+        pub(crate) is_definition: bool,
     }
 }
 
@@ -510,6 +603,11 @@ fn callable_target_owner(target: &CallableTarget) -> Option<&FQSymbol> {
 
 #[cfg(test)]
 pub(crate) mod test_support;
+
+#[cfg(test)]
+mod compiler_names_tests;
+#[cfg(test)]
+pub(crate) mod dispatch_test_support;
 
 #[cfg(test)]
 mod ledger_tests {

@@ -58,39 +58,71 @@ behavior belongs to [the specification](../spec/index.md).
 
 ## 3. Standing assessment
 
-**S129 Phase 6b, 2026-12-12.** The whole sequence follows prerequisites
-rather than delivery order: expressions and functions precede data, traits and
-modules precede macro applications, and IO precedes concurrency. The data arc
-now distinguishes all-field-less enums from mixed types and explains when a
-field-less value is a tag or a block, following [§12.1.4](../spec/12-runtime.md#1214-algebraic-data-types)
-and [§C.6.2](../spec/appendix-c-nfr.md#c62-allocation-pressure).
-Lesson 22 teaches equality through constructor identity and payloads, without
-exposing a numeric encoding. The worked results check values, not allocation.
+**S130 Phase 6a, 2026-12-16; checkpoint `cacc2f7a` plus the working tree.**
+Read all 41 numbered lessons, the directory modules, local library and learner
+map against the [sprint rulings](../sprints/SPRINT.md#user-rulings-on-open-questions)
+and [Phase 6 allocation](../tests/plan/s130-evidence-delta.md#124-allocation-for-phase-6).
 
-Stale prerequisite numbers and 19's quoted test names are repaired. Run
-recipes use README's examples-directory setup, disable environment files,
-empty inherited library lookup and locate the built platforms. Worked
-computations remain separate from their pass-count drivers; the local library
-recaps only material earned earlier in the sequence.
+- **Coverage:** the sequence teaches the delivered core well but lacks worked
+  impl-fixed trait variables, complete module routing and opaque user types.
+  `Result` is a library definition; 32's Option progression remains valid and
+  now points to application-defined failure sums without importing stdlib.
+- **Order:** expressions → data → abstraction → modules/macros → IO →
+  concurrency remains coherent. The empty prelude and explicitly earned
+  library recaps preserve prerequisites. No renumbering is needed for this delta.
+- **Nuance:** 03 explains reserved binders; 22 explains why impl target variables
+  remain abstract; 25 distinguishes declarations from aliases and explains
+  `super/f`; 27 distinguishes defining-context references from caller syntax
+  and describes stopping a `begin` at its first failed member. It also teaches
+  where a generated name is legal, and that two templates in one macro do not
+  share one. Opaque-type
+  teaching must distinguish the specified public name from the carried compiler
+  defect that currently refuses writing that name outside its module. No lesson
+  should present that defect as the language's privacy rule. REPL exercises
+  avoid numeric error spans: those still count bytes pending Wave 3f, although
+  Q-0062 requires Unicode scalars.
+- **Readability:** short early lessons invite prediction and mutation. Lessons
+  24, 34 and especially 39 carry more compiler/process explanation than learners
+  need. 39 overstates `fmap` as a parallel map for every Functor: independent
+  applications in this Pair implementation permit parallel evaluation, but the
+  Functor contract alone promises neither independence nor speedup. This is
+  misleading teaching prose, not a compiler defect; repair it in Phase 6b.
 
-Lessons 29–32 consume blocking platforms; 41 consumes a poll-shape platform.
-They teach language-side effects, not platform authoring or ADT exchange.
-Their signatures cross strings and integers, not named ADTs; 32's Option
-values stay inside the language. The current [platform contract](../design/arch/platform-interface.md)
-therefore requires no schema or program-body rewrite in these lessons.
-Case-aware host views, checked construction and schema-recovery boundaries
-belong to a future platform-authoring arc. A schema miss that aborts and a
-stale schema recoverable in the REPL must not be presented as language Option
-failure.
+Lesson 40 now defines `race` directly as `(select [left right])`. Its two
+primitive inputs and the vector mechanism have already been taught; the
+wrapper belongs in this lesson, not the implicit prelude or a new library
+module. No path, input or documented exit changes.
 
-**Replay, 2026-12-12.** All 41 lessons reached their documented exits in
-cold/warm cache × run/linked execution: 164/164 cells, with all 82 matrix
-links built. Exact platform stdout, 31/32's closed-input controls in both
-modes, and 19's four named tests also matched; all 253 replay process exits
-matched, with no signal termination. Ten retained shell recipe commands
-also passed from a scratch copy using the stated examples-directory setup,
-including 39's normal/serial pair. These are teaching-material replays, with
-the limits stated in §4.
+**Phase 6b recommendation:** extend existing lessons rather than append a
+release-order tail. Give 25 a runnable alias-led path and direct `super/f`
+contrast plus route-order refusals; give 27 a two-module template/caller
+contrast and replay its REPL exercises. Add a compact impl-fixed Lookup
+example beside the conventional traits after 22, contrasting its association
+with caller-chosen method variables and abstract impl targets. Coordinate any
+new entry or exit change with `test` before editing. Give 25 a prose account
+of `deftype-`, but defer a runnable external type-name annotation until G1 is
+fixed. Simplify 34/39's explanation within this user-facing phase; leave the
+other broader gaps below for separately scoped work. These are proposals,
+not approval to advance from Phase 6a.
+
+**Verification, 2026-12-16.** The requested examples nextest selection first
+reproduced the two known lesson-40 failures (7/9 passed), then passed 9/9 after
+the local `race` definition. A private-copy replay reached all 41 documented
+exits in cold/warm cache × run/linked execution (164/164 cells, 82/82 links
+built). Including the closed-input controls and 19's test mode, all 253
+process exits matched, with no signal termination. Exact stdout matched for
+29–32 and 41, including the closed-input transcripts; 19 reported four named
+passes. Focused scratch exercises confirmed reserved-binder refusal,
+abstract-target refusal, `/expand` qualification, caller-local noncapture,
+alias-led paths and direct `super/f`, and `begin` retaining `kept` while
+refusing `skipped`. Lesson 39 also returned 2 with inferred parallelism
+disabled. No new compiler defect
+was found. These observations do not establish parallel overlap or performance.
+
+**Standing-document quality: B.** Navigation and current sprint claims are
+usable, but the identified later-lesson prose and teaching gaps remain. The
+whole sequence cannot yet be graded comprehensive; Phase 6b's proposals above
+are the next bounded improvement.
 
 **Verdict:** this is a coherent progression through the delivered core, with
 boundaries taught alongside success. It is not comprehensive. The remaining
@@ -100,19 +132,19 @@ broken or authorization to build it.
 
 | Remaining gap | Current boundary and proposed placement |
 |---|---|
-| Module import vocabulary | 25 teaches explicit names and qualification, private access, re-export and `super`. Glob, member, alias and renamed imports, shadowing and conflict still need a focused follow-on. |
+| Module import vocabulary | 25 teaches qualification, private access, re-export and `super`, and explains explicit aliases. Runnable aliases, alias-led paths, direct `super/f`, route order, glob/member/renamed imports, shadowing and conflict need a focused extension. |
 | String convenience operations | Scalar indexing, slicing, split/join and parsing run; trim and case conversion remain for the string/input arc. |
 | Docstring positions | The six supported positions need an inspection exercise near the declaring constructs. |
 | Macro depth | 16 teaches quote; 27 teaches quasiquote, hygiene, nullary declarations and macro checkpoints; 28 uses rest splicing and SList. Nested quasiquote and a worked syntax-list traversal remain. |
 | Explicit bounds | Inferred constraints and a constrained impl run. Caller-written trait constraints and broader operator-as-value use deserve a focused lesson after 24. |
 | Detached strands | 40 teaches structured cancellation. Launch-and-continue, draining and the detached lifecycle need delivered-behavior/evidence inspection before teaching. |
-| Impl-fixed trait variables | Specified but unbuilt; ACT-1134 carries implementation. Preserve the existing Functor lesson rather than teaching Lookup prematurely. |
+| Impl-fixed trait variables | Delivered in S130. Add Lookup beside the conventional trait arc after 22; retain 35 as the distinct higher-kinded mechanism. Teach one association per implementing type, caller-chosen method variables and refusal of body-driven narrowing. |
 | Shorthand closures | The reader recognises `#(...)`; expansion is not delivered. 16 states the boundary and uses the already taught explicit fn. |
 | Platform authoring and ADT exchange | No Rust host-authoring arc exists. A future arc needs case-aware views, checked construction, schema discovery and the distinct abort/recovery boundaries, after the language-side IO/data prerequisites. |
-| Later-lesson readability | Especially 39 still carries substantial compiler/process commentary. A bounded prose pass should put the learner's worked results and relevant boundaries first. |
+| Later-lesson readability | 24/34/39 carry substantial compiler/process commentary. In Phase 6b, prioritize 34/39 and narrow 39's universal parallel-map claim to the independent calls actually shown. |
 | Network poll shape | [FIXME 0463](../design/arch/fixmes/0463-examples-network-poll-shape-example.md) remains trigger-blocked; 41 teaches suspension with a self-driving timer. |
 
-**0463 source check, 2026-12-12.** Opened its filing, 40, 41,
+**0463 source check, 2026-12-16.** Opened its filing, 40, 41,
 `tests/examples.rs`, `exemplar/platforms/web/src/lib.rs` and
 `platforms/poll-pool/src/lib.rs`. No shared client-connect leaf or examples
 client driver enables a self-driving network lesson. The harness also runs
@@ -137,4 +169,5 @@ Preserve per-process stdout, stderr and exit status in private scratch space;
 report any mismatch to `sprint` for `qa` attribution. These are teaching-material
 replays, not independent acceptance evidence, allocation measurements or
 proof of parallel overlap. Allocation and ABI claims rely on the specification
-and [S129's accepted QA evidence §14](../tests/plan/s129-evidence-delta.md#14-wave-5-the-acceptance-run-on-the-final-tree).
+and the accepted QA evidence; this replay observes program results, not
+allocation or ABI safety.

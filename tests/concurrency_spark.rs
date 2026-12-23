@@ -556,6 +556,12 @@ fn run_cpu_seconds(td: &Path, cl: &Path, no_lenient: bool) -> (f64, Option<i32>)
     }
     let out = cmd
         .output()
+        .inspect(|out| {
+            helpers::e2e::assert_no_concrete_instance_demand(
+                &String::from_utf8_lossy(&out.stdout),
+                &String::from_utf8_lossy(&out.stderr),
+            )
+        })
         .expect("spawn `/usr/bin/time -v cranelisp --run` (GNU time required)");
     let rpt = std::fs::read_to_string(&report).expect("read `/usr/bin/time -v` report");
     let mut cpu = 0.0_f64;

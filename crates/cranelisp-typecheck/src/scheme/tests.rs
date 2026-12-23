@@ -1,4 +1,13 @@
 use super::*;
+use crate::unify::ClusterSubst;
+
+fn generalize(
+    subst: &ClusterSubst,
+    ty: &Type,
+    env_fv: &std::collections::HashSet<TypeId>,
+) -> Scheme {
+    subst.clone().quantify(ty, env_fv)
+}
 
 // spec: 03-types §3.4 — monomorphic scheme has no quantified vars
 #[test]
@@ -57,7 +66,7 @@ fn test_instantiate_multi_var() {
 // spec: 03-types §3.5.1 — generalize quantifies all free vars not in env
 #[test]
 fn test_generalize_all_free() {
-    let subst = Subst::new();
+    let subst = ClusterSubst::new();
     let env_fv = std::collections::HashSet::new();
     // Fn([t0], t0) with no env vars -> forall [0]. Fn([t0], t0)
     let ty = Type::Fn(vec![Type::Var(0)], Box::new(Type::Var(0)));
@@ -68,7 +77,7 @@ fn test_generalize_all_free() {
 // spec: 03-types §3.5.1 — generalize skips vars free in the environment
 #[test]
 fn test_generalize_some_in_env() {
-    let subst = Subst::new();
+    let subst = ClusterSubst::new();
     let mut env_fv = std::collections::HashSet::new();
     env_fv.insert(0); // t0 is free in env
     // Fn([t0], t1) with t0 in env -> forall [1]. Fn([t0], t1)
@@ -80,7 +89,7 @@ fn test_generalize_some_in_env() {
 // spec: 03-types §3.4 — generalize on concrete type produces mono scheme
 #[test]
 fn test_generalize_none_free() {
-    let subst = Subst::new();
+    let subst = ClusterSubst::new();
     let env_fv = std::collections::HashSet::new();
     // Int has no free vars -> mono
     let scheme = generalize(&subst, &Type::Int, &env_fv);
@@ -91,8 +100,9 @@ fn test_generalize_none_free() {
 // spec: 03-types §3.5.1 — generalize applies substitution before quantifying
 #[test]
 fn test_generalize_applies_subst() {
-    let mut subst = Subst::new();
-    subst.insert(0, Type::Int);
+    let mut subst = ClusterSubst::new();
+    crate::unify::unify_with_rigid(&mut subst, &Default::default(), &Type::Var(0), &Type::Int)
+        .unwrap();
     let env_fv = std::collections::HashSet::new();
     let ty = Type::Fn(vec![Type::Var(0)], Box::new(Type::Var(1)));
     let scheme = generalize(&subst, &ty, &env_fv);
@@ -133,7 +143,7 @@ fn test_instantiate_leaves_unquantified_free_var_untouched() {
 // monomorphic scheme (empty `type_vars`) even though the type is open.
 #[test]
 fn test_generalize_all_vars_in_env_is_mono() {
-    let subst = Subst::new();
+    let subst = ClusterSubst::new();
     let mut env_fv = std::collections::HashSet::new();
     env_fv.insert(0);
     env_fv.insert(1);
@@ -154,7 +164,7 @@ fn test_generalize_all_vars_in_env_is_mono() {
 // the type. (`generalize` sorts before building the scheme.)
 #[test]
 fn test_generalize_quantified_vars_are_sorted() {
-    let subst = Subst::new();
+    let subst = ClusterSubst::new();
     let env_fv = std::collections::HashSet::new();
     // Vars appear as 2, 0, 1 in source order across the type.
     let ty = Type::Fn(vec![Type::Var(2), Type::Var(0)], Box::new(Type::Var(1)));

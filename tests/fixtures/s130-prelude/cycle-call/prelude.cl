@@ -1,0 +1,1 @@
+(defn two [] (x/one))

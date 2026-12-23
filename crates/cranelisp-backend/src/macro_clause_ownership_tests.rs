@@ -148,7 +148,6 @@ fn macro_clause_fixture() -> (
     };
     let body = MonoExpr::Match {
         scrutinee: Box::new(MonoExpr::Var {
-            name: args.clone(),
             span: Span::new(2, 3),
             resolved_call: None,
             resolution: VarRef::Local {
@@ -159,12 +158,15 @@ fn macro_clause_fixture() -> (
         }),
         arms: vec![MonoMatchArm {
             pattern: Pattern::Constructor {
-                name: SymbolRef::new(None, Symbol::from("SCons")),
+                name: SymbolRef::new(
+                    None,
+                    Symbol::from("SCons"),
+                    cranelisp_types::ReferenceScope::Enclosing,
+                ),
                 bindings: vec![head.clone(), tail],
                 span: Span::new(4, 10),
             },
             body: MonoExpr::Var {
-                name: head.clone(),
                 span: Span::new(11, 12),
                 resolved_call: None,
                 resolution: VarRef::Local {
@@ -197,7 +199,11 @@ fn macro_clause_fixture() -> (
             macro_name.clone(),
             None,
             0,
-            cranelisp_types::Sexp::Symbol("ident".into(), Span::SYNTHETIC),
+            cranelisp_types::Sexp::Symbol(
+                "ident".into(),
+                Span::SYNTHETIC,
+                cranelisp_types::ReferenceScope::Enclosing,
+            ),
             vec![MacroClauseDraft::new(
                 vec![],
                 None,
@@ -272,7 +278,11 @@ fn constructor_result_clause_fixture() -> (
             macro_name.clone(),
             None,
             0,
-            cranelisp_types::Sexp::Symbol("fresh".into(), Span::SYNTHETIC),
+            cranelisp_types::Sexp::Symbol(
+                "fresh".into(),
+                Span::SYNTHETIC,
+                cranelisp_types::ReferenceScope::Enclosing,
+            ),
             vec![MacroClauseDraft::new(
                 vec![],
                 None,

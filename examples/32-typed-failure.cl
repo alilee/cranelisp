@@ -34,6 +34,8 @@
 ;; optional answer, and only here do we choose what the user should see.
 ;; Option deliberately forgets which step failed. An application needing
 ;; distinct parse/division messages would use a sum type with those cases.
+;; Result is one such library type, not a primitive. A free-standing program
+;; can define its own sum type using lesson 10's deftype; no stdlib is needed.
 (defn respond [expected]
   (bind (read-line)
     (fn [text]

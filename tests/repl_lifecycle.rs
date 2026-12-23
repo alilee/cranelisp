@@ -878,76 +878,24 @@ const ROOT_Y: &str = "(defn which [] 2)\n";
 /// declares the submodule `user.y` only when `declares_child`. `other/o`
 /// loads the root `y` through `other`'s import. Turns: 1 `(other/o)`,
 /// 2 `/mod y`, 3 `(defn z [] 3)`, 4 `(which)`.
-fn dual_name_session(declares_child: bool) -> helpers::e2e::CrOutput {
-    let user = if declares_child {
-        "(mod y)\n(defn g [] 0)\n"
-    } else {
-        "(defn g [] 0)\n"
-    };
+fn dual_name_session() -> helpers::e2e::CrOutput {
+    let user = "(defn g [] 0)\n";
     Cranelisp::new()
         .repl()
         .file("y.cl", ROOT_Y)
-        .file("user/y.cl", "(defn which [] 1)\n")
         .file("other.cl", "(import [y [which]])\n(defn o [] (which))\n")
         .user(user)
         .stdin("(other/o)\n/mod y\n(defn z [] 3)\n(which)\n/quit\n")
         .output()
 }
 
-// spec: repl/spec/03-slash-commands.md §3.9 — Target module: `/mod <name>`
-// resolves `<name>` from the active module by the language's module-name
-// resolution. `user` declares `(mod y)` and a root `y.cl` exists (the root `y`
-// is also loaded), so under spec/08-modules.md §8.11.2.1 `/mod y` switches to
-// the submodule `user.y`: the prompt is `user.y>`, `(defn z [] 3)` lands in
-// `user.y`, `(which)` gives `user.y`'s 1, and the root `y.cl` is untouched.
-// The control
-// `mod_bare_name_resolves_root_module_without_declared_submodule_control`
-// differs only in the `(mod y)` declaration.
-// DEFECT (open): `/mod` reads `y` as an absolute module path and switches to
-// the root `y`.
-// defect: class=wrong-scope-lookup locus=src/repl/commands.rs::handle_mod found=S122 owner=/dev — provisional: the target is read as an absolute path, not by the language's module-name resolution
-#[test]
-fn mod_bare_name_resolves_declared_submodule_over_root_module() {
-    let out = dual_name_session(true);
-    let t = prompted_turns(&out.stdout);
-    let turn = |i: usize| t.get(i).copied().unwrap_or(("", ""));
-    let mut violated = Vec::new();
-    let mut check = |holds: bool, leg: &'static str| {
-        if !holds {
-            violated.push(leg);
-        }
-    };
-    check(
-        turn(0).1.contains(":primitives/Int 2"),
-        "precondition: `(other/o)` loads the root `y` and gives 2",
-    );
-    check(
-        turn(2).0 == "user.y",
-        "after `/mod y` the prompt is `user.y>`",
-    );
-    check(
-        turn(2).1.contains("user.y/z"),
-        "`(defn z [] 3)` lands in `user.y`",
-    );
-    check(
-        turn(3).1.contains(":primitives/Int 1"),
-        "`(which)` gives the submodule's 1",
-    );
-    check(
-        out.read_tmp("y.cl") == ROOT_Y,
-        "the root `y.cl` is unchanged",
-    );
-    assert_legs(&violated, &out, "");
-}
-
 // spec: repl/spec/03-slash-commands.md §3.9 — Target module: `user` declares
 // no submodule `y`, so `/mod y` resolves to the root module `y`
 // (spec/08-modules.md §8.11.2): the prompt is `y>`, `(defn z [] 3)` lands in
-// `y`, and `(which)` gives the root's 2. The control for
-// `mod_bare_name_resolves_declared_submodule_over_root_module`.
+// `y`, and `(which)` gives the root's 2.
 #[test]
 fn mod_bare_name_resolves_root_module_without_declared_submodule_control() {
-    let out = dual_name_session(false);
+    let out = dual_name_session();
     let t = prompted_turns(&out.stdout);
     let turn = |i: usize| t.get(i).copied().unwrap_or(("", ""));
     let mut violated = Vec::new();
@@ -981,50 +929,6 @@ fn aliased_lib_session(target: &str) -> helpers::e2e::CrOutput {
         .user("(import [(lib lib-alias) [f]])\n")
         .stdin(&format!("/mod {target}\n(defn z [] 1)\n/quit\n"))
         .output()
-}
-
-// spec: repl/spec/03-slash-commands.md §3.9 — Target module: module-name
-// resolution (spec/08-modules.md §8.11.2) does not read import aliases, which
-// only qualified names substitute (§8.6.6 step 1). So `lib-alias`, an alias of
-// the loaded `lib`, names no module: `/mod lib-alias` reports an unknown-module
-// error naming it, `user` stays active and receives `(defn z [] 1)`, `lib.cl` is
-// unchanged, and no `lib-alias.cl` is written. The control
-// `mod_module_name_of_aliased_import_switches_to_it_control` differs only in
-// naming `lib`.
-// DEFECT (open): `/mod lib-alias` switches to a new blank module `lib-alias`.
-// defect: class=silent-accept locus=src/repl/commands.rs::handle_mod found=S122 owner=/dev — provisional until design places the fix: ensure_module_exists creates a blank table for any name that is not loaded; the cell also refuses a fix that resolves through the qualified-name alias step
-#[test]
-fn mod_import_alias_neg_not_a_module_name() {
-    let out = aliased_lib_session("lib-alias");
-    let t = prompted_turns(&out.stdout);
-    let turn = |i: usize| t.get(i).copied().unwrap_or(("", ""));
-    let mut violated = Vec::new();
-    let mut check = |holds: bool, leg: &'static str| {
-        if !holds {
-            violated.push(leg);
-        }
-    };
-    check(
-        reports_unknown_module(turn(0).1, "lib-alias"),
-        "`/mod lib-alias` reports an unknown-module error naming `lib-alias`",
-    );
-    check(
-        t.iter().all(|(module, _)| *module == "user"),
-        "every prompt stays `user>`",
-    );
-    check(
-        turn(1).1.contains("user/z"),
-        "`(defn z [] 1)` lands in `user`",
-    );
-    check(
-        out.read_tmp("lib.cl") == "(defn f [] 1)\n",
-        "lib.cl is unchanged",
-    );
-    check(
-        !out.tmp_exists("lib-alias.cl"),
-        "no `lib-alias.cl` is written",
-    );
-    assert_legs(&violated, &out, "");
 }
 
 // spec: repl/spec/03-slash-commands.md §3.9 — Target module: `/mod lib` names
@@ -1235,4 +1139,143 @@ fn sum_deftype_not_double_emitted_neg() {
         "a sum deftype MUST be emitted ONCE, not doubled (0573 fix guard); \
          got user.cl:\n{user_cl}"
     );
+}
+
+// spec: repl/spec/03-slash-commands.md §3.5, §3.9; repl/spec/17-embedded-agent.md §17.5.1
+// defect: class=wrong-reject locus=src/ found=S130 owner=/dev
+#[test]
+fn s130_import_alias_is_a_module_name_to_the_commands() {
+    let mut failures = Vec::new();
+    for (command, expected) in [
+        ("/mod p", "; user.q> "),
+        ("/doc p", "child preamble"),
+        ("/exports p", "child-only"),
+        ("/mod p.r", "; user.q.r> "),
+    ] {
+        let o = Cranelisp::new()
+            .env("CRANELISP_NO_LENIENT", "1")
+            .user("(mod q)\n")
+            .file(
+                "user/q.cl",
+                ";; child preamble\n(mod r)\n(defn child-only [] 11)\n",
+            )
+            .file("user/q/r.cl", "(defn r-only [] 11)\n")
+            .stdin(&format!("(import [(user.q p) []])\n{command}\n/quit\n"))
+            .output();
+        if !o.stdout.contains(expected) || o.tmp_exists("p.cl") || o.tmp_exists("p/r.cl") {
+            failures.push(format!("{command}: {}{}", o.stdout, o.stderr));
+        }
+    }
+    let o = Cranelisp::new()
+        .env("CRANELISP_NO_LENIENT", "1")
+        .stdin("/mod absent\n/quit\n")
+        .output();
+    assert!(
+        o.stdout.contains("absent") && o.stdout.contains("not found"),
+        "{}",
+        o.stdout
+    );
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// spec: spec/08-modules.md §8.3.8; repl/spec/03-slash-commands.md §3.9
+// defect: class=wrong-reject locus=src/ found=S130 owner=/dev
+#[test]
+fn s130_super_names_the_parent_to_the_commands() {
+    let mut failures = Vec::new();
+    for command in ["/mod super", "/exports super", "/doc super"] {
+        let o = Cranelisp::new()
+            .env("CRANELISP_NO_LENIENT", "1")
+            .user(";; parent preamble\n(mod q)\n(defn f [] 7)\n")
+            .file("user/q.cl", "(defn g [] 11)\n")
+            .stdin(&format!("/mod user.q\n{command}\n/quit\n"))
+            .output();
+        let expected = match command {
+            "/mod super" => "; user> ",
+            "/exports super" => "f",
+            _ => "parent preamble",
+        };
+        // /mod is silent, so the prompt regex coalesces its adjacent prompts.
+        let after_child_prompt = o.stdout.split_once("; user.q> ").unwrap().1;
+        let response = helpers::regex::compiler::prompt_fragment()
+            .split(after_child_prompt)
+            .next()
+            .unwrap();
+        if !(if command == "/mod super" {
+            o.stdout
+                .rsplit("; ")
+                .next()
+                .unwrap_or("")
+                .contains("user> ")
+        } else {
+            response.contains(expected)
+        }) || response.contains("not found")
+            || response.contains("unknown")
+        {
+            failures.push(format!("{command}: {}", o.stdout));
+        }
+    }
+    for file in [false, true] {
+        for command in ["/mod super", "/exports super", "/doc super", "/sig super/f"] {
+            let cr = Cranelisp::new()
+                .env("CRANELISP_NO_LENIENT", "1")
+                .user("(defn f [] 7)\n");
+            let cr = if file {
+                cr.file("super.cl", ";; rival preamble\n(defn f [] 42)\n")
+            } else {
+                cr
+            };
+            let o = cr.stdin(&format!("{command}\n/quit\n")).output();
+            if !o.stdout.contains("super")
+                || !(o.stdout.contains("not found") || o.stdout.contains("unknown module"))
+                || o.stdout.contains("; super> ")
+                || o.stdout.contains("rival preamble")
+            {
+                failures.push(format!("top {command}: {}{}", o.stdout, o.stderr));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[path = "helpers/s130.rs"]
+mod s130_evidence;
+
+// spec: spec/03-types.md §3.11 — EV1, an undecided empty-vector result is refused as ambiguous at its call.
+#[test]
+fn s130_ev1_empty_vector_calls_are_ambiguous_without_internal_errors() {
+    use s130_evidence as e;
+    let mut evidence = e::Evidence::default();
+    for (name, definition, call) in [
+        ("e", "(defn e [x] [])", "(e 3)"),
+        ("e2", "(defn e2 [] [])", "(e2)"),
+    ] {
+        let o = e::bare()
+            .stdin(&format!("{definition}\n{call}\n919191\n/quit\n"))
+            .output();
+        let diagnostic = e::turn(&o, 1).to_lowercase();
+        evidence.leg(&format!("EV1 {name} setup"), e::clean(e::turn(&o, 0)), &o);
+        evidence.leg(
+            &format!("EV1 {name} ambiguity at call"),
+            diagnostic.contains("ambiguous")
+                && diagnostic.contains("annotation")
+                && !diagnostic.contains("internal")
+                && diagnostic.contains(" at "),
+            &o,
+        );
+        evidence.leg(
+            &format!("EV1 {name} next turn"),
+            o.status.success() && e::value(e::turn(&o, 2), 919191),
+            &o,
+        );
+    }
+    let o = e::bare()
+        .stdin("(defn e3 [x] [1])\n(e3 3)\n/quit\n")
+        .output();
+    evidence.leg(
+        "EV1 e3 nonempty twin",
+        e::clean(&e::text(&o)) && e::turn(&o, 1).contains("[1]"),
+        &o,
+    );
+    evidence.finish();
 }

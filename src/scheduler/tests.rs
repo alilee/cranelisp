@@ -285,7 +285,7 @@ fn nice_worker_lifecycle_spawn_and_shutdown() {
 
     let shared = Arc::new(crate::session_v4::SharedState {
         this: std::sync::Weak::new(),
-        pending_shell_rollbacks: Default::default(),
+        parked_shell_homes: Default::default(),
         scheduler: CompileScheduler::new(),
         project_root: std::path::PathBuf::new(),
         lib_dirs: Mutex::new(Vec::new()),
@@ -312,6 +312,7 @@ fn nice_worker_lifecycle_spawn_and_shutdown() {
         // Decision 35.
         kept_dlls: Mutex::new(Vec::new()),
         owed_platform_releases: Default::default(),
+        platform_interfaces: Default::default(),
         // D1b: store is REPL-only; `run_mode` is `Repl` below, so `Some`.
         introspection: crate::session_v4::RunMode::Repl
             .populates_introspection()
@@ -753,6 +754,7 @@ fn harvest_notify_typecheck_done_unblocks_glob_waiter() {
         .unwrap();
     let _ = sched.take_priority_work();
     sched.notify_typecheck_done(&b);
+    end_running_pass(&sched, &a);
     match sched.take_priority_work() {
         Some(PriorityWork::Typecheck { module, .. }) => {
             assert_eq!(module, a, "a unblocks after b's whole-module typecheck")
@@ -823,7 +825,9 @@ fn block_for_typecheck_on_already_terminal_dep_requeues_not_strands() {
         );
     }
 
-    // And it is re-drivable: the requeued module surfaces as priority work.
+    // And it is re-drivable once its pass ends: the requeued module surfaces
+    // as priority work.
+    end_running_pass(&sched, &module);
     match sched.take_priority_work() {
         Some(PriorityWork::Typecheck { module: m, .. }) => {
             assert_eq!(m, module, "requeued module is available as typecheck work")
@@ -1202,14 +1206,14 @@ fn reset_failed_modules_returns_reset_list_and_unregisters() {
 // MONOTONE. `reset_failed_modules` reads this to SPARE its live table (a
 // was-good module's valid definitions are not destroyed).
 #[test]
-fn was_ever_terminal_survives_terminal_then_failed_then_reset() {
+fn has_loaded_survives_terminal_then_failed_then_reset() {
     let sched = CompileScheduler::new();
     let victim = mod_path("was_good");
     sched.register_module(victim.clone(), no_sexps(), false);
     sched.notify_typecheck_done(&victim);
     assert!(
-        sched.was_ever_terminal(&victim),
-        "a module reaching TypecheckDone is ever-terminal"
+        sched.has_loaded(&victim),
+        "a module reaching TypecheckDone has loaded"
     );
     // Cascade failure marks it Failed; the autoload reset removes it.
     sched.notify_module_failed(&victim, dummy_error("cascade: awaited broken dep"));
@@ -1228,26 +1232,26 @@ fn was_ever_terminal_survives_terminal_then_failed_then_reset() {
         "reset dropped the live state"
     );
     assert!(
-        sched.was_ever_terminal(&victim),
+        sched.has_loaded(&victim),
         "the was-terminal history is monotone — it survives reset so the purge \
              SPARES the cascade victim's table (0571.3 a)"
     );
 }
 
 // spec: §8.5.4 — 0571.3 (b). A dep that FAILS before ever reaching terminal
-// typecheck is NOT ever-terminal — so `fq_module_is_loaded`'s untracked arm
+// typecheck has NOT loaded — so `fq_module_is_loaded`'s untracked arm
 // reads it not-loaded (the retry re-drives it, no false "no member"), and
 // `reset_failed_modules` purges its import-seeded stale table.
 #[test]
-fn was_ever_terminal_false_for_never_completed_failed_dep() {
+fn has_loaded_false_for_never_completed_failed_dep() {
     let sched = CompileScheduler::new();
     let broken = mod_path("broken");
     sched.register_module(broken.clone(), no_sexps(), false);
     sched.notify_module_failed(&broken, dummy_error("undefined variable: nope"));
     let _ = sched.reset_failed_modules(&BTreeSet::new());
     assert!(
-        !sched.was_ever_terminal(&broken),
-        "a dep that never completed must NOT read ever-terminal (0571.3 b)"
+        !sched.has_loaded(&broken),
+        "a dep that never completed must NOT read loaded (0571.3 b)"
     );
 }
 
@@ -1985,6 +1989,7 @@ fn held_cached_load_is_not_claimable_while_signatures_are_ready() {
     sched
         .block_for_typecheck(&waiter, &cached, &Symbol::from("*"), Span::SYNTHETIC)
         .unwrap();
+    end_running_pass(&sched, &waiter);
     match sched.take_priority_work() {
         Some(PriorityWork::Typecheck { module, .. }) => assert_eq!(module, waiter),
         other => panic!("the whole-module waiter must be satisfied under the hold, got {other:?}"),
@@ -2360,6 +2365,13 @@ fn execution_wait_returns_at_shutdown() {
 
 /// Pop the next typecheck work item, which must be `expected`'s, moving it to
 /// `TypecheckWorking`.
+/// End the running pass of `module`, as the pool does once a pass returns, so
+/// a resumption queued while it ran can be taken.
+fn end_running_pass(sched: &CompileScheduler, module: &ModuleFullPath) {
+    let registration = sched.registration_of(module).expect("registered");
+    sched.end_pass(module, registration);
+}
+
 fn take_typecheck_of(sched: &CompileScheduler, expected: &ModuleFullPath) {
     match sched.take_priority_work() {
         Some(PriorityWork::Typecheck { module, .. }) => assert_eq!(&module, expected),
@@ -2470,6 +2482,7 @@ fn execution_wait_parks_on_a_blocked_module_and_its_blocker() {
         &settled,
         "the blocker is terminal but the module is requeued",
     );
+    end_running_pass(&sched, &blocked);
     take_typecheck_of(&sched, &blocked);
     sched.notify_source_pass_ready(&blocked, &[]);
     assert_ready(&settled, "the module and its blocker are terminal");
@@ -3077,7 +3090,7 @@ fn failed_dependency_refusal_has_one_located_prefix_in_the_failed_file() {
         typed.message(),
         "module 'helper' failed: type error: type mismatch"
     );
-    assert_eq!(typed.location().file.as_ref(), Some(&helper_file));
+    assert_eq!(typed.location().file(), Some(helper_file.as_path()));
     assert_eq!(typed.span(), Span::new(11, 38));
     assert_eq!(typed.to_string().matches("11..38").count(), 1, "{typed}");
 
@@ -3108,7 +3121,7 @@ fn published_generation_is_ready_for_declaration_until_a_new_attempt() {
     let sched = CompileScheduler::new();
     let w = mod_path("w");
     sched.register_module(w.clone(), no_sexps(), false);
-    let _ = sched.take_priority_work();
+    let (_, pass) = take_typecheck(&sched, &w);
     assert!(!sched.is_ready_for_declaration(&w), "in flight");
 
     sched.mark_generation_published(&w);
@@ -3116,6 +3129,7 @@ fn published_generation_is_ready_for_declaration_until_a_new_attempt() {
     assert!(!sched.is_typechecked(&w), "still non-terminal");
 
     sched.notify_typecheck_done(&w);
+    sched.end_pass(&w, pass);
     assert!(sched.re_register_module(&w, no_sexps()));
     assert!(!sched.is_ready_for_declaration(&w), "a rebuild clears it");
 
@@ -3141,6 +3155,7 @@ fn publication_requeues_whole_module_waiters_before_terminal() {
     assert!(sched.take_priority_work().is_none(), "a waits on w");
 
     sched.mark_generation_published(&w);
+    end_running_pass(&sched, &a);
     match sched.take_priority_work() {
         Some(PriorityWork::Typecheck { module, .. }) => assert_eq!(module, a),
         other => panic!("expected a requeued at w's publication, got {other:?}"),
@@ -3167,6 +3182,7 @@ fn block_on_a_published_module_requeues_not_strands() {
     sched
         .block_for_typecheck(&a, &w, &Symbol::from("*"), Span::SYNTHETIC)
         .unwrap();
+    end_running_pass(&sched, &a);
     assert!(matches!(
         sched.take_priority_work(),
         Some(PriorityWork::Typecheck { module, .. }) if module == a
@@ -3889,6 +3905,7 @@ fn a_report_under_a_superseded_registration_dispatches_the_new_one() {
         Some(ModulePool::TypecheckDone),
         "the stale pass completed the re-registration"
     );
+    sched.end_pass(&m, r1);
     let (form, r2) = take_typecheck(&sched, &m);
     assert_eq!(
         form,
@@ -3911,18 +3928,20 @@ fn every_report_of_a_superseded_pass_counts_for_nothing() {
     sched.register_module_continuation(m.clone(), source_n(1), true);
     let (_, r1) = take_typecheck(&sched, &m);
     assert!(sched.re_register_module_continuation(&m, source_n(2)));
-    // The first stale report dispatches the re-registration.
+    // No stale report dispatches the re-registration, and none records
+    // anything (`design/int/int.md` §7.1, rule 6).
     sched
         .block_for_typecheck_as(Some(r1), &m, &dep, &Symbol::from("*"), Span::SYNTHETIC)
         .unwrap();
-    assert_eq!(sched.module_pool(&m), Some(ModulePool::TypecheckFirst));
-    // The rest change nothing about it.
     sched.unblock_module_as(Some(r1), &m);
     sched.set_source_continuation_as(Some(r1), &m, source_n(9), true);
     sched.mark_generation_published_as(Some(r1), &m);
     sched.notify_module_failed_as(Some(r1), &m, dummy_error("stale"));
-    assert_eq!(sched.module_pool(&m), Some(ModulePool::TypecheckFirst));
     assert!(!sched.is_failed(&m));
+    assert!(!sched.is_queued(&m), "dispatched before the end report");
+    // The pass's end report dispatches it, once.
+    sched.end_pass(&m, r1);
+    assert_eq!(sched.module_pool(&m), Some(ModulePool::TypecheckFirst));
     let (form, r2) = take_typecheck(&sched, &m);
     assert_eq!(form, Some(Sexp::Int(2, Span::SYNTHETIC)));
     assert_ne!(r2, r1);
@@ -3956,6 +3975,7 @@ fn a_re_registration_of_a_blocked_module_requeues_it_with_its_source() {
         .block_for_typecheck_as(Some(r1), &m, &dep, &Symbol::from("*"), Span::SYNTHETIC)
         .unwrap();
     sched.set_source_continuation_as(Some(r1), &m, source_n(1), true);
+    sched.end_pass(&m, r1);
     assert_eq!(sched.module_pool(&m), Some(ModulePool::TypecheckBlocked));
     assert!(sched.re_register_module_continuation(&m, source_n(2)));
     let (form, r2) = take_typecheck(&sched, &m);
@@ -4037,7 +4057,7 @@ fn a_stale_attempts_failure_records_nothing_on_the_new_registration() {
     sched.register_module_continuation(m.clone(), source_n(1), true);
     let (_, r1) = take_typecheck(&sched, &m);
     assert!(sched.re_register_module_continuation(&m, source_n(2)));
-    sched.record_attempt_failure(Some(r1), &m, [dep.clone()], true);
+    sched.record_attempt_failure(Some(r1), &m, [dep.clone()], Some(Vec::new()));
     assert!(
         sched.failure_dependencies(&m).is_empty(),
         "R1's dependencies"
@@ -4079,7 +4099,7 @@ fn the_current_attempts_failure_and_refusal_are_recorded() {
     sched.notify_module_failed(&dep, dummy_error("dep fails"));
     sched.register_module_continuation(m.clone(), source_n(1), true);
     let (_, r1) = take_typecheck(&sched, &m);
-    sched.record_attempt_failure(Some(r1), &m, [mod_path("other")], true);
+    sched.record_attempt_failure(Some(r1), &m, [mod_path("other")], Some(Vec::new()));
     assert!(sched.cycle_failure(&m));
     assert!(
         sched
@@ -4105,7 +4125,7 @@ fn a_restore_published_after_a_re_registration_dispatches_its_source() {
         panic!("the restore claims m");
     };
     assert!(sched.re_register_module_continuation(&m, source_n(2)));
-    let restored = claim.publish_restored(HashSet::from([Symbol::from("f")]), Vec::new());
+    let restored = claim.publish_restored(HashSet::from([Symbol::from("f")]), Vec::new(), None);
     drop(restored.end(&Ok(())));
     let (form, _) = take_typecheck(&sched, &m);
     assert_eq!(form, Some(Sexp::Int(2, Span::SYNTHETIC)), "the source wins");
@@ -4113,4 +4133,698 @@ fn a_restore_published_after_a_re_registration_dispatches_its_source() {
         !sched.is_cached_module(&m),
         "the restored contents were credited"
     );
+}
+
+// spec: repl/spec/05-error-presentation.md §5.1 — a waiter on a dependency
+// that failed for capacity reports the exhaustion, not a type error
+// (`design/int/s130-src-defects.md` §5.4, §5.6 cell 8).
+#[test]
+fn a_waiter_on_a_capacity_failure_reports_the_exhaustion() {
+    let exhausted = crate::worker::exhaustion_for_test("dep", "overflow");
+    let error = crate::worker::module_capacity_error(exhausted.clone());
+    let message = wrapped_message(&error);
+    assert_eq!(message, exhausted.to_string());
+    assert!(!message.contains("type error"), "{message}");
+}
+
+// ---------------------------------------------------------------------------
+// One attempt in flight per module (`design/int/int.md` §7.1, rule 6):
+// rows K2, K5 and K6 at the scheduler's own state.
+// ---------------------------------------------------------------------------
+
+// spec: design/int/int.md §7.1 rule 6 — row K2: a re-registration of a module
+// whose pass runs dispatches nothing until that pass's end report; a packet
+// queued while the pass ran is purged; the next take then yields the new
+// registration, once.
+#[test]
+fn a_re_registration_beside_a_running_pass_waits_for_its_end_report() {
+    let sched = CompileScheduler::new();
+    let m = mod_path("m");
+    let dep = mod_path("dep");
+    sched.register_module(dep.clone(), no_sexps(), false);
+    sched.register_module_continuation(m.clone(), source_n(1), true);
+    let (_, r1) = take_typecheck(&sched, &m);
+    // The pass blocks, and its dependency's completion queues it again while
+    // the pass has not yet ended.
+    sched
+        .block_for_typecheck_as(Some(r1), &m, &dep, &Symbol::from("*"), Span::SYNTHETIC)
+        .unwrap();
+    let (_, dep_pass) = take_typecheck(&sched, &dep);
+    sched.notify_source_pass_ready_as(Some(dep_pass), &dep, &[]);
+    sched.end_pass(&dep, dep_pass);
+    assert!(
+        sched.is_queued(&m),
+        "precondition: a packet of the earlier version is queued"
+    );
+    assert!(sched.re_register_module_continuation(&m, source_n(2)));
+    assert!(
+        !sched.is_queued(&m),
+        "the earlier version's packet was not purged"
+    );
+    assert!(
+        sched.take_priority_work().is_none(),
+        "two attempts in flight"
+    );
+    sched.end_pass(&m, r1);
+    let (form, r2) = take_typecheck(&sched, &m);
+    assert_eq!(form, Some(Sexp::Int(2, Span::SYNTHETIC)));
+    assert_ne!(r2, r1);
+    assert!(
+        sched.take_priority_work().is_none(),
+        "the replacement was dispatched twice"
+    );
+    // A second end report of the old pass dispatches nothing more.
+    sched.end_pass(&m, r1);
+    assert!(sched.take_priority_work().is_none());
+}
+
+// spec: design/int/int.md §7.1 rule 6 — row K5: a superseded pass that
+// reaches a gap records no edge, and its resumption never runs.
+#[test]
+fn a_superseded_pass_at_a_gap_records_no_edge_and_is_not_resumed() {
+    let sched = CompileScheduler::new();
+    let m = mod_path("m");
+    let dep = mod_path("dep");
+    sched.register_module(dep.clone(), no_sexps(), false);
+    sched.register_module_continuation(m.clone(), source_n(1), true);
+    let (_, r1) = take_typecheck(&sched, &m);
+    assert!(sched.re_register_module_continuation(&m, source_n(2)));
+    sched
+        .block_for_typecheck_as(Some(r1), &m, &dep, &Symbol::from("*"), Span::SYNTHETIC)
+        .unwrap();
+    sched.set_source_continuation_as(Some(r1), &m, source_n(9), true);
+    assert_ne!(
+        sched.module_pool(&m),
+        Some(ModulePool::TypecheckBlocked),
+        "an edge was recorded"
+    );
+    let (_, dep_pass) = take_typecheck(&sched, &dep);
+    sched.notify_source_pass_ready_as(Some(dep_pass), &dep, &[]);
+    sched.end_pass(&dep, dep_pass);
+    assert!(
+        sched.take_priority_work().is_none(),
+        "the stale resumption ran"
+    );
+    sched.end_pass(&m, r1);
+    let (form, _) = take_typecheck(&sched, &m);
+    assert_eq!(
+        form,
+        Some(Sexp::Int(2, Span::SYNTHETIC)),
+        "the newer version, not the resumption"
+    );
+}
+
+// spec: design/int/int.md §7.1 rule 6 — row K6: however a superseded pass
+// ends, its end report dispatches the replacement exactly once; with no pass
+// running, a re-registration of a queued or blocked module dispatches at once.
+#[test]
+fn every_ending_of_a_superseded_pass_dispatches_the_replacement_once() {
+    type Ending = fn(&CompileScheduler, &ModuleFullPath, Registration);
+    let endings: [(&str, Ending); 4] = [
+        ("ready", |s, m, r| {
+            s.notify_source_pass_ready_as(Some(r), m, &[])
+        }),
+        ("failed", |s, m, r| {
+            s.notify_module_failed_as(Some(r), m, dummy_error("superseded"))
+        }),
+        ("refused at publication", |_, _, _| {}),
+        ("blocked on a gap", |s, m, r| {
+            let _ = s.block_for_typecheck_as(
+                Some(r),
+                m,
+                &mod_path("dep"),
+                &Symbol::from("*"),
+                Span::SYNTHETIC,
+            );
+        }),
+    ];
+    for (label, ending) in endings {
+        let sched = CompileScheduler::new();
+        let m = mod_path("m");
+        sched.register_module(mod_path("dep"), no_sexps(), false);
+        let _ = take_typecheck(&sched, &mod_path("dep"));
+        sched.register_module_continuation(m.clone(), source_n(1), true);
+        let (_, r1) = take_typecheck(&sched, &m);
+        assert!(sched.re_register_module_continuation(&m, source_n(2)));
+        ending(&sched, &m, r1);
+        assert!(
+            sched.take_priority_work().is_none(),
+            "{label}: dispatched before the end"
+        );
+        sched.end_pass(&m, r1);
+        let (form, _) = take_typecheck(&sched, &m);
+        assert_eq!(form, Some(Sexp::Int(2, Span::SYNTHETIC)), "{label}");
+        assert!(
+            !sched.is_failed(&m),
+            "{label}: the superseded outcome counted"
+        );
+        assert!(
+            sched.take_priority_work().is_none(),
+            "{label}: dispatched twice"
+        );
+    }
+
+    // No pass running: a blocked module's re-registration dispatches at once.
+    let sched = CompileScheduler::new();
+    let m = mod_path("m");
+    sched.register_module(mod_path("dep"), no_sexps(), false);
+    let _ = take_typecheck(&sched, &mod_path("dep"));
+    sched.register_module_continuation(m.clone(), source_n(1), true);
+    let (_, r1) = take_typecheck(&sched, &m);
+    sched
+        .block_for_typecheck_as(
+            Some(r1),
+            &m,
+            &mod_path("dep"),
+            &Symbol::from("*"),
+            Span::SYNTHETIC,
+        )
+        .unwrap();
+    sched.end_pass(&m, r1);
+    assert!(sched.re_register_module_continuation(&m, source_n(2)));
+    let (form, _) = take_typecheck(&sched, &m);
+    assert_eq!(
+        form,
+        Some(Sexp::Int(2, Span::SYNTHETIC)),
+        "a blocked module waited"
+    );
+}
+
+// spec: design/int/int.md §7.1 rule 5; S130 band §1.3 — the rebuild's hold
+// waits for a cached load outstanding, which stays takeable while it waits,
+// and returns once the load ends.
+#[test]
+fn the_rebuilds_hold_waits_out_a_cached_load_it_leaves_takeable() {
+    let sched = std::sync::Arc::new(CompileScheduler::new());
+    let m = mod_path("m");
+    drop(restored_without_children(&sched, m.clone(), HashSet::new()));
+    let before = sched.registration_of(&m);
+    let (done, held) = std::sync::mpsc::channel();
+    let hold = {
+        let (sched, m) = (std::sync::Arc::clone(&sched), m.clone());
+        std::thread::spawn(move || done.send(sched.hold_for_rebuild(&m)).unwrap())
+    };
+    // The hold registers before anything is taken.
+    while sched.registration_of(&m) == before {
+        std::thread::yield_now();
+    }
+    let mut tries = 0;
+    let claim = loop {
+        if let Some(PriorityWork::JitCodegen(claim)) = sched.take_priority_work() {
+            break claim;
+        }
+        tries += 1;
+        assert!(
+            tries < 400,
+            "the cached load was not takeable during the hold"
+        );
+        assert!(
+            held.recv_timeout(std::time::Duration::from_millis(5))
+                .is_err(),
+            "the hold returned with the cached load outstanding"
+        );
+    };
+    claim.complete_loaded(&[]);
+    held.recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the hold returns once the load ends");
+    hold.join().unwrap();
+}
+
+// spec: design/int/int.md §7.1 rule 6; S130 band §1.5 — a resumption woken by
+// a dependency while its pass has not yet ended is not taken by a second
+// worker: the pass's end report dispatches it, once, and a hold drawn after
+// the resumed take still waits for that pass.
+#[test]
+fn a_dependency_woken_resumption_waits_for_its_pass_to_end() {
+    let sched = std::sync::Arc::new(CompileScheduler::new());
+    let m = mod_path("m");
+    let dep = mod_path("dep");
+    sched.register_module(dep.clone(), no_sexps(), false);
+    sched.register_module_continuation(m.clone(), source_n(1), true);
+    let (_, r1) = take_typecheck(&sched, &m);
+    sched
+        .block_for_typecheck_as(Some(r1), &m, &dep, &Symbol::from("*"), Span::SYNTHETIC)
+        .unwrap();
+    let (_, dep_pass) = take_typecheck(&sched, &dep);
+    sched.notify_source_pass_ready_as(Some(dep_pass), &dep, &[]);
+    sched.end_pass(&dep, dep_pass);
+    assert!(
+        sched.take_priority_work().is_none(),
+        "a second worker took the module while its pass ran"
+    );
+    sched.end_pass(&m, r1);
+    let (_, resumed) = take_typecheck(&sched, &m);
+    assert_eq!(resumed, r1, "the resumption keeps its registration");
+    assert!(
+        sched.take_priority_work().is_none(),
+        "the resumption was dispatched twice"
+    );
+
+    // The resumed pass runs: a hold drawn now waits for its end report.
+    let (done, held) = std::sync::mpsc::channel();
+    let hold = {
+        let (sched, m) = (std::sync::Arc::clone(&sched), m.clone());
+        std::thread::spawn(move || done.send(sched.hold_for_rebuild(&m)).unwrap())
+    };
+    assert!(
+        held.recv_timeout(std::time::Duration::from_millis(50))
+            .is_err(),
+        "the hold returned while the resumed pass ran"
+    );
+    sched.end_pass(&m, resumed);
+    held.recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the hold returns at the resumed pass's end report");
+    hold.join().unwrap();
+}
+
+// spec: design/int/int.md §7.1 rules 5–6; S130 band §1.5 — a dependency wake
+// of a pass the rebuild's hold superseded runs nothing: no worker takes the
+// module while the hold waits, the hold returns at the pass's end report with
+// nothing running, and only the rebuild's release dispatches it.
+#[test]
+fn a_dependency_wake_during_the_rebuilds_hold_dispatches_nothing() {
+    let sched = std::sync::Arc::new(CompileScheduler::new());
+    let m = mod_path("m");
+    let dep = mod_path("dep");
+    sched.register_module(dep.clone(), no_sexps(), false);
+    sched.register_module_continuation(m.clone(), source_n(1), true);
+    let (_, r1) = take_typecheck(&sched, &m);
+    sched
+        .block_for_typecheck_as(Some(r1), &m, &dep, &Symbol::from("*"), Span::SYNTHETIC)
+        .unwrap();
+    let (done, held) = std::sync::mpsc::channel();
+    let hold = {
+        let (sched, m) = (std::sync::Arc::clone(&sched), m.clone());
+        std::thread::spawn(move || done.send(sched.hold_for_rebuild(&m)).unwrap())
+    };
+    while sched.registration_of(&m) == Some(r1) {
+        std::thread::yield_now();
+    }
+    let (_, dep_pass) = take_typecheck(&sched, &dep);
+    sched.notify_source_pass_ready_as(Some(dep_pass), &dep, &[]);
+    sched.end_pass(&dep, dep_pass);
+    assert!(
+        sched.take_priority_work().is_none(),
+        "a worker took the held module"
+    );
+    sched.end_pass(&m, r1);
+    let registration = held
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the hold returns at the pass's end report");
+    hold.join().unwrap();
+    assert!(
+        sched.take_priority_work().is_none(),
+        "the superseded resumption ran after the hold"
+    );
+    assert!(sched.release_rebuild(&m, registration, source_n(2)));
+    let (form, r2) = take_typecheck(&sched, &m);
+    assert_eq!(form, Some(Sexp::Int(2, Span::SYNTHETIC)));
+    assert_eq!(r2, registration);
+}
+
+// spec: design/int/int.md §7.1 rules 5–6; S130 band §1.5 — between a
+// superseded pass's end and the rebuild's install of its fresh state, a wake
+// of the module's old block dispatches nothing. The end report's write is
+// made under the lock without its notification, so the hold is still parked.
+#[test]
+fn a_wake_before_the_holds_install_dispatches_nothing() {
+    let sched = std::sync::Arc::new(CompileScheduler::new());
+    let m = mod_path("m");
+    let dep = mod_path("dep");
+    sched.register_module(dep.clone(), no_sexps(), false);
+    sched.register_module_continuation(m.clone(), source_n(1), true);
+    let (_, r1) = take_typecheck(&sched, &m);
+    let _ = take_typecheck(&sched, &dep);
+    sched
+        .block_for_typecheck_as(Some(r1), &m, &dep, &Symbol::from("*"), Span::SYNTHETIC)
+        .unwrap();
+    let (done, held) = std::sync::mpsc::channel();
+    let hold = {
+        let (sched, m) = (std::sync::Arc::clone(&sched), m.clone());
+        std::thread::spawn(move || done.send(sched.hold_for_rebuild(&m)).unwrap())
+    };
+    while sched.registration_of(&m) == Some(r1) {
+        std::thread::yield_now();
+    }
+    {
+        let mut state = sched.lock();
+        state.modules.get_mut(&m).unwrap().running = None;
+        CompileScheduler::try_unblock_locked(&mut state, &m);
+    }
+    assert!(
+        sched.take_priority_work().is_none(),
+        "a worker took the held module"
+    );
+    sched.end_pass(&m, r1);
+    let registration = held
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the hold returns once the pass has ended");
+    hold.join().unwrap();
+    assert!(
+        sched.take_priority_work().is_none(),
+        "nothing runs under the hold"
+    );
+    assert!(sched.release_rebuild(&m, registration, source_n(2)));
+    let (form, _) = take_typecheck(&sched, &m);
+    assert_eq!(form, Some(Sexp::Int(2, Span::SYNTHETIC)));
+}
+
+// spec: design/int/int.md §7.1 rule 5; S130 band §1.3 — a restore whose claim
+// the rebuild's hold superseded still publishes, and the hold waits through
+// the restore's remaining writes: it returns only at the restore's end.
+#[test]
+fn the_rebuilds_hold_waits_for_a_superseded_restore_to_end() {
+    for route in [
+        LoadRoute::RestoreWithObject,
+        LoadRoute::RestoreWithoutObject,
+    ] {
+        let sched = std::sync::Arc::new(CompileScheduler::new());
+        let m = mod_path("m");
+        let LoadClaimAnswer::Won(claim) = sched.claim_module_load(&m, route) else {
+            panic!("the first claim wins");
+        };
+        let before = sched.registration_of(&m);
+        let (done, held) = std::sync::mpsc::channel();
+        let hold = {
+            let (sched, m) = (std::sync::Arc::clone(&sched), m.clone());
+            std::thread::spawn(move || done.send(sched.hold_for_rebuild(&m)).unwrap())
+        };
+        while sched.registration_of(&m) == before {
+            std::thread::yield_now();
+        }
+        let restore = claim.publish_restored(HashSet::new(), Vec::new(), None);
+        assert!(
+            held.recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "{route:?}: the hold returned before the restore's remaining writes"
+        );
+        drop(restore.end(&Ok(())));
+        held.recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap_or_else(|_| panic!("{route:?}: the hold returns at the restore's end"));
+        hold.join().unwrap();
+        assert!(
+            !sched.is_failed(&m),
+            "{route:?}: the superseded restore recorded an outcome"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A recorded failure's position (`design/int/s130-src-defects.md` §17.7 row 5)
+// ---------------------------------------------------------------------------
+
+/// `m`'s forms read from a text whose third character is not ASCII, and whose
+/// byte span `5..6` is scalars `4..5`.
+fn source_in_file(module: &ModuleFullPath) -> crate::source_text::ReadSource {
+    crate::source_text::SourceText::of_file(
+        std::path::Path::new(&format!("/p/{module}.cl")),
+        "\"é\" 1\n".to_string(),
+    )
+    .read()
+    .unwrap()
+}
+
+fn at_the_integer() -> CranelispError {
+    CranelispError::TypeError {
+        message: "undefined".to_string(),
+        location: ErrorLocation::from_span(Span::new(5, 6)),
+    }
+}
+
+/// Assert `module`'s recorded failure, the failure a wait returns and a
+/// refused dependent all have the one position, and answer it.
+fn assert_fixed_everywhere(sched: &CompileScheduler, module: &ModuleFullPath) -> CranelispError {
+    let file = format!("/p/{module}.cl");
+    let recorded = sched.failure_location(module).expect("recorded");
+    let dependent = mod_path("dependent");
+    let refused = sched
+        .refuse_failed_dependency(&dependent, module, Span::new(1, 2))
+        .unwrap_err();
+    let waited = CranelispError::from(
+        sched
+            .wait_module_inmem_complete_blocking(module)
+            .unwrap_err(),
+    );
+    for location in [&recorded, refused.location(), waited.location()] {
+        assert_eq!(location.file(), Some(std::path::Path::new(&file)));
+        let range = location.line_col().expect("a fixed position");
+        assert_eq!((range.start.line, range.start.col), (1, 5), "{waited}");
+    }
+    assert!(refused.to_string().contains("at 4..5:"), "{refused}");
+    assert!(waited.to_string().contains("at 4..5:"), "{waited}");
+    waited
+}
+
+// spec: design/int/s130-src-defects.md §40 — forgetting a module wakes nobody,
+// so a debug build refuses it while another waits for the module, and allows
+// it once nobody does.
+#[test]
+fn a_module_another_waits_for_is_not_forgotten() {
+    if !cfg!(debug_assertions) {
+        eprintln!("NOT RUN: this build has no debug assertions, so there is no check to observe");
+        return;
+    }
+    let (waiter, needed) = (mod_path("waiter"), mod_path("needed"));
+    let sched = CompileScheduler::new();
+    sched.register_module(waiter.clone(), std::sync::Arc::from(Vec::new()), false);
+    take_typecheck(&sched, &waiter);
+    sched.register_module(needed.clone(), std::sync::Arc::from(Vec::new()), false);
+    let (star, span) = (Symbol::from("*"), Span::new(1, 2));
+    sched
+        .block_for_typecheck(&waiter, &needed, &star, span)
+        .expect("the waiter blocks");
+    let forget = || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            sched.forget_module(&needed)
+        }))
+    };
+    let refused = forget().expect_err("the waiter would wait for ever");
+    let message = refused.downcast_ref::<String>().expect("a message");
+    assert!(
+        message.contains("'needed'") && message.contains("'waiter'"),
+        "{message}"
+    );
+    assert!(sched.is_registered(&needed), "nothing was removed");
+
+    take_typecheck(&sched, &needed);
+    sched.notify_typecheck_done(&needed);
+    assert!(forget().is_ok());
+    assert!(!sched.is_registered(&needed));
+}
+
+// spec: repl/spec/05-error-presentation.md §5.1 — the write fixes a failure by
+// the module's pass, its load claim and a rebuild against the text its
+// registration carried; the returned failure keeps it once the module is
+// forgotten.
+#[test]
+fn a_failure_is_recorded_at_its_position_in_the_modules_text() {
+    let m = mod_path("m");
+
+    let sched = CompileScheduler::new();
+    sched.register_module_continuation(
+        m.clone(),
+        SourceContinuation::read(&source_in_file(&m)),
+        false,
+    );
+    let (_, pass) = take_typecheck(&sched, &m);
+    sched.notify_module_failed_as(Some(pass), &m, at_the_integer());
+    let waited = assert_fixed_everywhere(&sched, &m);
+    sched.forget_module(&m);
+    assert!(waited.to_string().contains("at 4..5:"), "{waited}");
+
+    let sched = CompileScheduler::new();
+    let LoadClaimAnswer::Won(claim) = sched.claim_module_load(&m, LoadRoute::Fresh) else {
+        panic!("the claim is won");
+    };
+    claim.register_fresh(&source_in_file(&m), true);
+    let (_, pass) = take_typecheck(&sched, &m);
+    sched.notify_module_failed_as(Some(pass), &m, at_the_integer());
+    assert_fixed_everywhere(&sched, &m);
+
+    let sched = CompileScheduler::new();
+    let LoadClaimAnswer::Won(claim) = sched.claim_module_load(&m, LoadRoute::RestoreWithObject)
+    else {
+        panic!("the claim is won");
+    };
+    let source = source_in_file(&m);
+    let restore = claim.publish_restored(
+        HashSet::new(),
+        Vec::new(),
+        Some(std::sync::Arc::clone(source.text())),
+    );
+    drop(restore.end(&Err(source.text().located(at_the_integer()))));
+    assert_fixed_everywhere(&sched, &m);
+
+    let sched = CompileScheduler::new();
+    let registration = sched.hold_for_rebuild(&m);
+    assert!(sched.release_rebuild(
+        &m,
+        registration,
+        SourceContinuation::read(&source_in_file(&m))
+    ));
+    let (_, pass) = take_typecheck(&sched, &m);
+    sched.notify_module_failed_as(Some(pass), &m, at_the_integer());
+    assert_fixed_everywhere(&sched, &m);
+}
+
+// spec: repl/spec/05-error-presentation.md §5.1 — a wait cycle, which the
+// scheduler records itself, is fixed before any reader can see it. An error
+// fixed in another text keeps that text's position.
+#[test]
+fn a_wait_cycle_is_recorded_at_its_position_in_the_modules_text() {
+    let sched = CompileScheduler::new();
+    let (a, b) = (mod_path("a"), mod_path("b"));
+    for module in [&a, &b] {
+        sched.register_module_continuation(
+            module.clone(),
+            SourceContinuation::read(&source_in_file(module)),
+            false,
+        );
+        let _ = take_typecheck(&sched, module);
+    }
+    let all = Symbol::from("*");
+    sched
+        .block_for_typecheck(&a, &b, &all, Span::new(5, 6))
+        .unwrap();
+    assert!(
+        sched
+            .block_for_typecheck(&b, &a, &all, Span::new(5, 6))
+            .is_err()
+    );
+    assert_fixed_everywhere(&sched, &b);
+
+    let elsewhere = CranelispError::from(sched.module_failure(&b).unwrap());
+    let c = mod_path("c");
+    sched.register_module_continuation(
+        c.clone(),
+        SourceContinuation::read(&source_in_file(&c)),
+        false,
+    );
+    let (_, pass) = take_typecheck(&sched, &c);
+    sched.notify_module_failed_as(Some(pass), &c, elsewhere);
+    assert_eq!(
+        sched.failure_file(&c),
+        Some(std::path::PathBuf::from("/p/b.cl"))
+    );
+}
+
+// spec: spec/08-modules.md §8.5.4 — design/int/s130-src-defects.md §20.4 row 3:
+// a whole-module wait on a module that is neither registered nor loaded is
+// refused at the reference, with the asker not queued and no waiter; on a
+// loaded one that is not registered the asker is requeued, and on a registered
+// one it waits.
+#[test]
+fn a_wait_with_no_load_to_wait_for_is_refused() {
+    let all = Symbol::from("*");
+    let needed = mod_path("needed");
+    let asker = mod_path("asker");
+    let reference = Span::new(5, 9);
+    let asking = || {
+        let sched = CompileScheduler::new();
+        sched.register_module(asker.clone(), no_sexps(), false);
+        assert!(sched.take_priority_work().is_some());
+        sched
+    };
+
+    let sched = asking();
+    let error = sched
+        .block_for_typecheck(&asker, &needed, &all, reference)
+        .expect_err("nothing loads `needed`");
+    assert_eq!(error.span(), reference);
+    assert!(
+        error
+            .message()
+            .contains("module 'needed' is not loaded and no load of it is in progress"),
+        "{error}"
+    );
+    end_running_pass(&sched, &asker);
+    assert!(sched.take_priority_work().is_none(), "the asker is queued");
+    sched.register_module(needed.clone(), no_sexps(), false);
+    assert!(sched.take_priority_work().is_some(), "`needed` is taken");
+    sched.notify_typecheck_done(&needed);
+    assert!(sched.take_priority_work().is_none(), "a waiter was left");
+
+    let sched = asking();
+    sched.install_ready(&needed, || {});
+    sched
+        .block_for_typecheck(&asker, &needed, &all, reference)
+        .unwrap();
+    end_running_pass(&sched, &asker);
+    assert!(
+        matches!(sched.take_priority_work(),
+            Some(PriorityWork::Typecheck { module, .. }) if module == asker),
+        "the asker is requeued"
+    );
+    sched
+        .wait_module_declaration_ready_blocking(&needed)
+        .expect("a loaded module has nothing to wait for");
+
+    let sched = asking();
+    assert_eq!(
+        sched
+            .wait_module_declaration_ready_blocking(&needed)
+            .expect_err("a module never loaded is not ready")
+            .to_string(),
+        "module 'needed' is not loaded and no load of it is in progress",
+        "the prompt's wait gives the same text"
+    );
+    sched.register_module(needed.clone(), no_sexps(), false);
+    assert!(sched.take_priority_work().is_some(), "`needed` is taken");
+    sched
+        .block_for_typecheck(&asker, &needed, &all, reference)
+        .unwrap();
+    end_running_pass(&sched, &asker);
+    assert!(sched.take_priority_work().is_none(), "the asker waits");
+    sched.notify_typecheck_done(&needed);
+    assert!(
+        matches!(sched.take_priority_work(),
+            Some(PriorityWork::Typecheck { module, .. }) if module == asker),
+        "`needed` wakes the asker"
+    );
+}
+
+// spec: spec/08-modules.md §8.5.4 — design/int/s130-src-defects.md §20.7 rows
+// 15 and 16: only a registered module that is ready and an untracked one with
+// the record are loaded, an observation answers the same, and only a table of
+// an untracked module without the record is untracked.
+#[test]
+fn a_module_is_loaded_when_it_is_ready_or_untracked_with_the_record() {
+    let needed = mod_path("needed");
+    let registered = || {
+        let sched = CompileScheduler::new();
+        sched.register_module(needed.clone(), no_sexps(), false);
+        sched.take_priority_work();
+        sched
+    };
+    let published = registered();
+    published.notify_typecheck_done(&needed);
+    let failed = registered();
+    failed.notify_module_failed(
+        &needed,
+        CranelispError::ModuleError {
+            message: "broken".to_string(),
+            location: ErrorLocation::from_span_file(Span::SYNTHETIC, None),
+        },
+    );
+    let recorded = CompileScheduler::new();
+    recorded.install_ready(&needed, || {});
+    for (case, sched, loaded, untracked) in [
+        ("registered and published", published, true, false),
+        ("registered and in flight", registered(), false, false),
+        ("registered and failed", failed, false, false),
+        ("untracked with the record", recorded, true, false),
+        ("untracked without it", CompileScheduler::new(), false, true),
+    ] {
+        assert_eq!(sched.is_loaded(&needed), loaded, "{case}");
+        assert_eq!(
+            sched.readiness_observation().was_ready(&needed),
+            loaded,
+            "{case}: the observation"
+        );
+        assert_eq!(
+            sched.untracked([needed.clone()]),
+            vec![needed.clone(); usize::from(untracked)],
+            "{case}: the run-time check"
+        );
+    }
 }

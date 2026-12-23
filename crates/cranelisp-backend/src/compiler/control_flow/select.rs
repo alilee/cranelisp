@@ -1,6 +1,6 @@
-// Race/select combinator codegen: the `IO_TAG_SELECT` node emission.
+// The `select` combinator's codegen: the `IO_TAG_SELECT` node emission.
 //
-// Compiles the user-facing combinators `race`/`select` (name-matched at the
+// Compiles the user-facing combinator `select` (name-matched at the
 // backend's `BuiltinFn` apply-dispatch arm — the `bind` inline-primitive
 // precedent, NOT an inferred AST marker) into the documented IO-tree structure:
 // an `IO_TAG_SELECT` node whose field 0 carries a `Vec (IO a)` of the N branch
@@ -9,10 +9,8 @@
 //
 // See `design/backend/io-trampoline.md §16` (the select node + bake + the
 // list-carrier RC contract) and `design/intrinsics/reactor.md §2.15` (the runtime race
-// + cancellation = future-drop). `select` is the sole node primitive; `race`
-// builds the same node over a 2-element branch Vec (§16.3 — required as a backend
-// primitive, not stdlib sugar, because the free-standing tests import `race` from
-// `primitives` and cannot depend on `stdlib/`).
+// + cancellation = future-drop). `select` is the sole node primitive; `race` is a
+// library definition over it.
 
 use cranelift::prelude::*;
 use cranelift_module::Module;
@@ -44,26 +42,6 @@ where
     ) -> Result<Value, CranelispError> {
         // arg_vals = [ branch_vec ] — the Vec (IO a) carrier.
         let branches_val = arg_vals[0];
-        self.compile_select_node(branches_val, result_disposer, span)
-    }
-
-    /// Compile a `(race a b)` call — the binary special case of `select`.
-    ///
-    /// `race` is `(select (vec a b))`: it builds a 2-element branch Vec from its
-    /// two IO arguments, already evaluated by `compile_operands` outside tail
-    /// position (U-18: a tail flag left set lowers a self-call operand as the
-    /// loop jump), and wraps it
-    /// in the **identical** `IO_TAG_SELECT` node — same tag, same trampoline
-    /// arm, same RC (§16.3). No second node kind; the trampoline sees one node.
-    pub(crate) fn compile_race(
-        &mut self,
-        branch_vals: &[Value],
-        result_disposer: Value,
-        span: Span,
-    ) -> Result<Value, CranelispError> {
-        // The 2-element branch Vec takes both owned branch IO trees: exactly
-        // the carrier `select` consumes.
-        let branches_val = self.emit_vec_lit(branch_vals, span)?;
         self.compile_select_node(branches_val, result_disposer, span)
     }
 

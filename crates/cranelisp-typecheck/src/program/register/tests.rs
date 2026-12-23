@@ -4,6 +4,7 @@
 //! trait-bound annotation legs. The multi-sig overload family is a sibling.
 
 use super::*;
+use cranelisp_types::ReferenceScope;
 
 use crate::program::test_support::*;
 
@@ -55,7 +56,11 @@ fn signature_registration_does_not_infer_origin_from_macro_family() {
             Symbol::from("violet-orbit"),
             None,
             0,
-            cranelisp_types::Sexp::Symbol("source-form".into(), Span::SYNTHETIC),
+            cranelisp_types::Sexp::Symbol(
+                "source-form".into(),
+                Span::SYNTHETIC,
+                ReferenceScope::Enclosing,
+            ),
             Vec::new(),
             Visibility::Public,
         )
@@ -225,7 +230,11 @@ fn test_check_program_with_typedef() {
                     arms: vec![
                         cranelisp_types::MatchArm {
                             pattern: cranelisp_types::Pattern::Constructor {
-                                name: cranelisp_types::SymbolRef::new(None, Symbol::from("Red")),
+                                name: cranelisp_types::SymbolRef::new(
+                                    None,
+                                    Symbol::from("Red"),
+                                    ReferenceScope::Enclosing,
+                                ),
                                 bindings: vec![],
                                 span: span(33, 36),
                             },
@@ -426,7 +435,11 @@ fn u5_trait_constraint_annotation_unaffected_by_free_var_rule() {
             params: vec![(
                 Symbol::from("x"),
                 Some(cranelisp_types::TypeExpr::Named(
-                    cranelisp_types::TypeRef::new(None, TypeName::from("Num")),
+                    cranelisp_types::TypeRef::new(
+                        None,
+                        TypeName::from("Num"),
+                        ReferenceScope::Enclosing,
+                    ),
                 )),
             )],
             body: Expr::var(Symbol::from("x"), span(18, 19)),
@@ -771,10 +784,15 @@ fn test_check_form_trait_impl_register() {
     // Now impl Eq for Int
     let impl_ = TraitImpl {
         head_con_var: None,
-        trait_name: cranelisp_types::TraitRef::new(None, TraitName::from("Eq")),
+        trait_name: cranelisp_types::TraitRef::new(
+            None,
+            TraitName::from("Eq"),
+            ReferenceScope::Enclosing,
+        ),
         target: cranelisp_types::TypeExpr::Named(cranelisp_types::TypeRef::new(
             None,
             TypeName::from("Int"),
+            ReferenceScope::Enclosing,
         )),
         type_constraints: vec![],
         methods: vec![Defn {
@@ -809,13 +827,13 @@ fn test_check_form_trait_impl_register() {
         !result.default_method_defns.is_empty(),
         "impl should produce mangled method defns for backend compilation"
     );
-    // The mangled defn name should follow the pattern Trait.method$Type
+    // The mangled defn name should be the method's key
     assert!(
         result
             .default_method_defns
             .iter()
-            .any(|d| d.name.as_ref().contains("Eq.eq$primitives/Int")),
-        "should contain Eq.eq$primitives/Int mangled defn (S102 FQ `$Type` suffix)"
+            .any(|d| d.name.as_ref().contains("Eq.eq$primitives/Int$test")),
+        "should contain the mangled defn of Eq.eq for Int"
     );
 }
 
@@ -906,8 +924,22 @@ fn stacked_trait_bounds_param_accumulates_constraints() {
     // two stacked trait bounds; the body returns it unchanged so its type
     // stays the constrained binder var.
     let bounds = TypeExpr::Bounds(vec![
-        cranelisp_types::TraitRef::new(None, TraitName::from("Eq")),
-        cranelisp_types::TraitRef::new(None, TraitName::from("Display")),
+        cranelisp_types::BoundRef {
+            trait_ref: cranelisp_types::TraitRef::new(
+                None,
+                TraitName::from("Eq"),
+                ReferenceScope::Enclosing,
+            ),
+            args: vec![],
+        },
+        cranelisp_types::BoundRef {
+            trait_ref: cranelisp_types::TraitRef::new(
+                None,
+                TraitName::from("Display"),
+                ReferenceScope::Enclosing,
+            ),
+            args: vec![],
+        },
     ]);
     let defn = Defn {
         name: Symbol::from("identity"),
@@ -941,8 +973,10 @@ fn stacked_trait_bounds_param_accumulates_constraints() {
         .constraints
         .get(&binder)
         .unwrap_or_else(|| panic!("binder var {binder} has no constraints: {scheme:?}"));
-    let names: std::collections::HashSet<&str> =
-        constraints.iter().map(|t| t.name.as_ref()).collect();
+    let names: std::collections::HashSet<&str> = constraints
+        .iter()
+        .map(|t| t.trait_name.name.as_ref())
+        .collect();
     assert!(
         names.contains("Eq") && names.contains("Display"),
         "binder must be constrained by BOTH Eq and Display, got {names:?} \
@@ -979,7 +1013,11 @@ fn single_trait_bound_param_resolves_via_try_type_then_trait() {
     // the frontend leaves as `TypeExpr::Named(Eq)`. `Eq` is a trait, not a
     // type, so type resolution fails and the binder must resolve as a trait
     // constraint.
-    let single = TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from("Eq")));
+    let single = TypeExpr::Named(cranelisp_types::TypeRef::new(
+        None,
+        TypeName::from("Eq"),
+        ReferenceScope::Enclosing,
+    ));
     let defn = Defn {
         name: Symbol::from("use-it"),
         docstring: None,
@@ -1012,8 +1050,10 @@ fn single_trait_bound_param_resolves_via_try_type_then_trait() {
         .constraints
         .get(&binder)
         .unwrap_or_else(|| panic!("binder var {binder} has no constraints: {scheme:?}"));
-    let names: std::collections::HashSet<&str> =
-        constraints.iter().map(|t| t.name.as_ref()).collect();
+    let names: std::collections::HashSet<&str> = constraints
+        .iter()
+        .map(|t| t.trait_name.name.as_ref())
+        .collect();
     assert!(
         names.contains("Eq"),
         "binder must be constrained by Eq (single-bound try-type-then-trait), \
@@ -1031,7 +1071,11 @@ fn single_concrete_type_annotation_stays_concrete_neg() {
     let mut tc = tc_with_prims();
     // (defn id-int [:Int x] x) — `Int` is a real type, so the binder MUST be
     // the concrete `Int`, never a constrained var.
-    let int_ann = TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from("Int")));
+    let int_ann = TypeExpr::Named(cranelisp_types::TypeRef::new(
+        None,
+        TypeName::from("Int"),
+        ReferenceScope::Enclosing,
+    ));
     let defn = Defn {
         name: Symbol::from("id-int"),
         docstring: None,
@@ -1221,12 +1265,17 @@ fn normalize_self_qualified_collapses_only_bare_equivalent_spellings() {
     tc.state
         .overloads
         .insert(Symbol::from("ifam"), vec![(Symbol::from("ifam__arm0"), 1)]);
-    tc.state
-        .overload_homes
-        .insert(Symbol::from("ifam"), ModuleFullPath::from("m"));
+    tc.state.overload_homes.insert(
+        Symbol::from("ifam"),
+        FQSymbol {
+            module: ModuleFullPath::from("m"),
+            symbol: Symbol::from("ifam"),
+        },
+    );
     {
         let env = tc.env();
-        let outcome = |name| env.normalize_self_qualified(&tc.state, name);
+        let outcome =
+            |name| env.normalize_self_qualified(&tc.state, name, &ReferenceScope::Enclosing);
         // Recursion, in both the written and alias spellings (MC-X3c).
         assert_eq!(outcome("test/qloop"), ValueSpelling::Recursion("qloop"));
         assert_eq!(outcome("t/qloop"), ValueSpelling::Recursion("qloop"));
@@ -1263,9 +1312,28 @@ fn normalize_self_qualified_collapses_only_bare_equivalent_spellings() {
     tc.state.env.bind(Symbol::from("qloop"), int());
     let env = tc.env();
     assert_eq!(
-        env.normalize_self_qualified(&tc.state, "test/qloop"),
+        env.normalize_self_qualified(&tc.state, "test/qloop", &ReferenceScope::Enclosing),
         ValueSpelling::Qualified("test/qloop")
     );
+}
+
+// spec: spec/08-modules.md §8.3.8, §8.6.6 step 3; design typecheck §3.9 row
+// P1 — `super/f` is Written, unchanged, both in a top-level module (the walk
+// answers no module, so resolution refuses it) and inside `a.b` (the walk
+// answers `a`, not the current module). The other arms are pinned above.
+#[test]
+fn p1_super_qualified_spelling_is_written_in_every_module() {
+    use crate::checker::ValueSpelling;
+    let mut tc = tc_with_prims();
+    for module in ["t", "a.b"] {
+        tc.set_current_module(ModuleFullPath::from(module));
+        let env = tc.env();
+        assert_eq!(
+            env.normalize_self_qualified(&tc.state, "super/f", &ReferenceScope::Enclosing),
+            ValueSpelling::Written("super/f"),
+            "in {module}"
+        );
+    }
 }
 
 // spec: spec/08-modules.md §8.6.6, §8.11.2 item 1 — design/typecheck/typecheck.md

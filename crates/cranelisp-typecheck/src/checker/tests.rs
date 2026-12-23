@@ -1,6 +1,9 @@
 use super::*;
+mod bare_bound_tests;
+
 use crate::builtins::FixtureBuilder;
 use crate::program::test_support::{seed_glob_import, seed_specific_import};
+use cranelisp_types::ReferenceScope;
 use cranelisp_types::{
     Binding, CallableArmDraft, CallableOrigin, Decl, DefnVariant, FQTraitName, MacroClauseDraft,
     ModuleFullPath, MonoDefnVariant, MonoExpr, Scheme, Sexp, Span, Symbol, TraitMethodRecord, Type,
@@ -275,7 +278,11 @@ fn seed_expansion_only_binding(tf: &mut TestFixture, module: &str, parent: &str)
             Symbol::from(parent),
             None,
             1,
-            Sexp::Symbol("source-form".into(), Span::SYNTHETIC),
+            Sexp::Symbol(
+                "source-form".into(),
+                Span::SYNTHETIC,
+                ReferenceScope::Enclosing,
+            ),
             vec![MacroClauseDraft::new(Vec::new(), None, dummy_arm(parent))],
             Visibility::Public,
         )
@@ -373,15 +380,26 @@ fn language_value_projection_retains_non_macro_callable_kinds() {
         .unwrap();
     let overload = table.get("warm-river").unwrap().clone();
     let trait_method = Binding::new(
-        Decl::TraitMethod(TraitMethodRecord::new(
-            callable_scheme(),
-            Vec::new(),
-            None,
-            FQTraitName::new(
+        Decl::TraitMethod({
+            let renderable = FQTraitName::new(
                 ModuleFullPath::from("garden"),
                 cranelisp_types::TraitName::from("Renderable"),
-            ),
-        )),
+            );
+            let receiver = 0;
+            let scheme = Scheme {
+                type_vars: vec![receiver],
+                constraints: std::collections::HashMap::from([(
+                    receiver,
+                    vec![cranelisp_types::TraitBound {
+                        trait_name: renderable.clone(),
+                        binding: None,
+                    }],
+                )]),
+                ty: Type::Fn(vec![Type::Var(receiver)], Box::new(Type::Int)),
+            };
+            TraitMethodRecord::new(scheme, receiver, Vec::new(), None, renderable)
+                .expect("the scheme quantifies and bounds its receiver")
+        }),
         Visibility::Public,
     );
 
@@ -881,10 +899,15 @@ fn make_unary_trait_decl(name: &str, method: &str) -> TraitDecl {
 fn make_int_op_impl(trait_name: &str, method: &str) -> TraitImpl {
     TraitImpl {
         head_con_var: None,
-        trait_name: cranelisp_types::TraitRef::new(None, TraitName::from(trait_name)),
+        trait_name: cranelisp_types::TraitRef::new(
+            None,
+            TraitName::from(trait_name),
+            ReferenceScope::Enclosing,
+        ),
         target: cranelisp_types::TypeExpr::Named(cranelisp_types::TypeRef::new(
             None,
             TypeName::from("Int"),
+            ReferenceScope::Enclosing,
         )),
         type_constraints: vec![],
         methods: vec![Defn {
@@ -1083,7 +1106,10 @@ fn test_impl_resolution_chain_follows_not_universe_scans() {
             cranelisp_types::FQTraitName::new(decoy_path.clone(), TraitName::from("ChainTrait")),
             FQTypeName::new(ModuleFullPath::from("primitives"), TypeName::from("Int")),
             decoy_path.clone(),
-            vec![Symbol::from("ch-op")],
+            vec![cranelisp_types::ImplMethod {
+                name: Symbol::from("ch-op"),
+                source: cranelisp_types::ImplMethodSource::Written,
+            }],
             Visibility::Public,
             Symbol::from("ChainTrait.Int"),
         );
@@ -1195,7 +1221,11 @@ fn test_trait_method_dispatch_falls_back_to_prelude_outer_scope() {
 
     // Full dispatch of `(+ Int Int)` resolves (the FIXME 0315 repro).
     let resolved = tf
-        .try_resolve_trait_method_self(&Symbol::from("+"), &[Type::Int, Type::Int], Span::SYNTHETIC)
+        .try_resolve_trait_method_self(
+            &Symbol::from("+"),
+            &crate::traits::test_helpers::method_type(&[Type::Int, Type::Int]),
+            Span::SYNTHETIC,
+        )
         .expect("dispatch must not error")
         .expect("`(+ Int Int)` must resolve to a ResolvedCall via prelude");
     // The dispatch to the prelude's `Num` impl for Int proves the prelude
@@ -2080,11 +2110,23 @@ fn self_qualified_type_resolves_to_local_product_type() {
     // Self-qualified reference `:t/Box` resolved against module `t` (the
     // applied form `(t/Box X)` mirrors `:t/Box` with arity 1).
     let self_qual_applied = TypeExpr::Applied(
-        TypeRef::new(Some(ModuleFullPath::from("t")), TypeName::from("Box")),
-        vec![TypeExpr::Named(TypeRef::new(None, TypeName::from("Box")))],
+        TypeRef::new(
+            Some(ModuleFullPath::from("t")),
+            TypeName::from("Box"),
+            ReferenceScope::Enclosing,
+        ),
+        vec![TypeExpr::Named(TypeRef::new(
+            None,
+            TypeName::from("Box"),
+            ReferenceScope::Enclosing,
+        ))],
     );
     // The bare reference `Box` against module `t` must resolve (sanity).
-    let bare = TypeExpr::Named(TypeRef::new(None, TypeName::from("Box")));
+    let bare = TypeExpr::Named(TypeRef::new(
+        None,
+        TypeName::from("Box"),
+        ReferenceScope::Enclosing,
+    ));
     assert!(
         tf.resolve_type_expr_in_module_for_test(&bare, &t).is_ok(),
         "bare `Box` must resolve in its own module t"
@@ -2094,6 +2136,7 @@ fn self_qualified_type_resolves_to_local_product_type() {
     let self_qual_named = TypeExpr::Named(TypeRef::new(
         Some(ModuleFullPath::from("t")),
         TypeName::from("Box"),
+        ReferenceScope::Enclosing,
     ));
     let r = tf.resolve_type_expr_in_module_for_test(&self_qual_named, &t);
     assert!(
@@ -2119,7 +2162,11 @@ fn self_qualified_type_resolves_to_local_product_type() {
     // defect is upstream (the source `:t/Box` annotation never reaches the
     // typecheck leaf, OR reaches it after the type table for `t` was torn
     // down). The empty `from_module` is the un-split tell, NOT a leaf bug.
-    let unsplit = TypeExpr::Named(TypeRef::new(None, TypeName::from("t/Box")));
+    let unsplit = TypeExpr::Named(TypeRef::new(
+        None,
+        TypeName::from("t/Box"),
+        ReferenceScope::Enclosing,
+    ));
     let ru = tf.resolve_type_expr_in_module_for_test(&unsplit, &t);
     assert!(
         ru.is_ok(),
@@ -2152,7 +2199,11 @@ fn self_qualified_type_resolves_against_in_cluster_staging() {
 
     // Sanity: bare `:Box` resolves against staging (the path that already
     // worked — proves the staging fixture wires `Box` in correctly).
-    let bare = TypeExpr::Named(TypeRef::new(None, TypeName::from("Box")));
+    let bare = TypeExpr::Named(TypeRef::new(
+        None,
+        TypeName::from("Box"),
+        ReferenceScope::Enclosing,
+    ));
     assert!(
         tf.resolve_type_expr_against_staged_box(&bare).is_ok(),
         "bare `Box` must resolve against the in-cluster staging table"
@@ -2164,6 +2215,7 @@ fn self_qualified_type_resolves_against_in_cluster_staging() {
     let self_qual = TypeExpr::Named(TypeRef::new(
         Some(ModuleFullPath::from("t")),
         TypeName::from("Box"),
+        ReferenceScope::Enclosing,
     ));
     let r = tf.resolve_type_expr_against_staged_box(&self_qual);
     assert!(
@@ -2174,10 +2226,11 @@ fn self_qualified_type_resolves_against_in_cluster_staging() {
 }
 
 // spec: spec/08-modules.md §8.5.4 edges 1 and 4 — the type-position projection
-// (design/typecheck/typecheck.md §7.3.1): only an absent module records the
-// `Type` gap, and every failure keeps the located error `From` produces.
+// (design/typecheck/typecheck.md §7.3.1): an absent module, and a member
+// another present module lacks, record the `Type` gap; nothing else does, and
+// every failure keeps the located error `From` produces.
 #[test]
-fn type_position_failure_projection_records_gap_only_for_absent_module() {
+fn type_position_failure_projection_records_gap_for_an_absent_module_or_member() {
     use cranelisp_types::{FQSymbol, TypeName};
 
     let module = ModuleFullPath::from("user");
@@ -2188,7 +2241,7 @@ fn type_position_failure_projection_records_gap_only_for_absent_module() {
         span,
     };
     let mut state = CheckState::new(module.clone());
-    let error = TypePositionFailure(absent.clone()).into_form_error(&mut state);
+    let error = TypePositionFailure(absent.clone().into()).into_form_error(&mut state);
     assert_eq!(
         format!("{error:?}"),
         format!("{:?}", CranelispError::from(absent)),
@@ -2201,6 +2254,34 @@ fn type_position_failure_projection_records_gap_only_for_absent_module() {
         }
         other => panic!("expected a pending Type(some.mod/T) gap, got {other:?}"),
     }
+
+    let lacking = ResolveError::TypeNotFound {
+        name: TypeName::from("T"),
+        from_module: ModuleFullPath::from("some.mod"),
+        span,
+    };
+    let mut state = CheckState::new(module.clone());
+    let error = TypePositionFailure(crate::resolve::TypeExprError::MemberAbsent(Box::new(
+        crate::resolve::MemberAbsent {
+            gap: cranelisp_types::FQTypeName::new(
+                ModuleFullPath::from("some.mod"),
+                TypeName::from("T"),
+            ),
+            error: lacking.clone(),
+        },
+    )))
+    .into_form_error(&mut state);
+    assert_eq!(
+        format!("{error:?}"),
+        format!("{:?}", CranelispError::from(lacking)),
+        "a member-absent failure keeps its located error"
+    );
+    assert!(
+        matches!(&state.pending_gap, Some(ResolutionGap::Type(fqt))
+            if fqt.module.as_ref() == "some.mod" && fqt.name.as_ref() == "T"),
+        "{:?}",
+        state.pending_gap
+    );
 
     let gapless = [
         ResolveError::TypeNotFound {
@@ -2233,7 +2314,7 @@ fn type_position_failure_projection_records_gap_only_for_absent_module() {
     ];
     for failure in gapless {
         let mut state = CheckState::new(module.clone());
-        let error = TypePositionFailure(failure.clone()).into_form_error(&mut state);
+        let error = TypePositionFailure(failure.clone().into()).into_form_error(&mut state);
         assert_eq!(
             format!("{error:?}"),
             format!("{:?}", CranelispError::from(failure.clone())),
@@ -2267,7 +2348,12 @@ fn declare_dot_trait(tf: &mut TestFixture, home: &ModuleFullPath) -> FQSymbol {
 fn dotted_member_fq(tf: &TestFixture, name: &str) -> Option<FQSymbol> {
     let dotted = DottedMember::parse(name).expect("a dotted spelling");
     tf.env()
-        .dotted_member_identity(&tf.state, dotted, Span::SYNTHETIC)
+        .dotted_member_identity(
+            &tf.state,
+            &ReferenceScope::Enclosing,
+            dotted,
+            Span::SYNTHETIC,
+        )
         .expect("the parent spelling is not rejected")
         .map(|(fq, _)| fq)
 }
@@ -2408,10 +2494,12 @@ fn dotted_member_under_ambiguous_trait_parent_is_rejected_listing_parents() {
     }
 
     let dotted = DottedMember::parse("DotTrait.dot-op").unwrap();
-    match tf
-        .env()
-        .dotted_member_identity(&tf.state, dotted, Span::SYNTHETIC)
-    {
+    match tf.env().dotted_member_identity(
+        &tf.state,
+        &ReferenceScope::Enclosing,
+        dotted,
+        Span::SYNTHETIC,
+    ) {
         Err(ResolveError::Ambiguous { candidates, .. }) => {
             let homes: Vec<String> = candidates.iter().map(ToString::to_string).collect();
             assert!(
@@ -2636,10 +2724,12 @@ fn dotted_member_ambiguity_lists_only_parent_candidates() {
     );
 
     let dotted = DottedMember::parse("DotBox.DotC").unwrap();
-    match tf
-        .env()
-        .dotted_member_identity(&tf.state, dotted, Span::SYNTHETIC)
-    {
+    match tf.env().dotted_member_identity(
+        &tf.state,
+        &ReferenceScope::Enclosing,
+        dotted,
+        Span::SYNTHETIC,
+    ) {
         Err(ResolveError::Ambiguous { candidates, .. }) => {
             let mut parents: Vec<String> = candidates.iter().map(ToString::to_string).collect();
             parents.sort();
@@ -2742,7 +2832,7 @@ fn qualified_reference_with_local_verdict_is_refused() {
     );
     let env = tf.env();
     let err = env
-        .refuse_qualified_local_verdict(&tf.state, "test/f", local_site)
+        .refuse_qualified_local_verdict(&tf.state, "test/f", &ReferenceScope::Enclosing, local_site)
         .expect_err("a qualified spelling recorded as a binder must be refused");
     assert!(
         err.message().contains("'test/f'") && err.message().contains("local binder 'f'"),
@@ -2752,8 +2842,207 @@ fn qualified_reference_with_local_verdict_is_refused() {
         err,
         CranelispError::TypeError { location, .. } if location.span == local_site
     ));
-    env.refuse_qualified_local_verdict(&tf.state, "f", local_site)
+    env.refuse_qualified_local_verdict(&tf.state, "f", &ReferenceScope::Enclosing, local_site)
         .expect("a bare spelling may name a binder");
-    env.refuse_qualified_local_verdict(&tf.state, "test/f", global_site)
-        .expect("a qualified spelling naming the declaration passes");
+    env.refuse_qualified_local_verdict(
+        &tf.state,
+        "test/f",
+        &ReferenceScope::Enclosing,
+        global_site,
+    )
+    .expect("a qualified spelling naming the declaration passes");
+    // design typecheck §3.10 row S12: a reference read at a named module whose
+    // verdict is a binder is the located error, even bare.
+    let scoped = ReferenceScope::Module(ModuleFullPath::from("m"));
+    let err = env
+        .refuse_qualified_local_verdict(&tf.state, "f", &scoped, local_site)
+        .expect_err("S12: no binder binds a scoped reference");
+    assert!(matches!(
+        err,
+        CranelispError::TypeError { location, .. } if location.span == local_site
+    ));
+    env.refuse_qualified_local_verdict(&tf.state, "f", &scoped, global_site)
+        .expect("S12: a scoped reference recorded as global passes");
+}
+
+// ---- A parent reference with no parent (typecheck §3.9, row MP-1d) ----
+
+// spec: 08-modules §8.3.8, §8.6.6 step 3; design typecheck §3.9 row P2 —
+// `super` in a top-level module is the walk's refusal, never a gap and never
+// a plain miss. Inside `a.b` with `a` absent, the gap names `a`, never
+// `super`.
+#[test]
+fn p2_resolve_qualified_super_in_a_top_level_module_is_refused() {
+    let mut tf = tf();
+    tf.set_current_module(ModuleFullPath::from("t"));
+    let env = tf.env();
+    let refused = env.resolve_qualified(
+        &tf.state,
+        &ReferenceScope::Enclosing,
+        &ModuleFullPath::from("super"),
+        "f",
+    );
+    assert!(
+        matches!(
+            refused,
+            Err(cranelisp_types::ResolveError::NoParentModule { .. })
+        ),
+        "{refused:?}"
+    );
+
+    tf.set_current_module(ModuleFullPath::from("a.b"));
+    let env = tf.env();
+    let (resolved, gap) = env
+        .resolve_qualified(
+            &tf.state,
+            &ReferenceScope::Enclosing,
+            &ModuleFullPath::from("super"),
+            "f",
+        )
+        .expect("a.b has a parent");
+    assert!(resolved.is_none());
+    assert_eq!(
+        gap,
+        Some(cranelisp_types::ResolutionGap::SymbolTypechecked(
+            FQSymbol {
+                module: ModuleFullPath::from("a"),
+                symbol: Symbol::from("f"),
+            }
+        ))
+    );
+}
+
+// spec: 08-modules §8.3.8; design typecheck §3.9 row P7 — the not-found
+// projection passes the refusal through unchanged; a plain miss is
+// relabelled.
+#[test]
+fn p7_project_not_found_passes_no_parent_module_through() {
+    let refusal = cranelisp_types::ResolveError::NoParentModule {
+        from_module: ModuleFullPath::from("t"),
+        name: Symbol::from("T"),
+        span: Span::new(3, 9),
+    };
+    let relabelled = || cranelisp_types::ResolveError::TypeNotFound {
+        name: cranelisp_types::TypeName::from("T"),
+        from_module: ModuleFullPath::from("t"),
+        span: Span::new(3, 9),
+    };
+    assert!(matches!(
+        super::project_not_found(refusal, relabelled),
+        cranelisp_types::ResolveError::NoParentModule { name, .. } if name.as_ref() == "T"
+    ));
+    let miss = cranelisp_types::ResolveError::ConstructorNotFound {
+        name: Symbol::from("T"),
+        from_module: ModuleFullPath::from("t"),
+        span: Span::new(3, 9),
+    };
+    assert!(matches!(
+        super::project_not_found(miss, relabelled),
+        cranelisp_types::ResolveError::TypeNotFound { .. }
+    ));
+}
+
+// spec: 09-macros §9.8, 08-modules §8.6.6; design typecheck §3.10 row S6 — a
+// scoped qualified reference walks from its module: `q/h`, where `m`
+// aliases `q` to the unloaded `n`, gaps on `n`, and `r/h`, where `m` aliases
+// `r` to the loaded `p`, gaps on `p`; `super/h` read at `a.b` reaches `a`. The Enclosing controls walk from the current module `c`.
+#[test]
+fn s6_scoped_qualified_reference_gaps_on_the_module_its_reading_reaches() {
+    let mut tf = tf();
+    tf.set_current_module(ModuleFullPath::from("m"));
+    tf.set_current_module(ModuleFullPath::from("a.b"));
+    tf.set_current_module(ModuleFullPath::from("p"));
+    tf.set_current_module(ModuleFullPath::from("c"));
+    tf.module_aliases.insert(
+        cranelisp_types::module_alias_key(&ModuleFullPath::from("m"), "r"),
+        cranelisp_types::ModuleAliasEntry::new(
+            ModuleFullPath::from("p"),
+            Visibility::Public,
+            Span::SYNTHETIC,
+        ),
+    );
+    tf.module_aliases.insert(
+        cranelisp_types::module_alias_key(&ModuleFullPath::from("m"), "q"),
+        cranelisp_types::ModuleAliasEntry::new(
+            ModuleFullPath::from("n"),
+            Visibility::Public,
+            Span::SYNTHETIC,
+        ),
+    );
+    let env = tf.env();
+    let gap_of = |scope: ReferenceScope, module: &str| {
+        env.resolve_qualified(&tf.state, &scope, &ModuleFullPath::from(module), "h")
+            .map(|(resolved, gap)| {
+                assert!(resolved.is_none());
+                gap
+            })
+    };
+    let gap_on = |module: &str| {
+        Some(cranelisp_types::ResolutionGap::SymbolTypechecked(
+            FQSymbol {
+                module: ModuleFullPath::from(module),
+                symbol: Symbol::from("h"),
+            },
+        ))
+    };
+    let at_m = ReferenceScope::Module(ModuleFullPath::from("m"));
+    let at_ab = ReferenceScope::Module(ModuleFullPath::from("a.b"));
+    assert_eq!(
+        gap_of(at_m.clone(), "q").expect("q walks to n"),
+        gap_on("n")
+    );
+    assert_eq!(
+        gap_of(at_m, "r").expect("r walks to the loaded p, which has no h"),
+        gap_on("p")
+    );
+    assert_eq!(
+        gap_of(at_ab, "super").expect("a.b has a parent"),
+        gap_on("a")
+    );
+
+    assert_eq!(
+        gap_of(ReferenceScope::Enclosing, "q").expect("c has no alias q"),
+        gap_on("q")
+    );
+    assert!(matches!(
+        gap_of(ReferenceScope::Enclosing, "super"),
+        Err(cranelisp_types::ResolveError::NoParentModule { .. })
+    ));
+}
+
+// spec: 08-modules §8.6.6 step 1, §8.6.1; design typecheck §5.5 row O5 — the
+// own-member reading: a spelling with no qualifier, a Principle-16 literal
+// included, is its own member when read at the current module; a qualifier
+// whose walk answers the current module (its name or an alias of it) names
+// the member after the `/`; any other qualifier, and a bare spelling read at
+// another module, names none.
+#[test]
+fn o5_own_member_reads_the_walk_not_the_written_qualifier() {
+    let mut tf = tf();
+    let m = ModuleFullPath::from("m");
+    let n = ModuleFullPath::from("n");
+    tf.set_current_module(n.clone());
+    tf.set_current_module(m.clone());
+    for (name, target) in [("t", "m"), ("u", "n")] {
+        tf.module_aliases.insert(
+            cranelisp_types::module_alias_key(&m, name),
+            cranelisp_types::ModuleAliasEntry::new(
+                ModuleFullPath::from(target),
+                Visibility::Public,
+                Span::SYNTHETIC,
+            ),
+        );
+    }
+    let env = tf.env();
+    for (spelling, member) in [
+        ("k", Some("k")),
+        ("/", Some("/")),
+        ("m/k", Some("k")),
+        ("t/k", Some("k")),
+        ("u/k", None),
+        ("n/k", None),
+    ] {
+        assert_eq!(env.own_member(&m, &m, spelling), member, "{spelling}");
+    }
+    assert_eq!(env.own_member(&m, &n, "k"), None, "a bare name read at n");
 }

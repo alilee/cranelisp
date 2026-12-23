@@ -724,7 +724,8 @@ Each is a limit the evidence will have when every cell above is green.
     warning.
 13. **A platform library rebuilt without a source edit does not invalidate
     the cache** (§13; int §7.6 known gap 5). Accepted by the user and
-    carried by [ACT-1139](../../sprints/actions/ACT-1139-platform-rebuild-does-not-invalidate-the-cache.md).
+    carried then by ACT-1139, which S130 fixed and closed (Git history;
+    `tests/cache.rs::rebuilt_platform_with_reordered_effects_rebuilds_its_importer_run`).
     On the paths `qa` probed, the entry's `platform` form still runs the
     gate, so the layout hash is checked on a warm run.
 14. **The `drop_state` hook is accepted by the macro and called by nothing**

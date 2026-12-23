@@ -28,8 +28,7 @@ operations and nothing else.
 
 It performs **no macro recognition and no macro execution** (BC §1 invariant 2).
 Recognition is `cranelisp_types::ResolutionScope::resolve_macro_head`, driven by
-the binary; execution is the binary's, behind the
-`cranelisp_types::MacroExpander` callback. Quasiquote desugaring is the
+the binary; execution is the binary's. Quasiquote desugaring is the
 entirety of the frontend's remaining macro-adjacent role, and it is syntactic.
 
 The frontend is the only crate that touches raw source bytes, names no `Type`,
@@ -64,7 +63,7 @@ it.
 | `build_form`, `build_forms`, `build_expr` | `ast_builder.rs` | `ast-builder.md` |
 | `parse_type_expr` | `ast_builder.rs` | `ast-builder.md` §4 |
 | `parse_defmacro`, `synthesize_macro_clause_defn`, `is_defmacro`, `is_begin`, `flatten_begin` | `defmacro.rs` | `defmacro-synthesis.md` |
-| `expand_quasiquotes`, `next_synthetic_span` | `quasiquote.rs` | `quasiquote-fold.md` |
+| `next_synthetic_span` | `quasiquote.rs` | `quasiquote-fold.md` |
 
 `build_form` and `build_expr` are **mode-agnostic**: they take no
 `CodegenBehaviour` and behave identically under REPL, `--run` and `--link`. A
@@ -87,7 +86,7 @@ binary's macro pipeline names the helper family and its carriers from one place.
 | `lib.rs` | Public re-exports, the `parse` wrappers, and the surface narrative |
 | `reader.rs` | Hand-written recursive descent: bytes → `Vec<Sexp>`, spans, comment mode |
 | `ast_builder.rs` | `Sexp` → AST: head classification, form lowering, type expressions, patterns, traits and impls |
-| `module_extract.rs` | Peels `mod`/`mod-`/`import`/`export`/`platform`; classifies each import and export entry and derives its bound name; resolves `super` |
+| `module_extract.rs` | Peels `mod`/`mod-`/`import`/`export`/`platform`; classifies each import and export entry and derives its bound name; reads each specifier's module, `super` included, through `cranelisp_types::ModuleReference::read` |
 | `defmacro.rs` | `defmacro` shape parse → `DefmacroInfo`; per-clause `Defn` synthesis |
 | `quasiquote.rs` | Quote-family desugaring; the monotonic synthetic-span counter |
 | `preamble.rs` | Leading `;;` comment-block capture (spec §8.16) |
@@ -118,10 +117,10 @@ frontend's contribution to each unit of source is:
 1. **`parse` runs once per source unit** (a file load or one REPL submission),
    returning a flat, source-ordered `Vec<Sexp>`.
 2. **`extract_module_declarations` runs once immediately after**, peeling the
-   structural declarations, rewriting `super` against the parsing module's path,
-   and returning the residual form vector. Structural extraction precedes macro
-   expansion (spec §8.12.1), so a macro cannot expand into a `(mod …)` or
-   `(import …)` — these are recognised syntactically. `modules.md` states the
+   structural declarations, reading each module specifier (`super` included)
+   against the parsing module's path, and returning the residual form vector.
+   Structural extraction precedes macro expansion (spec §8.12.1), so a macro
+   cannot expand into a `(mod …)` or `(import …)` — these are recognised syntactically. `modules.md` states the
    extraction and the append contract.
 3. **`build_forms` / `build_form` lower the residual forms**, after int has run
    Pass-1 macro expansion over them. Quasiquote desugaring is the first step
@@ -139,7 +138,7 @@ There is **no defmacro pre-pass**: a macro is available only to forms after its
 own `defmacro`, in source order (BC §1 invariant 8;
 [macro availability rule](../arch/macro-availability-model.md#1-the-rule)).
 
-Four interior judgments elaborate this chain, each in its own document:
+Five interior judgments elaborate this chain, each in its own document:
 
 - **Annotation and declaration shape** — the read-time `Sexp::Annotated` fold,
   `deftype` explicit parameters and field types, constructor and field
@@ -148,10 +147,14 @@ Four interior judgments elaborate this chain, each in its own document:
   surviving-quote-head backstop, and the paired int quote shield:
   `quasiquote-fold.md`.
 - **Binder heads** — the one shared reject for a qualified or dotted spelling in
-  any binder position: `binder-head-reject.md`.
+  any binder position: `binder-head-reject.md`. The refusal of `self` at a
+  type-variable binder is its sibling: `trait-impl-head-parse.md` §3.1.
 - **Operand-position and annotation lexing** — one item per expression position,
   the one body seam and the reader's dangling-qualifier rejects:
   `enforcement-matrices.md`.
+- **Reference scope** — a symbol's scope copied onto the reference node built
+  from it, and ignored by every binder, syntax head, type variable and quoted
+  datum: `reference-scope.md`.
 
 Two shapes carry their own documents because their grammar is settled
 independently: `trait-impl-head-parse.md` (the echo-the-head `impl` slot-1 form)
@@ -235,7 +238,18 @@ not a defect. See §7.
 **Observability.** The frontend produces error values and never logs. Every
 `CranelispError` it returns carries an `ErrorLocation` whose `span` is populated;
 file, line/column and source context stay empty for the caller and formatter to
-attach (Decision 39); the frontend never holds a file identity. The crate has no
+attach (Decision 39); the frontend never holds a file identity. The frontend
+builds locations only through `ErrorLocation`'s constructors and reads only
+`span`, so row EL-1, which moves the four optional facts behind one boxed value
+with methods and leaves `span` and the constructors as they are, changes no
+frontend source line. It does make the crate-wide
+`allow(clippy::result_large_err)` in `lib.rs` false to its own comment: the
+measured `CranelispError` falls to 112 bytes, under the lint's 128
+([S130 review §3.2](../../sprints/s130-architecture-review.md#32-row-el-1-the-error-location)).
+The frontend step of the migration removes the allowance. *Falsifier:*
+`cargo clippy -p cranelisp-frontend` reports `result_large_err` after the
+removal; that is a measurement for `arch`, not a reason to restore the
+allowance silently. The crate has no
 internal tracing surface and does not need one: debugging-time observability is
 int's `CRANELISP_CODEGEN_TRACE` plus the REPL slash commands, whose only
 requirement of the frontend is that its functions be callable in isolation and

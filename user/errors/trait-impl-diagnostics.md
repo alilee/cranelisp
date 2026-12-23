@@ -10,6 +10,16 @@ guide is [Traits and impls](../guide/traits.md).
 > Spans and exact wording can shift slightly between releases; the **remedy** each
 > message names is the stable part.
 
+## Reading error locations
+
+A numeric span such as `at 6..14` counts Unicode characters (scalar values),
+starting at zero, with an exclusive end: it covers characters 6 through 13.
+This is the unit in both REPL and batch diagnostics. A multibyte character
+such as `é` counts as one; a visible character made from several scalar values
+counts as several. The offsets refer to the source text named by the error,
+or to your REPL input, excluding the prompt. See
+[REPL §5.1](../../repl/spec/05-error-presentation.md#51-error-format).
+
 ## Qualified name in a binder position
 
 Every definition head is a **binder** — it introduces a name into the current
@@ -68,6 +78,24 @@ value position, not in a definition head.
 
 Normative: [spec §5](../../spec/05-definitions.md) (binder-positions table),
 [spec §8.5](../../spec/08-modules.md) (references carry qualifiers; binders do not).
+
+## Reserved word in a binder
+
+Choose an ordinary name for a definition, local binding, child module or alias.
+Reserved words such as `trace` cannot be introduced in those positions:
+
+<!-- sample: {"kind":"repl"} -->
+```
+user> (mod trace)
+Error: parse error at 5..10: 'trace' is a reserved word and cannot be defined or bound (spec §2.9)
+user> (import [(h trace) []])
+Error: parse error at 12..17: 'trace' is a reserved word and cannot be defined or bound (spec §2.9)
+```
+
+**Fix:** choose another name. For example, use the library module `core.tracing`
+for trace formatters. The reservation also applies to export aliases. See
+[reserved words](../../spec/02-grammar.md#29-reserved-words) for the full set;
+[tracing](../guide/tracing.md) explains the root special form.
 
 ## Dotted name in a binder position
 
@@ -306,7 +334,7 @@ whose **head must be the trait** being implemented:
 <!-- sample: {"kind":"repl"} -->
 ```
 user> (deftrait (Functor f) (fmap [:(Fn [a] b) g :(f a) x] (f b)))
-:user/Functor ; deftrait
+:user/Functor ; deftrait (Functor f)
 ; defn:
 ;  fmap
 user> (impl (Functor f) (Foo Option) (defn fmap [g x] x))
@@ -326,7 +354,7 @@ constructor is required is rejected:
 <!-- sample: {"kind":"repl"} -->
 ```
 user> (deftrait (Functor f) (fmap [:(Fn [a] b) g :(f a) x] (f b)))
-:user/Functor ; deftrait
+:user/Functor ; deftrait (Functor f)
 ; defn:
 ;  fmap
 user> (impl (Functor f) (Functor Int) (defn fmap [g x] x))

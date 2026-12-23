@@ -186,8 +186,10 @@ fn ensure_got_slot_accepts_preresolved_local_symbol_address() {
         "precondition: .Ldata0 must not be in the external-symbol table either"
     );
 
+    // A `.L` label is bound locally, so its slot is in the object's own map.
+    let mut object_slots = HashMap::new();
     let slot_addr = linker
-        .ensure_got_slot(".Ldata0", pre_resolved_addr)
+        .ensure_got_slot(".Ldata0", pre_resolved_addr, Some(&mut object_slots))
         .expect("ensure_got_slot must accept a pre-resolved local symbol address");
     let stored = unsafe { *(slot_addr as *const u64) };
     assert_eq!(
@@ -197,7 +199,7 @@ fn ensure_got_slot_accepts_preresolved_local_symbol_address() {
 
     // Second call for the same symbol returns the same slot (idempotent).
     let slot_addr2 = linker
-        .ensure_got_slot(".Ldata0", pre_resolved_addr)
+        .ensure_got_slot(".Ldata0", pre_resolved_addr, Some(&mut object_slots))
         .expect("second call must return cached slot");
     assert_eq!(slot_addr, slot_addr2, "repeat calls return the same slot");
 
@@ -303,6 +305,50 @@ fn loaded_object_does_not_shadow_externally_registered_got_symbol() {
     );
 
     drop(authoritative);
+}
+
+// spec: design/backend/per-module-got.md §5.5 row 4 — the loader knows the
+// GOT atom a compiled module defines, by the prefix its table's answer
+// carries: the atom is no definition, and the symbol is the live slab's.
+#[test]
+fn a_compiled_modules_own_got_atom_never_shadows_its_live_slab() {
+    use crate::test_support::{
+        compile_names_to_module, make_int_defn, make_object_module, table_with_def_and_slot,
+    };
+    use cranelisp_types::{ModuleFullPath, Symbol};
+
+    let module = ModuleFullPath::from("platform.a_b");
+    let tables = table_with_def_and_slot(&module, make_int_defn("answer", 42), 0);
+    let mut object = make_object_module();
+    compile_names_to_module(
+        module.clone(),
+        &[Symbol::from("answer")],
+        &tables,
+        &mut object,
+        false,
+    )
+    .expect("the module compiles");
+    let bytes = object.finish().emit().expect("the object emits");
+
+    let table = tables.get(&module).expect("table");
+    let mut linker = Linker::new().expect("linker");
+    for entry in cranelisp_intrinsics::intrinsics_table() {
+        linker.register_symbol(entry.name, entry.ptr);
+    }
+    linker.register_symbol(table.got_data_symbol().as_ref(), table.got.base_ptr());
+    linker
+        .load_object(module.as_ref(), &bytes)
+        .expect("the object loads");
+
+    assert!(
+        linker.defined_symbols.is_empty(),
+        "the GOT atom is the object's one export, and is not recorded as a definition: {:?}",
+        linker.defined_symbols.keys()
+    );
+    assert_eq!(
+        linker.get_symbol(table.got_data_symbol().as_ref()).ok(),
+        Some(table.got.base_ptr())
+    );
 }
 
 /// The object formats the cache-hit loader reads, each named by a target so
@@ -513,4 +559,176 @@ fn a_data_relocation_of_another_kind_is_a_located_error() {
     )
     .expect("an absolute relocation is applied");
     assert_eq!(mmap[8..16], 0x1234u64.to_le_bytes());
+}
+
+/// An object whose function `name` has local linkage and returns `value`.
+/// With a `getter`, the object also exports that function, returning
+/// `name`'s address: a PIC `func_addr`, which Cranelift loads through a GOT
+/// relocation.
+fn object_with_local_function(
+    triple: &str,
+    name: &str,
+    value: i64,
+    getter: Option<&str>,
+) -> Vec<u8> {
+    use cranelift::codegen::Context;
+    use cranelift::codegen::ir::{Function, UserFuncName, types};
+    use cranelift::prelude::{AbiParam, FunctionBuilder, FunctionBuilderContext, InstBuilder};
+    use cranelift_module::{FuncId, Linkage, Module};
+    use cranelift_object::{ObjectBuilder, ObjectModule};
+
+    let isa = crate::cache::object::build_isa_for(triple).unwrap();
+    let builder = ObjectBuilder::new(
+        isa,
+        "local_label_test",
+        cranelift_module::default_libcall_names(),
+    )
+    .unwrap();
+    let mut module = ObjectModule::new(builder);
+    let mut sig = module.make_signature();
+    sig.returns.push(AbiParam::new(types::I64));
+    let define = |module: &mut ObjectModule,
+                  id: FuncId,
+                  body: &dyn Fn(&mut ObjectModule, &mut FunctionBuilder)| {
+        let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig.clone());
+        let mut fbc = FunctionBuilderContext::new();
+        let mut fb = FunctionBuilder::new(&mut func, &mut fbc);
+        let entry = fb.create_block();
+        fb.switch_to_block(entry);
+        fb.seal_block(entry);
+        body(module, &mut fb);
+        fb.finalize();
+        module
+            .define_function(id, &mut Context::for_function(func))
+            .unwrap();
+    };
+    let local = module.declare_function(name, Linkage::Local, &sig).unwrap();
+    define(&mut module, local, &|_, fb| {
+        let v = fb.ins().iconst(types::I64, value);
+        fb.ins().return_(&[v]);
+    });
+    if let Some(getter) = getter {
+        let id = module
+            .declare_function(getter, Linkage::Export, &sig)
+            .unwrap();
+        define(&mut module, id, &|module, fb| {
+            let local_ref = module.declare_func_in_func(local, fb.func);
+            let v = fb.ins().func_addr(types::I64, local_ref);
+            fb.ins().return_(&[v]);
+        });
+    }
+    module.finish().emit().unwrap()
+}
+
+/// Load an object defining `first` (returning 1), then one defining `second`
+/// (returning 2), into one linker. Returns what each object's own lookup of
+/// its name runs, and whether the shared map answers either name.
+fn load_two_local_functions(triple: &str, first: &str, second: &str) -> ((i64, i64), bool) {
+    let mut linker = Linker::new().unwrap();
+    let one = linker
+        .load_object("one", &object_with_local_function(triple, first, 1, None))
+        .unwrap();
+    let two = linker
+        .load_object("two", &object_with_local_function(triple, second, 2, None))
+        .unwrap();
+    let run = |ptr: Option<*const u8>, name: &str| -> i64 {
+        let ptr = ptr.unwrap_or_else(|| panic!("{triple}: the object binds '{name}' locally"));
+        let function: extern "C" fn() -> i64 = unsafe { std::mem::transmute(ptr) };
+        function()
+    };
+    let answers = (run(one.get(first), first), run(two.get(second), second));
+    let shared = linker.get_symbol(first).is_ok() || linker.get_symbol(second).is_ok();
+    (answers, shared)
+}
+
+const LOCAL_LABEL: &str = "__cranelisp_local$fn1_f";
+
+// spec: design/backend/compile-to-module.md §7.1 — two objects loaded into one
+// linker each define the same locally bound name: each object's lookup
+// answers its own body, and the shared map holds neither. Once per format.
+#[test]
+fn a_local_name_defined_by_two_objects_answers_each_its_own_body() {
+    for (triple, _) in OBJECT_TARGETS {
+        let (answers, shared) = load_two_local_functions(triple, LOCAL_LABEL, LOCAL_LABEL);
+        assert_eq!(answers, (1, 2), "{triple}: each object's body");
+        assert!(!shared, "{triple}: a locally bound name is not shared");
+    }
+}
+
+// spec: design/backend/compile-to-module.md §7.1 control — distinct local
+// names each answer their own body.
+#[test]
+fn distinct_local_names_answer_each_its_own_body() {
+    for (triple, _) in OBJECT_TARGETS {
+        let (answers, shared) =
+            load_two_local_functions(triple, "__cranelisp_local$fn1_g", LOCAL_LABEL);
+        assert_eq!(answers, (1, 2), "{triple}: each object's body");
+        assert!(!shared, "{triple}: a locally bound name is not shared");
+    }
+}
+
+/// Load an object whose exported `take-one` returns the address of its local
+/// `first` (returning 1), then one whose `take-two` returns its local
+/// `second` (returning 2), into one linker. Returns what each address runs.
+fn run_two_local_addresses(triple: &str, first: &str, second: &str) -> (i64, i64) {
+    let mut linker = Linker::new().unwrap();
+    for (module, name, value, getter) in [
+        ("one", first, 1, "take-one"),
+        ("two", second, 2, "take-two"),
+    ] {
+        let object = object_with_local_function(triple, name, value, Some(getter));
+        let parsed = ::object::File::parse(&*object).unwrap();
+        assert!(
+            has_got_load(&parsed),
+            "{triple}: the fixture takes the local address through a GOT load"
+        );
+        linker.load_object(module, &object).unwrap();
+    }
+    let run = |getter: &str| -> i64 {
+        let getter = linker.get_symbol(getter).unwrap();
+        let getter: extern "C" fn() -> usize = unsafe { std::mem::transmute(getter) };
+        let local: extern "C" fn() -> i64 = unsafe { std::mem::transmute(getter()) };
+        local()
+    };
+    (run("take-one"), run("take-two"))
+}
+
+fn has_got_load(parsed: &::object::File) -> bool {
+    use ::object::{Object, ObjectSection, RelocationFlags};
+    let text = parsed
+        .section_by_name("__text")
+        .or_else(|| parsed.section_by_name(".text"))
+        .expect("text section");
+    text.relocations().any(|(_, reloc)| match reloc.flags() {
+        RelocationFlags::MachO { r_type, .. } => r_type == macho_arm64::ARM64_RELOC_GOT_LOAD_PAGE21,
+        RelocationFlags::Elf { r_type } => r_type == elf_aarch64::R_AARCH64_ADR_GOT_PAGE,
+        _ => false,
+    })
+}
+
+// spec: design/backend/compile-to-module.md §7.1 — a locally bound name's GOT
+// slot is its object's: two objects that each take the address of their own
+// local `f` through a GOT load each reach their own body. Once per format.
+#[test]
+fn a_local_address_taken_through_the_got_is_each_objects_own() {
+    for (triple, _) in OBJECT_TARGETS {
+        assert_eq!(
+            run_two_local_addresses(triple, LOCAL_LABEL, LOCAL_LABEL),
+            (1, 2),
+            "{triple}: each object's address"
+        );
+    }
+}
+
+// spec: design/backend/compile-to-module.md §7.1 control — the same with
+// distinct local names.
+#[test]
+fn distinct_local_addresses_taken_through_the_got_are_each_objects_own() {
+    for (triple, _) in OBJECT_TARGETS {
+        assert_eq!(
+            run_two_local_addresses(triple, "__cranelisp_local$fn1_g", LOCAL_LABEL),
+            (1, 2),
+            "{triple}: each object's address"
+        );
+    }
 }

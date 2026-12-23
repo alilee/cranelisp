@@ -113,6 +113,7 @@ mod tests {
         let var = Expr::Var {
             name: Symbol::from("generic"),
             span,
+            scope: crate::ReferenceScope::Enclosing,
             resolved_call: None,
             inferred_type: Some(Box::new(Type::Var(0))),
         };

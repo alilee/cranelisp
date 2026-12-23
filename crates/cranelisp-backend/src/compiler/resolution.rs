@@ -1,8 +1,7 @@
 //! The backend's fixed symbol-naming schemes. None of them resolves a name:
-//! each composes a module-level name from its inputs.
+//! each composes a module-level name from its inputs. A module's GOT symbol is
+//! not one of them: its table answers it (`CompileContext::import_module_got`).
 //!
-//! - `got_data_symbol_name`: a module's GOT data symbol, forwarded to its
-//!   types-owned home.
 //! - `inner_fn_discriminator_for`: the per-instance prefix that keeps bodies
 //!   synthesised at one span distinct across instances.
 //! - `local_function_name` and `declare_import`: every function the backend
@@ -12,33 +11,7 @@
 
 use cranelift::codegen::ir::Signature;
 use cranelift_module::{FuncId, Linkage, Module};
-use cranelisp_types::{CranelispError, ErrorLocation, ModuleFullPath, Span, Symbol};
-
-/// GOT data symbol name for a module. Single source of truth.
-/// Used as the Cranelift data symbol name for the module's GOT table in both
-/// JIT and object codegen. See session-restructure.md.
-///
-/// Convention: `__cranelisp_got_<escaped path>`. Each `.o` file defines all GOT data symbols it needs
-/// (own module + imported modules) as `Export` with a placeholder value;
-/// the linker/loader patches them at load time.
-///
-/// # Principle 7 — this is a DELEGATION, not a second scheme (S115 W3)
-///
-/// The canonical home is [`cranelisp_types::got_data_symbol_name`], relocated
-/// DOWN from this module at S76 precisely so the scheme is not duplicated: the
-/// backend REFERENCES the symbol (`Linkage::Import` at every cross-module
-/// GOT-indirect call site) while **int DEFINES it** (`jit.rs::symbol_lookup_fn`,
-/// `src/worker.rs`, `src/exe.rs` — all on the types-owned fn). A backend-local
-/// copy of the scheme is therefore a definer/consumer divergence channel: change
-/// one side and every cross-module call fails to link with
-/// `can't resolve symbol __cranelisp_got_…`.
-///
-/// It is a one-line forward; the agreement is unit-fenced
-/// (`resolution::tests::got_data_symbol_name_agrees_with_the_types_owned_home`).
-/// The escape and its injectivity are documented at the types home.
-pub(crate) fn got_data_symbol_name(module_path: &ModuleFullPath) -> String {
-    cranelisp_types::got_data_symbol_name(module_path)
-}
+use cranelisp_types::{CranelispError, ErrorLocation, Span, Symbol};
 
 /// Pure core of `FnCompiler::inner_fn_discriminator` (FIXME 0347 defect 1).
 ///
@@ -124,6 +97,11 @@ pub(crate) enum LocalFunction<'a> {
     VecElemInc { guarded: bool },
     /// The Vec callback adapter over the exported drop glue `glue`.
     VecElemAdapter { glue: &'a str },
+    /// The deferred final branch of the exported drop glue `glue`, which the
+    /// release drain runs (`transitive-drop-glue.md` §3.5.2).
+    Discharge { glue: &'a str },
+    /// The one closure discharge: call a box's capture glue, then free it.
+    ClosureDischarge,
 }
 
 /// The one spelling of a local function's module-level name.
@@ -156,6 +134,8 @@ pub(crate) fn local_function_name(function: LocalFunction<'_>) -> String {
             vec![if guarded { "mixed" } else { "heap" }.into()],
         ),
         VecElemAdapter { glue } => ("vecadapter", vec![glue.to_string()]),
+        Discharge { glue } => ("discharge", vec![glue.to_string()]),
+        ClosureDischarge => ("closuredischarge", vec![]),
     };
     let mut name = String::from(LOCAL_FUNCTION_MARKER);
     name.push_str(tag);

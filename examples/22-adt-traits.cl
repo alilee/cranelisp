@@ -98,7 +98,7 @@
 ;; === Part 3: Data-carrying sum type ===
 
 ;; A monomorphic sum type with a mix of nullary and data constructors.
-;; This is the pattern you would see for Option<Int>, Result<Int>, etc.
+;; This is the pattern used for an optional Int, as in example 11.
 (deftype MaybeInt MissInt (HasInt [:Int val]))
 
 ;; Eq for a mixed type: nullary = nullary, data = data with field comparison.
@@ -196,6 +196,10 @@
 
 ;; The :Display constraint attaches to the payload type variable a.
 ;; At each call, show on the payload selects that payload's own impl.
+;; The impl must work for every a admitted by :Display. Its body cannot
+;; force a to Int, for example by replacing (show x) with (int-to-string x).
+;; This also holds for an unconstrained target (Box a): a stays abstract
+;; while the impl body is checked (spec/07-traits.md §7.3.5).
 (deftype (Box a) [:a value])
 
 (impl Display (Box :Display a)

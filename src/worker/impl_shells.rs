@@ -14,12 +14,13 @@
 //!   holds the tables.
 //!
 //! Through the session nothing waits. A trait home's table that is held
-//! defers the rollback to the session's queue of pending rollbacks, which
-//! [`drain_pending_rollbacks`] retries at the start or end of each unit of
-//! work: a settle, a reload plan's end, a code turn's end, a compile
-//! worker's cluster pass, and the batch wait before `main` runs or links. So a
-//! token leaves its owner only by commit, by rollback or onto the queue.
-//! A rollback the table refuses is reported, never dropped.
+//! parks the rollback with the home (row SH-2): the key's next writer applies
+//! it first, and [`drain_pending_rollbacks`] visits the homes the session
+//! noted at the start or end of each unit of work: a settle, a reload plan's
+//! end, a code turn's end, a compile worker's cluster pass, and the batch
+//! wait before `main` runs or links. So a token leaves its owner only by
+//! commit, by rollback or parked with its home. A rollback the table refuses
+//! is reported, never dropped.
 
 use std::sync::Weak;
 
@@ -107,50 +108,20 @@ impl Drop for ImplShells {
         };
         // An expired session took its tables, and their shells, with it.
         if let Some(shared) = session.upgrade() {
-            roll_back_or_defer(&shared, tokens);
+            roll_back_or_park(&shared, tokens);
         }
     }
 }
 
-/// Roll each token back, latest first, without waiting. A token whose home
-/// table is held goes to the session's queue, and so does every later token
-/// for that home, keeping latest-first within each home; a token for a free
-/// home rolls back past it.
-fn roll_back_or_defer(shared: &SharedState, tokens: Vec<StagedImplShell<Code>>) {
-    let held = roll_back_free(shared, tokens.into_iter().rev());
-    if !held.is_empty() {
-        pending_rollbacks(shared).extend(held);
-    }
-}
-
-/// Retry the queued tokens, in the order queued, where this thread provably
-/// holds no table guard: the start or end of a unit of work. A token whose
-/// home is still held stays queued, with every later token for that home;
-/// the others roll back. Nothing waits.
-pub(crate) fn drain_pending_rollbacks(shared: &SharedState) {
-    let mut pending = pending_rollbacks(shared);
-    if pending.is_empty() {
-        return;
-    }
-    let queued = std::mem::take(&mut *pending);
-    *pending = roll_back_free(shared, queued.into_iter());
-}
-
-/// Roll back each token in `tokens`' order whose home table is free, and
-/// return, in the same order, the tokens whose home is held: the first found
-/// held, and every later one for a home already found held.
-fn roll_back_free(
-    shared: &SharedState,
-    tokens: impl Iterator<Item = StagedImplShell<Code>>,
-) -> Vec<StagedImplShell<Code>> {
-    let mut held_homes: Vec<ModuleFullPath> = Vec::new();
-    let mut held = Vec::new();
-    for token in tokens {
+/// Roll each token back, latest first, without waiting (row SH-2;
+/// `design/int/s117-conformance-recovery.md` §2.4.1). A token whose home
+/// table is held is parked with its home, whose next writer of the key
+/// applies it, and the home joins the session's set of homes to visit. The
+/// registry admits one live token per key, so each token is rolled back or
+/// parked on its own.
+fn roll_back_or_park(shared: &SharedState, tokens: Vec<StagedImplShell<Code>>) {
+    for token in tokens.into_iter().rev() {
         let home = token.trait_home().clone();
-        if held_homes.contains(&home) {
-            held.push(token);
-            continue;
-        }
         // A shell is not persisted (IS-1), so the rollback changes no content
         // a snapshot writes and opens no generation (`design/int/int.md` §7.7,
         // *Writes into a foreign trait home's table*).
@@ -159,31 +130,52 @@ fn roll_back_free(
             // An unloaded trait home took the shell with its table.
             dashmap::try_result::TryResult::Absent => {}
             dashmap::try_result::TryResult::Locked => {
-                held_homes.push(home);
-                held.push(token);
+                token.defer();
+                homes_to_visit(shared).insert(home);
             }
         }
     }
-    held
 }
 
-/// The session's teardown: once no compile exists, retry the queue a last
-/// time; a token still queued would outlive its session.
+/// Visit each home in the session's set where this thread provably holds no
+/// table guard: the start or end of a unit of work. A free home applies every
+/// rollback parked with it, reporting each refusal; a held one stays in the
+/// set. Nothing waits.
+pub(crate) fn drain_pending_rollbacks(shared: &SharedState) {
+    let homes = std::mem::take(&mut *homes_to_visit(shared));
+    if homes.is_empty() {
+        return;
+    }
+    let mut still_held = std::collections::BTreeSet::new();
+    for home in homes {
+        match shared.symbol_tables.try_get_mut(&home) {
+            dashmap::try_result::TryResult::Present(mut table) => {
+                for refusal in table.roll_back_deferred_impl_shells() {
+                    report_refused(&refusal.to_string());
+                }
+            }
+            // A dropped table took its shells and their parked rollbacks.
+            dashmap::try_result::TryResult::Absent => {}
+            dashmap::try_result::TryResult::Locked => {
+                still_held.insert(home);
+            }
+        }
+    }
+    homes_to_visit(shared).extend(still_held);
+}
+
+/// The session's teardown: once no compile exists, one last visit. A parked
+/// rollback lives with its home's table and cannot outlive it, so nothing is
+/// asserted.
 pub(crate) fn drain_at_teardown(shared: &SharedState) {
     drain_pending_rollbacks(shared);
-    if !std::thread::panicking() {
-        debug_assert!(
-            pending_rollbacks(shared).is_empty(),
-            "impl-shell rollbacks still queued at session teardown"
-        );
-    }
 }
 
-fn pending_rollbacks(
+fn homes_to_visit(
     shared: &SharedState,
-) -> std::sync::MutexGuard<'_, Vec<StagedImplShell<Code>>> {
+) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<ModuleFullPath>> {
     shared
-        .pending_shell_rollbacks
+        .parked_shell_homes
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }

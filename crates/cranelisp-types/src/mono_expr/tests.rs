@@ -39,6 +39,7 @@ fn typed_var(name: &str, sp: Span, ty: Type) -> Expr {
     Expr::Var {
         name: Symbol::from(name),
         span: sp,
+        scope: crate::ReferenceScope::Enclosing,
         resolved_call: None,
         inferred_type: Some(Box::new(ty)),
     }
@@ -70,7 +71,11 @@ fn match_arm_carries_resolved_ctor_from_sidecar_keyed_by_pattern_span() {
         arms: vec![
             MatchArm {
                 pattern: Pattern::Constructor {
-                    name: SymbolRef::new(None, Symbol::from("Some")),
+                    name: SymbolRef::new(
+                        None,
+                        Symbol::from("Some"),
+                        crate::ReferenceScope::Enclosing,
+                    ),
                     bindings: vec![Symbol::from("x")],
                     span: pat_span,
                 },
@@ -356,7 +361,6 @@ fn lenient_carries_typed_verdicts_and_matches_strict() {
 #[test]
 fn var_resolution_field_absence_is_unrepresentable_in_serde() {
     let node = MonoExpr::Var {
-        name: Symbol::from("x"),
         span: Span::new(1, 2),
         resolved_call: None,
         resolution: VarRef::Local {
@@ -392,60 +396,51 @@ fn var_resolution_field_absence_is_unrepresentable_in_serde() {
     );
 }
 
-// design/arch/backend-keyed-consumer.md §4: the sanctioned
-// all-local builder for SYNTHETIC synthesis bodies (adt.rs ctor + accessor) —
-// the all-local MODE of the ONE shared lenient walk: every Var takes
-// `VarRef::Local { binding_span: SYNTHETIC }`, every Apply `ViaCallee`;
-// pattern-ctor identities still transported through the `pattern_ctors`
-// sidecar keyed by the synthetic pattern span.
+// Row R18-1, types side of cell Y3: a compiler-synthesised accessor-shaped
+// body, stamped with its declaration's types, is built by the strict builder
+// with empty resolution maps. Every reference takes the positive all-local
+// verdict, the pattern's constructor identity rides the sidecar, and each
+// node's type is the stamp, not a placeholder.
 #[test]
-fn synthetic_local_builder_is_all_local_mode_and_carries_pattern_ctor() {
+fn a_stamped_synthetic_body_builds_strictly_with_empty_resolution_maps() {
     use crate::{FQSymbol, Pattern, SymbolRef};
-    // Accessor-shaped synthesis body: (match self [(Box v) v]) — every node
-    // Span::SYNTHETIC, every inferred_type None (the lenient placeholder path).
     let syn = Span::SYNTHETIC;
     let fq_ctor = FQSymbol {
         module: ModuleFullPath::from("m"),
         symbol: Symbol::from("Box"),
     };
+    let box_ty = Type::ADT(
+        FQTypeName::new(ModuleFullPath::from("m"), TypeName::from("Box")),
+        vec![],
+    );
     let body = Expr::Match {
-        scrutinee: Box::new(Expr::var(Symbol::from("self$accessor"), syn)),
+        scrutinee: Box::new(typed_var("self$accessor", syn, box_ty.clone())),
         arms: vec![MatchArm {
             pattern: Pattern::Constructor {
-                name: SymbolRef::new(None, Symbol::from("Box")),
+                name: SymbolRef::new(None, Symbol::from("Box"), crate::ReferenceScope::Enclosing),
                 bindings: vec![Symbol::from("v")],
                 span: syn,
             },
-            body: Expr::var(Symbol::from("v"), syn),
+            body: typed_var("v", syn, Type::String),
             span: syn,
         }],
         span: syn,
         compiler_generated: true,
-        inferred_type: None,
+        inferred_type: Some(Box::new(Type::String)),
     };
     let mut pc = no_pc();
     pc.insert(syn, fq_ctor.clone());
 
-    let via_synthetic = MonoExpr::synthetic_local_from_expr(&body, &pc);
-    let via_lenient = MonoExpr::lenient_from_expr(&body, &pc, &no_vr(), &no_ar());
-    assert_eq!(
-        format!("{via_synthetic:?}"),
-        format!("{via_lenient:?}"),
-        "the all-local builder IS the shared lenient walk over an all-synthetic body"
-    );
+    let view = MonoExpr::from_expr(&body, &pc, &no_vr(), &no_ar()).unwrap();
+    assert_eq!(view.ty(), &ConcreteType::String);
     let MonoExpr::Match {
         scrutinee, arms, ..
-    } = via_synthetic
+    } = view
     else {
         panic!("expected a Match node");
     };
-    assert_eq!(
-        arms[0].resolved_ctor.as_ref(),
-        Some(&fq_ctor),
-        "a synthesis-held ctor identity still rides the pattern_ctors sidecar"
-    );
-    // Every Var in the synthesis body takes the POSITIVE all-local verdict.
-    let MonoExpr::Var { resolution, .. } = *scrutinee else {
+    assert_eq!(arms[0].resolved_ctor.as_ref(), Some(&fq_ctor));
+    let MonoExpr::Var { resolution, ty, .. } = *scrutinee else {
         panic!("expected Var scrutinee")
     };
     assert_eq!(
@@ -455,8 +450,10 @@ fn synthetic_local_builder_is_all_local_mode_and_carries_pattern_ctor() {
             binding_span: syn
         }
     );
+    assert_eq!(ty, ConcreteType::from_type(&box_ty).unwrap());
     let MonoExpr::Var {
         resolution: arm_res,
+        ty: arm_ty,
         ..
     } = &arms[0].body
     else {
@@ -469,30 +466,7 @@ fn synthetic_local_builder_is_all_local_mode_and_carries_pattern_ctor() {
             binding_span: syn
         }
     );
-}
-
-// The license bound, face 1: a real-span VAR reaching the all-local builder is
-// refused by the shared walk's seam assert BEFORE the span assert — it can
-// never receive a silent local verdict.
-#[test]
-#[should_panic(expected = "no VarRef verdict")]
-fn synthetic_local_builder_rejects_real_span_var_bodies() {
-    let real = Expr::var(Symbol::from("table-ref"), Span::new(3, 12));
-    let _ = MonoExpr::synthetic_local_from_expr(&real, &no_pc());
-}
-
-// The license bound, face 2: a real-span NON-reference node (nothing for the
-// walk's verdict rule to refuse) still trips the whole-body synthetic-span
-// assert — the license is machine-bounded for every node kind.
-#[test]
-#[should_panic(expected = "synthetic_local_from_expr")]
-fn synthetic_local_builder_rejects_real_span_non_reference_bodies() {
-    let real = Expr::IntLit {
-        value: 1,
-        span: Span::new(3, 12),
-        inferred_type: int_ty(),
-    };
-    let _ = MonoExpr::synthetic_local_from_expr(&real, &no_pc());
+    assert_eq!(arm_ty, &ConcreteType::String);
 }
 
 #[test]
@@ -547,7 +521,11 @@ fn annotate_is_erased() {
     // (Annotate :Int 5) — the `Annotate` collapses to its inner IntLit.
     let inner = int_lit(5);
     let e = Expr::Annotate {
-        annotation: TypeExpr::Named(TypeRef::new(None, TypeName::from("Int"))),
+        annotation: TypeExpr::Named(TypeRef::new(
+            None,
+            TypeName::from("Int"),
+            crate::ReferenceScope::Enclosing,
+        )),
         expr: Box::new(inner),
         span: span(),
         inferred_type: int_ty(),
@@ -562,13 +540,21 @@ fn nested_annotate_erases_to_inner() {
     // (Annotate :Int (Annotate :Int 9)) erases both layers.
     let core = int_lit(9);
     let one = Expr::Annotate {
-        annotation: TypeExpr::Named(TypeRef::new(None, TypeName::from("Int"))),
+        annotation: TypeExpr::Named(TypeRef::new(
+            None,
+            TypeName::from("Int"),
+            crate::ReferenceScope::Enclosing,
+        )),
         expr: Box::new(core),
         span: span(),
         inferred_type: int_ty(),
     };
     let two = Expr::Annotate {
-        annotation: TypeExpr::Named(TypeRef::new(None, TypeName::from("Int"))),
+        annotation: TypeExpr::Named(TypeRef::new(
+            None,
+            TypeName::from("Int"),
+            crate::ReferenceScope::Enclosing,
+        )),
         expr: Box::new(one),
         span: span(),
         inferred_type: int_ty(),
@@ -586,7 +572,11 @@ fn lambda_param_type_exprs_are_erased() {
     let e = Expr::Lambda {
         params: vec![(
             Symbol::from("x"),
-            Some(TypeExpr::Named(TypeRef::new(None, TypeName::from("Int")))),
+            Some(TypeExpr::Named(TypeRef::new(
+                None,
+                TypeName::from("Int"),
+                crate::ReferenceScope::Enclosing,
+            ))),
         )],
         body: Box::new(body),
         span: span(),
@@ -767,9 +757,9 @@ fn strict_type_concrete_retains_genuine_concrete_and_mono_bodies() {
 }
 
 #[test]
-fn strict_type_concrete_excludes_ctor_synthesis_bodies() {
-    // Excluded population 1 (ctors): adt.rs synthesizes `ConstrADT` bodies
-    // with NO `inferred_type` — they must stay out of the ownership universe.
+fn strict_type_concrete_refuses_an_unstamped_construction() {
+    // A `ConstrADT` body with no `inferred_type` has no
+    // representation-determined type.
     let body = Expr::ConstrADT {
         type_name: FQTypeName::new(ModuleFullPath::from("m"), TypeName::from("Maybe")),
         tag: 0,
@@ -786,16 +776,10 @@ fn strict_type_concrete_excludes_ctor_synthesis_bodies() {
 }
 
 #[test]
-fn strict_type_concrete_excludes_accessor_synthesis_bodies() {
-    // Excluded population 2 (accessors): the `(match self …)` synthesis body
-    // with un-typed nodes.
+fn strict_type_concrete_refuses_an_unstamped_accessor_shape() {
+    // The `(match self …)` shape with un-typed nodes.
     let body = Expr::Match {
-        scrutinee: Box::new(Expr::Var {
-            name: Symbol::from("self"),
-            span: span(),
-            resolved_call: None,
-            inferred_type: None,
-        }),
+        scrutinee: Box::new(Expr::var(Symbol::from("self"), span())),
         arms: vec![MatchArm {
             pattern: Pattern::Wildcard { span: span() },
             body: int_lit(0),
@@ -841,7 +825,11 @@ fn strict_type_concrete_erases_annotate_like_from_expr() {
     // The `Annotate` node's own (here: absent) type is never examined — the
     // predicate erases it to the inner node, exactly the `from_expr` arm.
     let e = Expr::Annotate {
-        annotation: TypeExpr::Named(TypeRef::new(None, TypeName::from("Int"))),
+        annotation: TypeExpr::Named(TypeRef::new(
+            None,
+            TypeName::from("Int"),
+            crate::ReferenceScope::Enclosing,
+        )),
         expr: Box::new(int_lit(5)),
         span: span(),
         inferred_type: None,

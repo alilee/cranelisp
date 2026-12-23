@@ -1,6 +1,7 @@
 use super::*;
 use crate::checker::TestFixture;
 use crate::program::test_support::seed_glob_import;
+use cranelisp_types::ReferenceScope;
 use cranelisp_types::{
     Binding, CallableOrigin, ConstructorDef, FQSymbol, FQTypeName, Life, ModuleFullPath,
     Realization, Scheme, Sexp, Span, Symbol, TemplateBody, TemplateKind, TypeName, VarRef,
@@ -104,7 +105,11 @@ fn mixed_macro_and_callable_fixture() -> TestFixture {
             shared.clone(),
             None,
             0,
-            Sexp::Symbol("source-form".into(), Span::SYNTHETIC),
+            Sexp::Symbol(
+                "source-form".into(),
+                Span::SYNTHETIC,
+                ReferenceScope::Enclosing,
+            ),
             Vec::new(),
             Visibility::Public,
         )
@@ -288,7 +293,10 @@ fn same_named_receiver_world() -> TestFixture {
         test_trait_fq(),
         FQTypeName::new(ModuleFullPath::from("a"), TypeName::from("U")),
         ModuleFullPath::from("a"),
-        vec![Symbol::from("test-op")],
+        vec![cranelisp_types::ImplMethod {
+            name: Symbol::from("test-op"),
+            source: cranelisp_types::ImplMethodSource::Written,
+        }],
         Visibility::Public,
         Symbol::from("TestTrait.U"),
     );
@@ -313,12 +321,18 @@ fn bind_receiver(fixture: &mut TestFixture, module: &str) {
 /// `pick` is contested between `ca/pick`, constrained `TestTrait => (Fn [t]
 /// Int)`, and `cb/pick : (Fn [Bool] Int)`.
 fn constrained_candidate_world(receiver_module: &str) -> TestFixture {
-    use cranelisp_types::{ConstrainedMeta, DefnVariant};
+    use cranelisp_types::DefnVariant;
     let mut fixture = same_named_receiver_world();
     let t = 9_000;
     let scheme = Scheme {
         type_vars: vec![t],
-        constraints: HashMap::from([(t, vec![test_trait_fq()])]),
+        constraints: HashMap::from([(
+            t,
+            vec![cranelisp_types::TraitBound {
+                trait_name: test_trait_fq(),
+                binding: None,
+            }],
+        )]),
         ty: Type::Fn(vec![Type::Var(t)], Box::new(Type::Int)),
     };
     fixture.set_current_module(ModuleFullPath::from("ca"));
@@ -340,7 +354,7 @@ fn constrained_candidate_world(receiver_module: &str) -> TestFixture {
                 },
                 span: Span::SYNTHETIC,
             }),
-            TemplateKind::Constrained(Box::new(ConstrainedMeta::new(scheme.constraints.clone()))),
+            TemplateKind::Constrained,
             Vec::new(),
             Visibility::Public,
         )
@@ -413,6 +427,7 @@ fn test_trait_annotation_of_x() -> Expr {
         annotation: TypeExpr::Named(cranelisp_types::TypeRef::new(
             None,
             TypeName::from("TestTrait"),
+            ReferenceScope::Enclosing,
         )),
         expr: Box::new(Expr::var(Symbol::from("x"), span(405, 406))),
         span: span(400, 407),
@@ -742,6 +757,7 @@ fn test_infer_lambda_annotated() {
             Some(TypeExpr::Named(cranelisp_types::TypeRef::new(
                 None,
                 TypeName::from("Int"),
+                ReferenceScope::Enclosing,
             ))),
         )],
         body: Box::new(Expr::var(Symbol::from("x"), span(13, 14))),
@@ -997,6 +1013,7 @@ fn test_infer_product_ctor_under_application_is_arity_error() {
                     type_expr: TypeExpr::Named(cranelisp_types::TypeRef::new(
                         None,
                         TypeName::from("Int"),
+                        ReferenceScope::Enclosing,
                     )),
                     span: Span::SYNTHETIC,
                 },
@@ -1005,6 +1022,7 @@ fn test_infer_product_ctor_under_application_is_arity_error() {
                     type_expr: TypeExpr::Named(cranelisp_types::TypeRef::new(
                         None,
                         TypeName::from("Int"),
+                        ReferenceScope::Enclosing,
                     )),
                     span: Span::SYNTHETIC,
                 },
@@ -1084,7 +1102,11 @@ fn test_infer_match_enum() {
         arms: vec![
             MatchArm {
                 pattern: Pattern::Constructor {
-                    name: cranelisp_types::SymbolRef::new(None, Symbol::from("Red")),
+                    name: cranelisp_types::SymbolRef::new(
+                        None,
+                        Symbol::from("Red"),
+                        ReferenceScope::Enclosing,
+                    ),
                     bindings: vec![],
                     span: span(12, 15),
                 },
@@ -1097,7 +1119,11 @@ fn test_infer_match_enum() {
             },
             MatchArm {
                 pattern: Pattern::Constructor {
-                    name: cranelisp_types::SymbolRef::new(None, Symbol::from("Green")),
+                    name: cranelisp_types::SymbolRef::new(
+                        None,
+                        Symbol::from("Green"),
+                        ReferenceScope::Enclosing,
+                    ),
                     bindings: vec![],
                     span: span(18, 23),
                 },
@@ -1110,7 +1136,11 @@ fn test_infer_match_enum() {
             },
             MatchArm {
                 pattern: Pattern::Constructor {
-                    name: cranelisp_types::SymbolRef::new(None, Symbol::from("Blue")),
+                    name: cranelisp_types::SymbolRef::new(
+                        None,
+                        Symbol::from("Blue"),
+                        ReferenceScope::Enclosing,
+                    ),
                     bindings: vec![],
                     span: span(26, 30),
                 },
@@ -1140,7 +1170,11 @@ fn test_infer_match_non_exhaustive() {
         scrutinee: Box::new(Expr::var(Symbol::from("Red"), span(7, 10))),
         arms: vec![MatchArm {
             pattern: Pattern::Constructor {
-                name: cranelisp_types::SymbolRef::new(None, Symbol::from("Red")),
+                name: cranelisp_types::SymbolRef::new(
+                    None,
+                    Symbol::from("Red"),
+                    ReferenceScope::Enclosing,
+                ),
                 bindings: vec![],
                 span: span(12, 15),
             },
@@ -1171,7 +1205,11 @@ fn test_infer_match_wildcard() {
         arms: vec![
             MatchArm {
                 pattern: Pattern::Constructor {
-                    name: cranelisp_types::SymbolRef::new(None, Symbol::from("Red")),
+                    name: cranelisp_types::SymbolRef::new(
+                        None,
+                        Symbol::from("Red"),
+                        ReferenceScope::Enclosing,
+                    ),
                     bindings: vec![],
                     span: span(12, 15),
                 },
@@ -1235,7 +1273,11 @@ fn test_infer_annotate_matching() {
     let mut tc = tc();
     // (:Int 42) -- annotation matches
     let mut expr = Expr::Annotate {
-        annotation: TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from("Int"))),
+        annotation: TypeExpr::Named(cranelisp_types::TypeRef::new(
+            None,
+            TypeName::from("Int"),
+            ReferenceScope::Enclosing,
+        )),
         expr: Box::new(Expr::IntLit {
             value: 42,
             span: span(5, 7),
@@ -1253,7 +1295,11 @@ fn test_infer_annotate_mismatch() {
     let mut tc = tc();
     // (:Bool 42) -- annotation doesn't match
     let mut expr = Expr::Annotate {
-        annotation: TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from("Bool"))),
+        annotation: TypeExpr::Named(cranelisp_types::TypeRef::new(
+            None,
+            TypeName::from("Bool"),
+            ReferenceScope::Enclosing,
+        )),
         expr: Box::new(Expr::IntLit {
             value: 42,
             span: span(6, 8),
@@ -1271,7 +1317,11 @@ fn test_infer_annotate_mismatch() {
 #[test]
 fn annotate_mismatch_is_located_at_the_annotate_span() {
     let annotate = |inner: Expr| Expr::Annotate {
-        annotation: TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from("Bool"))),
+        annotation: TypeExpr::Named(cranelisp_types::TypeRef::new(
+            None,
+            TypeName::from("Bool"),
+            ReferenceScope::Enclosing,
+        )),
         expr: Box::new(inner),
         span: span(0, 13),
         inferred_type: None,
@@ -1430,7 +1480,11 @@ fn test_infer_match_data_constructor_pattern() {
         arms: vec![
             MatchArm {
                 pattern: Pattern::Constructor {
-                    name: cranelisp_types::SymbolRef::new(None, Symbol::from("Some")),
+                    name: cranelisp_types::SymbolRef::new(
+                        None,
+                        Symbol::from("Some"),
+                        ReferenceScope::Enclosing,
+                    ),
                     bindings: vec![Symbol::from("x")],
                     span: span(18, 24),
                 },
@@ -1439,7 +1493,11 @@ fn test_infer_match_data_constructor_pattern() {
             },
             MatchArm {
                 pattern: Pattern::Constructor {
-                    name: cranelisp_types::SymbolRef::new(None, Symbol::from("None")),
+                    name: cranelisp_types::SymbolRef::new(
+                        None,
+                        Symbol::from("None"),
+                        ReferenceScope::Enclosing,
+                    ),
                     bindings: vec![],
                     span: span(29, 33),
                 },
@@ -1481,7 +1539,11 @@ fn test_infer_match_data_constructor_wrong_binding_count() {
         }),
         arms: vec![MatchArm {
             pattern: Pattern::Constructor {
-                name: cranelisp_types::SymbolRef::new(None, Symbol::from("Some")),
+                name: cranelisp_types::SymbolRef::new(
+                    None,
+                    Symbol::from("Some"),
+                    ReferenceScope::Enclosing,
+                ),
                 bindings: vec![Symbol::from("x"), Symbol::from("y")],
                 span: span(118, 128),
             },
@@ -1518,7 +1580,11 @@ fn test_infer_match_nullary_with_bindings_errors() {
         }),
         arms: vec![MatchArm {
             pattern: Pattern::Constructor {
-                name: cranelisp_types::SymbolRef::new(None, Symbol::from("None")),
+                name: cranelisp_types::SymbolRef::new(
+                    None,
+                    Symbol::from("None"),
+                    ReferenceScope::Enclosing,
+                ),
                 bindings: vec![Symbol::from("x")],
                 span: span(217, 224),
             },
@@ -1555,7 +1621,11 @@ fn test_infer_match_option_non_exhaustive() {
         }),
         arms: vec![MatchArm {
             pattern: Pattern::Constructor {
-                name: cranelisp_types::SymbolRef::new(None, Symbol::from("Some")),
+                name: cranelisp_types::SymbolRef::new(
+                    None,
+                    Symbol::from("Some"),
+                    ReferenceScope::Enclosing,
+                ),
                 bindings: vec![Symbol::from("x")],
                 span: span(317, 324),
             },
@@ -1584,6 +1654,7 @@ fn test_lambda_expr_types_recorded() {
             Some(TypeExpr::Named(cranelisp_types::TypeRef::new(
                 None,
                 TypeName::from("Int"),
+                ReferenceScope::Enclosing,
             ))),
         )],
         body: Box::new(Expr::var(Symbol::from("x"), span(13, 14))),
@@ -1608,10 +1679,15 @@ fn test_annotate_with_applied_type() {
     // :(Option Int) (Some 42) -- annotate with applied type
     let mut annotate_expr = Expr::Annotate {
         annotation: TypeExpr::Applied(
-            cranelisp_types::TypeRef::new(None, TypeName::from("Option")),
+            cranelisp_types::TypeRef::new(
+                None,
+                TypeName::from("Option"),
+                ReferenceScope::Enclosing,
+            ),
             vec![TypeExpr::Named(cranelisp_types::TypeRef::new(
                 None,
                 TypeName::from("Int"),
+                ReferenceScope::Enclosing,
             ))],
         ),
         expr: Box::new(Expr::Apply {
@@ -1653,6 +1729,7 @@ fn test_infer_match_product_type() {
                     type_expr: TypeExpr::Named(cranelisp_types::TypeRef::new(
                         None,
                         TypeName::from("Int"),
+                        ReferenceScope::Enclosing,
                     )),
                     span: Span::SYNTHETIC,
                 },
@@ -1661,6 +1738,7 @@ fn test_infer_match_product_type() {
                     type_expr: TypeExpr::Named(cranelisp_types::TypeRef::new(
                         None,
                         TypeName::from("Int"),
+                        ReferenceScope::Enclosing,
                     )),
                     span: Span::SYNTHETIC,
                 },
@@ -1694,7 +1772,11 @@ fn test_infer_match_product_type() {
         }),
         arms: vec![MatchArm {
             pattern: Pattern::Constructor {
-                name: cranelisp_types::SymbolRef::new(None, Symbol::from("Point")),
+                name: cranelisp_types::SymbolRef::new(
+                    None,
+                    Symbol::from("Point"),
+                    ReferenceScope::Enclosing,
+                ),
                 bindings: vec![Symbol::from("a"), Symbol::from("b")],
                 span: span(520, 530),
             },
@@ -2043,6 +2125,7 @@ fn test_infer_vec_lit_as_function_return() {
             Some(TypeExpr::Named(cranelisp_types::TypeRef::new(
                 None,
                 TypeName::from("Int"),
+                ReferenceScope::Enclosing,
             ))),
         )],
         body: Box::new(Expr::VecLit {
@@ -2300,7 +2383,7 @@ fn test_resolve_primitive_extern_classifies_as_builtin() {
 
 /// Register a constrained function "cfn" in the current module for testing.
 fn register_constrained_fn(tc: &mut TestFixture) {
-    use cranelisp_types::{ConstrainedMeta, DefnVariant};
+    use cranelisp_types::DefnVariant;
 
     let a_var = tc.fresh_var();
     let a_id = match &a_var {
@@ -2314,10 +2397,13 @@ fn register_constrained_fn(tc: &mut TestFixture) {
             let mut c = HashMap::new();
             c.insert(
                 a_id,
-                vec![cranelisp_types::FQTraitName::new(
-                    cranelisp_types::ModuleFullPath::from("test"),
-                    cranelisp_types::TraitName::from("Num"),
-                )],
+                vec![cranelisp_types::TraitBound {
+                    trait_name: cranelisp_types::FQTraitName::new(
+                        cranelisp_types::ModuleFullPath::from("test"),
+                        cranelisp_types::TraitName::from("Num"),
+                    ),
+                    binding: None,
+                }],
             );
             c
         },
@@ -2349,7 +2435,7 @@ fn register_constrained_fn(tc: &mut TestFixture) {
                 },
                 span: Span::SYNTHETIC,
             }),
-            TemplateKind::Constrained(Box::new(ConstrainedMeta::new(scheme.constraints.clone()))),
+            TemplateKind::Constrained,
             Vec::new(),
             Visibility::Public,
         )
@@ -2765,10 +2851,15 @@ fn register_eq_and_display_traits(tc: &mut TestFixture) {
     // circuits to BuiltinFn), but a valid Defn must be registered.
     let mk_eq_impl = |target: &str, prim: &str| TraitImpl {
         head_con_var: None,
-        trait_name: cranelisp_types::TraitRef::new(None, TraitName::from("Eq")),
+        trait_name: cranelisp_types::TraitRef::new(
+            None,
+            TraitName::from("Eq"),
+            ReferenceScope::Enclosing,
+        ),
         target: cranelisp_types::TypeExpr::Named(cranelisp_types::TypeRef::new(
             None,
             TypeName::from(target),
+            ReferenceScope::Enclosing,
         )),
         type_constraints: vec![],
         methods: vec![Defn {
@@ -2804,10 +2895,15 @@ fn register_eq_and_display_traits(tc: &mut TestFixture) {
     tc.register_trait_decl_self(&display_decl).unwrap();
     let show_int_impl = TraitImpl {
         head_con_var: None,
-        trait_name: cranelisp_types::TraitRef::new(None, TraitName::from("Display")),
+        trait_name: cranelisp_types::TraitRef::new(
+            None,
+            TraitName::from("Display"),
+            ReferenceScope::Enclosing,
+        ),
         target: cranelisp_types::TypeExpr::Named(cranelisp_types::TypeRef::new(
             None,
             TypeName::from("Int"),
+            ReferenceScope::Enclosing,
         )),
         type_constraints: vec![],
         methods: vec![Defn {
@@ -3556,7 +3652,11 @@ fn dotted_pattern_under_ambiguous_type_parent_is_rejected_listing_parents() {
         arms: vec![
             arm(
                 Pattern::Constructor {
-                    name: cranelisp_types::SymbolRef::new(None, Symbol::from("DotBox.DotC")),
+                    name: cranelisp_types::SymbolRef::new(
+                        None,
+                        Symbol::from("DotBox.DotC"),
+                        ReferenceScope::Enclosing,
+                    ),
                     bindings: vec![],
                     span: span(29, 40),
                 },
@@ -3648,7 +3748,11 @@ fn dotted_pattern_under_type_parent_contested_by_constructor_resolves() {
         arms: vec![
             MatchArm {
                 pattern: Pattern::Constructor {
-                    name: cranelisp_types::SymbolRef::new(None, Symbol::from("Qtok.Qa")),
+                    name: cranelisp_types::SymbolRef::new(
+                        None,
+                        Symbol::from("Qtok.Qa"),
+                        ReferenceScope::Enclosing,
+                    ),
                     bindings: vec![Symbol::from("n")],
                     span: span(11, 22),
                 },
@@ -3700,7 +3804,11 @@ fn infer_match_on_contested_qtok(arms: &[(&str, &[&str])]) -> Result<Type, Strin
             };
             MatchArm {
                 pattern: Pattern::Constructor {
-                    name: cranelisp_types::SymbolRef::new(None, Symbol::from(*head)),
+                    name: cranelisp_types::SymbolRef::new(
+                        None,
+                        Symbol::from(*head),
+                        ReferenceScope::Enclosing,
+                    ),
                     bindings: bindings.iter().map(|b| Symbol::from(*b)).collect(),
                     span: span(at, at + 12),
                 },
@@ -3802,6 +3910,268 @@ fn mismatch_names_the_requirement_expected_and_the_value_got() {
         assert!(
             err.message().contains(&want),
             "{site}: want `{want}`, got: {err:?}"
+        );
+    }
+}
+
+// ---- A `fn` parameter's annotation (inference §4.6, defect L1) ----
+
+const LAMBDA_DISP: &str = "(deftrait Disp (disp [x] primitives/Int))\n\
+     (deftrait Show2 (show2 [x] primitives/Int))\n\
+     (impl Disp primitives/Int (defn disp [x] x))\n\
+     (impl Show2 primitives/Int (defn show2 [x] x))\n\
+     (deftype NS Ns)\n";
+
+fn check_lambda_source(source: &str) -> (TestFixture, Result<(), CranelispError>) {
+    let mut tc = crate::traits::test_helpers::tc_with_prims();
+    let forms = cranelisp_frontend::build_forms(
+        &cranelisp_frontend::parse(&format!("{LAMBDA_DISP}{source}")).expect("parse"),
+    )
+    .expect("build");
+    let result = tc.check_program_self(&forms).map(|_| ());
+    (tc, result)
+}
+
+// spec: spec/04-expressions.md §4.5.2; spec/03-types.md §3.9.3 — inference
+// §4.6: a single trait annotation, a stacked run and a qualified spelling on
+// a `fn` parameter each constrain it, applied in place at `Int`.
+#[test]
+fn a_fn_parameter_trait_annotation_constrains_the_parameter() {
+    for source in [
+        "(defn f [] ((fn [:Disp y] (disp y)) 3))",
+        "(defn f [] ((fn [:Disp :Show2 y] (primitives/add-i64 (disp y) (show2 y))) 3))",
+        "(defn f [] ((fn [:test/Disp y] (disp y)) 3))",
+    ] {
+        let (_, result) = check_lambda_source(source);
+        result.unwrap_or_else(|error| panic!("{source}: {}", error.message()));
+    }
+}
+
+// spec: spec/03-types.md §3.3.2 MUST (b) — inference §4.6: a bounded `fn`
+// parameter is held abstract in the lambda's body; the control uses it
+// through the trait.
+#[test]
+fn a_fn_body_that_narrows_a_bounded_parameter_is_refused() {
+    let (_, result) =
+        check_lambda_source("(defn f [] ((fn [:Disp y] (primitives/add-i64 y 1)) 3))");
+    assert!(result.is_err(), "y is held abstract over Disp");
+    let (_, control) = check_lambda_source("(defn f [] ((fn [:Disp y] (disp y)) 3))");
+    control.expect("y used through Disp");
+}
+
+// spec: spec/04-expressions.md §4.5.2 — inference §4.6: a bound pinned by an
+// in-place application is judged at settlement, at the lambda, naming the
+// trait, the type and the parameter.
+#[test]
+fn a_pinned_fn_parameter_bound_is_judged_at_the_lambda() {
+    let source = "(defn f [] ((fn [:Disp y] 7) Ns))";
+    let (_, result) = check_lambda_source(source);
+    let error = result.expect_err("NS has no Disp");
+    let message = error.message();
+    assert!(
+        message.contains("Disp") && message.contains("NS") && message.contains("`y`"),
+        "{message}"
+    );
+    let at = (LAMBDA_DISP.len() + source.find("(fn").expect("lambda")) as u32;
+    assert_eq!(error.span().start, at, "{message}");
+}
+
+// spec: spec/03-types.md §3.3.2 — inference §4.6: a lambda is not a
+// generalisation boundary, so a quantified bounded `fn` parameter lifts its
+// bound into the enclosing definition's scheme. The body does not use the
+// trait, so only the annotation can put the bound there.
+#[test]
+fn a_quantified_fn_parameter_bound_joins_the_enclosing_scheme() {
+    let (tc, result) = check_lambda_source("(defn mk [] (fn [:Disp y] 7))");
+    result.expect("mk is constrained on Disp");
+    let scheme = tc
+        .symbol_table()
+        .get("mk")
+        .and_then(cranelisp_types::Binding::callable)
+        .expect("mk")
+        .arm
+        .scheme
+        .clone();
+    let traits: Vec<_> = scheme
+        .constraints
+        .values()
+        .flatten()
+        .map(|bound| bound.trait_name.name.to_string())
+        .collect();
+    assert_eq!(traits, vec!["Disp".to_string()], "{scheme:?}");
+}
+
+// ---- A bound type variable in a value annotation (traits §3.3.4, "checked") ----
+
+fn scheme_in(tc: &TestFixture, name: &str) -> cranelisp_types::Scheme {
+    tc.symbol_table()
+        .get(name)
+        .and_then(cranelisp_types::Binding::callable)
+        .unwrap_or_else(|| panic!("{name} is checked"))
+        .arm
+        .scheme
+        .clone()
+}
+
+// spec: spec/03-types.md §3.9.4, §3.3.3 MUST (c) — traits §3.3.7 bound
+// resolver: in a value annotation a bound on a subject that stays a variable
+// is accepted and changes no type; nothing joins the definition's bounds.
+#[test]
+fn a_value_annotation_bound_on_a_variable_subject_changes_no_type() {
+    let (tc, result) =
+        check_lambda_source("(defn idf [:a x] x)\n(defn f [] :(Fn [:Disp b] b) idf)");
+    result.unwrap_or_else(|error| panic!("{}", error.message()));
+    let scheme = scheme_in(&tc, "f");
+    assert!(scheme.constraints.is_empty(), "{scheme:?}");
+    assert!(
+        matches!(&scheme.ty, Type::Fn(params, ret)
+            if params.is_empty() && matches!(&**ret, Type::Fn(inner, out)
+                if matches!(inner.as_slice(), [Type::Var(a)] if **out == Type::Var(*a)))),
+        "{scheme:?}"
+    );
+}
+
+// spec: spec/03-types.md §3.9.4, §3.3.3 MUST (c) — traits §3.3.7 bound
+// resolver: in a value annotation a bound on a subject that settles to a
+// nominal type with no impl is refused at the annotation, naming the trait,
+// the type and the written variable. Its control settles at `Int`, which
+// implements `Disp`.
+#[test]
+fn a_value_annotation_bound_on_a_nominal_subject_without_an_impl_is_refused() {
+    let source = "(defn f [] :(Fn [:Disp b] primitives/Int) (fn [:NS y] 7))";
+    let (_, result) = check_lambda_source(source);
+    let error = result.expect_err("NS has no Disp");
+    let message = error.message();
+    assert!(
+        message.contains("Disp") && message.contains("NS") && message.contains("`b`"),
+        "{message}"
+    );
+    let at = (LAMBDA_DISP.len() + source.find(":(Fn").expect("annotation")) as u32;
+    assert_eq!(error.span().start, at, "{message}");
+
+    let (_, control) = check_lambda_source(
+        "(defn f [] :(Fn [:Disp b] primitives/Int) (fn [:primitives/Int y] y))",
+    );
+    control.unwrap_or_else(|error| panic!("{}", error.message()));
+}
+
+// spec: spec/03-types.md §3.9; spec/04-expressions.md §4.9 — a value
+// annotation on a trait-method callee checks the callee's type and keeps the
+// call's dispatch: the call records the instance, as the unannotated call does.
+#[test]
+fn an_annotated_trait_method_callee_dispatches_to_its_instance() {
+    let mut tc = crate::program::test_support::tc_with_prims();
+    let source = "(deftype IntBox (IB [:primitives/Int v]))\n\
+                  (deftrait Sz (sz [x] primitives/Int))\n\
+                  (impl Sz IntBox (defn sz [x] 5))\n\
+                  (defn m [] (:(Fn [IntBox] primitives/Int) sz (IB 0)))";
+    let forms =
+        cranelisp_frontend::build_forms(&cranelisp_frontend::parse(source).unwrap()).unwrap();
+    tc.check_program_self(&forms).expect("checks");
+    let call = tc
+        .annotated_resolutions()
+        .into_values()
+        .find(|resolution| matches!(resolution, ResolvedCall::TraitMethod { .. }))
+        .unwrap_or_else(|| {
+            panic!(
+                "the annotated call dispatches: {:?}",
+                tc.annotated_resolutions()
+            )
+        });
+    let ResolvedCall::TraitMethod {
+        method_name,
+        impl_type,
+        ..
+    } = call
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        (method_name.as_ref(), impl_type.name.as_ref()),
+        ("sz", "IntBox")
+    );
+}
+
+// spec: spec/03-types.md §3.6.6 — a constrained function used as a value is
+// refused when its user is checked in the same cluster, as it is in a later
+// one: the refusal reads the definition's constrained scheme, which a
+// same-cluster definition has before its publication. Control: a call.
+#[test]
+fn a_constrained_function_used_as_a_value_in_its_own_cluster_is_refused() {
+    let prelude = "(deftrait Disp (disp [x] primitives/Int))\n\
+                   (impl Disp primitives/Int (defn disp [x] x))\n\
+                   (defn f [:Disp x] (disp x))\n\
+                   (defn ap [g x] (g x))\n";
+    for (user, refused) in [
+        ("(defn m [] (f 3))", false),
+        ("(defn m [] (let [g f] (g 3)))", true),
+        ("(defn m [] (ap f 3))", true),
+    ] {
+        let mut tc = crate::program::test_support::tc_with_prims();
+        let source = format!("{prelude}{user}");
+        let forms =
+            cranelisp_frontend::build_forms(&cranelisp_frontend::parse(&source).unwrap()).unwrap();
+        let result = tc.check_program_self(&forms);
+        if refused {
+            let message = result.expect_err(user).message().to_string();
+            assert!(
+                message.contains("constrained function 'f' cannot be used as a value"),
+                "{user}: {message}"
+            );
+        } else {
+            result.unwrap_or_else(|error| panic!("{user}: {}", error.message()));
+        }
+    }
+}
+
+// spec: spec/05-definitions.md §5.1.2 — use-site-candidate-selection "The value
+// role": a family under a value annotation is a value use, refused at the
+// family as one, not an internal error. Control: the call.
+#[test]
+fn an_annotated_overload_family_in_value_position_is_refused_as_a_value() {
+    let pick = "(defn pick ([:primitives/Int x] 41) ([:primitives/Bool x] 73))\n";
+    for (user, refused) in [
+        ("(defn m [] (pick 1))", false),
+        (
+            "(defn m [] ((:(Fn [primitives/Int] primitives/Int) pick) 1))",
+            true,
+        ),
+    ] {
+        let mut tc = crate::program::test_support::tc_with_prims();
+        let source = format!("{pick}{user}");
+        let forms =
+            cranelisp_frontend::build_forms(&cranelisp_frontend::parse(&source).unwrap()).unwrap();
+        let result = tc.check_program_self(&forms);
+        if refused {
+            let error = result.expect_err(user);
+            let message = error.message().to_string();
+            assert!(
+                message.contains("cannot be used as a value") && message.contains("pick"),
+                "{user}: {message}"
+            );
+            assert!(!message.contains("internal"), "{user}: {message}");
+        } else {
+            result.unwrap_or_else(|error| panic!("{user}: {}", error.message()));
+        }
+    }
+}
+
+// spec: spec/06-pattern-matching.md §6.4.1 — a pattern's mismatch names the
+// scrutinee's type as the one expected, at a constructor pattern with fields
+// and at a nullary one (the reading's requirement sites keep the roles).
+#[test]
+fn a_pattern_mismatch_expects_the_scrutinees_type() {
+    for (label, body) in [
+        ("fields", "(match 1 [(Bx v) v])"),
+        ("nullary", "(match 1 [Nn 0 _ 1])"),
+    ] {
+        let source = format!(
+            "(deftype (Box a) (Bx [:a v]))\n(deftype (Opt a) Nn (Sm [:a v]))\n(defn f [] {body})"
+        );
+        let (message, _) = crate::program::dispatch_test_support::refusal(&source);
+        assert!(
+            message.contains("expected primitives/Int, got"),
+            "{label}: {message}"
         );
     }
 }

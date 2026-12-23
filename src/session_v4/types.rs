@@ -6,8 +6,10 @@
 // the worker-count clamp). Zero session-state dependency — all are `&self`-free
 // or operate on borrowed args. Moved verbatim from `session_v4.rs` (S87 §2.1).
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+use crate::source_text::{ReadSource, SourceText};
 use cranelisp_types::{
     CodegenBehaviour, CranelispError, ErrorLocation, FQSymbol, ModuleFullPath, Sexp, Span, Symbol,
     TopLevel, Type, Warning, WrittenTraitImpl,
@@ -139,7 +141,7 @@ pub enum EvalResult {
         warnings: Vec<Warning>,
     },
     /// A syntactically bare polymorphic value whose type is known but which
-    /// cannot be executed because its `__expr` wrapper is a slot-less
+    /// cannot be executed because its `(expression)` wrapper is a slot-less
     /// template. The REPL renders the authored value form by introspection;
     /// no runtime word or program-result owner is fabricated.
     DisplayValue {
@@ -157,7 +159,44 @@ pub enum EvalResult {
 #[derive(Default)]
 pub(crate) struct TurnDefinitions {
     rows: Vec<TurnDefinition>,
+    /// The declarations (`import`, `export`, `mod`, `platform`) installed on
+    /// the module's table, by Pass 0 or the prologue.
+    declarations: Declarations,
+    /// Each macro checkpoint the turn's walk published, in publication
+    /// order, with the macro's state before it
+    /// (`design/int/s130-src-defects.md` §11.3).
+    checkpoints: Vec<crate::process_form::RecordedCheckpoint>,
+    /// Where the unit's check refused, among its kept forms, when the walk
+    /// completed and the check did not (§11.4).
+    check_refused_at: Option<usize>,
+    /// Each child the unit's own `mod` forms declared.
+    children: Vec<DeclaredChild>,
+    /// Each child whose body the turn wrote and that stands failed: declared,
+    /// and not driven (`design/int/s130-src-defects.md` §35, *A typed form*).
+    failed_children: std::collections::BTreeSet<ModuleFullPath>,
 }
+
+/// One child a unit's `mod` declared on sight, with what a refusal needs to
+/// leave no trace of it (`design/int/s130-src-defects.md` §33).
+pub(crate) struct DeclaredChild {
+    pub(crate) decl: cranelisp_types::ModDecl,
+    /// The parent's declaration of the name before the unit, if it had one.
+    pub(crate) before: Option<cranelisp_types::ModDecl>,
+    /// The drive of the child answered ready in this unit.
+    completed: bool,
+}
+
+impl DeclaredChild {
+    /// The declaration as the turn's record holds it.
+    pub(crate) fn declaration(decl: &cranelisp_types::ModDecl) -> (u32, u32, String) {
+        (decl.span.start, decl.span.end, format!("mod {}", decl.name))
+    }
+}
+
+/// The declaration forms a turn installed, each by its place and its text. A
+/// form tried again, and a `mod` recorded on sight and then handled, is one
+/// declaration.
+pub(crate) type Declarations = std::collections::BTreeSet<(u32, u32, String)>;
 
 struct TurnDefinition {
     identity: BuiltIdentity,
@@ -165,6 +204,103 @@ struct TurnDefinition {
 }
 
 impl TurnDefinitions {
+    /// Each of `declarations` was installed on the module's table.
+    pub(crate) fn declare(&mut self, declarations: Declarations) {
+        self.declarations.extend(declarations);
+    }
+
+    /// The unit declares `decl`, where its parent held `before`. A retry sees
+    /// the form again; the first sight holds what was there before the unit.
+    pub(crate) fn declare_child(
+        &mut self,
+        decl: &cranelisp_types::ModDecl,
+        before: Option<cranelisp_types::ModDecl>,
+    ) {
+        self.declarations.insert(DeclaredChild::declaration(decl));
+        if self.child(&decl.name).is_none() {
+            self.children.push(DeclaredChild {
+                decl: decl.clone(),
+                before,
+                completed: false,
+            });
+        }
+    }
+
+    fn child(&mut self, name: &cranelisp_types::ModuleName) -> Option<&mut DeclaredChild> {
+        self.children
+            .iter_mut()
+            .find(|child| child.decl.name == *name)
+    }
+
+    /// `child`, whose body the turn wrote, stands failed: the unit declares it.
+    pub(crate) fn accept_failed_child(&mut self, child: ModuleFullPath) {
+        self.failed_children.insert(child);
+    }
+
+    pub(crate) fn accepts_failed_child(&self, child: &ModuleFullPath) -> bool {
+        self.failed_children.contains(child)
+    }
+
+    /// The drive of `name` answered ready; a child another unit declared is
+    /// not this unit's.
+    pub(crate) fn child_completed(&mut self, name: &cranelisp_types::ModuleName) {
+        if let Some(child) = self.child(name) {
+            child.completed = true;
+        }
+    }
+
+    /// The unit was refused: take each child it declared whose `mod` did not
+    /// complete. The turn did not declare it.
+    pub(crate) fn take_refused_children(&mut self) -> Vec<DeclaredChild> {
+        let (kept, refused): (Vec<_>, Vec<_>) = std::mem::take(&mut self.children)
+            .into_iter()
+            .partition(|child| child.completed);
+        self.children = kept;
+        for child in &refused {
+            self.declarations
+                .remove(&DeclaredChild::declaration(&child.decl));
+        }
+        refused
+    }
+
+    /// Record a checkpoint the walk published at `position` among the kept
+    /// forms. One turn publishes a name once, so a name already recorded
+    /// keeps its first record, whose prior state is the turn's start.
+    pub(crate) fn record_checkpoint(
+        &mut self,
+        checkpoint: crate::process_form::RecordedCheckpoint,
+    ) {
+        if !self
+            .checkpoints
+            .iter()
+            .any(|recorded| recorded.name() == checkpoint.name())
+        {
+            self.checkpoints.push(checkpoint);
+        }
+    }
+
+    /// The checkpoints recorded so far, in publication order, leaving none.
+    pub(crate) fn take_checkpoints(&mut self) -> Vec<crate::process_form::RecordedCheckpoint> {
+        std::mem::take(&mut self.checkpoints)
+    }
+
+    /// The unit's check refused at `position` among its kept forms.
+    pub(crate) fn refuse_check_at(&mut self, position: usize) {
+        self.check_refused_at = Some(position);
+    }
+
+    /// Where the unit's check refused, if it did.
+    pub(crate) fn check_refused_at(&self) -> Option<usize> {
+        self.check_refused_at
+    }
+
+    /// Drop the row of a definition the turn withdrew: the turn did not
+    /// install it.
+    pub(crate) fn forget(&mut self, symbol: &FQSymbol) {
+        self.rows
+            .retain(|row| !matches!(&row.identity, BuiltIdentity::Keyed(keyed) if keyed == symbol));
+    }
+
     pub(crate) fn record(&mut self, identity: BuiltIdentity, published: bool) {
         if let Some(existing) = self.rows.iter_mut().find(|row| row.identity == identity) {
             existing.published |= published;
@@ -222,6 +358,242 @@ impl TurnDefinitions {
                 BuiltIdentity::Impl(_) => None,
             })
             .collect()
+    }
+}
+
+/// One root's saved file as a reload plan read it, once: the read's result
+/// with its parse, and the source state that read implies
+/// (`design/int/s130-src-defects.md` §2). The plan's declaration phase makes
+/// it and the root's rebuild consumes it, so the declarations and the rebuilt
+/// body come from one text.
+#[derive(Debug)]
+pub(crate) struct SavedText {
+    /// `None` when there is no file: it is missing, or the text was kept.
+    pub(crate) state: Option<crate::watch::FileState>,
+    pub(crate) read: std::io::Result<(
+        std::sync::Arc<SourceText>,
+        Result<ReadSource, CranelispError>,
+    )>,
+}
+
+impl SavedText {
+    pub(crate) fn read(file: &std::path::Path) -> Self {
+        let read = std::fs::read_to_string(file);
+        let state = crate::watch::FileState::of_read(&read);
+        let read = read.map(|text| {
+            let text = SourceText::of_file(file, text);
+            (std::sync::Arc::clone(&text), text.read())
+        });
+        SavedText { state, read }
+    }
+
+    /// The text `module` is compiled from, each inline `mod` in it moved to its
+    /// child's own file (`design/int/s130-src-defects.md` §35), and the loaded
+    /// children whose files that changed.
+    pub(crate) fn settled(
+        self,
+        shared: &super::SharedState,
+        module: &ModuleFullPath,
+        file: &std::path::Path,
+    ) -> (Self, Vec<(ModuleFullPath, std::path::PathBuf)>) {
+        let Ok((source, Ok(_))) = &self.read else {
+            return (self, Vec::new());
+        };
+        match shared.settle_inline_mods(module, file, source.as_str().to_string()) {
+            Ok(settled) => {
+                let text = SourceText::of_file(file, settled.text);
+                let read = Ok((std::sync::Arc::clone(&text), text.read()));
+                let state = settled.state;
+                (
+                    SavedText {
+                        state: Some(state),
+                        read,
+                    },
+                    settled.loaded,
+                )
+            }
+            Err(error) => {
+                let read = Ok((std::sync::Arc::clone(source), Err(error)));
+                (
+                    SavedText {
+                        state: self.state,
+                        read,
+                    },
+                    Vec::new(),
+                )
+            }
+        }
+    }
+
+    /// The parsed forms, when the file was read and parsed.
+    pub(crate) fn parsed(&self) -> Option<&[Sexp]> {
+        match &self.read {
+            Ok((_, Ok(source))) => Some(source.forms()),
+            _ => None,
+        }
+    }
+}
+
+/// The source of a module whose file is missing, kept from the reload that first
+/// displaces its table until a rebuild of it succeeds
+/// (`design/int/s130-src-defects.md` §23.8).
+#[derive(Debug)]
+pub(crate) struct UnsavedText {
+    /// The text a save would have written, or why it could not be rendered.
+    source: Result<String, String>,
+    /// The names of the saved files whose reloads displaced the module.
+    saves: BTreeSet<String>,
+}
+
+impl UnsavedText {
+    pub(crate) fn new(source: Result<String, String>) -> Self {
+        UnsavedText {
+            source,
+            saves: BTreeSet::new(),
+        }
+    }
+
+    pub(crate) fn reloaded_for(&mut self, saves: &[(ModuleFullPath, std::path::PathBuf)]) {
+        self.saves.extend(
+            saves
+                .iter()
+                .map(|(module, file)| file_display_name(file, module).to_string()),
+        );
+    }
+
+    /// Why the module stands failed when a rebuild from this text fails.
+    pub(crate) fn failure_cause(&self) -> FailureCause {
+        match &self.source {
+            Ok(_) => FailureCause::Unsaved(self.saves.iter().cloned().collect()),
+            Err(reason) => FailureCause::SourceUnavailable(reason.clone()),
+        }
+    }
+
+    /// The text as a rebuild reads a saved file's. It implies no state of a
+    /// file, and its errors name none.
+    pub(crate) fn read(&self) -> Result<SavedText, CranelispError> {
+        match &self.source {
+            Ok(source) => {
+                let text = SourceText::of_input(source);
+                Ok(SavedText {
+                    state: None,
+                    read: Ok((std::sync::Arc::clone(&text), text.read())),
+                })
+            }
+            Err(reason) => Err(CranelispError::ModuleError {
+                message: reason.clone(),
+                location: ErrorLocation::from_span(Span::SYNTHETIC),
+            }),
+        }
+    }
+}
+
+/// What one REPL turn installed, across all its units: every definition a
+/// unit published, a macro checkpoint included, and every declaration that was
+/// recorded (`design/int/session-persistence.md` §1.1). The session
+/// regenerates its backing file from it once, at the turn's end, whatever the
+/// answer; the answer's formatter confirms its definitions from it.
+#[derive(Debug, Default)]
+pub(crate) struct TurnRecord {
+    installed: Vec<FQSymbol>,
+    declarations: Declarations,
+}
+
+impl TurnRecord {
+    /// Record every definition `unit` published, in emitted order, and any
+    /// declaration it installed.
+    pub(crate) fn absorb(&mut self, unit: &TurnDefinitions) {
+        self.declarations.extend(unit.declarations.iter().cloned());
+        for symbol in unit.published_symbols() {
+            if !self.installed.contains(&symbol) {
+                self.installed.push(symbol);
+            }
+        }
+    }
+
+    /// Add what a later part of the same turn installed.
+    pub(crate) fn merge(&mut self, later: TurnRecord) {
+        self.declarations.extend(later.declarations);
+        for symbol in later.installed {
+            if !self.installed.contains(&symbol) {
+                self.installed.push(symbol);
+            }
+        }
+    }
+
+    pub(crate) fn installed_anything(&self) -> bool {
+        !self.declarations.is_empty() || !self.installed.is_empty()
+    }
+
+    /// What of the turn a failed save loses, as REPL §15.1 words it, with its
+    /// pronoun.
+    pub(crate) fn unsaved(&self) -> (&'static str, &'static str) {
+        unsaved_words(self.installed.len(), self.declarations.len())
+    }
+
+    /// The declarations the turn installed.
+    pub(crate) fn declarations(&self) -> &Declarations {
+        &self.declarations
+    }
+
+    /// The definitions the turn installed, in emitted order.
+    pub(crate) fn installed(&self) -> &[FQSymbol] {
+        &self.installed
+    }
+}
+
+/// The words for `definitions` and `declarations` that are not saved, and
+/// their pronoun (`repl/spec/15-session-persistence.md` §15.1).
+fn unsaved_words(definitions: usize, declarations: usize) -> (&'static str, &'static str) {
+    match (definitions, declarations) {
+        (0, 1) => ("the declaration is not saved", "it"),
+        (0 | 1, 0) => ("the definition is not saved", "it"),
+        (0, _) => ("the declarations are not saved", "them"),
+        (_, 0) => ("the definitions are not saved", "them"),
+        (_, _) => ("the definitions and declarations are not saved", "them"),
+    }
+}
+
+/// What a module's file is written from (`design/int/s130-src-defects.md`
+/// §32, *One held text*): the text that last compiled or was written, with
+/// the declarations typed since, and what is owed to the file.
+#[derive(Debug, Default)]
+pub(crate) struct HeldText {
+    /// The registration the text was taken from.
+    pub(crate) from: Option<std::sync::Arc<SourceText>>,
+    /// The text, or `None` while the module has none the session accepted:
+    /// it never compiled, and its file could not be read.
+    pub(crate) text: Option<String>,
+    /// The file's text as the session last accepted it: read and compiled,
+    /// or written from the held text or the table.
+    pub(crate) accepted: Option<String>,
+    /// The definitions whose write has failed since the last that worked.
+    pub(crate) definitions: BTreeSet<FQSymbol>,
+    /// The declarations owed: the turns', and each typed child's `mod`.
+    pub(crate) declarations: Declarations,
+    pub(crate) mods: Vec<cranelisp_types::ModDecl>,
+    /// This turn owed something to the file.
+    pub(crate) fresh: bool,
+}
+
+impl HeldText {
+    pub(crate) fn owes(&self) -> bool {
+        !(self.definitions.is_empty() && self.declarations.is_empty() && self.mods.is_empty())
+    }
+
+    /// The error's words for everything owed.
+    pub(crate) fn unsaved(&self) -> (&'static str, &'static str) {
+        unsaved_words(
+            self.definitions.len(),
+            self.declarations.len() + self.mods.len(),
+        )
+    }
+
+    /// The file holds what is owed.
+    pub(crate) fn paid(&mut self) {
+        self.definitions.clear();
+        self.declarations.clear();
+        self.mods.clear();
     }
 }
 
@@ -550,7 +922,10 @@ mod eval_result_tests {
             cranelisp_types::FQTraitName::new("prelude".into(), "Show".into()),
             cranelisp_types::FQTypeName::new(type_home.into(), type_name.into()),
             "user".into(),
-            vec![cranelisp_types::Symbol::from("show")],
+            vec![cranelisp_types::ImplMethod {
+                name: cranelisp_types::Symbol::from("show"),
+                source: cranelisp_types::ImplMethodSource::Written,
+            }],
             cranelisp_types::Visibility::Public,
             label.into(),
         )
@@ -760,6 +1135,41 @@ mod eval_result_tests {
         val.release_program_result();
         assert!(take_events().is_empty());
     }
+
+    // spec: repl/spec/15-session-persistence.md §15.1 — the turn regenerates
+    // from what every unit installed, whatever the last unit answered (L-7).
+    #[test]
+    fn turn_record_holds_every_units_published_definitions() {
+        let symbol = |name: &str| FQSymbol {
+            module: ModuleFullPath::from("user"),
+            symbol: cranelisp_types::Symbol::from(name),
+        };
+        let mut record = TurnRecord::default();
+        assert!(
+            !record.installed_anything(),
+            "a fresh turn installed nothing"
+        );
+
+        let mut first = TurnDefinitions::default();
+        first.record(BuiltIdentity::Keyed(symbol("a")), true);
+        first.record(BuiltIdentity::Keyed(symbol("refused")), false);
+        record.absorb(&first);
+        // A later unit (the value `5` of `(defn a [] 1) 5`) installs nothing.
+        record.absorb(&TurnDefinitions::default());
+        let mut again = TurnDefinitions::default();
+        again.record(BuiltIdentity::Keyed(symbol("a")), true);
+        again.record(BuiltIdentity::Keyed(symbol("b")), true);
+        record.absorb(&again);
+
+        assert_eq!(record.installed(), &[symbol("a"), symbol("b")]);
+        assert!(record.installed_anything());
+
+        let mut unit = TurnDefinitions::default();
+        unit.declare(Declarations::from([(0, 9, "import".to_string())]));
+        let mut declared = TurnRecord::default();
+        declared.absorb(&unit);
+        assert!(declared.installed_anything() && declared.installed().is_empty());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -867,6 +1277,14 @@ pub struct Introspection {
     /// expansion defined, before `impl` identities settle (binary clean §4.4,
     /// a re-entry that drops a definition). Empty for a written definition.
     pub(crate) entry_keys: Vec<EntryKey>,
+    /// The form this record held before a different form replaced it, kept
+    /// until a save writes the module or a reload reads it: the form a save
+    /// finds in the file for an entry respelled or taken over by a macro call
+    /// (`design/int/s130-src-defects.md` §22.3).
+    pub(crate) superseded: Option<Sexp>,
+    /// The record's text was typed since the module's file was last written
+    /// or read, so a save writes it over an equal form (§22.4, *As built*).
+    pub(crate) retyped: bool,
 }
 
 impl Introspection {
@@ -896,6 +1314,16 @@ impl Introspection {
             (Some(own), Some(fence)) if fence >= own => Some(fence.just_after()),
             _ => position,
         };
+        // The form replaced is the file's until a save writes the module or
+        // a reload reads it again (`CompilerSession::file_read_or_written`).
+        if let Some(old) = &self.sexp {
+            self.retyped = true;
+            if self.superseded.is_none()
+                && staged.sexp.as_ref().map(Sexp::format_flat) != Some(old.format_flat())
+            {
+                self.superseded = Some(old.clone());
+            }
+        }
         self.source = staged.source;
         self.sexp = staged.sexp;
         self.expanded = staged.expanded;
@@ -959,6 +1387,11 @@ impl AuthoredPosition {
         }
     }
 
+    /// Whether the form was read from the module's file.
+    pub(crate) fn is_file(self) -> bool {
+        matches!(self.base, PositionBase::File(_))
+    }
+
     /// The position immediately after this one, before any later form.
     pub(crate) fn just_after(self) -> Self {
         AuthoredPosition {
@@ -1014,6 +1447,28 @@ impl MacroCall {
     pub(crate) fn macro_name(&self) -> &FQSymbol {
         &self.macro_name
     }
+
+    /// The call as text: the canonical macro and its arguments, so two
+    /// spellings of one call have one text.
+    pub(crate) fn text(&self) -> String {
+        let mut text = format!("({}", self.macro_name);
+        for argument in &self.arguments {
+            text.push(' ');
+            text.push_str(argument);
+        }
+        text.push(')');
+        text
+    }
+}
+
+/// Who asks for a missing file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Asked {
+    /// The failed module's text, by this form.
+    By(crate::scheduler::RequestKind),
+    /// The failed module's own file, which the module in this file still
+    /// imports.
+    StillImportedBy(std::path::PathBuf),
 }
 
 /// Why a module stands failed (`design/int/repl-lifecycle.md` §1.3.1). Each
@@ -1029,6 +1484,22 @@ pub(crate) enum FailureCause {
     /// not declare it, or has no source (`design/int/s127-module-load-drive.md`
     /// §2.1). The fix is never in the module's own file.
     Undeclared(UndeclaredAncestor),
+    /// The module has no file, and its kept text did not compile against the
+    /// saves with these names (`design/int/s130-src-defects.md` §23.8).
+    Unsaved(Vec<String>),
+    /// The module has no file, and its source could not be kept, for this
+    /// reason. No save brings it back.
+    SourceUnavailable(String),
+    /// A file is missing: `file`, of `module` (§32, *When a failed module is
+    /// tried again*).
+    Missing {
+        module: ModuleFullPath,
+        file: std::path::PathBuf,
+        asked: Asked,
+    },
+    /// The module is on this cycle of modules, first and last the same, which
+    /// a save of any member can end (`design/int/s130-src-defects.md` §25.2).
+    Cycle(Vec<ModuleFullPath>),
 }
 
 /// The ancestor that refused a module at the drive's step 5, and the segment
@@ -1087,6 +1558,11 @@ pub(crate) fn file_display_name<'a>(
     file.file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_else(|| module.as_ref())
+}
+
+/// The name a refusal gives a module that has no file.
+pub(crate) fn unsaved_display_name(module: &ModuleFullPath) -> String {
+    format!("{module} (not saved to a file)")
 }
 
 /// The outcome of a failed REPL startup's recovery

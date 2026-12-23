@@ -102,25 +102,31 @@ index in tombstones; code-page retention is the separate integration half of
 that same lifetime obligation. Manifest-backed platform slots share this index
 space and remain tied to descriptor order.
 
-**Decoded-table release.** `release_callable` removes one callable from a
-decoded, code-free `SymbolTable<(), ()>` and drops its claim without a
-tombstone, so a later mint may reissue the index. Existing tombstones stay.
-The receiver type admits no compiled owner, so no live table offers it.
-Integration's entry preload releases the bodies its from-source recompile
-restages under new slots (the `__expr` wrapper and minted instances) before
-`into_concrete`. The caller's obligation is that no code this process may
-load embeds a released index. Integration's argument that the preload meets
-it is
-[session transaction §8.2](../int/session-transaction.md#82-faithful-writes).
-Approved 2026-11-16 (S123 packet row P15).
+**Capacity.** A table has `GOT_TABLE_SIZE` slots, and a slot is not a
+callable symbol.
+
+- One slot goes to each concrete callable arm: a concrete function, each
+  arity of one, each macro clause, each constructor and accessor of a
+  non-generic type, each impl method, each extern, the REPL's expression
+  wrapper, and each instance. An instance is minted in the module that
+  demands it, and is private there whatever its template is. A template takes none.
+- A retirement holds its slot for as long as its table lives. A whole-file
+  rebuild and a startup compile from source begin an empty table.
+- A retirement is not persisted. A table decoded from a cache holds none,
+  so a retirement does not outlive the session that made it
+  ([boundary types, row TS-1](interfaces.md#a-retired-slot-is-not-persisted-row-ts-1)).
+- Exhaustion is a refused mint, `GotExhausted`, never a write past the
+  table. It names the key whose slot could not be minted, and it keeps its
+  kind to the binary, as `CheckError::ModuleCapacity` and
+  `CranelispError::ModuleCapacity`; the binary locates the diagnostic from
+  the key.
 
 **Whole-file rebuild.** Tombstones and claims are per table. A whole-source
 reload of a module installs a new, empty table that keeps the module's
 `GotTable`: the GOT base stays fixed for the module's lifetime, while slot
 claims, tombstones and every other table fact restart from the saved source.
 The new table may therefore reissue indices the displaced table published.
-REPL increments keep the per-table rule above. Approved 2026-09-29; the source
-implementation is in progress.
+REPL increments keep the per-table rule above. Approved 2026-09-29.
 
 Reissue is sound only while Binary/int holds two obligations:
 
@@ -153,10 +159,12 @@ slot-free drafts, validate the complete roster and mint its slots atomically;
 callers cannot bypass slot ownership by constructing pre-slotted drafts.
 
 Non-callable installation/removal and prior-free declaration discard remain
-narrow operations. Metadata-only `set_plain_callable_docstring` accepts a
-canonical local Plain callable in any legal lifecycle state. It changes only
-its docstring and normal mutation revision, not its slot, owner or state;
-candidate-only spellings are not mutable aliases.
+narrow operations. Metadata-only `set_function_docstring` accepts the canonical
+local binding of a written function: a Plain callable in any legal lifecycle
+state, or a declaration written with several signatures, whose docstring is the
+declaration's own. It changes only the docstring and normal mutation revision,
+not a slot, owner, arm or state; candidate-only spellings are not mutable
+aliases.
 
 Unpublished constructor/accessor replacement preserves candidate exposures.
 The dedicated template/concrete operations require the same synthetic identity,
@@ -246,6 +254,47 @@ concrete birth cannot inject an instance link. Install and restored-table
 validation reject a key/signature mismatch. No consumer recovers this relation
 from a written alias or a private backend label.
 
+**Placement as built, and its faults.** A template has no slot and no code. Each
+instance is a callable with one slot, in the table of the module that demanded it,
+under a key that does not name that module. Two modules that use `m/f` at `Int`
+therefore each compile and hold it. Three faults follow, each observed 2026-12-17:
+
+- a redefinition at the prompt reaches only the edited module's instances (cell XM1,
+  [binary design §23.5](../int/s130-src-defects.md#235-step-2-instances-held-by-another-module));
+- a wildcard import of two such modules is refused, because each exports the instance
+  under the same name;
+- the same body is compiled once for each user.
+
+**Ruled by the user, 2026-12-17 (Q-0069 A): one compiled copy of each instance, held
+by no module.** The placement in source stays until that work, which opens S131
+([ACT-1148](../../sprints/actions/ACT-1148-one-compiled-copy-of-each-instance.md)). Until
+then cell XM1 is carried red, no notice is given at a redefinition, the update of
+every holder (binary design §23.5, Route A) is not built, and nothing added records a
+holder for an instance. The design is not made. What it must respect, read from
+source:
+
+- *A module's persisted table, object and cache entry are a function of its own
+  source and its imports.* Its live table is not: a trait's home already holds the
+  discovery shells other modules wrote, which no snapshot persists
+  ([trait-impl cache carrier §5](trait-impl-cache-carrier.md#5-restore-time-contract-int)).
+  That pattern carries a record and no code, and its writer is one module, fixed by
+  source. An instance has many demanders and none is fixed by source.
+- *A holder chosen by arrival is not reproducible.* A second demander would bake the
+  first one's slot into its object, without importing it.
+- *A holder chosen by rule over the homes does not always exist.* `list/map` at
+  `option/Option` has a template and a type in two modules, neither of which imports
+  the other. Placing it in either makes that module's object depend on its users.
+- *So an instance is a unit of its own:* held by no module, keyed by its template and
+  types, with its own slot and its own stored artifact.
+- *An instance is not a name of any module.* No import carries one, wherever it lives.
+- *A bound that only an instance decides is a fact of the template.* It is judged for
+  each module that uses the template, by that module's import closure
+  ([row IB-1](interfaces.md#a-check-is-told-its-modules-import-closure-row-ib-1)). A
+  module that reuses an instance another made must still be judged.
+
+The `InstanceLink` names each instance's template; a second index from template to
+holders is not kept ([Principle 07](principles/07-single-source-of-truth.md)).
+
 ### 5.3 Declaration families
 
 One authored overloaded declaration owns documentation, source order and its
@@ -324,7 +373,18 @@ each back in the trait home's live table, latest first. A shell is therefore
 live but uncommitted from its staging until its cluster's publication or
 discard, codegen included, and a second staging of its key is refused in that
 time. Contract:
-[row SH-1](interfaces.md#an-impl-shell-is-published-with-its-cluster-row-sh-1). Cache restoration uses conflict-checked enrollment instead
+[row SH-1](interfaces.md#an-impl-shell-is-published-with-its-cluster-row-sh-1).
+
+**A rollback that cannot take its home's table is parked there.**
+`StagedImplShell::defer` parks it without taking the table, and the key stays
+reserved. Every writer that can reach the shell's key applies the parked
+rollback first, under the guard it already holds, so no write meets a pending
+rollback. `SymbolTable::roll_back_deferred_impl_shells` applies a table's parked
+rollbacks and returns each refusal; the binary calls it where its thread holds
+no table guard. A home table that is dropped takes its shells and their parked
+rollbacks with it.
+
+Cache restoration uses conflict-checked enrollment instead
 of the provisional staging operation. Mono bodies settle concrete; generic/HKT
 bodies remain templates until their concrete demand settles.
 

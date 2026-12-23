@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use cranelift_module::FuncId;
+use cranelift_module::{DataId, FuncId, Linkage, Module};
 
 use dashmap::DashMap;
 
@@ -412,6 +412,37 @@ where
             .and_then(|(home, e)| e.callable_got_slot().map(|slot| (home, slot)))
     }
 
+    /// Import `module_path`'s GOT into `module`: the data symbol that
+    /// module's own table answers. A module with no table is refused at
+    /// `span`; its symbol is never composed from its path, because a path
+    /// cannot say whether its slab is an exported one
+    /// (`design/backend/per-module-got.md` §5.2). The table's guard is
+    /// released on return, before the caller emits anything.
+    pub(crate) fn import_module_got<M: Module>(
+        &self,
+        module: &mut M,
+        module_path: &ModuleFullPath,
+        span: Span,
+    ) -> Result<DataId, CranelispError> {
+        let refuse = |message: String| CranelispError::CodegenError {
+            message,
+            location: ErrorLocation::from_span(span),
+        };
+        let symbol = self
+            .symbol_tables
+            .get(module_path)
+            .ok_or_else(|| {
+                refuse(format!(
+                    "internal compiler error: module '{module_path}' has no symbol table, \
+                     so its GOT cannot be addressed"
+                ))
+            })?
+            .got_data_symbol();
+        module
+            .declare_data(symbol.as_ref(), Linkage::Import, false, false)
+            .map_err(|error| refuse(format!("failed to declare GOT data '{symbol}': {error}")))
+    }
+
     /// The 0585 loud backstop discriminator (`backend-keyed-consumer.md` §7 leg
     /// 2): `true` iff `fq` fetches a **slot-less generic template** — a `UserFn`
     /// in the `Polymorphic` or `Constrained` state, which carries no mono
@@ -659,6 +690,9 @@ mod ctor_value_shape_tests;
 
 #[cfg(test)]
 mod keyed_read_hardening_tests;
+
+#[cfg(test)]
+mod module_got_tests;
 
 #[cfg(test)]
 mod ctor_field_channel_tests;

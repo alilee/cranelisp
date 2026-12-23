@@ -24,14 +24,18 @@
 //!   `FQTypeName` / `FQSymbol` capturing **as-written** qualification before
 //!   typecheck lifts to the FQ form. `SymbolRef` is the syntactic-stage
 //!   payload for `Pattern::Constructor.name`; resolved-stage `FQSymbol` for
-//!   the constructor is recorded in `MethodResolutions.pattern_ctors`.
+//!   the constructor is recorded in `MethodResolutions.pattern_ctors`. Each
+//!   carries a [`ReferenceScope`], as [`Sexp::Symbol`] and [`Expr::Var`] do:
+//!   where the reference is read, so a macro template's name binds where the
+//!   macro is defined (spec §9.8).
 //! - **AST** ([`Sexp`], [`Expr`], [`Pattern`], [`MatchArm`], [`Defn`],
 //!   [`DefnVariant`], [`FieldDef`], [`ConstructorDef`], [`TraitDecl`],
-//!   [`TraitImpl`], [`UnresolvedTraitMethodSig`], [`TraitMethodSig`],
+//!   [`TraitHead`], [`BoundRef`], [`TraitImpl`], [`UnresolvedTraitMethodSig`], [`TraitMethodSig`],
 //!   [`TraitMethodKind`], [`TypeExpr`], [`TopLevel`],
 //!   [`Program`], [`Visibility`]) — frontend's structured output;
 //!   annotated in-place by typecheck; lowered by backend.
-//! - **Resolved type system** ([`Type`], [`Scheme`], [`Subst`], [`TypeId`])
+//! - **Resolved type system** ([`Type`], [`Scheme`], [`TraitBound`], [`Subst`],
+//!   [`TypeId`])
 //!   — output of typecheck; consumed by backend.
 //! - **Type rendering** ([`render_type`], [`PrimitiveNaming`], [`VarNaming`],
 //!   [`type_var_names`]) — the single parameterized `Type`-to-string walk,
@@ -45,7 +49,8 @@
 //!   [`NameCandidate`], [`Decl`], [`Callable`], [`CallableArm`],
 //!   [`OverloadedCallable`], [`MacroDeclaration`], [`MacroClause`],
 //!   [`CallableTarget`], [`Life`], [`CallableOrigin`], [`Realization`], [`MacroParam`],
-//!   [`ImportSpec`], [`ExportSpec`], [`ImportNames`], [`PlatformSpec`], [`ModDecl`],
+//!   [`ImportSpec`], [`ExportSpec`], [`ModuleReference`], [`ImportNames`],
+//!   [`PlatformSpec`], [`ModDecl`], [`WrittenTraitImpl`], [`ImplBinding`],
 //!   [`ensure_module_exists`], [`install_module`],
 //!   [`EnsureOutcome`], the chain-follow primitives) — THE per-module
 //!   store. Each private per-spelling entry contains an optional canonical
@@ -164,7 +169,8 @@
 //!   [`TypeRecord`], [`Life`], [`TemplateBody`], [`TemplateKind`],
 //!   [`CallableOrigin`], [`Realization`], [`RetireReason`], [`AdtEntrySpec`],
 //!   [`QuoteHead`], [`VarRef`], [`ApplyRef`], [`ViewBuildError`],
-//!   [`SumRepr`], and [`SumWord`]. The
+//!   [`SumRepr`], [`SumWord`], [`TraitHead`], [`ReferenceScope`] and
+//!   [`ModuleReference`]. The
 //!   ownership-mode vocabulary and `#[repr(C)]`/`#[repr(u32)]` ABI types are
 //!   likewise closed because exhaustive matching and stable layout are their
 //!   safety contracts. String newtypes and [`View`] need no
@@ -204,28 +210,27 @@
 //!   `#[non_exhaustive]` policy, baseline-diff discipline)
 //! - `src/AGENTS.md` — cross-cutting source conventions
 
+pub(crate) mod adt_build;
 pub(crate) mod ast;
 pub(crate) mod check;
 pub(crate) mod concrete;
 pub(crate) mod error;
-pub(crate) mod mono_expr;
-pub(crate) mod newtype;
-pub(crate) mod parsed;
-pub(crate) mod sexp;
-pub(crate) mod span;
-pub(crate) mod types;
-pub(crate) mod adt_build;
 pub(crate) mod got;
 pub(crate) mod heap;
 pub(crate) mod lifecycle;
-pub(crate) mod macro_expander;
 pub(crate) mod marshal;
 pub(crate) mod module;
+pub(crate) mod mono_expr;
+pub(crate) mod newtype;
 pub(crate) mod ownership;
+pub(crate) mod parsed;
 pub(crate) mod pipeline;
 pub(crate) mod resolve;
 pub(crate) mod scheduling;
+pub(crate) mod sexp;
+pub(crate) mod span;
 pub(crate) mod sum_repr;
+pub(crate) mod types;
 pub(crate) mod view;
 
 // Tier-2 test-support helpers: the symbol-table builder and the lenient
@@ -241,9 +246,9 @@ pub mod test_support;
 
 // Re-export key types at crate root for convenience.
 pub use ast::{
-    ConstructorDef, Defn, DefnVariant, Expr, FieldDef, MatchArm, Pattern, Program, TopLevel,
-    TraitDecl, TraitImpl, TraitMethodKind, TraitMethodSig, TypeExpr, UnresolvedTraitMethodSig,
-    Visibility, free_vars_expr,
+    BoundRef, ConstructorDef, Defn, DefnVariant, Expr, FieldDef, MatchArm, Pattern, Program,
+    TopLevel, TraitDecl, TraitHead, TraitImpl, TraitMethodKind, TraitMethodSig, TypeExpr,
+    UnresolvedTraitMethodSig, Visibility, free_vars_expr,
 };
 pub use error::{
     CranelispError, ErrorLocation, LineCol, LineColRange, PlatformError, ResolutionGap, Warning,
@@ -253,48 +258,48 @@ pub use parsed::{DefmacroInfo, MacroClause as ParsedMacroClause, ParsedEntry};
 pub use sexp::{QuoteHead, Sexp, quote_head};
 pub use span::Span;
 pub use types::{
-    PrimitiveNaming, Scheme, Subst, Type, TypeId, VarNaming, apply, collect_var_ids_ordered,
-    free_vars, max_type_var_id, render_type, type_var_names,
+    PrimitiveNaming, Scheme, Subst, TraitBound, Type, TypeId, VarNaming, apply,
+    collect_var_ids_ordered, free_vars, max_type_var_id, render_type, type_var_names,
 };
 // The concrete-only codegen-boundary type: no `Var`/`TyConApp` variant, so a
 // generic is unrepresentable at the typecheck→backend boundary
 // (design/arch/concrete-boundary-type.md).
-pub use concrete::{ConcreteType, NotConcrete};
 pub use check::{
     DisplayInfo, FieldInfo, MethodResolutions, MonoDefn, ResolvedCall, TraitDeclInfo, TypeDefInfo,
+};
+pub use concrete::{ConcreteType, NotConcrete};
+pub use lifecycle::{
+    Binding, Callable, CallableArm, CallableArmDraft, CallableArmId, CallableArmSettlement,
+    CallableOrigin, CallableTarget, Decl, ImplShell, InstanceKeyError, InstanceLink, Life,
+    LifecycleError, MacroClause, MacroClauseDraft, MacroDeclaration, MonoDemand, NameCandidate,
+    OverloadArm, OverloadedCallable, Realization, RetireReason, RetiredSlot, SpecialFormRecord,
+    SynthSpec, TemplateBody, TemplateKind, TraitMethodRecord, TraitRecord, TypeRecord,
+    concrete_callable_key,
+};
+pub use module::{
+    CHAIN_FOLLOW_DEPTH_LIMIT, CallablePublicationRecord, CallableSlot, CodeStore,
+    CompiledOwnerRejection, CompiledPublicationRejection, EnrolOutcome, EnsureOutcome, ExportSpec,
+    GotExhausted, ImplBinding, ImplMethod, ImplMethodSource, ImportEntry, ImportNames, ImportSpec,
+    LinkerStore, MacroParam, ModDecl, ModuleAliasEntry, ModuleAliases, ModuleReference,
+    PlatformSpec, PublicationRecord, RetainedCallables, SlotMintError, StagedImplShell,
+    StagedPublicationDecision, SymbolTable, SymbolTables, WrittenTraitImpl, drop_glue_symbol_name,
+    enrol_written_trait_impl, ensure_module_exists, for_each_in_module,
+    get_implementing_types_chain, get_impls_for_type_chain, install_module,
+    lookup_trait_decl_chain, lookup_type_def_chain, resolve_terminal_entry_and_home,
 };
 pub use mono_expr::{
     ApplyRef, MonoDefnVariant, MonoExpr, MonoMatchArm, VarRef, ViewBuildError,
     is_strict_type_concrete,
 };
 pub use scheduling::SchedulingClass;
-pub use lifecycle::{
-    Binding, Callable, CallableArm, CallableArmDraft, CallableArmId, CallableArmSettlement,
-    CallableOrigin, CallableTarget, ConstrainedMeta, Decl, ImplShell, InstanceKeyError,
-    InstanceLink, Life, LifecycleError, MacroClause, MacroClauseDraft, MacroDeclaration,
-    MonoDemand, NameCandidate, OverloadArm, OverloadedCallable, Realization, RetireReason,
-    RetiredSlot, SpecialFormRecord, SynthSpec, TemplateBody, TemplateKind, TraitMethodRecord,
-    TraitRecord, TypeRecord, concrete_callable_key,
-};
-pub use module::{
-    CHAIN_FOLLOW_DEPTH_LIMIT, CallablePublicationRecord, CallableSlot, CodeStore,
-    CompiledOwnerRejection, CompiledPublicationRejection, EnrolOutcome, EnsureOutcome, ExportSpec,
-    GotExhausted, ImportEntry, ImportNames, ImportSpec, LinkerStore, MacroParam, ModDecl,
-    ModuleAliasEntry, ModuleAliases, PlatformSpec, PublicationRecord, RetainedCallables,
-    SlotMintError, StagedImplShell, StagedPublicationDecision, SymbolTable, SymbolTables,
-    WrittenTraitImpl, drop_glue_symbol_name, enrol_written_trait_impl, ensure_module_exists,
-    for_each_in_module, get_implementing_types_chain, get_impls_for_type_chain,
-    got_data_symbol_name, install_module, lookup_trait_decl_chain, lookup_type_def_chain,
-    resolve_module_by_name_chain, resolve_terminal_entry_and_home,
-};
 pub use scheduling::{Acquire, ConcurrencyDescriptor, Poll, PollFn, ResourceRole};
 // The one derivation of the entry set an ADT registration produces
 // (Principle 24). Pure and slotless: callers settle the callable recipes
 // through the table funnels (`symbol-table-lifecycle.md` §5.8).
 pub use adt_build::{AdtCallableSpec, AdtCtorSpec, AdtEntrySpec, build_adt_entries};
-pub use ownership::{Mode, ModeSummary, ParamFlow, ResultMode, ownership_analysis_off};
 pub use got::GotTable;
 pub use heap::HeapHeader;
+pub use ownership::{Mode, ModeSummary, ParamFlow, ResultMode, ownership_analysis_off};
 // The Copy/value-layout predicate: consumed by typecheck's `Copy` mode
 // classification and by no lowering. See `design/arch/interfaces.md`
 // §"R5 value-representation flattening".
@@ -304,15 +309,15 @@ pub use heap::{
 // Field types of a constructor at a concrete instantiation, or a refusal: the
 // only legal derivation of instantiated constructor-field types.
 pub use heap::{CtorFieldsAtError, ctor_field_types_at};
-pub use macro_expander::{MacroExpander, MacroInvokeError};
 pub use marshal::{
     TAG_SCONS, TAG_SEXP_ANNOTATED, TAG_SEXP_BOOL, TAG_SEXP_BRACKET, TAG_SEXP_FLOAT, TAG_SEXP_INT,
     TAG_SEXP_LIST, TAG_SEXP_STR, TAG_SEXP_SYM, TAG_SNIL,
 };
 pub use pipeline::{CodegenBehaviour, CompileContext, GOT_TABLE_SIZE, ModuleStrategy};
 pub use resolve::{
-    ResolutionScope, ResolveError, Resolved, bare_member_name, check_module_reachable,
-    exposed_terminals, member_key, module_alias_key, substitute_module_alias, trait_impl_key,
+    EXPRESSION_WRAPPER, ResolutionScope, ResolveError, Resolved, bare_member_name,
+    check_module_reachable, exposed_terminals, is_macro_clause_name, macro_clause_name, member_key,
+    module_alias_key, substitute_module_alias, trait_impl_key,
 };
 // How a sum type's values are held: the one derivation producers and readers
 // ask.
@@ -321,6 +326,6 @@ pub use view::View;
 
 // String newtypes and fully-qualified name types
 pub use newtype::{
-    FQSymbol, FQTraitName, FQTypeName, JitSymbol, LinkerSymbol, ModuleFullPath, ModuleName, Symbol,
-    SymbolRef, TraitName, TraitRef, TypeName, TypeRef,
+    FQSymbol, FQTraitName, FQTypeName, JitSymbol, LinkerSymbol, ModuleFullPath, ModuleName,
+    ReferenceScope, Symbol, SymbolRef, TraitName, TraitRef, TypeName, TypeRef,
 };

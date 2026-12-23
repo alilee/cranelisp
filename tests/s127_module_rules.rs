@@ -2264,8 +2264,8 @@ fn begin_generated_macro_not_visible_before_its_position() {
                 "earlier m is an unresolved ordinary name",
             ),
             (
-                int(turn(&o, 2), 7) && clean(turn(&o, 2)),
-                "later checkpoint still publishes m",
+                undefined(turn(&o, 2), "m"),
+                "the stop leaves the later checkpoint unpublished",
             ),
         ],
     );
@@ -2434,12 +2434,8 @@ fn begin_annotation_load_refused_before_later_definition() {
                     "earlier h publishes",
                 ),
                 (
-                    if good {
-                        int(turn(&o, 2), 2) && clean(turn(&o, 2))
-                    } else {
-                        undefined(turn(&o, 2), "g")
-                    },
-                    "only successful discovery publishes later g",
+                    undefined(turn(&o, 2), "g"),
+                    "first failed member prevents later g publication",
                 ),
                 (
                     int(turn(&o, 3), 3) && clean(turn(&o, 3)),
@@ -2505,12 +2501,8 @@ fn begin_later_checkpoint_not_published_after_refused_annotation() {
                     "annotation reports intended refusal",
                 ),
                 (
-                    if good {
-                        int(turn(&o, 1), 7) && clean(turn(&o, 1))
-                    } else {
-                        undefined(turn(&o, 1), "later")
-                    },
-                    "checkpoint only after discovery succeeds",
+                    undefined(turn(&o, 1), "later"),
+                    "failed annotation prevents later checkpoint publication",
                 ),
             ],
         );
@@ -3239,12 +3231,8 @@ fn begin_discovery_completes_after_mount_owner_wait() {
                     "annotation names absent module, or control reaches typecheck",
                 ),
                 (
-                    if good {
-                        int(turn(&o, 1), 7) && clean(turn(&o, 1))
-                    } else {
-                        undefined(turn(&o, 1), "later")
-                    },
-                    "later checkpoint only after discovery completes",
+                    undefined(turn(&o, 1), "later"),
+                    "annotation failure after discovery prevents later checkpoint publication",
                 ),
             ],
         );
@@ -3707,12 +3695,18 @@ fn spliced_generated_macro_cached_restart() {
     let warm = cold
         .run_again()
         .env("CRANELISP_MODULE_TRACE", "1")
-        .run("main.cl")
+        .file(
+            "driver.cl",
+            "(import [main []])\n(defn main [] (main/main))\n",
+        )
+        .run("driver.cl")
         .output();
     value(&warm, "run", 11);
     assert!(clean(&text(&warm)), "{}", text(&warm));
     assert!(
-        warm.stderr.contains("entry metadata preloaded for main"),
+        warm.stderr
+            .lines()
+            .any(|line| line == "module-trace: cache hit (.meta valid) for main"),
         "warm leg restores cached main: {}",
         text(&warm)
     );
@@ -3841,7 +3835,7 @@ fn file_expression_refusal(forms: &str) {
             ),
             (located, "refusal located in main.cl with line and column"),
             (
-                !t.contains("__expr"),
+                !t.contains("__expr") && !t.contains("(expression)"),
                 "refusal names no internal __expr symbol",
             ),
         ],
@@ -3990,4 +3984,224 @@ fn shrinking_reentry_without_a_checkpointed_macro_names_none_kept_control() {
             ],
         );
     }
+}
+
+// spec: spec/05-definitions.md §5.13.2
+// defect: class=failure-kind-keyed-stop locus=src/eval.rs::process_begin found=S130 owner=/dev
+#[test]
+fn begin_type_error_stops_later_members() {
+    let one_error = |t: &str| {
+        t.lines()
+            .filter(|line| line.trim_start().starts_with("Error:"))
+            .count()
+            == 1
+    };
+    let mut failures = Vec::new();
+    for (member, lookup, name) in [
+        ("(defmacro after [] (macros/SexpInt 2))", "(after)", "after"),
+        ("(defn after2 [] 2)", "(after2)", "after2"),
+        ("(deftype After3 K3)", "K3", "K3"),
+    ] {
+        for bad in [false, true] {
+            let mid = if bad {
+                "(primitives/add-i64 true 1)"
+            } else {
+                "(primitives/add-i64 1 1)"
+            };
+            let form = format!("(begin (defn before [] 1) {mid} {member})");
+            let o = begin_case(true, &[], &form, &["(before)", lookup]);
+            let t = turn(&o, 0);
+            if bad {
+                assert!(
+                    !one_error(&format!("{t}\n{}", turn(&o, 2))),
+                    "two genuine diagnostics must fail the one-error check: {}",
+                    text(&o)
+                );
+            }
+            if !(int(turn(&o, 1), 1)
+                && if bad {
+                    one_error(t) && undefined(turn(&o, 2), name)
+                } else {
+                    clean(t) && clean(turn(&o, 2))
+                })
+            {
+                failures.push(text(&o));
+            }
+        }
+    }
+    for bad in [false, true] {
+        let arg = if bad { "true" } else { "1" };
+        let o = begin_case(
+            true,
+            &[],
+            &format!(
+                "(begin (defn x [] (primitives/add-i64 {arg} 1)) (defmacro lm [] (macros/SexpInt 2)))"
+            ),
+            &["(lm)"],
+        );
+        if if bad {
+            !undefined(turn(&o, 1), "lm")
+        } else {
+            !int(turn(&o, 1), 2)
+        } {
+            failures.push(text(&o));
+        }
+    }
+    let o = bare().user("(defn seed [] 9)\n").stdin("(begin (defn before [] 1) (primitives/add-i64 true 1) (defmacro after [] (macros/SexpInt 2)))\n/quit\n").output();
+    let saved = o.read_tmp("user.cl");
+    if !saved.contains("(defn before") || saved.contains("(defmacro after") {
+        failures.push(format!("backing file: {saved}"));
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// spec: spec/05-definitions.md §5.13.2
+// defect: class=failure-kind-keyed-stop locus=src/eval.rs::process_begin found=S130 owner=/dev
+#[test]
+fn single_form_expansion_stops_at_its_failed_form() {
+    let o = begin_case(
+        true,
+        &[
+            r#"(defmacro mk [] '(begin (primitives/add-i64 true 1) (defmacro z [] (macros/SexpInt 5))))"#,
+        ],
+        r#"(mk)"#,
+        &[r#"(z)"#],
+    );
+    clauses(
+        &o,
+        &[(
+            !clean(turn(&o, 1)) && undefined(turn(&o, 2), "z"),
+            "stop and retention clauses",
+        )],
+    );
+}
+
+// spec: spec/05-definitions.md §5.13.2
+// defect: class=failure-kind-keyed-stop locus=src/eval.rs::process_begin found=S130 owner=/dev
+#[test]
+fn begin_stop_leaves_a_reference_across_it_undefined() {
+    let o = begin_case(
+        true,
+        &[],
+        r#"(begin (defn f [] (g)) (primitives/add-i64 true 1) (defn g [] 1))"#,
+        &[r#"(f)"#, r#"(g)"#],
+    );
+    clauses(
+        &o,
+        &[(
+            !clean(turn(&o, 0)) && undefined(turn(&o, 1), "f") && undefined(turn(&o, 2), "g"),
+            "stop and retention clauses",
+        )],
+    );
+}
+
+// spec: spec/05-definitions.md §5.13.2
+// defect: class=failure-kind-keyed-stop locus=src/eval.rs::process_begin found=S130 owner=/dev
+#[test]
+fn begin_two_failing_definitions_stop_at_the_first() {
+    let o = begin_case(
+        true,
+        &[],
+        r#"(begin (defn a [] (primitives/add-i64 true 1)) (defmacro mid [] (macros/SexpInt 3)) (defn c [] (primitives/add-i64 false 1)))"#,
+        &[r#"(mid)"#],
+    );
+    clauses(
+        &o,
+        &[(
+            !clean(turn(&o, 0)) && undefined(turn(&o, 1), "mid"),
+            "stop and retention clauses",
+        )],
+    );
+}
+
+// spec: spec/05-definitions.md §5.13.2
+#[test]
+fn begin_expression_before_its_definition_still_answers() {
+    let o = begin_case(true, &[], r#"(begin (g) (defn g [] 1))"#, &[]);
+    clauses(
+        &o,
+        &[(
+            clean(turn(&o, 0)) && int(turn(&o, 0), 1),
+            "stop and retention clauses",
+        )],
+    );
+}
+
+// spec: spec/05-definitions.md §5.13.2
+#[test]
+fn begin_macro_expansion_error_keeps_earlier_and_stops_later() {
+    let o = begin_case(
+        true,
+        &[],
+        r#"(begin (defmacro ok6 [] (macros/SexpInt 6)) (defmacro ex [x] (macros/SexpInt 1)) (ex) (defmacro m7 [] (macros/SexpInt 7)))"#,
+        &[r#"(ok6)"#, r#"(m7)"#],
+    );
+    clauses(
+        &o,
+        &[(
+            !clean(turn(&o, 0)) && int(turn(&o, 1), 6) && undefined(turn(&o, 2), "m7"),
+            "stop and retention clauses",
+        )],
+    );
+}
+
+// spec: spec/05-definitions.md §5.13.2
+// defect: class=failure-kind-keyed-stop locus=src/eval.rs::process_begin found=S130 owner=/dev
+#[test]
+fn begin_stop_keeps_a_redefined_macros_prior_meaning() {
+    let mut failures = Vec::new();
+    for bad in [false, true] {
+        let arg = if bad { "true" } else { "1" };
+        let o = begin_case(
+            true,
+            &["(defmacro m [] (macros/SexpInt 1))"],
+            &format!("(begin (primitives/add-i64 {arg} 1) (defmacro m [] (macros/SexpInt 2)))"),
+            &["(m)"],
+        );
+        if !int(turn(&o, 2), if bad { 1 } else { 2 }) {
+            failures.push(text(&o));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// spec: spec/05-definitions.md §5.13.2; spec/08-modules.md §8.6.7
+// defect: class=failure-kind-keyed-stop locus=src/eval.rs::process_begin found=S130 owner=/dev
+#[test]
+fn begin_stop_leaves_no_module_loaded_by_a_later_member() {
+    let mut failures = Vec::new();
+    for bad in [false, true] {
+        let middle = if bad {
+            "(primitives/add-i64 true 1) "
+        } else {
+            ""
+        };
+        let o = bare()
+            .env("CRANELISP_NO_LENIENT", "1")
+            .file(
+                "base.cl",
+                "(deftype T T0)\n(deftrait Tr (v [x] primitives/Int))\n",
+            )
+            .file(
+                "extra.cl",
+                "(import [base [T T0 Tr v]])\n(impl Tr T (defn v [x] 7))\n(defn value [] (v T0))\n",
+            )
+            .file(
+                "other.cl",
+                "(import [base [T T0 Tr v]])\n(impl Tr T (defn v [x] 9))\n(defn v2 [] (v T0))\n",
+            )
+            .staged_output(&[
+                Stage::Line(&format!("(begin {middle}(extra/value))")),
+                Stage::Line("(other/v2)"),
+            ]);
+        let ok = if bad {
+            !clean(turn(&o, 0)) && int(turn(&o, 1), 9) && clean(turn(&o, 1))
+        } else {
+            int(turn(&o, 0), 7) && turn(&o, 1).contains("conflicting")
+        };
+        if !ok {
+            failures.push(text(&o));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }

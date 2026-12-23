@@ -38,9 +38,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use cranelisp_types::{ConcreteType, Mode, ModeSummary, MonoExpr, Span, Symbol};
+use cranelisp_types::{ConcreteType, FQSymbol, Mode, ModeSummary, MonoExpr, Span, Symbol, VarRef};
 
-use super::classify::{CallClass, TerminalKind, classify_call};
+use super::classify::{CallClass, CalleeKey, TerminalKind, classify_call};
 use super::transfer::collect_pattern_bindings;
 
 /// The uniqueness stratum's per-callable output.
@@ -60,16 +60,16 @@ pub(crate) struct UniquenessResult {
 pub(crate) trait UniqEnv {
     /// The terminal callable kind a callee `Var` chain-resolves to — for the
     /// `classify_call` `resolved_call == None` row. `None` ⇒ Decision-24.
-    fn terminal_kind(&self, name: &Symbol) -> Option<TerminalKind>;
+    fn terminal_kind(&self, global: &FQSymbol) -> Option<TerminalKind>;
     /// The callee's CONVERGED modes summary — read for its `param_modes` (to
     /// classify an arg use as consuming vs a borrowed/projection read).
     /// `None` ⇒ the ⊤ (Decision-24) conservative point (every arg consuming).
-    fn summary_of(&self, name: &Symbol) -> Option<ModeSummary>;
+    fn summary_of(&self, callee: &CalleeKey) -> Option<ModeSummary>;
     /// The callee's `result_unique` bit — the chaining read. In-cluster callees
     /// read the WORKING (mid-fixpoint) map; imports/leaves read their persisted
     /// summary. Absent ⇒ `false` (the conservative point — a call whose callee
     /// does not prove uniqueness yields no unique root).
-    fn result_unique_of(&self, name: &Symbol) -> bool;
+    fn result_unique_of(&self, callee: &CalleeKey) -> bool;
     /// Is `ty` layout-eligible for in-place reuse (a heap object with an
     /// overwritable slot)? Copy-flattened / scalar values have no reusable heap
     /// slot (§14.2 clause 3). Absent-eligibility ⇒ conservative `false`.
@@ -138,11 +138,20 @@ impl<E: UniqEnv> UniqWalker<'_, E> {
 
     fn count(&mut self, expr: &MonoExpr, pos: Pos) {
         match expr {
-            MonoExpr::Var { name, .. } => {
-                if pos == Pos::Consume && self.tracked.contains(name) {
-                    *self.consuming_uses.entry(name.clone()).or_insert(0) += 1;
+            // Only a local verdict counts against a tracked binding; a global
+            // of the same spelling is another value (row MH-1b).
+            MonoExpr::Var {
+                resolution: VarRef::Local { binder, .. },
+                ..
+            } => {
+                if pos == Pos::Consume && self.tracked.contains(binder) {
+                    *self.consuming_uses.entry(binder.clone()).or_insert(0) += 1;
                 }
             }
+            MonoExpr::Var {
+                resolution: VarRef::Global(_),
+                ..
+            } => {}
             MonoExpr::IntLit { .. }
             | MonoExpr::FloatLit { .. }
             | MonoExpr::BoolLit { .. }
@@ -157,7 +166,7 @@ impl<E: UniqEnv> UniqWalker<'_, E> {
                 let summary = match classify_call(resolved_call.as_deref(), callee, |n| {
                     self.env.terminal_kind(n)
                 }) {
-                    CallClass::Summarised(name) => Some((true, self.env.summary_of(&name))),
+                    CallClass::Summarised(callee) => Some((true, self.env.summary_of(&callee))),
                     CallClass::Decision24 => None,
                 };
                 for (j, arg) in args.iter().enumerate() {
@@ -249,7 +258,7 @@ impl<E: UniqEnv> UniqWalker<'_, E> {
                 match classify_call(resolved_call.as_deref(), callee, |n| {
                     self.env.terminal_kind(n)
                 }) {
-                    CallClass::Summarised(name) => self.env.result_unique_of(&name),
+                    CallClass::Summarised(callee) => self.env.result_unique_of(&callee),
                     CallClass::Decision24 => false,
                 }
             }
@@ -278,9 +287,12 @@ impl<E: UniqEnv> UniqWalker<'_, E> {
             // A bound name is a unique fresh root iff its binding is directly
             // fresh AND it is consumed at most once (single consuming use —
             // §7.2 clause 2; a projection/borrow read did not count).
-            MonoExpr::Var { name, .. } => {
-                self.fresh_bindings.contains(name)
-                    && self.consuming_uses.get(name).copied().unwrap_or(0) <= 1
+            MonoExpr::Var {
+                resolution: VarRef::Local { binder, .. },
+                ..
+            } => {
+                self.fresh_bindings.contains(binder)
+                    && self.consuming_uses.get(binder).copied().unwrap_or(0) <= 1
             }
             other => self.is_direct_fresh(other),
         }
@@ -320,7 +332,7 @@ impl<E: UniqEnv> UniqWalker<'_, E> {
                 let summary = match classify_call(resolved_call.as_deref(), callee, |n| {
                     self.env.terminal_kind(n)
                 }) {
-                    CallClass::Summarised(name) => Some((true, self.env.summary_of(&name))),
+                    CallClass::Summarised(callee) => Some((true, self.env.summary_of(&callee))),
                     CallClass::Decision24 => None,
                 };
                 for (j, arg) in args.iter().enumerate() {

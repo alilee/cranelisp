@@ -17,7 +17,7 @@ use cranelisp_types::{
 
 use crate::callee_edges::binding_callees;
 use crate::code::SessionSymbolTable;
-use crate::imports::{DeclaredChildren, declared_child_path, names_load};
+use crate::imports::{SpecResolver, names_load};
 use crate::session_v4::SharedState;
 
 const PRELUDE: &str = "prelude";
@@ -55,15 +55,15 @@ impl DependencyRecord {
 
 /// The slot assignments another module's object can embed: each codegen
 /// target of a table and its GOT slot, excluding minted instances and the
-/// synthetic `__expr` — the slots the entry preload releases because the
-/// from-source recompile restages them (`design/int/int.md` §7.6.3). Retired
+/// synthetic `(expression)`, which no other module calls
+/// (`design/int/int.md` §7.6.3). Retired
 /// slots are not part of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AuthoredSlotLayout(BTreeMap<String, usize>);
 
 impl AuthoredSlotLayout {
     pub(crate) fn of<C: CodeStore, L: LinkerStore>(table: &SymbolTable<C, L>) -> Self {
-        let synthetic = crate::worker::SYNTHETIC_EXPR_WRAPPER;
+        let synthetic = cranelisp_types::EXPRESSION_WRAPPER;
         let mut ordinals: BTreeMap<String, usize> = BTreeMap::new();
         let mut layout = BTreeMap::new();
         for (target, arm) in table.codegen_targets() {
@@ -111,18 +111,22 @@ impl AuthoredSlotLayout {
     }
 }
 
-/// A module's direct dependency edges: every import (including alias-only and
-/// null imports), every re-export target, every declared child, the prelude
+/// A module's direct dependency edges: every import or re-export that names
+/// something (a name-less one reads nothing of its target, spec §8.3.7, so
+/// it is no edge; `design/int/s130-src-defects.md` §18), the prelude
 /// when the module's prelude-fallback bit is set, every callee module and
-/// every lookup dependency. Compiler-owned modules are excluded — the build
-/// identity keys `primitives` and `macros`, and platform modules are §7.6
-/// *Known gaps* 5.
+/// every lookup dependency. A child is an edge by these alone: its declaration
+/// reads nothing of it (§29, *A dotted entry's parent*). Compiler-owned modules are excluded — the build
+/// identity keys `primitives` and `macros`. The second set holds the
+/// `platform.<name>` modules the table declares or calls, set aside before
+/// that filter: a record keys each by its published interface
+/// (`design/int/s130-src-defects.md` §7.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ModuleEdges(BTreeSet<ModuleFullPath>);
+pub(crate) struct ModuleEdges(BTreeSet<ModuleFullPath>, BTreeSet<ModuleFullPath>);
 
 impl ModuleEdges {
-    /// The declared edges alone. Import and re-export targets resolve against
-    /// `children` (`design/int/int.md` §6.9).
+    /// The declared edges alone. Import and re-export targets are read by the
+    /// module's spec resolver (`design/int/int.md` §6.9).
     fn of_declarations(
         module: &ModuleFullPath,
         imports: &[ImportSpec],
@@ -130,22 +134,26 @@ impl ModuleEdges {
         children: &[ModDecl],
         prelude_fallback: bool,
     ) -> Self {
-        let declared = DeclaredChildren::of(module, children);
+        let declared = SpecResolver::of(children, imports, exports);
         let targets = imports
             .iter()
-            .map(|spec| declared.resolve(&spec.module_path))
+            .filter(|spec| names_load(&spec.names))
+            .map(|spec| declared.resolve_import(spec).module().clone())
             .chain(
                 exports
                     .iter()
-                    .map(|spec| declared.resolve(&spec.module_path)),
-            )
-            .chain(
-                children
-                    .iter()
-                    .map(|decl| declared_child_path(module, decl.name.as_ref())),
+                    .filter(|spec| names_load(&spec.names))
+                    .map(|spec| declared.resolve_export(spec).module().clone()),
             )
             .chain(prelude_fallback.then(|| ModuleFullPath::from(PRELUDE)));
-        ModuleEdges(targets.filter(|target| is_edge(module, target)).collect())
+        let (platforms, targets): (BTreeSet<_>, BTreeSet<_>) = targets.partition(is_platform);
+        ModuleEdges(
+            targets
+                .into_iter()
+                .filter(|target| is_edge(module, target))
+                .collect(),
+            platforms,
+        )
     }
 
     pub(crate) fn of_table(
@@ -165,6 +173,17 @@ impl ModuleEdges {
 
     fn with_recorded_edges(mut self, module: &ModuleFullPath, table: &SessionSymbolTable) -> Self {
         self.0.extend(recorded_edges(module, table));
+        self.1.extend(
+            table
+                .platforms
+                .iter()
+                .map(|spec| crate::platform::platform_module_path(&spec.name))
+                .chain(
+                    every_callee_module(table)
+                        .filter(|target| is_platform(target))
+                        .cloned(),
+                ),
+        );
         let ancestors: Vec<ModuleFullPath> = table
             .lookup_dependencies()
             .flat_map(|asked| derived_ancestors(module, asked))
@@ -218,27 +237,24 @@ pub(crate) fn recorded_edges<C: CodeStore, L: LinkerStore>(
     edges
 }
 
-/// The module each `import` and `export` of `table` loads, resolved through its
-/// declared children (`design/int/int.md` §6.9). A name-less spec loads nothing
-/// (spec §8.3.7, §8.4.0); `names_load` is that rule's one source.
+/// The module each `import` and `export` of `table` loads, resolved by the
+/// table's own spec resolver (`design/int/int.md` §6.9). A name-less spec loads
+/// nothing (spec §8.3.7, §8.4.0); `names_load` is that rule's one source.
 fn loading_spec_targets<C: CodeStore, L: LinkerStore>(
-    module: &ModuleFullPath,
     table: &SymbolTable<C, L>,
-) -> impl Iterator<Item = ModuleFullPath> {
-    let declared = DeclaredChildren::of(module, &table.submodules);
+) -> Vec<ModuleFullPath> {
+    let declared = SpecResolver::of(&table.submodules, &table.imports, &table.exports);
     let imports = table
         .imports
         .iter()
         .filter(|spec| names_load(&spec.names))
-        .map(|spec| &spec.module_path);
+        .map(|spec| declared.resolve_import(spec).module().clone());
     let exports = table
         .exports
         .iter()
         .filter(|spec| names_load(&spec.names))
-        .map(|spec| &spec.module_path);
-    imports
-        .chain(exports)
-        .map(move |spelling| declared.resolve(spelling))
+        .map(|spec| declared.resolve_export(spec).module().clone());
+    imports.chain(exports).collect()
 }
 
 /// Whether a module's prelude edge exists: its fallback bit is on and the
@@ -275,7 +291,7 @@ pub(crate) fn reference_edges<C: CodeStore, L: LinkerStore>(
     table: &SymbolTable<C, L>,
     prelude: PreludeEdge,
 ) -> BTreeSet<ModuleFullPath> {
-    let mut edges: BTreeSet<ModuleFullPath> = loading_spec_targets(module, table).collect();
+    let mut edges: BTreeSet<ModuleFullPath> = loading_spec_targets(table).into_iter().collect();
     edges.extend(every_callee_module(table).cloned());
     if prelude == PreludeEdge::Present {
         edges.insert(ModuleFullPath::from(PRELUDE));
@@ -523,7 +539,7 @@ fn through_mounts(
         let mounted = (1..segments.len()).rev().find_map(|owned| {
             let owner = ModuleFullPath::from(segments[..owned].join(".").as_str());
             let table = tables.get(&owner)?;
-            let declared = DeclaredChildren::of(&owner, &table.submodules);
+            let declared = SpecResolver::of(&table.submodules, &table.imports, &table.exports);
             let target = table
                 .exports
                 .iter()
@@ -532,7 +548,7 @@ fn through_mounts(
                         .as_ref()
                         .is_some_and(|a| a.as_ref() == segments[owned])
                 })
-                .map(|spec| declared.resolve(&spec.module_path))?;
+                .map(|spec| declared.resolve_export(spec).module().clone())?;
             let rest = &segments[owned + 1..];
             Some(if rest.is_empty() {
                 target
@@ -562,7 +578,7 @@ pub(crate) fn reload_edges(
     table: &SessionSymbolTable,
     prelude_fallback: bool,
 ) -> BTreeSet<ModuleFullPath> {
-    let mut edges: BTreeSet<ModuleFullPath> = loading_spec_targets(module, table).collect();
+    let mut edges: BTreeSet<ModuleFullPath> = loading_spec_targets(table).into_iter().collect();
     if prelude_fallback {
         edges.insert(ModuleFullPath::from(PRELUDE));
     }
@@ -596,6 +612,10 @@ fn every_callee_module<C: CodeStore, L: LinkerStore>(
 
 fn is_edge(module: &ModuleFullPath, target: &ModuleFullPath) -> bool {
     target != module && !is_compiler_owned(target)
+}
+
+fn is_platform(module: &ModuleFullPath) -> bool {
+    module.as_ref().starts_with("platform.")
 }
 
 pub(crate) fn is_compiler_owned(module: &ModuleFullPath) -> bool {
@@ -632,6 +652,9 @@ pub(crate) fn build_dependency_record(
     let mut walked: BTreeMap<ModuleFullPath, String> = BTreeMap::new();
     let mut inherited: BTreeMap<ModuleFullPath, String> = BTreeMap::new();
     let mut pending: Vec<ModuleFullPath> = edges.0.into_iter().collect();
+    if let Err(member) = record_platforms(shared, module, edges.1, &mut walked, &mut pending) {
+        return RecordOutcome::Unsettled { member };
+    }
 
     while let Some(member) = pending.pop() {
         if member == *module || walked.contains_key(&member) {
@@ -664,7 +687,14 @@ pub(crate) fn build_dependency_record(
                     return RecordOutcome::Unsettled { member };
                 };
                 let fallback = shared.prelude_fallback.get(&member).is_some_and(|bit| *bit);
-                pending.extend(ModuleEdges::of_table(&member, &table, fallback).0);
+                let ModuleEdges(edges, platforms) =
+                    ModuleEdges::of_table(&member, &table, fallback);
+                pending.extend(edges);
+                if let Err(platform) =
+                    record_platforms(shared, &member, platforms, &mut walked, &mut pending)
+                {
+                    return RecordOutcome::Unsettled { member: platform };
+                }
                 let key = AuthoredSlotLayout::of(&table).derivation_key(&source_hash);
                 drop(table);
                 walked.insert(member, key);
@@ -678,6 +708,32 @@ pub(crate) fn build_dependency_record(
     inherited.remove(module);
     inherited.extend(walked);
     RecordOutcome::Settled(DependencyRecord(inherited))
+}
+
+/// Key each platform `module` reaches by the interface the session published
+/// for it, and queue its signature modules as members. A platform with no
+/// published interface leaves the record unsettled: answered as `Err`.
+fn record_platforms(
+    shared: &SharedState,
+    module: &ModuleFullPath,
+    platforms: BTreeSet<ModuleFullPath>,
+    walked: &mut BTreeMap<ModuleFullPath, String>,
+    pending: &mut Vec<ModuleFullPath>,
+) -> Result<(), ModuleFullPath> {
+    for platform in platforms {
+        let Some(interface) = shared.platform_interfaces.get(&platform) else {
+            return Err(platform);
+        };
+        pending.extend(
+            interface
+                .signature_modules()
+                .iter()
+                .filter(|target| is_edge(module, target))
+                .cloned(),
+        );
+        walked.insert(platform, interface.key().to_string());
+    }
+    Ok(())
 }
 
 /// A manifest entry whose record was unsettled when its module was written.
@@ -768,6 +824,7 @@ pub(crate) struct ModuleSources<'a> {
     lib_dirs: &'a [PathBuf],
     tables: &'a dashmap::DashMap<ModuleFullPath, SessionSymbolTable>,
     cache: &'a crate::cache::ObjectCache,
+    platforms: &'a crate::platform::PlatformInterfaces,
 }
 
 impl<'a> ModuleSources<'a> {
@@ -778,12 +835,14 @@ impl<'a> ModuleSources<'a> {
         lib_dirs: &'a [PathBuf],
         tables: &'a dashmap::DashMap<ModuleFullPath, SessionSymbolTable>,
         cache: &'a crate::cache::ObjectCache,
+        platforms: &'a crate::platform::PlatformInterfaces,
     ) -> Self {
         ModuleSources {
             project_root,
             lib_dirs,
             tables,
             cache,
+            platforms,
         }
     }
 
@@ -799,8 +858,8 @@ impl<'a> ModuleSources<'a> {
         Some(cranelisp_backend::cache::manifest::hash_source(&source))
     }
 
-    /// The layout of `module`'s live table: a terminal, restored or
-    /// preloaded table, or a fresh build's incomplete one, which matches
+    /// The layout of `module`'s live table: a terminal or restored
+    /// table, or a fresh build's incomplete one, which matches
     /// nothing.
     fn live_layout(&self, module: &ModuleFullPath) -> Option<AuthoredSlotLayout> {
         self.tables
@@ -914,6 +973,11 @@ impl<'q, 'a> ValidityQuery<'q, 'a> {
     /// otherwise its stored layout's when it restores (rule 2). `None` is a
     /// miss.
     pub(crate) fn current_key(&mut self, member: &ModuleFullPath) -> Option<String> {
+        // A platform the session holds answers from its published interface,
+        // before any file resolution (`design/int/s130-src-defects.md` §7.1).
+        if let Some(interface) = self.sources.platforms.get(member) {
+            return Some(interface.key().to_string());
+        }
         let hash = self.plain_hash(member)?;
         if let Some(key) = self.live_key(member, &hash) {
             return Some(key);

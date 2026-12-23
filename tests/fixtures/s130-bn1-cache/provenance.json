@@ -1,0 +1,27 @@
+{
+  "writer": "/tmp/claude-501/s/663345216385/scratchpad/dev-tc/cranelisp-before",
+  "writer_sha256": "fa00034f4e1bc7d3204917c96dc60856d65bd413fa5692b0ecb53d281e5e6c5b",
+  "schema": 48,
+  "capture": "2026-12-17; isolated no-prelude --run user.cl; both exited 5",
+  "allocation": "tests/plan/s130-evidence-delta.md sections 13.97 and 13.98",
+  "files": {
+    "invalid/cache/lib.meta.json": "df858820be6d67dd3d3ae1d2166530b22d27e7ca58a9d7e467d7defd9d9e1248",
+    "invalid/cache/manifest.json": "6c684734a482a4accbefba2d7b12cb5e74b7934d616b580e739d854e1fb3d216",
+    "invalid/cache/owner.lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "invalid/cache/user.meta.json": "beb0152e67270a6358fddb3a49dd8e81e6e4b827938dc7881ba93ca2e8347f9d",
+    "invalid/lib.cl": "4044b46a7c5ebe2098bd557bf02f620e9236b3334ebe07e49e00602f7acdd148",
+    "twin/cache/lib.meta.json": "b8fee5c3f355de160013cc86d7140c54754ee34b59cd0023599ac15cd8419580",
+    "twin/cache/manifest.json": "6a409238ec2825084b0a718d5be5802be0e40194d7ccb9862a6456be5576bbec",
+    "twin/cache/owner.lock": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "twin/cache/user.meta.json": "beb0152e67270a6358fddb3a49dd8e81e6e4b827938dc7881ba93ca2e8347f9d",
+    "twin/lib.cl": "cd4780d99c7b9991d44b7a2b6fcf329a2cc851734fe7a00c5baeb0b73f97796a",
+    "twin/cache/user.object": "85bc28808749c98532d55793be9c6c66b6dc4c13dbf63a3346353d0445d497c6",
+    "twin/cache/lib.object": "c6ef91fdc4e824e84f3cb4307d2a892dbcdd5f08ac8bea83184ed71a2e6f9090",
+    "invalid/cache/user.object": "85bc28808749c98532d55793be9c6c66b6dc4c13dbf63a3346353d0445d497c6",
+    "invalid/cache/lib.object": "65448f7566bab8f68952ec239b6bfe796c9143ca0901cc8179cdb0a663c74760",
+    "invalid/entry.source": "d90319b282b8b99780e31d17ea80398c403767839a86413e666a96d626b7fde4",
+    "twin/entry.source": "d90319b282b8b99780e31d17ea80398c403767839a86413e666a96d626b7fde4"
+  },
+  "object_names": ".object fixtures contain the byte-verbatim .o capture; the test installs them under the original .o names to avoid the repository object-file ignore rule.",
+  "source_names": "entry.source is the byte-verbatim user.cl capture; the test installs it as user.cl to avoid the session-file ignore rule."
+}

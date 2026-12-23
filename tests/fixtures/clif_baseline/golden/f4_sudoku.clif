@@ -89,9 +89,9 @@ function %(user/cell-at [(user/Grid (primitives/Vec user/Cell)) primitives/Int] 
     sig1 = (i64) -> i64 system_v
     sig2 = (i64) -> i64 system_v
     sig3 = (i64, i64) system_v
-    fn0 = colocated u0:91 sig0
+    fn0 = colocated u0:92 sig0
     fn1 = u0:0 sig1
-    fn2 = colocated u0:94 sig2
+    fn2 = colocated u0:95 sig2
     fn3 = u0:11 sig3
 
 block0(v0: i64, v1: i64):
@@ -172,9 +172,9 @@ function %(user/first-success [(user/SolveResult (user/Grid (primitives/Vec user
     sig1 = (i64) system_v
     sig2 = (i64) -> i64 system_v
     sig3 = (i64) system_v
-    fn0 = colocated u0:97 sig0
-    fn1 = colocated u0:97 sig1
-    fn2 = colocated u0:97 sig3
+    fn0 = colocated u0:100 sig0
+    fn1 = colocated u0:100 sig1
+    fn2 = colocated u0:100 sig3
 
 block0(v0: i64, v1: i64):
     jump block1(v0, v1)
@@ -235,17 +235,17 @@ function %(user/set-cell [(user/Grid (primitives/Vec user/Cell)) primitives/Int 
     sig10 = (i64) system_v
     sig11 = (i64) -> i64 system_v
     sig12 = (i64) -> i64 system_v
-    fn0 = colocated u0:91 sig0
-    fn1 = colocated u0:94 sig1
-    fn2 = colocated u0:100 sig2
-    fn3 = u0:21 sig3
-    fn4 = colocated u0:94 sig4
+    fn0 = colocated u0:92 sig0
+    fn1 = colocated u0:95 sig1
+    fn2 = colocated u0:105 sig2
+    fn3 = u0:22 sig3
+    fn4 = colocated u0:95 sig4
     fn5 = u0:11 sig5
     fn6 = u0:0 sig6
-    fn7 = colocated u0:94 sig7
+    fn7 = colocated u0:95 sig7
     fn8 = u0:11 sig8
-    fn9 = colocated u0:94 sig9
-    fn10 = colocated u0:101 sig10
+    fn9 = colocated u0:95 sig9
+    fn10 = colocated u0:106 sig10
 
 block0(v0: i64, v1: i64, v2: i64):
     jump block1(v0, v1, v2)
@@ -560,8 +560,8 @@ function %box-of(i64) -> i64 system_v {
     sig3 = (i64) -> i64 system_v
     sig4 = (i64, i64) -> i64 system_v
     sig5 = (i64) system_v
-    fn0 = colocated u0:96 sig2
-    fn1 = colocated u0:96 sig5
+    fn0 = colocated u0:99 sig2
+    fn1 = colocated u0:99 sig5
 
 block0(v0: i64):
     jump block1(v0)
@@ -670,9 +670,9 @@ function %cell-value(i64) -> i64 system_v {
     sig0 = (i64) system_v
     sig1 = (i64) system_v
     sig2 = (i64) system_v
-    fn0 = colocated u0:93 sig0
-    fn1 = colocated u0:93 sig1
-    fn2 = colocated u0:93 sig2
+    fn0 = colocated u0:94 sig0
+    fn1 = colocated u0:94 sig1
+    fn2 = colocated u0:94 sig2
 
 block0(v0: i64):
     jump block1(v0)
@@ -757,9 +757,9 @@ function %checksum-helper(i64, i64, i64) -> i64 system_v {
     sig2 = (i64) system_v
     sig3 = (i64) system_v
     sig4 = (i64) -> i64 system_v
-    fn0 = colocated u0:91 sig0
-    fn1 = colocated u0:91 sig2
-    fn2 = colocated u0:98 sig3
+    fn0 = colocated u0:92 sig0
+    fn1 = colocated u0:92 sig2
+    fn2 = colocated u0:102 sig3
 
 block0(v0: i64, v1: i64, v2: i64):
     jump block1(v0, v1, v2)
@@ -891,14 +891,14 @@ function %eliminate(i64, i64, i64) -> i64 system_v {
     sig17 = (i64, i64, i64) -> i64 system_v
     sig18 = (i64) -> i64 system_v
     sig19 = (i64, i64, i64) -> i64 system_v
-    fn0 = colocated u0:91 sig1
-    fn1 = colocated u0:98 sig2
-    fn2 = colocated u0:93 sig3
-    fn3 = colocated u0:91 sig4
-    fn4 = colocated u0:93 sig6
-    fn5 = colocated u0:91 sig7
-    fn6 = colocated u0:93 sig9
-    fn7 = colocated u0:91 sig13
+    fn0 = colocated u0:92 sig1
+    fn1 = colocated u0:102 sig2
+    fn2 = colocated u0:94 sig3
+    fn3 = colocated u0:92 sig4
+    fn4 = colocated u0:94 sig6
+    fn5 = colocated u0:92 sig7
+    fn6 = colocated u0:94 sig9
+    fn7 = colocated u0:92 sig13
     fn8 = u0:0 sig16
     fn9 = u0:0 sig18
 
@@ -1155,14 +1155,14 @@ function %eliminate-from-peers-helper(i64, i64, i64, i64) -> i64 system_v {
     sig9 = (i64) system_v
     sig10 = (i64) system_v
     fn0 = u0:10 sig0
-    fn1 = colocated u0:99 sig1
+    fn1 = colocated u0:104 sig1
     fn2 = u0:0 sig3
     fn3 = u0:10 sig4
-    fn4 = colocated u0:91 sig5
-    fn5 = colocated u0:99 sig6
-    fn6 = colocated u0:96 sig7
-    fn7 = colocated u0:99 sig9
-    fn8 = colocated u0:90 sig10
+    fn4 = colocated u0:92 sig5
+    fn5 = colocated u0:104 sig6
+    fn6 = colocated u0:99 sig7
+    fn7 = colocated u0:104 sig9
+    fn8 = colocated u0:91 sig10
 
 block0(v0: i64, v1: i64, v2: i64, v3: i64):
     jump block1(v0, v1, v2, v3)
@@ -1383,12 +1383,12 @@ function %find-min-helper(i64, i64, i64, i64) -> i64 system_v {
     sig6 = (i64) -> i64 system_v
     sig7 = (i64) system_v
     sig8 = (i64) system_v
-    fn0 = colocated u0:91 sig0
-    fn1 = colocated u0:91 sig3
-    fn2 = colocated u0:98 sig4
-    fn3 = colocated u0:93 sig5
-    fn4 = colocated u0:93 sig7
-    fn5 = colocated u0:93 sig8
+    fn0 = colocated u0:92 sig0
+    fn1 = colocated u0:92 sig3
+    fn2 = colocated u0:102 sig4
+    fn3 = colocated u0:94 sig5
+    fn4 = colocated u0:94 sig7
+    fn5 = colocated u0:94 sig8
 
 block0(v0: i64, v1: i64, v2: i64, v3: i64):
     jump block1(v0, v1, v2, v3)
@@ -1635,32 +1635,32 @@ function %grids-differ-helper(i64, i64, i64) -> i64 system_v {
     sig30 = (i64) system_v
     sig31 = (i64) system_v
     sig32 = (i64) -> i64 system_v
-    fn0 = colocated u0:91 sig0
-    fn1 = colocated u0:91 sig1
-    fn2 = colocated u0:91 sig4
-    fn3 = colocated u0:91 sig5
-    fn4 = colocated u0:98 sig6
-    fn5 = colocated u0:91 sig8
-    fn6 = colocated u0:91 sig9
-    fn7 = colocated u0:93 sig10
-    fn8 = colocated u0:98 sig11
-    fn9 = colocated u0:93 sig12
-    fn10 = colocated u0:93 sig13
-    fn11 = colocated u0:91 sig14
-    fn12 = colocated u0:91 sig15
-    fn13 = colocated u0:93 sig17
-    fn14 = colocated u0:91 sig18
-    fn15 = colocated u0:91 sig19
-    fn16 = colocated u0:93 sig21
-    fn17 = colocated u0:93 sig22
-    fn18 = colocated u0:93 sig23
-    fn19 = colocated u0:91 sig24
-    fn20 = colocated u0:91 sig25
-    fn21 = colocated u0:93 sig27
-    fn22 = colocated u0:93 sig28
-    fn23 = colocated u0:93 sig29
-    fn24 = colocated u0:91 sig30
-    fn25 = colocated u0:91 sig31
+    fn0 = colocated u0:92 sig0
+    fn1 = colocated u0:92 sig1
+    fn2 = colocated u0:92 sig4
+    fn3 = colocated u0:92 sig5
+    fn4 = colocated u0:102 sig6
+    fn5 = colocated u0:92 sig8
+    fn6 = colocated u0:92 sig9
+    fn7 = colocated u0:94 sig10
+    fn8 = colocated u0:102 sig11
+    fn9 = colocated u0:94 sig12
+    fn10 = colocated u0:94 sig13
+    fn11 = colocated u0:92 sig14
+    fn12 = colocated u0:92 sig15
+    fn13 = colocated u0:94 sig17
+    fn14 = colocated u0:92 sig18
+    fn15 = colocated u0:92 sig19
+    fn16 = colocated u0:94 sig21
+    fn17 = colocated u0:94 sig22
+    fn18 = colocated u0:94 sig23
+    fn19 = colocated u0:92 sig24
+    fn20 = colocated u0:92 sig25
+    fn21 = colocated u0:94 sig27
+    fn22 = colocated u0:94 sig28
+    fn23 = colocated u0:94 sig29
+    fn24 = colocated u0:92 sig30
+    fn25 = colocated u0:92 sig31
 
 block0(v0: i64, v1: i64, v2: i64):
     jump block1(v0, v1, v2)
@@ -2001,13 +2001,13 @@ function %is-solved-helper(i64, i64) -> i64 system_v {
     sig7 = (i64) system_v
     sig8 = (i64) system_v
     sig9 = (i64) -> i64 system_v
-    fn0 = colocated u0:91 sig0
-    fn1 = colocated u0:91 sig3
-    fn2 = colocated u0:98 sig4
-    fn3 = colocated u0:93 sig5
-    fn4 = colocated u0:93 sig6
-    fn5 = colocated u0:93 sig7
-    fn6 = colocated u0:91 sig8
+    fn0 = colocated u0:92 sig0
+    fn1 = colocated u0:92 sig3
+    fn2 = colocated u0:102 sig4
+    fn3 = colocated u0:94 sig5
+    fn4 = colocated u0:94 sig6
+    fn5 = colocated u0:94 sig7
+    fn6 = colocated u0:92 sig8
 
 block0(v0: i64, v1: i64):
     jump block1(v0, v1)
@@ -2168,8 +2168,8 @@ function %main() -> i64 system_v {
     sig9 = (i64) -> i64 system_v
     fn0 = u0:8 sig0
     fn1 = u0:0 sig2
-    fn2 = colocated u0:90 sig3
-    fn3 = colocated u0:97 sig5
+    fn2 = colocated u0:91 sig3
+    fn3 = colocated u0:100 sig5
     fn4 = u0:0 sig8
     fn5 = u0:0 sig9
 
@@ -2308,7 +2308,7 @@ function %make-grid(i64) -> i64 system_v {
     sig2 = (i64, i64, i64) -> i64 system_v
     sig3 = (i64) system_v
     fn0 = u0:9 sig1
-    fn1 = colocated u0:102 sig3
+    fn1 = colocated u0:108 sig3
 
 block0(v0: i64):
     jump block1(v0)
@@ -2483,96 +2483,96 @@ function %make-grid-helper(i64, i64, i64) -> i64 system_v {
     sig103 = (i64, i64) system_v
     sig104 = (i64) system_v
     sig105 = (i64) system_v
-    fn0 = colocated u0:102 sig0
+    fn0 = colocated u0:108 sig0
     fn1 = u0:8 sig4
-    fn2 = colocated u0:102 sig6
+    fn2 = colocated u0:108 sig6
     fn3 = u0:0 sig8
-    fn4 = u0:24 sig9
-    fn5 = colocated u0:100 sig10
-    fn6 = u0:23 sig11
-    fn7 = colocated u0:94 sig12
+    fn4 = u0:25 sig9
+    fn5 = colocated u0:105 sig10
+    fn6 = u0:24 sig11
+    fn7 = colocated u0:95 sig12
     fn8 = u0:11 sig13
     fn9 = u0:8 sig14
-    fn10 = colocated u0:102 sig16
+    fn10 = colocated u0:108 sig16
     fn11 = u0:0 sig17
-    fn12 = u0:24 sig18
-    fn13 = colocated u0:100 sig19
-    fn14 = u0:23 sig20
-    fn15 = colocated u0:94 sig21
+    fn12 = u0:25 sig18
+    fn13 = colocated u0:105 sig19
+    fn14 = u0:24 sig20
+    fn15 = colocated u0:95 sig21
     fn16 = u0:11 sig22
     fn17 = u0:8 sig23
-    fn18 = colocated u0:102 sig25
+    fn18 = colocated u0:108 sig25
     fn19 = u0:0 sig26
-    fn20 = u0:24 sig27
-    fn21 = colocated u0:100 sig28
-    fn22 = u0:23 sig29
-    fn23 = colocated u0:94 sig30
+    fn20 = u0:25 sig27
+    fn21 = colocated u0:105 sig28
+    fn22 = u0:24 sig29
+    fn23 = colocated u0:95 sig30
     fn24 = u0:11 sig31
     fn25 = u0:8 sig32
-    fn26 = colocated u0:102 sig34
+    fn26 = colocated u0:108 sig34
     fn27 = u0:0 sig35
-    fn28 = u0:24 sig36
-    fn29 = colocated u0:100 sig37
-    fn30 = u0:23 sig38
-    fn31 = colocated u0:94 sig39
+    fn28 = u0:25 sig36
+    fn29 = colocated u0:105 sig37
+    fn30 = u0:24 sig38
+    fn31 = colocated u0:95 sig39
     fn32 = u0:11 sig40
     fn33 = u0:8 sig41
-    fn34 = colocated u0:102 sig43
+    fn34 = colocated u0:108 sig43
     fn35 = u0:0 sig44
-    fn36 = u0:24 sig45
-    fn37 = colocated u0:100 sig46
-    fn38 = u0:23 sig47
-    fn39 = colocated u0:94 sig48
+    fn36 = u0:25 sig45
+    fn37 = colocated u0:105 sig46
+    fn38 = u0:24 sig47
+    fn39 = colocated u0:95 sig48
     fn40 = u0:11 sig49
     fn41 = u0:8 sig50
-    fn42 = colocated u0:102 sig52
+    fn42 = colocated u0:108 sig52
     fn43 = u0:0 sig53
-    fn44 = u0:24 sig54
-    fn45 = colocated u0:100 sig55
-    fn46 = u0:23 sig56
-    fn47 = colocated u0:94 sig57
+    fn44 = u0:25 sig54
+    fn45 = colocated u0:105 sig55
+    fn46 = u0:24 sig56
+    fn47 = colocated u0:95 sig57
     fn48 = u0:11 sig58
     fn49 = u0:8 sig59
-    fn50 = colocated u0:102 sig61
+    fn50 = colocated u0:108 sig61
     fn51 = u0:0 sig62
-    fn52 = u0:24 sig63
-    fn53 = colocated u0:100 sig64
-    fn54 = u0:23 sig65
-    fn55 = colocated u0:94 sig66
+    fn52 = u0:25 sig63
+    fn53 = colocated u0:105 sig64
+    fn54 = u0:24 sig65
+    fn55 = colocated u0:95 sig66
     fn56 = u0:11 sig67
     fn57 = u0:8 sig68
-    fn58 = colocated u0:102 sig70
+    fn58 = colocated u0:108 sig70
     fn59 = u0:0 sig71
-    fn60 = u0:24 sig72
-    fn61 = colocated u0:100 sig73
-    fn62 = u0:23 sig74
-    fn63 = colocated u0:94 sig75
+    fn60 = u0:25 sig72
+    fn61 = colocated u0:105 sig73
+    fn62 = u0:24 sig74
+    fn63 = colocated u0:95 sig75
     fn64 = u0:11 sig76
     fn65 = u0:8 sig77
-    fn66 = colocated u0:102 sig79
+    fn66 = colocated u0:108 sig79
     fn67 = u0:0 sig80
-    fn68 = u0:24 sig81
-    fn69 = colocated u0:100 sig82
-    fn70 = u0:23 sig83
-    fn71 = colocated u0:94 sig84
+    fn68 = u0:25 sig81
+    fn69 = colocated u0:105 sig82
+    fn70 = u0:24 sig83
+    fn71 = colocated u0:95 sig84
     fn72 = u0:11 sig85
     fn73 = u0:8 sig86
-    fn74 = colocated u0:102 sig88
+    fn74 = colocated u0:108 sig88
     fn75 = u0:0 sig89
-    fn76 = u0:24 sig90
-    fn77 = colocated u0:100 sig91
-    fn78 = u0:23 sig92
-    fn79 = colocated u0:94 sig93
+    fn76 = u0:25 sig90
+    fn77 = colocated u0:105 sig91
+    fn78 = u0:24 sig92
+    fn79 = colocated u0:95 sig93
     fn80 = u0:11 sig94
     fn81 = u0:8 sig95
     fn82 = u0:0 sig98
-    fn83 = u0:24 sig99
-    fn84 = colocated u0:100 sig100
-    fn85 = u0:23 sig101
-    fn86 = colocated u0:94 sig102
+    fn83 = u0:25 sig99
+    fn84 = colocated u0:105 sig100
+    fn85 = u0:24 sig101
+    fn86 = colocated u0:95 sig102
     fn87 = u0:11 sig103
-    fn88 = colocated u0:102 sig104
-    fn89 = colocated u0:92 sig105
+    fn88 = colocated u0:108 sig104
+    fn89 = colocated u0:93 sig105
 
 block0(v0: i64, v1: i64, v2: i64):
     jump block1(v0, v1, v2)
@@ -3481,8 +3481,8 @@ function %mask-to-digits-helper(i64, i64, i64) -> i64 system_v {
     sig1 = (i64, i64) -> i64 system_v
     sig2 = (i64, i64) -> i64 system_v
     sig3 = (i64) system_v
-    fn0 = u0:24 sig1
-    fn1 = u0:22 sig2
+    fn0 = u0:25 sig1
+    fn1 = u0:23 sig2
     fn2 = u0:10 sig3
 
 block0(v0: i64, v1: i64, v2: i64):
@@ -3576,7 +3576,7 @@ function %mid-of(i64, i64) -> i64 system_v {
     gv0 = symbol userextname0
     sig0 = (i64, i64) -> i64 system_v
     sig1 = (i64) system_v
-    fn0 = colocated u0:96 sig1
+    fn0 = colocated u0:99 sig1
 
 block0(v0: i64, v1: i64):
     jump block1(v0, v1)
@@ -3670,8 +3670,8 @@ function %peers-helper(i64, i64, i64) -> i64 system_v {
     sig6 = (i64, i64) -> i64 system_v
     sig7 = (i64, i64) -> i64 system_v
     sig8 = (i64) system_v
-    fn0 = u0:24 sig6
-    fn1 = u0:22 sig7
+    fn0 = u0:25 sig6
+    fn1 = u0:23 sig7
     fn2 = u0:10 sig8
 
 block0(v0: i64, v1: i64, v2: i64):
@@ -3841,10 +3841,10 @@ function %propagate(i64) -> i64 system_v {
     sig4 = (i64) system_v
     sig5 = (i64) system_v
     sig6 = (i64) -> i64 system_v
-    fn0 = colocated u0:91 sig1
-    fn1 = colocated u0:90 sig2
-    fn2 = colocated u0:91 sig4
-    fn3 = colocated u0:95 sig5
+    fn0 = colocated u0:92 sig1
+    fn1 = colocated u0:91 sig2
+    fn2 = colocated u0:92 sig4
+    fn3 = colocated u0:98 sig5
 
 block0(v0: i64):
     jump block1(v0)
@@ -3982,13 +3982,13 @@ function %propagate-pass-helper(i64, i64) -> i64 system_v {
     sig8 = (i64, i64, i64) -> i64 system_v
     sig9 = (i64) system_v
     sig10 = (i64) system_v
-    fn0 = colocated u0:91 sig2
-    fn1 = colocated u0:98 sig3
-    fn2 = colocated u0:93 sig4
-    fn3 = colocated u0:90 sig6
-    fn4 = colocated u0:93 sig7
-    fn5 = colocated u0:90 sig9
-    fn6 = colocated u0:93 sig10
+    fn0 = colocated u0:92 sig2
+    fn1 = colocated u0:102 sig3
+    fn2 = colocated u0:94 sig4
+    fn3 = colocated u0:91 sig6
+    fn4 = colocated u0:94 sig7
+    fn5 = colocated u0:91 sig9
+    fn6 = colocated u0:94 sig10
 
 block0(v0: i64, v1: i64):
     jump block1(v0, v1)
@@ -4221,7 +4221,7 @@ function %rem-i64(i64, i64) -> i64 system_v {
     gv0 = symbol userextname0
     sig0 = (i64, i64) -> i64 system_v
     sig1 = (i64) system_v
-    fn0 = colocated u0:96 sig1
+    fn0 = colocated u0:99 sig1
 
 block0(v0: i64, v1: i64):
     jump block1(v0, v1)
@@ -4279,7 +4279,7 @@ function %row-of(i64) -> i64 system_v {
     gv0 = symbol userextname0
     sig0 = (i64, i64) -> i64 system_v
     sig1 = (i64) system_v
-    fn0 = colocated u0:96 sig1
+    fn0 = colocated u0:99 sig1
 
 block0(v0: i64):
     jump block1(v0)
@@ -4359,20 +4359,20 @@ function %solve(i64) -> i64 system_v {
     sig18 = (i64, i64, i64, i64, i64) -> i64 system_v
     sig19 = (i64) system_v
     sig20 = (i64) system_v
-    fn0 = colocated u0:90 sig1
-    fn1 = colocated u0:91 sig3
-    fn2 = colocated u0:95 sig4
-    fn3 = colocated u0:91 sig7
-    fn4 = colocated u0:96 sig8
-    fn5 = colocated u0:91 sig10
-    fn6 = colocated u0:98 sig11
-    fn7 = colocated u0:93 sig12
+    fn0 = colocated u0:91 sig1
+    fn1 = colocated u0:92 sig3
+    fn2 = colocated u0:98 sig4
+    fn3 = colocated u0:92 sig7
+    fn4 = colocated u0:99 sig8
+    fn5 = colocated u0:92 sig10
+    fn6 = colocated u0:102 sig11
+    fn7 = colocated u0:94 sig12
     fn8 = u0:10 sig14
-    fn9 = colocated u0:91 sig15
-    fn10 = colocated u0:99 sig16
+    fn9 = colocated u0:92 sig15
+    fn10 = colocated u0:104 sig16
     fn11 = u0:10 sig17
-    fn12 = colocated u0:93 sig19
-    fn13 = colocated u0:91 sig20
+    fn12 = colocated u0:94 sig19
+    fn13 = colocated u0:92 sig20
 
 block0(v0: i64):
     jump block1(v0)
@@ -4704,27 +4704,27 @@ function %solve-range(i64, i64, i64, i64, i64) -> i64 system_v {
     sig30 = (i64, i64) -> i64 system_v
     fn0 = u0:0 sig0
     fn1 = u0:10 sig1
-    fn2 = colocated u0:91 sig2
-    fn3 = colocated u0:96 sig3
+    fn2 = colocated u0:92 sig2
+    fn3 = colocated u0:99 sig3
     fn4 = u0:0 sig4
-    fn5 = colocated u0:90 sig6
-    fn6 = u0:19 sig8
+    fn5 = colocated u0:91 sig6
+    fn6 = u0:20 sig8
     fn7 = u0:0 sig9
-    fn8 = colocated u0:103 sig10
-    fn9 = colocated u0:104 sig11
-    fn10 = u0:15 sig12
-    fn11 = u0:16 sig13
+    fn8 = colocated u0:109 sig10
+    fn9 = colocated u0:110 sig11
+    fn10 = u0:16 sig12
+    fn11 = u0:17 sig13
     fn12 = u0:0 sig14
-    fn13 = colocated u0:105 sig15
-    fn14 = colocated u0:106 sig16
-    fn15 = u0:15 sig17
-    fn16 = u0:16 sig18
-    fn17 = u0:17 sig19
-    fn18 = u0:18 sig20
-    fn19 = u0:17 sig21
-    fn20 = u0:18 sig22
-    fn21 = colocated u0:91 sig23
-    fn22 = colocated u0:99 sig24
+    fn13 = colocated u0:111 sig15
+    fn14 = colocated u0:112 sig16
+    fn15 = u0:16 sig17
+    fn16 = u0:17 sig18
+    fn17 = u0:18 sig19
+    fn18 = u0:19 sig20
+    fn19 = u0:18 sig21
+    fn20 = u0:19 sig22
+    fn21 = colocated u0:92 sig23
+    fn22 = colocated u0:104 sig24
 
 block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64):
     jump block1(v0, v1, v2, v3, v4)

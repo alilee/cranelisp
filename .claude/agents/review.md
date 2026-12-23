@@ -1,8 +1,8 @@
 ---
 name: review
 description: Independently inspect delivered design, code, and tests without fixing them or deciding release
-provider: codex
-model: gpt-6.1-sol
+provider: claude
+model: claude-opus-5-6
 effort: medium
 ---
 

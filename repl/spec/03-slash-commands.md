@@ -229,7 +229,7 @@ From prelude:
 
 **Argument:** The module name is required. `/exports` with no argument MUST print a usage hint: `Usage: /exports <module-name>`. [Tested tests/repl_introspection::exports_no_arg_shows_usage]
 
-**Module resolution:** The argument is resolved using the same resolution logic as `(import [module [...]])` — submodule paths, root modules, and stdlib modules. If the module is not yet loaded, it SHOULD be resolved and loaded (same as an import would trigger). If the module cannot be found, print an error: `Module '<name>' not found`. [Tested tests/repl_introspection::exports_no_arg_shows_usage]
+**Module resolution:** The argument is resolved using the same resolution logic as `(import [module [...]])` — paths starting at the top level, explicit aliases and `super`, including the [top-level module-path rule](../../spec/08-modules.md#81121-module-path-ambiguity). If the module is not yet loaded, it SHOULD be resolved and loaded (same as an import would trigger). If the module cannot be found, print an error: `Module '<name>' not found`. [Tested tests/repl_introspection::exports_no_arg_shows_usage] [S130 — cells allocated, red: a child's short name (cell C15, and clause 4 of cell C8), an alias (cell C23) and `super` (cell C24; S130 evidence delta §6.19)]
 
 **Output format:** Public symbols listed by category — names only, no type signatures. [Tested tests/repl_introspection::exports_no_arg_shows_usage] Categories use the **same normative layout algorithm** as `/list` (§3.3 rules L0–L4); the layout MUST be byte-for-byte identical to `/list` for the same name set. [Tested+Neg repl/spec.md→tests/repl_introspection.rs::layout_cross_command_list_exports_byte_identical, tests/repl_introspection.rs::list_layout_neg_names_only_no_type_sigs] Type the symbol name for more detail.
 
@@ -332,13 +332,13 @@ Because the REPL renders a turn's whole `StyledDoc` before releasing that turn's
 | `/m` short alias produces snapshot | [Tested tests/repl_introspection::mem_snapshot_emits_live_and_allocs_neg_no_delta] |
 
 ### 3.8 `/sig` Output — Same Primary Line as Bare Lookup
-<!-- coverage: [S102] -->
+<!-- coverage: [Uncovered S130 — was S102, no covering test named] -->
 
 `/sig <name>` shows the symbol's signature. Its output is not a separate format: the
 primary line(s) `/sig` prints MUST be **byte-identical** to the primary line(s) a bare
 lookup of the same name prints (§1.1 universal format, §4.1 per-class rules) —
 fully-qualified type per §1.4, fully-qualified symbol name, and the same
-`; {classification} - {docstring}` drawer. For overloaded functions and macros, `/sig`
+comment suffix, including a trait's declared head per [§4.1.4](04-self-documentation.md#414-traits-deftrait). For overloaded functions and macros, `/sig`
 prints the same per-variant / per-clause signature lines as bare lookup (§4.1.1, §11.2.3).
 For a spelling with several candidates, `/sig` prints the same per-candidate lines as bare
 lookup — every candidate, never an ambiguity error (§4.1.11).
@@ -374,13 +374,16 @@ as unavailable and leave the current module unchanged.
 **Target module (MUST).** `/mod <name>` switches only to an existing module; it never creates
 one. The save-triggered fallback that can create an absent `user` is specified
 in [§14.2](14-file-watching.md#142-eager-recompilation).
-`<name>` is a module name resolved from the active module by the language's module-name
-resolution (spec `08-modules.md` §8.11.2, including the bare-name precedence of §8.11.2.1);
-`/mod` applies no resolution rule of its own. A module exists when it is loaded in the session
+`<name>` follows the language's module-path resolution
+([language §8.11.2](../../spec/08-modules.md#8112-module-resolution-search-order)
+and §8.11.2.1): paths start at the top level, subject to explicitly declared
+aliases and `super`. A child declaration creates no implicit short alias;
+use the child's full path or an explicit alias. `/mod` applies no resolution
+rule of its own. A module exists when it is loaded in the session
 or that resolution locates its backing file. A module not yet loaded is loaded when
 `/mod` switches to it ([§14.1](14-file-watching.md) watches the modules `/mod` loads). When that load fails to compile, `/mod` reports the error, leaves the active module unchanged, and the session locks ([§14.5](14-file-watching.md)). [Tested tests/repl_persist::mod_load_failure_locks_session_until_its_save_compiles — `/mod bad` reports the failure, a definition and an expression are refused naming `bad.cl`, `user.cl` is unchanged, and the fixing save releases the lock; the unchanged active module is unit-pinned at src/session_v4/persistence_tests.rs::mod_load_failure_stands_failed_or_waits_and_a_code_turn_records_nothing] When `<name>` names no module,
 `/mod` MUST report an unknown-module error naming `<name>` and leave the active module
-unchanged (§8 Scenario 7). [Tested+Neg tests/repl_lifecycle::mod_unknown_module_neg_not_created_and_active_module_unchanged, tests/repl_lifecycle::mod_unloaded_module_is_loaded_and_its_file_kept, tests/repl_lifecycle::mod_bare_name_resolves_declared_submodule_over_root_module, tests/repl_lifecycle::mod_bare_name_resolves_root_module_without_declared_submodule_control, tests/repl_lifecycle::mod_import_alias_neg_not_a_module_name, tests/repl_lifecycle::mod_module_name_of_aliased_import_switches_to_it_control — an unknown name and an import alias are refused, and neither creates a module or a file; an unloaded file-backed module is loaded and keeps its file; a declared submodule beats a loaded root module, which is the target without the declaration] [S122 — no `/mod` cell for a dotted target or a lib-directory target (§8.11.2 tier 3); the shared resolver is evidenced for `import`]
+unchanged (§8 Scenario 7). [Tested+Neg tests/repl_lifecycle::mod_unknown_module_neg_not_created_and_active_module_unchanged, tests/repl_lifecycle::mod_unloaded_module_is_loaded_and_its_file_kept, tests/repl_lifecycle::mod_bare_name_resolves_root_module_without_declared_submodule_control, tests/repl_lifecycle::mod_module_name_of_aliased_import_switches_to_it_control — an unknown name is refused and creates neither a module nor a file; an unloaded file-backed module is loaded and keeps its file; a root module is the target when no child is declared] [S130 — cells allocated, red: a child's short name as the target (cells C15 and C8), an import alias (cell C23) and `super` (cell C24; S130 evidence delta §6.19). tests/repl_lifecycle::mod_import_alias_neg_not_a_module_name refuses an alias, against this paragraph, and tests/repl_lifecycle::mod_bare_name_resolves_declared_submodule_over_root_module asserts the withdrawn child-wins rule; both leave in that dispatch (§6.17)] [S122 — no `/mod` cell for a dotted target or a lib-directory target (§8.11.2 tier 3); the shared resolver is evidenced for `import`]
 
 The rest of this section pins the **compilation-environment** contract, which is the
 load-bearing invariant for the file-backed dev loop (`/mod M` + a defining form, editing a

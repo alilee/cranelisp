@@ -297,6 +297,7 @@ fn user_call1(f: &str, arg: Expr, span: Span) -> Expr {
 /// A `String`-typed variable reference (heap capture source).
 fn str_var(name: &str, span: Span) -> Expr {
     Expr::Var {
+        scope: cranelisp_types::ReferenceScope::Enclosing,
         name: Symbol::from(name),
         span,
         resolved_call: None,
@@ -461,6 +462,7 @@ fn int_lit(v: i64) -> Expr {
 fn probe_call(span: Span) -> Expr {
     Expr::Apply {
         callee: Box::new(Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("par_codegen_probe"),
             span,
             resolved_call: None,
@@ -476,6 +478,7 @@ fn probe_call(span: Span) -> Expr {
 /// A bare variable reference of type Int.
 fn var_ref(name: &str, span: Span) -> Expr {
     Expr::Var {
+        scope: cranelisp_types::ReferenceScope::Enclosing,
         name: Symbol::from(name),
         span,
         resolved_call: None,

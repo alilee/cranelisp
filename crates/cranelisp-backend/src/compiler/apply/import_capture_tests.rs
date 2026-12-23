@@ -53,6 +53,7 @@ fn caller(host: &str, arity: usize, resolved_call: Option<ResolvedCall>) -> Defn
             params: vec![(Symbol::from("x"), None)],
             body: Expr::Apply {
                 callee: Box::new(Expr::Var {
+                    scope: cranelisp_types::ReferenceScope::Enclosing,
                     name: Symbol::from(host),
                     span: callee_span(),
                     resolved_call: None,
@@ -60,6 +61,7 @@ fn caller(host: &str, arity: usize, resolved_call: Option<ResolvedCall>) -> Defn
                 }),
                 args: (0..arity)
                     .map(|i| Expr::Var {
+                        scope: cranelisp_types::ReferenceScope::Enclosing,
                         name: Symbol::from("x"),
                         span: Span::new(310 + i as u32, 311 + i as u32),
                         resolved_call: None,

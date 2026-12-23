@@ -345,6 +345,19 @@ approved package; it adds no public item.
   no scheme for a family. `infer_var` therefore refuses a family in value
   position ("cannot be used as a value") before it reports a missing scheme as
   `undefined variable`, so the family keeps its own diagnostic.
+- **A value annotation does not make a family a callee.** In
+  `((:(Fn [primitives/Int] primitives/Int) pick) 1)` the callee is an
+  annotated expression, not a `Var`, so `infer_apply` has no family callee
+  and the annotation's operand is a value use of `pick`. It is refused as
+  "cannot be used as a value", located at `pick`. Spec §4.6 forbids a
+  multi-signature name as a bare value and names auto-curry or a lambda as
+  the remedies. The annotation selects no clause: an expected type chooses
+  among candidates of a spelling (spec §8.6.5), but a family's clauses are
+  not candidates. A trait method under the same annotation is a value and
+  dispatches (the S130 paste fix in `infer_apply`); a family has no value
+  form. No change follows. Row, in `infer/tests.rs`: the annotated family
+  callee is refused with that message at `pick` and is not an internal
+  error; its control `(pick 1)` is accepted.
 - **Grade.** The trial and the value role are measured by the module cells
   below. *A family call never reaches the general lookup*: asserted with a
   named falsifier, a call of a family reported as `undefined variable`. *The

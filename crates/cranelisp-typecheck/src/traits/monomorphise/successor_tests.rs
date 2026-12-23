@@ -210,7 +210,7 @@ fn dispatch_hop_to_the_same_template_mints_the_inner_instance() {
         "{OPT_SIZE}{OPT_SIZE_CONSTRAINED}{SIZE_INT}(defn main [] (size (Yep (Yep 3))))"
     ));
     assert_eq!(template_references(&tc), Vec::<String>::new());
-    assert_eq!(instances_of(&tc, "test/Size.size$test/Opt").len(), 2);
+    assert_eq!(instances_of(&tc, "test/Size.size$test/Opt$test").len(), 2);
 }
 
 // spec: 07-traits §7.3.3; monomorphisation.md §3.10.1 row 1 twin — the hop
@@ -223,7 +223,7 @@ fn dispatch_hop_to_another_implementation_mints_its_instance() {
          {OPT_SIZE_CONSTRAINED}{SIZE_INT}(defn main [] (size (Yep (MkBox 3))))"
     ));
     assert_eq!(template_references(&tc), Vec::<String>::new());
-    assert_eq!(instances_of(&tc, "test/Size.size$test/Box").len(), 1);
+    assert_eq!(instances_of(&tc, "test/Size.size$test/Box$test").len(), 1);
 }
 
 // spec: 07-traits §7.3.3; monomorphisation.md §3.10.1 row 2 — the dispatch
@@ -247,7 +247,7 @@ fn dispatch_hop_from_an_imported_free_function_instance() {
     seed_specific_import(&mut tc, &lib, &["twice", "Yep"]);
     check_src(&mut tc, "(defn main [] (twice (Yep 3)))");
     assert_eq!(template_references(&tc), Vec::<String>::new());
-    assert_eq!(instances_of(&tc, "lib/Size.size$lib/Opt").len(), 1);
+    assert_eq!(instances_of(&tc, "lib/Size.size$lib/Opt$lib").len(), 1);
 }
 
 const LEN: &str = "(deftype (L a) LNil (LCons [:a h :(L a) t]))\n\
@@ -263,7 +263,7 @@ fn dispatch_to_the_instances_own_key_redirects_to_it() {
         "{LEN}(defn main [] (len (LCons 1 (LCons 2 LNil))))"
     ));
     assert_eq!(template_references(&tc), Vec::<String>::new());
-    assert_eq!(instances_of(&tc, "test/Len.len$test/L").len(), 1);
+    assert_eq!(instances_of(&tc, "test/Len.len$test/L$test").len(), 1);
 }
 
 // spec: 03-types §3.10; monomorphisation.md §3.10.3 row 5 twin — a sibling
@@ -282,7 +282,7 @@ fn sibling_member_at_the_same_instantiation_is_minted_in_either_order() {
         ));
         assert_eq!(template_references(&tc), Vec::<String>::new(), "{members}");
         assert_eq!(
-            instances_of(&tc, "test/Cont.size$test/Opt").len(),
+            instances_of(&tc, "test/Cont.size$test/Opt$test").len(),
             1,
             "{members}"
         );
@@ -302,10 +302,7 @@ fn assert_depth_refusal(src: &str, site: &str, template: &str) -> String {
     let start = src.rfind(site).expect("site in source") as u32;
     assert_eq!(location.span.start, start, "{message}");
     assert_eq!(
-        location
-            .fq
-            .as_ref()
-            .map(|fq| fq.symbol.as_ref().to_string()),
+        location.fq().map(|fq| fq.symbol.as_ref().to_string()),
         Some(template.to_string()),
         "{message}"
     );
@@ -326,7 +323,7 @@ const Q7_GROWING: &str = "(impl Size (Opt :Size a)\n\
 #[test]
 fn growing_reentry_is_refused_by_every_route_with_one_diagnostic() {
     let direct = format!("{OPT_SIZE}{SIZE_INT}{Q7_GROWING}(defn main [] (size (Yep 3)))");
-    let direct_message = assert_depth_refusal(&direct, "(size (Yep o))", "Size.size$test/Opt");
+    let direct_message = assert_depth_refusal(&direct, "(size (Yep o))", "Size.size$test/Opt$test");
 
     let helper = format!(
         "{OPT_SIZE}{SIZE_INT}(defn wrap [:Size x] (size (Yep x)))\n\
@@ -341,7 +338,7 @@ fn growing_reentry_is_refused_by_every_route_with_one_diagnostic() {
          (impl Size (Box :Size a) (defn size [b] (match b [(MkBox x) (size (Yep b))])))\n\
          (defn main [] (size (Yep 3)))"
     );
-    let two_message = assert_depth_refusal(&two_impls, "(size (Yep b))", "Size.size$test/Box");
+    let two_message = assert_depth_refusal(&two_impls, "(size (Yep b))", "Size.size$test/Box$test");
 
     for message in [&direct_message, &helper_message, &two_message] {
         assert!(message.contains("first instantiated at"), "{message}");
@@ -359,7 +356,10 @@ fn constant_and_grow_once_reentries_mint() {
          (defn main [] (size (Yep true)))"
     ));
     assert_eq!(template_references(&constant), Vec::<String>::new());
-    assert_eq!(instances_of(&constant, "test/Size.size$test/Opt").len(), 2);
+    assert_eq!(
+        instances_of(&constant, "test/Size.size$test/Opt$test").len(),
+        2
+    );
 
     let grow_once = checked(
         "(deftype (Opt a) Nope (Yep [:a v]))\n\
@@ -369,7 +369,7 @@ fn constant_and_grow_once_reentries_mint() {
          (defn main [] (f (MkP 1 true)))",
     );
     assert_eq!(template_references(&grow_once), Vec::<String>::new());
-    assert_eq!(instances_of(&grow_once, "test/F.f$test/P").len(), 3);
+    assert_eq!(instances_of(&grow_once, "test/F.f$test/P$test").len(), 3);
 }
 
 /// Fixture D: `levels` nested `Opt`s built by a flat `let` chain, with the
@@ -399,11 +399,11 @@ fn fixture_d() -> String {
 fn depth_boundary_64_mints_65_is_refused_on_the_worker_stack() {
     on_worker_stack(|| {
         let tc = check(&depth_program(64, &fixture_d())).expect("64 levels mint");
-        assert_eq!(instances_of(&tc, "test/Size.size$test/Opt").len(), 64);
+        assert_eq!(instances_of(&tc, "test/Size.size$test/Opt$test").len(), 64);
         assert_depth_refusal(
             &depth_program(65, &fixture_d()),
             "(size x)",
-            "Size.size$test/Opt",
+            "Size.size$test/Opt$test",
         );
     });
 }
@@ -422,8 +422,8 @@ fn depth_counts_implementation_instantiations_not_method_instances() {
     on_worker_stack(move || {
         let program = |levels| depth_program(levels, header).replace("(size v", "(sa v");
         let tc = check(&program(64)).expect("64 levels of two members mint");
-        assert_eq!(instances_of(&tc, "test/Size.sa$test/Opt").len(), 64);
-        assert_eq!(instances_of(&tc, "test/Size.sb$test/Opt").len(), 64);
+        assert_eq!(instances_of(&tc, "test/Size.sa$test/Opt$test").len(), 64);
+        assert_eq!(instances_of(&tc, "test/Size.sb$test/Opt$test").len(), 64);
         let refused = check(&program(65)).err().expect("65 levels are refused");
         assert!(
             refused
@@ -471,12 +471,12 @@ fn siblings_differing_in_an_earlier_parameter_of_the_implementing_head_count_onc
         assert_eq!(template_references(&tc), Vec::<String>::new());
         for i in [0, 64] {
             assert_eq!(
-                instances_of(&tc, &format!("test/Size.m{i}$test/Opt")).len(),
+                instances_of(&tc, &format!("test/Size.m{i}$test/Opt$test")).len(),
                 1,
                 "m{i}"
             );
         }
-        assert_depth_refusal(&growing, "(g d (Yep o))", "G.g$test/Opt");
+        assert_depth_refusal(&growing, "(g d (Yep o))", "G.g$test/Opt$test");
     });
 }
 
@@ -549,7 +549,7 @@ fn free_function_instances_ride_the_chain_without_counting() {
     );
     on_worker_stack(move || {
         let tc = check(&depth_program(64, &header)).expect("64 levels through a helper mint");
-        assert_eq!(instances_of(&tc, "test/Size.size$test/Opt").len(), 64);
+        assert_eq!(instances_of(&tc, "test/Size.size$test/Opt$test").len(), 64);
     });
 }
 
@@ -566,7 +566,7 @@ fn settled_sites_inside_an_instance_mint_nothing() {
          (defn main [] (size (Yep true)))"
     ));
     assert_eq!(template_references(&tc), Vec::<String>::new());
-    assert_eq!(instances_of(&tc, "test/Size.size$test/Opt").len(), 1);
+    assert_eq!(instances_of(&tc, "test/Size.size$test/Opt$test").len(), 1);
     assert!(symbol_names_containing(&tc, "add-i64 [").is_empty());
 }
 
@@ -593,18 +593,23 @@ fn unreadable_conventional_receiver_is_an_internal_inconsistency() {
     let site = cranelisp_types::Span::new(3, 9);
     let env = tc.env();
 
-    let read =
-        env.implementing_type_at(&size, &opt, &entry("Size.size$test/Opt"), &signature, site);
+    let read = env.implementing_type_at(
+        &size,
+        &opt,
+        &entry("Size.size$test/Opt$test"),
+        &signature,
+        site,
+    );
     assert_eq!(read.expect("the receiver is self's binding"), opt_int);
 
     let refusals = [
         (
-            entry("Size.missing$test/Opt"),
+            entry("Size.missing$test/Opt$test"),
             signature.clone(),
             "no trait member names this implementation entry",
         ),
         (
-            entry("Size.size$test/Opt"),
+            entry("Size.size$test/Opt$test"),
             cranelisp_types::Type::Fn(vec![], Box::new(cranelisp_types::Type::Int)),
             "self variable is not bound by the signature",
         ),

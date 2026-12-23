@@ -321,11 +321,11 @@ fn test_compile_load_and_execute_cached_module() {
 
     // Step 3: Load via linker
     let mut linker = Linker::new().unwrap();
-    linker.load_object("test", &obj_bytes).unwrap();
+    let object = linker.load_object("test", &obj_bytes).unwrap();
 
     // Step 4: Get function pointer and execute it
-    let answer_ptr = linker
-        .get_symbol(&crate::compiler::local_function_name(
+    let answer_ptr = object
+        .get(&crate::compiler::local_function_name(
             crate::compiler::LocalFunction::Target("answer"),
         ))
         .expect("should find 'answer' symbol");
@@ -416,7 +416,7 @@ fn restore(
     let dir = tempfile::tempdir().expect("tempdir");
     let object_path = dir.path().join("user.o");
     std::fs::write(&object_path, &bytes).expect("write the object");
-    let got = table.got.clone();
+    let (got_symbol, got) = (table.got_data_symbol(), table.got.clone());
     let cached = CachedModule {
         symbol_table: table,
         meta_path: dir.path().join("user.meta.json"),
@@ -427,7 +427,7 @@ fn restore(
     for entry in cranelisp_intrinsics::intrinsics_table() {
         linker.register_symbol(entry.name, entry.ptr);
     }
-    linker.register_symbol("__cranelisp_got_user", got.base_ptr());
+    linker.register_symbol(got_symbol.as_ref(), got.base_ptr());
     let addrs = super::load_cached_object(&mut linker, &cached).expect("the object restores");
     (linker, addrs)
 }
@@ -463,8 +463,8 @@ fn cache_restore_publishes_every_target_under_the_reserved_spelling() {
             .get_symbol(&crate::compiler::local_function_name(
                 crate::compiler::LocalFunction::Target("answer"),
             ))
-            .is_ok(),
-        "the target is defined under its reserved spelling"
+            .is_err(),
+        "the reserved spelling is local to its object, never in the shared map"
     );
 }
 

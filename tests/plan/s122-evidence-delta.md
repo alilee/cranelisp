@@ -6009,7 +6009,8 @@ registered before the fix. Class `wrong-reject`; locus
 `src/process_form/dependency.rs::handle_import`.
 
 **Correction** (`bc675d86`, private to `src/`): one import-alias writer,
-`imports.rs::install_import_alias`, serves the named, name-less and restore
+in `src/imports.rs` (named install_import_alias at that commit, and
+renamed in S130), serves the named, name-less and restore
 routes; the name-less arm registers the alias and still loads nothing.
 
 | Condition | Class | Evidence | Judgment |
@@ -6702,7 +6703,8 @@ accepted residual. `design`(typecheck) is settling the correction.
 **Effect on the lookup-dependency claim.** Neither route obstructs it, and no
 LD condition changes.
 
-- *Stacked bound.* `program/register.rs::resolve_bound_param` builds
+- *Stacked bound.* The bound resolver of `program/register.rs` at this
+  checkpoint (since replaced by `checker.rs::resolve_bound`) builds
   `FQTraitName(m, Tr)` from the spelled qualifier. Nothing in the defining
   module's check reads `m`'s table for it, and spec §7.12.1 rules out
   supertraits. The artifact is therefore a function of its own source, and a
@@ -6729,7 +6731,7 @@ control only in the claimed cause. The `// defect:` lines carry
 
 | ID | Subject; spec | Control | Observed before the fix | Locus; face |
 |---|---|---|---|---|
-| LB-1 | REPL, `PrimitivesOnly`: alias `(zz z)`, a trait `Tr` in `zz` and a local trait `Ts`, `(defn f [:Ts :z/Tr x] 7)`. The published scheme must constrain `a` by `Tr` in `zz` and by the local `Ts`; §8.6.6 step 1, §3.4.1 | Stack length 1, `[:z/Tr x]` | RED: displays `[:user/Ts :z/Tr a]`, an identity built from the alias. Control GREEN: `[:zz/Tr a]` | `register.rs::resolve_bound_param`; wrong constraint identity |
+| LB-1 | REPL, `PrimitivesOnly`: alias `(zz z)`, a trait `Tr` in `zz` and a local trait `Ts`, `(defn f [:Ts :z/Tr x] 7)`. The published scheme must constrain `a` by `Tr` in `zz` and by the local `Ts`; §8.6.6 step 1, §3.4.1 | Stack length 1, `[:z/Tr x]` | RED: displays `[:user/Ts :z/Tr a]`, an identity built from the alias. Control GREEN: `[:zz/Tr a]` | the bound resolver of `program/register.rs` at this checkpoint; wrong constraint identity |
 | LB-2 | `--run`: `[:Ts :nosuch/Tr x]`, with no file backing `nosuch`, must be a reference-site error; §8.5.4 edge 3, §8.6.6 step 5 | `[:nosuch/Tr x]` | RED: accepted, exits 7. Control GREEN: rejected, naming `nosuch` | same; `wrong-accept` |
 | LP-1 | `--run`: alias `(shapes s)`, `(match c [(s/Circle r) r])` must match as `shapes/Circle`; §8.6.6 step 1 | The same program with the pattern spelled `shapes/Circle`; the value `(s/Circle 8)` is common to both | RED: "unknown constructor in pattern: s/Circle". Control GREEN: exits 8 | `checker.rs::resolve_constructor_entry`; `wrong-reject` |
 | LP-2 | `--run`: `shapes` declares `(deftype- Secret (Hid [:Int v]))` and a public `mk`; `(match (shapes/mk) [(shapes/Hid v) v])` from `main` must be a compile-time error; §8.7.3 | The value twin `(shapes/Hid 8)` from `main` | RED: accepted, exits 8. Control GREEN: "module 'shapes' has no member 'Hid'" | same; `wrong-accept` |
@@ -6818,8 +6820,9 @@ correction or LB/LP. Neither is an accepted residual.
     `<current>.<q>` before the absolute path. `resolve_ref_target` records
     through the walk; the pattern route reads only the walk.
 - `(mod q)` registers the alias `q → <current>.q`
-  (`src/process_form/dependency.rs::register_submodule_alias`; the
-  cache-restore mirror is in `src/imports.rs`). A declared child therefore
+  (at this checkpoint, through the submodule-alias writer of
+  `src/process_form/dependency.rs`, which S130 removed; the cache-restore
+  mirror was in `src/imports.rs`). A declared child therefore
   wins in both positions through the first reading, and the absolute module
   is never consulted.
 - The two readings can diverge only for a registered `<current>.q` that the
@@ -7351,8 +7354,9 @@ reached only through the callee walk.**
 
 - **Source at intake, verified.** The former relative resolver in
   `src/process_form/dependency.rs` returned `<current>.<name>` when any module
-  had registered it or a file backed it. The delivered IR-1 correction uses
-  `src/imports.rs::DeclaredChildren` instead.
+  had registered it or a file backed it. The delivered IR-1 correction used a
+  declared-children reader in `src/imports.rs`, whose role
+  `src/imports.rs::SpecResolver` holds since S130.
   [Spec §8.11.2](../../spec/08-modules.md#8112-module-resolution-search-order)
   tier 1 requires that the current module declared `(mod name)`.
 - **Classification: a confirmed source-read lead; not executed.**

@@ -153,9 +153,9 @@ additional disambiguator. This census was re-verified against source on
 | Family | Mint | Key | Verdict |
 |---|---|---|---|
 | Type drop glue | `cranelisp_types::drop_glue_symbol_name` | Module plus full concrete instantiation | Witnessed at the types home. The backend-local escape scheme was deleted in S118. |
-| GOT data symbol | `cranelisp_types::got_data_symbol_name`; the backend function forwards to it | Escaped module path | Witnessed since S119 (FIXME 0748). `crates/cranelisp-backend/src/compiler/resolution/tests.rs::got_data_symbol_name_agrees_with_the_types_owned_home` fences agreement with the backend forward. |
+| GOT data symbol | `SymbolTable::got_data_symbol`, read from the module's table ([per-module GOT §5](per-module-got.md#5-where-the-symbols-name-comes-from-row-gs-1)) | The exported slab's own symbol, or the escaped module path | Witnessed at the types home by `crates/cranelisp-types/src/module/got_symbol_tests.rs`; the backend's readers by `crates/cranelisp-backend/src/compiler/context/module_got_tests.rs`. |
 | Span-derived inner names: lambda bodies, closure and curry glue, fn-as-value, trait-method-value, operator and curry wrappers, parallel and launch continuations, dependent thunks and their glue, poll-state glue | `inner_fn_discriminator()` plus the span, composed at each site. Glue names go through `closure_drop_glue_name` and `curry_drop_glue_name`. | Injectively escaped enclosing instance name, then the gate-arm token, then the span's start and end | Across different spans: disambiguator-keyed; every composition site folds the span. Across instances of one template: the collapsed-character case is reproduced and corrected in S122; see the evidence and limits below. |
-| Platform exports | `cranelisp-platform` `declare.rs`, via `concat!` | Platform name, verbatim | Keyed by platform-name uniqueness. The residual and its loader-side close are recorded in the R4 row. |
+| Platform exports | `cranelisp-platform` `declare.rs`, via `concat!` | Platform name, verbatim | Keyed by platform-name uniqueness. No source module takes a platform export's symbol: no escaped path begins `platform_` (row GS-1). |
 | Typecheck signature and method mangles | Typecheck's `$`/`+` joins | Joined FQ components | Stands with its rationale and is fenced; the R4 row carries both. |
 
 The S122 cross-instance falsifier reproduced a duplicate lambda definition for
@@ -179,13 +179,8 @@ live in two places:
 Every family is diagnosed as its own `CacheStale` class and triggers a
 recompile. No arm uses `assert!`.
 
-The borrowed-sibling slot is range-checked for `RustPrimitive` extern shims,
-which are the only origin the lifecycle rules admit for that realization. The
-slot still has no production reader. Out-of-range sibling slots are therefore
-harmless today. That claim is asserted, with a falsifier: any production read of
-`borrowed_sibling`. The first reader must also confirm that a restored extern
-shim under any other origin is rejected. The range check depends on the origin
-rule, and this seam propagates only the instance-key lifecycle error.
+An extern shim carries no sibling slot, so this seam has none to check
+([ownership codegen §9](ownership-codegen.md#9-the-dual-symbol-extern-convention)).
 
 ## 6. W-B5 patch-collapse — retired
 

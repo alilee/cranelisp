@@ -111,9 +111,13 @@ pub mod serialize;
 /// classes it calls them with, change: an older object would bind its calls
 /// to entries that no longer exist or no longer take those arguments.
 ///
+/// Also bump when the mint of a name an object imports or defines changes, a
+/// module's GOT symbol among them: an older object would hold a name no
+/// table answers.
+///
 /// A bump refuses every older sidecar and its paired object wholesale; there
 /// is no translation path. The reason for each past bump is in Git history.
-pub const CACHE_SCHEMA_VERSION: u32 = 44;
+pub const CACHE_SCHEMA_VERSION: u32 = 50;
 
 /// Compile-time build identifier (Sprint 60 Workstream C).
 ///
@@ -324,15 +328,17 @@ pub fn load_cached_object(
         }
     })?;
 
-    linker.load_object(cached.symbol_table.path.as_ref(), &obj_bytes)?;
+    let object = linker.load_object(cached.symbol_table.path.as_ref(), &obj_bytes)?;
 
     // The emitted spelling remains backend-private: only the semantic target
     // crosses back to integration. Each target is found under the name its
-    // declaration used (compile-to-module §10, §19.4).
+    // declaration used (compile-to-module §10, §19.4), among the symbols this
+    // object binds locally, so another object's same label cannot answer it
+    // (§7.1).
     let mut fn_addrs = std::collections::HashMap::new();
     for (target, _) in cached.symbol_table().codegen_targets() {
         if let Some(label) = crate::callable_target_label(&target)
-            && let Ok(addr) = linker.get_symbol(&crate::compiler::local_function_name(
+            && let Some(addr) = object.get(&crate::compiler::local_function_name(
                 crate::compiler::LocalFunction::Target(label.as_ref()),
             ))
         {

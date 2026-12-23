@@ -45,6 +45,7 @@ fn has_arg_passing_call_indirect(clif: &str) -> bool {
 
 fn var(name: &str, span: Span, ty: Type) -> Expr {
     Expr::Var {
+        scope: cranelisp_types::ReferenceScope::Enclosing,
         name: Symbol::from(name),
         span,
         resolved_call: None,

@@ -7,6 +7,7 @@ use helpers::e2e::{PreludeVariant, run_through_all_modes};
 fn assert_immediate_winner(body: &str) {
     let program = format!(
         "(import [primitives [*]])\n\
+         (defn race [a b] (primitives/select [a b]))\n\
          (defn g [n] (bind (sleep 1000) (fn [u] (primitives/pure 7))))\n\
          (defn f [n] (if (eq-i64 n 0)\n\
            (bind (sleep 1000) (fn [u] (primitives/pure 7)))\n\

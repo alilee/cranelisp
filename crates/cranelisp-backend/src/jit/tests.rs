@@ -52,6 +52,7 @@ fn test_declare_imported_functions_merges_with_existing() {
         variants: vec![DefnVariant {
             params: vec![(Symbol::from("x"), None)],
             body: cranelisp_types::Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("x"),
                 span: Span::new(0, 1),
                 resolved_call: None,
@@ -513,86 +514,88 @@ fn jit_new_from_empty_symbol_tables() {
     );
 }
 
-// spec: design/arch/bounded-contexts.md §3 "Minimal JIT-setup boundary"; `Jit::new` rustdoc derivations 2–3 — `Jit::new` derives the
-// per-module GOT data symbol AND the platform-effect jit-name from
-// `symbol_tables`. Build two modules (one plain, one carrying a
-// PlatformEffect def with a populated GOT slot) and assert the JIT resolves
-// the registered platform symbol to the slot pointer via a hand-built
-// `global_value` thunk — the same observation shape as
-// `jit_got_symbol_address_is_slab_base`.
+/// The address each of `symbols` resolves to in `jit`: one thunk for each,
+/// finalised together.
+fn resolved_addresses(jit: &mut Jit, symbols: &[&str]) -> Vec<*const u8> {
+    use cranelift_module::Linkage;
+    let module = jit.jit_module();
+    let mut thunks = Vec::new();
+    for (i, symbol) in symbols.iter().enumerate() {
+        let mut ctx = module.make_context();
+        ctx.func.signature.returns.push(AbiParam::new(types::I64));
+        let id = module
+            .declare_function(
+                &format!("address_of_{i}"),
+                Linkage::Export,
+                &ctx.func.signature,
+            )
+            .expect("declare thunk");
+        let data_id = module
+            .declare_data(symbol, Linkage::Import, false, false)
+            .expect("declare symbol");
+        let gv = module.declare_data_in_func(data_id, &mut ctx.func);
+        let mut fbc = FunctionBuilderContext::new();
+        let mut fb = FunctionBuilder::new(&mut ctx.func, &mut fbc);
+        let entry = fb.create_block();
+        fb.switch_to_block(entry);
+        fb.seal_block(entry);
+        let addr = fb.ins().global_value(types::I64, gv);
+        fb.ins().return_(&[addr]);
+        fb.finalize();
+        module.define_function(id, &mut ctx).expect("define thunk");
+        thunks.push(id);
+    }
+    jit.finalize().expect("finalize");
+    thunks
+        .into_iter()
+        .map(|id| {
+            // SAFETY: the thunk is finalised, takes nothing and returns an
+            // address.
+            let thunk: extern "C" fn() -> *const u8 =
+                unsafe { std::mem::transmute(jit.get_finalized_ptr(id)) };
+            thunk()
+        })
+        .collect()
+}
+
+// spec: design/arch/bounded-contexts.md §3 "Minimal JIT-setup boundary"; `Jit::new` rustdoc derivations 2–3;
+// design/backend/per-module-got.md §5.5 row 3 — `Jit::new` binds each table's
+// own GOT symbol to that table's base, for a heap table and for one over an
+// exported slab, and a platform effect's name to its slot's pointer.
 #[test]
 fn jit_new_registers_platform_effect_and_got_symbols() {
-    use cranelift_module::Linkage;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
     // An address-stable backing storage standing in for the platform fn.
-    static PLATFORM_FN: AtomicU64 = AtomicU64::new(0x1234_5678_9ABC_DEF0);
-    let platform_ptr: *const u8 = &PLATFORM_FN as *const _ as *const u8;
+    static PLATFORM_FN: u64 = 0x1234_5678_9ABC_DEF0;
+    let platform_ptr = &PLATFORM_FN as *const u64 as *const u8;
 
     let tables: SymbolTables<(), ()> = dashmap::DashMap::new();
-
-    // Module 1: plain user module, no platform effects.
     let plain = ModuleFullPath::from("user");
     tables.insert(plain.clone(), SymbolTable::new(plain.clone()));
 
-    // Module 2: platform module with a PlatformEffect def whose GOT slot
-    // holds `platform_ptr`.
     let plat_mod = ModuleFullPath::from("platform.stdio");
-    let mut plat_table = SymbolTable::new(plat_mod.clone());
+    let mut plat_table = crate::test_support::static_backed_table(
+        "platform.stdio",
+        "__cranelisp_got_platform_stdio",
+    );
     let slot = install_platform_effect(&mut plat_table, Symbol::from("cranelisp_print"));
     plat_table.got.store_slot(slot, platform_ptr);
     tables.insert(plat_mod.clone(), plat_table);
 
     let mut jit = Jit::new(&tables).expect("Jit::new must succeed");
-    jit.declare_intrinsics().expect("intrinsics");
-
-    // Hand-build a thunk that declares `cranelisp_print` as Import data and
-    // returns its address. If `Jit::new` registered the platform symbol to
-    // `platform_ptr`, the returned i64 equals `platform_ptr as u64`.
-    let name = Symbol::from("get_platform_addr");
-    let func_id = {
-        let module = jit.jit_module();
-        let mut sig = module.make_signature();
-        sig.returns.push(AbiParam::new(types::I64));
-        let id = module
-            .declare_function(name.as_ref(), Linkage::Export, &sig)
-            .expect("declare thunk");
-        let data_id = module
-            .declare_data("cranelisp_print", Linkage::Import, false, false)
-            .expect("declare platform symbol");
-        let mut ctx = module.make_context();
-        ctx.func.signature = sig;
-        ctx.func.name = cranelift::codegen::ir::UserFuncName::testcase(name.as_bytes());
-        let mut fbc = FunctionBuilderContext::new();
-        {
-            let gv = module.declare_data_in_func(data_id, &mut ctx.func);
-            let mut fb = FunctionBuilder::new(&mut ctx.func, &mut fbc);
-            let entry = fb.create_block();
-            fb.switch_to_block(entry);
-            fb.seal_block(entry);
-            let addr = fb.ins().global_value(types::I64, gv);
-            fb.ins().return_(&[addr]);
-            fb.finalize();
-        }
-        module.define_function(id, &mut ctx).expect("define thunk");
-        module.clear_context(&mut ctx);
-        id
-    };
-
-    jit.finalize().expect("finalize");
-    let ptr = jit.get_finalized_ptr(func_id);
-    // SAFETY: thunk just finalised; signature is `extern "C" fn() -> i64`.
-    let f: extern "C" fn() -> i64 = unsafe { std::mem::transmute(ptr) };
-    let returned = f() as u64;
-    assert_eq!(
-        returned, platform_ptr as u64,
-        "Jit::new must register the PlatformEffect jit-name to its GOT-slot \
-         pointer; returned={returned:#x}, expected={:#x}",
-        platform_ptr as u64,
+    let addresses = resolved_addresses(
+        &mut jit,
+        &[
+            "cranelisp_print",
+            "__cranelisp_got_user",
+            "__cranelisp_got_platform_stdio",
+        ],
     );
-    // Confirm the address points AT the backing storage (no indirection).
-    let read = unsafe { std::ptr::read_unaligned(returned as *const u64) };
-    assert_eq!(read, PLATFORM_FN.load(Ordering::Relaxed));
+    let base = |module| tables.get(module).expect("table").got.base_ptr();
+    assert_eq!(
+        addresses,
+        [platform_ptr, base(&plain), base(&plat_mod)],
+        "the effect's slot pointer, then each table's own base"
+    );
 }
 
 // spec: design/arch/bounded-contexts.md §3 "Minimal JIT-setup boundary"; `Jit::new` rustdoc derivation 3 — a PlatformEffect with a

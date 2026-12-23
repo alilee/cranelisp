@@ -75,6 +75,7 @@ fn install_poll_effect(table: &mut SymbolTable, poll_shape: bool, params: Vec<Ty
 fn async_read_call(args: Vec<Expr>) -> Expr {
     Expr::Apply {
         callee: Box::new(Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("async-read"),
             span: Span::SYNTHETIC,
             resolved_call: None,

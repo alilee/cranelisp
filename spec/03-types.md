@@ -21,6 +21,11 @@ Cranelisp has four primitive types. All are immutable and unboxed at runtime.
 
 `String` is Unicode text. Every string primitive MUST count and index in Unicode scalar values and MUST NOT split a scalar value. A scalar value is the unit of a character here; a displayed grapheme cluster may contain more than one scalar value. [Tested+Neg tests/unicode_string_scalars::s126_str_len_2_run, tests/unicode_string_scalars::s126_char_at_m_1_run, tests/unicode_string_scalars::s126_substring_m_row0_run, tests/unicode_string_scalars::s126_split_empty_2_run, tests/unicode_string_scalars::s126_replace_property, tests/unicode_string_scalars::s126_strings_agree_0, tests/unicode_string_scalars::s126_char_at_whole_scalar, tests/substring_no_abort::s126_substring_unicode_run_does_not_abort — each primitive counts and indexes by scalar value in every mode; the agreement, whole-scalar and no-abort cells reject a split scalar. One displayed grapheme of several scalars: tests/unicode_string_scalars::s126_char_at_k0]
 
+The language MUST provide a primitive for whole-string lexicographic ordering
+by Unicode scalar value. The first differing scalar's numeric value determines
+the order; a proper prefix precedes the longer string. Ordering MUST NOT apply
+locale collation or Unicode normalization. [S130 — no cell: allocated as condition 85 (S130 evidence delta §6.13), written when Q-0003 names the primitive]
+
 Primitive types follow the same import rules as other names in the `primitives` module (see [§8.9.1](08-modules.md#891-the-primitives-module)). Bare-name references (e.g., `:Int`) MUST come into scope through either prelude re-export or an explicit import (e.g., `(import [primitives [Int Bool Float String]])`); otherwise they are a compile-time "unknown type" error. Fully-qualified references (e.g., `:primitives/Int`) are always available regardless of imports. [S70]
 
 ## 3.2 Compound Types
@@ -105,7 +110,7 @@ Trace
 - The **`trace` keyword needs no import**. It is a root special form (see [Section 2.3.10](02-grammar.md#2310-trace----execution-trace) and [Section 4.12.4](04-expressions.md#4124-the-trace-adt)) — always available with no import and no module path, and there is **no** `primitives/trace`. Its name is reserved (see [Section 2.9](02-grammar.md#29-reserved-words)).
 - The **`Trace`, `TraceCall`, and field accessor names** (`name`, `params`, `result`, `children`, `nanos`) **DO require import**. They are `primitives`-module entries that are NOT auto-imported into user scope. User code must import them explicitly (e.g., `(import [primitives [Trace TraceCall name params result children nanos]])`) or use qualified names (e.g., `primitives/Trace`).
 
-This mirrors the `Sexp`-in-`macros` precedent (see [Section 9.1](09-macros.md#91-sexp-data-model)): quasiquote works without import because the expander emits qualified `macros/Sexp...` constructors, while bare `Sexp` constructors must be imported. Likewise the `trace` form works without import, while destructuring the returned `Trace` value requires importing the ADT names. A standard library MAY re-export the ADT names through a convenience module (e.g., `core.trace`) using the `export` mechanism (see [Section 8.4](08-modules.md#84-export)).
+This mirrors the `Sexp`-in-`macros` precedent (see [Section 9.1](09-macros.md#91-sexp-data-model)): quasiquote works without import because the expander emits qualified `macros/Sexp...` constructors, while bare `Sexp` constructors must be imported. Likewise the `trace` form works without import, while destructuring the returned `Trace` value requires importing the ADT names. A standard library MAY re-export the ADT names through a convenience module (e.g., `core.tracing`) using the `export` mechanism (see [Section 8.4](08-modules.md#84-export)).
 
 ### 3.2.5 Result Type
 <!-- coverage: [S77 — tested-by /qa] -->
@@ -168,7 +173,7 @@ Vec(A)
 `Vec` is registered as a built-in type in the `primitives` module. It supports indexed access and functional update operations.
 
 ## 3.3 Type Variables
-<!-- coverage: [S127 — partial: Tested tests/spec_03_types::polymorphic_identity_at_int; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [Uncovered S130 — was S127 — partial: Tested tests/spec_03_types::polymorphic_identity_at_int; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
 
 Type variables are lowercase identifiers that stand for unknown or universally quantified types:
 
@@ -186,28 +191,30 @@ Type variables are implicitly universally quantified at function definition boun
 
 This applies equally to a type variable the source author **writes** in a parameter or return **type annotation** and to one the inference engine generates: a lowercase identifier appearing free in an annotation -- whether standing alone (`(defn id [:a x] :a x)`) or nested inside an applied type (`:(Maybe a)`) -- is a type variable in exactly the sense above. A written free lowercase variable MUST NOT be treated as a reference to an unknown named type; it is a genuine type variable. [S109]
 
-Inference already provides maximal generality (Algorithm W, [§3.5](#35-type-inference-algorithm-w)); a written type variable does not add rigidity of its own. What a written annotation means depends on **which** of three things is written — a **bare** variable, a **constraint**, or a **concrete type** — and **where** it is written: a **quantified position** (a parameter, or a binding that is generalized so a *caller* picks the type) versus a **value position** (a concrete expression). The subsections below fix each case. [S109]
+Inference already provides maximal generality (Algorithm W, [§3.5](#35-type-inference-algorithm-w)); a written type variable does not add rigidity of its own. What a written annotation means depends on **which** of three things is written — a **bare** variable, a **constraint**, or a **concrete type** — and **where** it is written: a **quantified position** (a parameter, or a binding that is generalized so a *caller* picks the type) versus a **value position** (a concrete expression). An impl target is also a quantified position: its variables are held abstract in the method bodies, whether bare or constrained, under [§7.3.5](07-traits.md#735-kind-checking-of-impl-targets). The parameter rules below remain unchanged. [Uncovered S130 — was S109]
 
 ### 3.3.1 A bare type variable is an inference variable with a name
-<!-- coverage: [S109] -->
+<!-- coverage: [Uncovered S130 — was S109] -->
 
-A **bare** written type variable (a lowercase identifier standing alone, e.g. `:a x`) is an **inference variable with a name**. It is treated exactly as an inference-generated variable that survives generalization (see the generalization rule in [§3.5](#35-type-inference-algorithm-w)), except that it carries a display name. The name does two things and no more:
+Except for a variable introduced by an impl target ([§7.3.5](07-traits.md#735-kind-checking-of-impl-targets)), a **bare** written type variable (a lowercase identifier standing alone, e.g. `:a x`) is an **inference variable with a name**. It is treated exactly as an inference-generated variable that survives generalization (see the generalization rule in [§3.5](#35-type-inference-algorithm-w)), except that it carries a display name. The name does two things and no more:
 
 1. **It relates same-named occurrences.** Every occurrence of one bare variable name within a single definition MUST denote **one and the same** variable — including occurrences inside **nested `fn` closures** (*lexical co-reference*). A nested `fn` MUST NOT open a fresh quantification boundary for a name already in scope; a fresh identifier first appearing in an inner `fn` is still quantified at the enclosing definition's boundary. This is how `[:a x :a y]` ties the two parameters and how an inner `(fn [:a y] …)` co-refers to the enclosing `a`. [S109]
 2. **It documents.** The name appears in the definition's displayed scheme.
 
-A bare written variable is **NOT** held abstract, **NOT** a rigid skolem, and imposes **NO** checking obligation. Inference determines what it is, and the **body MAY narrow it to a concrete type — this is never an error**. Ascribing a concrete-typed expression to a bare `:a` (`:a "hello"`, `:a 5`) simply pins `a` to that concrete type, exactly as unifying any inference variable with a concrete type would.
+A bare written variable that is not an impl target variable is **NOT** held abstract, **NOT** a rigid skolem, and imposes **NO** checking obligation. Inference determines what it is, and the **body MAY narrow it to a concrete type — this is never an error**. Ascribing a concrete-typed expression to a bare `:a` (`:a "hello"`, `:a 5`) simply pins `a` to that concrete type, exactly as unifying any inference variable with a concrete type would.
 
-> **MUST (a) — a bare written variable pins freely.** A bare written type variable MUST NOT constrain the definition's body. A definition whose body forces a bare-`:a` parameter (or a bare value-position `:a`) to a concrete type MUST be accepted, and its inferred scheme MUST reflect that concrete type. (Rows 2, 4, 11 below.) [S109]
+> **MUST (a) — a bare written variable pins freely.** A bare written type variable that is not introduced by an impl target MUST NOT constrain the definition's body. For such a variable, a definition whose body forces a bare-`:a` parameter (or a bare value-position `:a`) to a concrete type MUST be accepted, and its inferred scheme MUST reflect that concrete type. (Rows 2, 4, 11 below.) [Uncovered S130 — was S109]
 
 > **MUST (g) — lexical co-reference including nested `fn`.** Every occurrence of one bare variable name within a definition MUST co-refer to a single variable, including occurrences inside nested `fn` closures; a nested `fn` MUST NOT open a fresh quantification boundary for a name already in scope. (Row 8: `(defn g [:a x] (fn [:a y] y))` has type `∀a. (Fn [a] (Fn [a] a))`.) [S109]
 
 > **MUST (h) — caller instantiation is not an error.** A name introduced by an inner `fn` and **not** in the enclosing scope is that lambda's own variable, quantified at the enclosing definition's boundary. Instantiating it by application at a concrete argument MUST NOT be an error — instantiation-at-use ([§3.10](#310-rank-1-hindley-milner)) always sound. (Row 9: `(defn h [x] ((fn [:b y] y) 3))` is accepted — `b` is lambda-owned and `3` instantiates it.) [S109]
 
 ### 3.3.2 A constraint is a checkable claim, at a quantified position
-<!-- coverage: [S127 — partial: before S127 the heading read S109, and its MUST rows keep their annotations; that determining an impl-fixed binding narrows no caller-chosen variable is unevidenced: tests/s127_impl_fixed::impl_fixed_caller_chosen_variable_not_narrowed_neg fails at the trait declaration, before the clause (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [Uncovered S130 — was S127 — partial: before S127 the heading read S109, and its MUST rows keep their annotations; that determining an impl-fixed binding narrows no caller-chosen variable is unevidenced: tests/s127_impl_fixed::impl_fixed_caller_chosen_variable_not_narrowed_neg fails at the trait declaration, before the clause (S127 evidence delta §12, condition 55)] -->
 
 A **constrained** written variable `:C x` — where `C` names a trait ([§3.9.2](#392-trait-constraint-annotations), [§7](07-traits.md)) — is a **claim the compiler checks**, not merely a name. At a **quantified position** (a parameter, or any binding generalized per [§3.5](#35-type-inference-algorithm-w) so that a **caller** chooses the concrete type) the type is **held abstract over `C`** while the body is checked: the body may use only the interface `C` provides. If the body narrows the held-abstract type to a **concrete** type, that is a **skolem escape** and MUST be rejected. The escape arises **only from the body** — never from a caller instantiating the variable at a concrete type, which is always sound (rank-1 instantiation-at-use, [§3.10](#310-rank-1-hindley-milner)). A constraint that the body merely *uses through its interface* keeps the scheme constrained-polymorphic (row 5); a `Num` that inference *derives* from the body's use — rather than the author *asserting* it — is likewise fine and is not held abstract (row 7).
+
+For variables introduced by an impl target, bare and constrained variables alike follow [§7.3.5](07-traits.md#735-kind-checking-of-impl-targets); this parameter asymmetry does not apply to them. [Uncovered S130]
 
 Note the asymmetry with a bare variable: a bare `:a` narrowed to `Int` by the body (row 2) is accepted, but a constrained `:Num x` narrowed to `Int` by the body (row 6) is an error — because the caller relies on the **constraint**, not the name.
 
@@ -711,7 +718,7 @@ If a constrained function calls another constrained function, the inner call gen
 - **No constrained closures**: Closures that capture constrained functions are not supported.
 
 ## 3.7 Higher-Kinded Types
-<!-- coverage: [Tested+Neg tests/spec_07_traits::hkt_deftrait_declaration_with_type_constructor_parameter_succeeds, tests/spec_07_traits::hkt_impl_on_primitive_type_is_rejected_neg] -->
+<!-- coverage: [Uncovered S130 — inferred generic-wrapper requirement in §3.7.6; was Tested+Neg tests/spec_07_traits::hkt_deftrait_declaration_with_type_constructor_parameter_succeeds, tests/spec_07_traits::hkt_impl_on_primitive_type_is_rejected_neg] -->
 
 Cranelisp supports **type constructor parameters** in trait declarations. This enables abstractions over type constructors -- types that take type arguments to produce concrete types (e.g., `Option`, `List`).
 
@@ -784,11 +791,15 @@ Primitive types (`Int`, `Bool`, `String`, `Float`) are rejected as HKT impl targ
 Kind checking is **implicit**. There is no explicit kind annotation syntax (e.g., `* -> *`). Instead, the arity of a constructor variable is determined by its usage in method signatures: if `f` appears as `(f a)`, it has arity 1; if as `(f a b)`, arity 2. Validation occurs at impl registration time when the target type's parameter count is checked against the expected arity.
 
 ### 3.7.6 Dispatch
-<!-- coverage: [S126 — a higher-kinded method with no constructor-bearing parameter is refused at its declaration (§7.2.2, S125-Q3): unimplemented, no cell] -->
+<!-- coverage: [Uncovered S130 — generic wrappers infer constructor requirements; was S126 — a higher-kinded method with no constructor-bearing parameter is refused at its declaration (§7.2.2, S125-Q3): unimplemented, no cell] -->
 
 HKT trait methods dispatch through the standard trait resolution mechanism (see [Section 7](07-traits.md)). The dispatch parameter is determined by scanning the method's parameter types for the first one containing a constructor application. For `fmap`, the second parameter `(f a)` carries the constructor, so dispatch uses the second argument. Every HKT method must have such a parameter; declaration-time refusal when none exists is specified in [§7.2.2](07-traits.md#722-method-signatures).
 
-HKT methods are **not** constrained polymorphic functions. Although the scheme carries constraints on constructor variables, the trait dispatch mechanism -- not monomorphisation -- resolves the concrete implementation. At every call site, the concrete type constructor is known.
+A named generic function may call an HKT method while its constructor variable
+is unresolved; the function infers the constructor's trait requirement.
+[§7.8](07-traits.md#78-constrained-polymorphism-interaction) specifies these
+generic wrappers and their limitations. At a concrete call, the constructor
+must satisfy the inferred requirement and selects the method implementation.
 
 ### 3.7.7 Examples
 
@@ -897,9 +908,16 @@ Type annotations constrain the inferred type of a parameter. They appear as colo
 A concrete type annotation (`:Int`, `:Bool`, `:String`, `:Float`, or a user-defined type name) unifies the parameter's type variable with the named type. This constrains inference and can catch type errors earlier.
 
 ### 3.9.2 Trait Constraint Annotations
-<!-- coverage: [S127 — partial: Tested+Neg tests/spec_08_modules::fq_stacked_bound_trait_through_alias_resolves_in_aliased_module, tests/spec_03_types::declared_trait_bound_is_checked_at_the_call_site, tests/spec_03_types::declared_bound_pinned_through_recursive_group_without_impl_neg, tests/spec_03_types::declared_bound_pinned_through_recursive_group_with_impl, tests/spec_03_types::declared_bound_same_argument_outside_the_group_neg — a declared bound pinned through a recursive group is checked against the impls (green from S127 wave 5; S127 evidence delta §19.31); the applied constraint `:(Trait Type) var` is uncovered; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [Uncovered S130 — bare parameterized-trait bounds refused; was S130 — partial: the method-variable bound of ACT-0985 is uncovered and its cells are allocated (S130 evidence delta §6.7, condition 79); Tested+Neg tests/spec_08_modules::fq_stacked_bound_trait_through_alias_resolves_in_aliased_module, tests/spec_03_types::declared_trait_bound_is_checked_at_the_call_site, tests/spec_03_types::declared_bound_pinned_through_recursive_group_without_impl_neg, tests/spec_03_types::declared_bound_pinned_through_recursive_group_with_impl, tests/spec_03_types::declared_bound_same_argument_outside_the_group_neg — a declared bound pinned through a recursive group is checked against the impls (green from S127 wave 5; S127 evidence delta §19.31); the applied constraint `:(Trait Type) var` is uncovered; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
 
 A trait name annotation (`:Num`, `:Display`, `:Eq`, `:Ord`, etc.) adds a trait constraint to the parameter's type variable without fixing it to a concrete type. The parameter remains polymorphic but is restricted to types that implement the named trait.
+
+A trait method signature MAY constrain a caller-chosen type variable other
+than `self`, using the same constraint annotations. In a default or impl
+method body, that constrained variable MUST remain abstract under §3.3.2:
+the body may use its declared bound's interface but MUST NOT narrow it to a
+concrete type. A caller MAY instantiate it at any type satisfying the bound.
+This variable is distinct from a declared impl-fixed binder (§7.1, §7.3.6).
 
 Multiple annotations can be stacked on a single parameter:
 
@@ -913,9 +931,23 @@ Stacking is **nesting**, not a flat run: each `:` binds the immediately-followin
 `:(Lookup Int) s` requires that the type of `s` implements `Lookup` with its
 impl-fixed binding equal to `Int`. It neither gives `s` type `Int` nor denotes
 a runtime trait object or container type. `:(Lookup a)` relates the binding to
-the type variable `a` in the surrounding definition. Bare `:Lookup s` omits the
-associated argument; inference MUST retain the binding relation determined by
-uses, as in §7.8. No bracket spelling is used in annotations.
+the type variable `a` in the surrounding definition. No bracket spelling is
+used in annotations.
+
+A trait whose declaration head has a parameter MUST NOT be used bare as a
+bound, in any bound position. For `(Lookup [a])`, write `:(Lookup a) s` or
+`:(Lookup Int) s`; `:Lookup s` MUST be refused. For a constructor-parameter
+trait such as `(Functor f)`, `:Functor x` MUST also be refused. Its requirement
+is inferred from method use; it has no written bound form today, and
+`:(Functor f) x` remains refused. A refusal MUST explain what the writer can
+write: an applied bound for an impl-fixed parameter, or method use with an
+inferred requirement for a constructor parameter. No exact diagnostic wording
+is prescribed. A trait without a declared parameter, such as `Display`, still
+admits `:Display x`. These rules concern bounds; `impl` heads are unchanged
+(§7.3). [Uncovered S130]
+
+Without a written bound, inference MUST retain the impl-fixed binding relation
+determined by uses, as in §7.8.
 
 ### 3.9.3 Annotation Resolution
 <!-- coverage: [S127 — partial: the section carried no annotation before S127 and its other text is not assessed; an annotation head that resolves as a trait with an impl-fixed binder is unevidenced: tests/s127_impl_fixed::impl_fixed_constraint_forms_equivalent fails at the trait declaration, before the clause (S127 evidence delta §12, condition 55)] -->
@@ -927,6 +959,48 @@ a head resolving as a type constructor has the ordinary applied-type meaning;
 a head resolving as a trait with an impl-fixed binder has the parameterised
 constraint meaning of §3.9.2. Qualification disambiguates names under the same
 type-before-trait rule. [S127]
+
+### 3.9.4 Bounds Inside Type Expressions
+<!-- coverage: [S130 — cells allocated, red: condition 84 (S130 evidence delta §6.8); the applied bound is held by tests/s127_impl_fixed::impl_fixed_display_pasteable, red] -->
+
+A written type expression MAY constrain a type variable using the same trait
+annotation vocabulary as a parameter: `:Display a`, stacked bounds such as
+`:Display :Eq a`, or an applied bound such as `:(Lookup Int) a` (§3.9.2).
+The subject MUST be a type variable, not a concrete type or `self`.
+The grammar is defined in [§2.4](02-grammar.md#24-type-expressions).
+
+A bound inside a type expression MUST follow the bound rules of the
+surrounding position. The notation does not admit bounds in a position that
+otherwise refuses them. In a required trait-method signature, the written
+bound declares part of the method's contract (§3.9.2); in a definition's
+parameter annotation it constrains the inferred type (§3.3.2). In a
+value-position annotation it is a check or resolution under §3.3.3.
+
+For illustrative user-defined traits `Display` and `Report`:
+
+```clojure
+(deftrait Display (show [self] primitives/String))
+(deftrait Report
+  (report-with [self :(Fn [:Display a] primitives/String) f :a x]
+    primitives/String))
+
+(defn format-with [:(Fn [:Display a] primitives/String) formatter :a x]
+  (formatter x))
+(defn format-any [:(Fn [a] primitives/String) formatter :a x]
+  (formatter x))
+```
+
+The required method's contract ties `f`'s input and `x` to one caller-chosen
+`a` satisfying `Display`. An implementation MUST hold that variable abstract
+and MAY use its declared bound's interface, such as calling `show` on `x`.
+The annotated wrapper `format-with` likewise requires `Display`; the
+unbounded wrapper `format-any` imposes no such requirement. An annotation
+MUST NOT substitute for checking the definition's body: it constrains that
+check, and a contradiction is a type error.
+
+Occurrences of `a` co-refer under §3.3.1. A bound nested inside a function
+type introduces no inner quantification boundary: these examples use one
+`a` per call and remain subject to the rank-1 restriction of §3.10.
 
 ## 3.10 Rank-1 Hindley-Milner
 <!-- coverage: [S124 — partial: tests/regression::mono_tier2_fold_accumulator_not_over_monomorphised is cited on the function-recursion bullet it observes, and the implementation rows below carry their own cells; candidate filtering has no cell] -->

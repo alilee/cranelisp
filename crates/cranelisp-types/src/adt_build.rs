@@ -71,6 +71,12 @@ pub enum AdtEntrySpec<C: crate::CodeStore = ()> {
 }
 
 /// Build the ordered recipes for an ADT registration.
+///
+/// Each constructor's synthesised body carries its declaration's types on
+/// its nodes, taken from the scheme built here: every parameter reference
+/// its field's type and the construction the declared type. For a generic
+/// declaration those are the scheme's own type variables, which the instance
+/// site replaces with the instance's types before it builds a view.
 pub fn build_adt_entries<C: crate::CodeStore>(
     fqtn: &FQTypeName,
     type_params: &[Symbol],
@@ -113,16 +119,24 @@ pub fn build_adt_entries<C: crate::CodeStore>(
                 .cloned()
                 .map(|name| (name, None::<TypeExpr>))
                 .collect(),
+            // Each node carries its declaration's type: a parameter reference
+            // its field's type, the construction the declared type. A concrete
+            // declaration's body is then built by the strict view builder; no
+            // node type is left to be fabricated (row R18).
             body: Expr::ConstrADT {
                 type_name: fqtn.clone(),
                 tag,
-                fields: param_names
+                fields: ctor
+                    .fields
                     .iter()
-                    .cloned()
-                    .map(|name| Expr::var(name, span))
+                    .map(|field| {
+                        let mut reference = Expr::var(field.name.clone(), span);
+                        reference.set_inferred_type(Some(Box::new(field.ty.clone())));
+                        reference
+                    })
                     .collect(),
                 span,
-                inferred_type: None,
+                inferred_type: Some(Box::new(adt_type.clone())),
             },
             span,
         };

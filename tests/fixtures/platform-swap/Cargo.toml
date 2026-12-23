@@ -1,0 +1,11 @@
+[package]
+name = "cranelisp-s130-swap"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+[lib]
+crate-type = ["cdylib"]
+[features]
+reversed = []
+[dependencies]
+cranelisp-platform = { path = "../../../crates/cranelisp-platform" }

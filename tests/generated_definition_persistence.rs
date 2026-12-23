@@ -520,22 +520,29 @@ fn s125_ps2_macro_dependency_authored_order() {
 // defect: class=mode-divergence locus=src/repl found=S125 owner=/dev
 #[test]
 fn s125_ps3_inline_no_ghost_restore() {
+    // Restart claim unproven: the entry is always compiled. The unsaved-artifact
+    // plant stayed green (plant-save-artifact.log); the module twin detects it.
     let out = Cranelisp::new()
         .user(
             "(defn old [] 1)
 (mod nested (defn child [] 1))
 ",
         )
-        .stdin(
-            "(defn unsaved [] 42)
-",
-        )
+        .stdin("/sh chmod a-w . user.cl\n(defn unsaved [] 42)\n/quit\n")
         .output()
         .assert_ok();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&out.tmpdir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        out.tmpdir.join("user.cl"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    assert!(format!("{}{}", out.stdout, out.stderr).contains("Permission denied"));
     let saved = out.read_tmp("user.cl");
     assert!(
         !saved.contains("unsaved"),
-        "inline module guard refuses save: {saved}"
+        "unwritable source refuses save: {saved}"
     );
     let restarted = out
         .run_again()
@@ -617,13 +624,21 @@ fn s125_ps3_write_failure_no_ghost_restore() {
 fn s125_ps3_inline_module_no_ghost_restore() {
     let out = Cranelisp::new()
         .file("m.cl", "(defn old [] 1)\n(mod nested (defn child [] 1))\n")
-        .stdin("(m/old)\n/mod m\n(defn unsaved [] 42)\n/mod user\n")
+        .stdin("(m/old)\n/mod m\n/sh chmod a-w . m.cl\n(defn unsaved [] 42)\n/mod user\n/quit\n")
         .output()
         .assert_ok();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&out.tmpdir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        out.tmpdir.join("m.cl"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    assert!(format!("{}{}", out.stdout, out.stderr).contains("Permission denied"));
     let saved = out.read_tmp("m.cl");
     assert!(
         !saved.contains("unsaved"),
-        "inline module guard refuses save: {saved}"
+        "unwritable source refuses save: {saved}"
     );
     let restarted = out
         .run_again()

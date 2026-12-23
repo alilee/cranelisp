@@ -1,0 +1,1 @@
+(defn main [] (primitives/pure (m.c/k)))

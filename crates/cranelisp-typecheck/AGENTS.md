@@ -15,12 +15,19 @@ variables".
 - A **bare** written var (`:a`) is a flexible inference variable with a display
   name. `written_var_scope` threads only lexical co-reference; nested `fn`
   closures share the enclosing frame. Do not add rigidity to the bare path.
-- `BodyFrame.rigid_vars` holds only parameter vars that already carry an
-  asserted constraint (`:C x`) at Pass-2 entry. A bare param that accrues a
-  constraint from body use stays flexible.
-- `unify::unify_with_rigid` is the one unification seam (the free `unify` is
-  `#[cfg(test)]`). A rigid var must not bind to a concrete type; two rigid vars
-  merge.
+- In a `defn` body, `BodyFrame.rigid_vars` holds only parameter vars that
+  already carry an asserted constraint (`:C x`) at Pass-2 entry. A bare param
+  that accrues a constraint from body use stays flexible.
+- An implementation-method frame also holds the signature's method-local vars
+  rigid, and the impl's target vars in `BodyFrame.held_vars`. Every pending
+  impl's target vars stay held until it settles (inference §4.3; traits
+  §3.3.2).
+- Every unification of the cluster reads the one rigid set,
+  `checker::rigidity` / `CheckState::rigidity` (the body frame plus every
+  pending impl's target vars), through `unify::unify_in`. Do not pass a
+  site's own set; `unify_with_rigid` serves only scratch comparisons and
+  tests. A rigid var must not bind to a concrete type; two rigid vars merge.
+  A held var binds to nothing, another rigid var included.
 - A value annotation naming a trait (`:Num2 5`) is a satisfaction check only:
   it neither unifies nor disambiguates return-type dispatch. A concrete
   non-nominal type (`Fn`) implements nothing and is rejected.
@@ -171,8 +178,54 @@ Canonical: [`ownership-inference.md`](../../design/typecheck/ownership-inference
   cells (`src/ownership/transfer/tests.rs`, `join_lattice_*`), not only
   example cells.
 - `mono_collect.rs::resolve_auto_curry` takes a required `AutoCurryDrain`.
-  `Final` is the dangerous polarity; never give a new seam a default. Its seam
-  census is in the function's rustdoc.
+  `Final` is the dangerous polarity; never give a new seam a default. The seams
+  are listed on the enum.
+
+## Trait dispatch and the drain
+
+Canonical:
+[the refinement](../../design/typecheck/traits.md#702-every-dispatch-is-refined-where-it-settles),
+[the drain](../../design/typecheck/traits.md#703-a-dispatch-that-waits-on-the-drain-is-settled-by-it)
+and [the redirect](../../design/typecheck/traits.md#704-a-dispatched-template-used-as-a-function).
+
+- A selected implementation reaches a use only through
+  `crates/cranelisp-typecheck/src/program/callees.rs::settle_dispatch`, which
+  refines the use's type. Do not expose `PendingDispatch`'s contents.
+- A method of the binding group being checked is read from
+  `CheckState.declared_impl_methods`, before the table.
+- `crates/cranelisp-typecheck/src/program/drain.rs` holds
+  [the drain's order](../../design/typecheck/traits.md#707-what-the-drain-discharges-and-when-it-mints).
+  Each step takes the items that share a property, never the first of a list.
+- Only unification binds, and never a settled variable: `ClusterSubst`
+  (`unify.rs`) keeps its fields private. If the fixed text
+  "internal: a settled type would change" appears, something was settled while
+  the drain could still decide it. Withhold that variable; do not relax the rule.
+- Read a type the drain may still decide only through `copy_undecided`.
+- What several bodies of one open group share stays undecided until the last of
+  them is checked ([traits §7.0.11](../../design/typecheck/traits.md#7011-what-a-binding-group-shares-stays-undecided-while-it-is-open)).
+  `open_bindings` holds each open implementation's binding, and a use copies it;
+  a use of an open method copies its undecided result too, and `rejoin_own_results`
+  ties the copy back only at the method's own instance;
+  `group_shared` holds the group's definition parameters and results, and no
+  reader copies them. Empty each where its last body is checked: a variable left
+  in either after the group makes the drain repeat without end.
+- An instance is made only after the drain has closed: overloaded calls at one
+  point, `mint_overloads`. `prepare_mint` refuses any other with a fixed
+  "internal: an instance was asked for …" text. If one appears, move the mint or
+  redirect to the instance on `mono_chain`; do not weaken the check.
+- Decide work queued at an expression under `CheckState::rigid_where_written`, so
+  it cannot fix a parameter that was bounded where the expression stands.
+- Selection reads the trait method's type at the use, the `callee_type` that
+  `settle_dispatch` is given. Never look up a result by span.
+- A concrete body is judged by the ambiguity scan before its code view is built,
+  an implementation method's as it settles.
+- A new kind of waiting work joins `candidate_selection.rs::drain_round`, and
+  its variables join `reach` in `program/drain.rs`; do not add a second retry. A queue an instance's recheck can fill is saved and
+  restored in `recheck_body_for_mono`.
+- Print a type in a message only through `message_types.rs`, all of one message's
+  types in one call. `Type`'s `Display` is the debug form.
+- Point a function value at its instance only through
+  `redirect_function_value`: annotation adds a resolution and never removes one.
 
 ## Testing
 

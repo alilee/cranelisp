@@ -3,7 +3,7 @@
 ## 1. Display Format
 
 ### 1.1 Universal Output Format
-<!-- coverage: [Tested+Neg tests/repl_introspection::bare_primitive_type_int_displays_type_info, tests/repl_introspection::display_defn_with_docstring_uses_dash_separator] -->
+<!-- coverage: [Uncovered S130 — was tests/repl_introspection::bare_primitive_type_int_displays_type_info, tests/repl_introspection::display_defn_with_docstring_uses_dash_separator] -->
 
 All REPL output uses a unified format that mirrors Cranelisp type annotation syntax. **Colour styling of this format is governed by §10.3, the single token/element styling authority** (the `:Type` annotation is R4 cyan, a literal value R2/R3, a `module/` name prefix R7 dim, the `; classification` comment R6 dim). The primary line is always:
 
@@ -14,7 +14,7 @@ All REPL output uses a unified format that mirrors Cranelisp type annotation syn
 Where:
 - `:Type` — the fully-qualified type (per §1.4), always present
 - `{value|name}` — either a runtime value (for expression results) or a fully-qualified name (for definitions and lookups)
-- `; {classification} - {docstring}` — optional comment suffix. The classification is the name of the defining special form (`defn`, `deftype`, `deftrait`, `defmacro`, `special form`, `impl`) or the symbol-class word `primitive` (used for builtins in the `primitives` module — see §4.1.7). The docstring is the first line of the symbol's documentation. If the symbol has no docstring, only the classification appears. If there is no classification (literal values), the comment is omitted entirely.
+- `; {classification} - {docstring}` — optional comment suffix. The classification is the name of the defining special form (`defn`, `deftype`, `deftrait`, `defmacro`, `special form`, `impl`) or the symbol-class word `primitive` (used for builtins in the `primitives` module — see §4.1.7). For a trait with declared parameters, the declared head follows `deftrait` per [§4.1.4](04-self-documentation.md#414-traits-deftrait). The docstring is the first line of the symbol's documentation. If the symbol has no docstring, the ` - ` separator and docstring are omitted. If there is no classification (literal values), the comment is omitted entirely.
 
 Builtins use the same dash form: `; {classification} - {docstring}` with classification `primitive` (e.g., `; primitive - Add`). The classification word `primitive` (rather than `defn`) is what distinguishes the host-implemented builtin from a user-defined function; the docstring suffix grammar is identical to `defn`/`deftype`/etc.
 
@@ -109,7 +109,7 @@ Examples:
 
 **Ring 4**: `IO` expressions are executed, not displayed as values (§1.2.1).
 
-**Ring 4**: `Trace` — displayed using the standard ADT format per [spec §12.9](../../spec/12-runtime.md#129-value-display-format). The REPL does NOT auto-format trace trees — the raw ADT value is shown. A library may supply human-readable formatting, for example `core.trace/trace-show-tree`; this is a non-normative library illustration. [R4 S20]
+**Ring 4**: `Trace` — displayed using the standard ADT format per [spec §12.9](../../spec/12-runtime.md#129-value-display-format). The REPL does NOT auto-format trace trees — the raw ADT value is shown. A library may supply human-readable formatting, for example `core.tracing/trace-show-tree`; this is a non-normative library illustration. [R4 S20]
 
 ### 1.2.1 IO Expression Results
 <!-- coverage: [S124 — fixture migration; was Tested+Neg tests/spec_10_io.rs::repl_pure_int_result_prints_io_notice_then_payload, tests/spec_10_io.rs::repl_pure_string_result_prints_io_notice_then_payload, tests/spec_10_io.rs::repl_bind_pure_lambda_result_prints_io_notice_then_payload_without_double_free, tests/spec_10_io.rs::repl_io_notice_precedes_effect_output_neg_not_on_pure_defn_or_lookup_turns, tests/output_equivalence::output_equiv_single_print (evidence delta §14.14, row 4)] -->
@@ -137,9 +137,21 @@ user> (+ 1 2)
 ```
 
 ### 1.3 Definition Results
-<!-- coverage: [S124 — partial; was Tested (evidence delta §14.14, row 5)] -->
+<!-- coverage: [Uncovered S130 — Q-0018 trait-head confirmation; the mixed-input confirmation remains uncovered with its cell allocated (S130 evidence delta §6.9, condition 80); otherwise as S124 — partial; was Tested (evidence delta §14.14, row 5)] -->
 
 When the user enters a definition form, the REPL confirms the definition using the universal format (§1.1). The response follows the same per-class rules as bare symbol lookup (§4.1) — a definition is immediately followed by its lookup display.
+
+For a successful input that mixes definitions and expressions, including a
+`begin`, the REPL MUST confirm each installed definition in source order, then
+display the input's expression result using §1.2. Each confirmation uses this
+section's per-class format. [S130 — cell allocated, red: condition 80 (S130 evidence delta §6.9)]
+
+For example, `(begin (defn a [] 1) 5)` produces, in this order:
+
+```
+:(Fn [] primitives/Int) user/a ; defn
+:primitives/Int 5
+```
 
 ```
 user> (defn double "Multiply by 2" [x] (* x 2))
@@ -171,7 +183,7 @@ A function definition MUST NOT display `#closure` — the user defined a *named*
 | defn shows type + qualified name | [Tested tests/repl_introspection::defn_display_zero_arg_thunk] |
 | polymorphic defn shows type vars | [Tested tests/repl_introspection::defn_display_zero_arg_thunk] |
 | deftype shows qualified type name | [Tested tests/repl_introspection::defn_display_zero_arg_thunk] |
-| deftrait shows trait name | [Tested tests/repl_introspection::defn_display_zero_arg_thunk] |
+| deftrait confirmation uses the trait primary line of [§4.1.4](04-self-documentation.md#414-traits-deftrait), including its declared head when parameterised | [Uncovered S130 — was tests/repl_introspection::defn_display_zero_arg_thunk] |
 | impl shows `impl Trait for Type` | [Tested tests/repl_introspection::defn_display_zero_arg_thunk] |
 | impl qualifies trait + type by canonical home, not the writing module | [S113] |
 | constrained fn shows inline constraints | [Tested tests/repl_introspection::defn_display_zero_arg_thunk] |
@@ -182,7 +194,7 @@ A function definition MUST NOT display `#closure` — the user defined a *named*
 **Ring 3**: macros.
 
 ### 1.4 Type Display
-<!-- coverage: [S127 — partial: the children unchanged by S127 keep their annotations; the impl-fixed trait variable of S127-Q2 is uncovered and its cells are allocated (S127 evidence delta §12, condition 55)] -->
+<!-- coverage: [Uncovered S130 — lone binding-variable display (Q-0005 A); Q-0018 declared-head display; was S127 — partial: unchanged children keep their annotations; the impl-fixed trait variable of S127-Q2 remains uncovered with its cells allocated (S127 evidence delta §12, condition 55)] -->
 
 Types MUST be displayed using Cranelisp type notation with fully-qualified names:
 
@@ -194,11 +206,16 @@ Types MUST be displayed using Cranelisp type notation with fully-qualified names
 | ADT (with args) | `(user/Option primitives/Int)` | [Tested tests/repl_negative::display_neg_type_always_qualified] |
 | Type variable | lowercase letter: `a`, `b`, `c`, ... | [Tested tests/repl_negative::display_neg_type_always_qualified] |
 | Constrained variable | `:num.num/Num a` | [Tested+Neg tests/repl_introspection::constraint_trait_name_displays_canonical_home_neg_no_bare_trait, tests/repl_introspection::constraint_display_is_identical_across_definition_sig_and_bare_lookup] |
-| Constraint with impl-fixed argument | `:(user/Lookup primitives/Int) a`, or `:(user/Lookup a) b` | [S127] |
+| Constraint with impl-fixed argument | `:(user/Lookup primitives/Int) a`, or `:(user/Lookup a) b`, including a binding variable that occurs nowhere else | [Uncovered S130 — was S127, no covering test named] |
 
 Type names MUST always be fully qualified with their module path. Type variables are bare lowercase — they are not module-scoped.
 
 Polymorphic type schemes MUST display quantified variables as consecutive lowercase letters starting from `a`. Constraints MUST appear inline on first occurrence of the constrained variable.
+
+Displayed bounds on type variables use the writable type-expression notation
+of [language §3.9.4](../../spec/03-types.md#394-bounds-inside-type-expressions).
+Reusing that type in an annotation follows the surrounding position's bound
+rules; its display does not introduce an inner quantification boundary. [S130 — cell allocated, red: condition 84, cell B1 (S130 evidence delta §6.8)]
 
 ```
 :(Fn [a] a) user/id
@@ -216,11 +233,23 @@ all defined in `user`, the primary lines MUST be:
 :(Fn [a :(user/Lookup a) b] primitives/Bool) user/Lookup.contains?
 ```
 
+The REPL MUST print an impl-fixed bound's binding variable even when it occurs
+nowhere else in the type. For example, with the `Lookup` declaration above:
+
+```clojure
+(defn g [:(Lookup a) s] true)
+;; Primary line:
+:(Fn [:(user/Lookup a) b] primitives/Bool) user/g
+```
+
+The displayed bound MUST NOT omit `a` by printing bare `:user/Lookup b`.
+[Uncovered S130]
+
 The displayed `Fn` type MUST be accepted as a type annotation and preserve the
 stored scheme's associated-binding relation. Canonical names and ordinary
 lowercase variables follow the rules above; there is no display-only equation
-notation. Trait declaration introspection MUST preserve the binder distinction
-`(deftrait (Lookup [a]) …)` versus `(deftrait (Functor f) …)`. [S127]
+notation. Trait declaration introspection preserves the binder distinction
+through the declared-head display of [§4.1.4](04-self-documentation.md#414-traits-deftrait). [Uncovered S130 — was S127, no covering test named]
 
 ### 1.5 Value Display
 

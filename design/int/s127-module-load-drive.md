@@ -247,8 +247,7 @@ Row SM-1 is the condition. Its interior here:
 | A save that rebuilds a module from its own file (`rebuild_from_file` in `src/session_v4/lifecycle.rs`) | Breach found in the wave 3 review (2026-12-08, [arch, SM-1 item 2](../arch/interfaces.md#declarations-before-the-child-row-sm-1)): it installs a fresh table for a dotted module and queues its compile with no ancestor step, so a refused child's own save compiled it and cleared its failure. Closed through step 5 (`establish_ancestors`) before the table is installed: the save of a child whose parent is absent or does not declare it is refused again, with the *undeclared* cause (§2.1) |
 | A cache restore's load of a writer's unloaded foreign trait home (`src/process_form/cache_restore.rs`, the direct `try_cache_hit_load`) | Breach found in the same review: it could publish a dotted home's table before its parent's, and the later dependency walk skips a table that exists. Closed by loading the home through the drive, so step 5 runs before step 7's cache hit, as for any restored module |
 | A platform declaration | Through the drive. A platform module names no file, so step 5 does not apply, and its list is empty, which is complete |
-| The entry module, `user`, and the eval thread's own module (`ensure_module_exists` in `lifecycle.rs`, `eval.rs` and `/type`) | A dotted entry takes step 5 first. A single-segment name has no ancestor. The eval thread's module already has a table: `/mod` creates no module (REPL §3.9) |
-| The entry's preloaded cache metadata (`install_module` in `lifecycle.rs`) | Runs for the entry only, which the row above covers |
+| The entry module, `user`, and the eval thread's own module (`ensure_module_exists` in `lifecycle.rs`, `eval.rs` and `/type`) | A dotted entry takes step 5 first, under its own load claim ([the S130 band §20.6](s130-src-defects.md#206-no-table-without-a-load-follow-up)). A single-segment name has no ancestor. The eval thread's module already has a table: `/mod` creates no module (REPL §3.9) |
 | `CompilerSession::introduce_module` | Deleted (§1.3) |
 | The background index worker | Out of scope. Its tables are private to it and never visible to the session (R13). Row AC-1 decides its reader |
 | A save that removes the declaration | The child's table is removed, never kept (§2.5) |
@@ -432,13 +431,21 @@ dependencies.
   the discard unloads only what was registered since the last passing
   settle.
 
+  **A refusal found after the walk** takes the same rule, by the refused
+  form's position in the walk: the cluster's check and each expression's
+  check are prepared, unpublished, before anything non-macro publishes, so
+  the first refused form is known first; a checkpoint after it is
+  withdrawn, and such a refusal discards no load
+  ([S130 band §11](s130-src-defects.md#11-a-begin-stops-at-its-first-failed-member-ruling-8)).
+
   **Without a refusal**, the walk ends; the cluster of every definition is
   checked, compiled and published atomically; then each expression runs in
   source order as its own unit. The answer is the last expression's.
   Publishing definitions before an expression written ahead of them is not
-  observable: a non-macro definition has no effect at run time, the
-  one-cluster path also published them first, expressions keep their
-  order, and expansion, which can run code, stays in source order.
+  observable: a non-macro definition has no effect at run time, every
+  expression has been prepared against the cluster before it publishes,
+  expressions keep their order, and expansion, which can run code, stays in
+  source order.
 
   **After the walk, nothing loads.** Discovery has driven every module the
   forms name, so the cluster's check and each expression's check meet no
@@ -604,12 +611,15 @@ rebuilds any member:
 
 1. It reads and parses each root's saved file once. The root's rebuild
    consumes that text and does not read the file again, so the recorded
-   source state names the text the plan used. **Not built** (checked
-   2026-12-12): `retire_undeclared_children` reads each root's file for its
-   `mod` list, and the rebuild reads the file again in `read_saved_source`,
-   which also records the source state. A save that lands between the two
-   reads can make the `mod` list and the rebuilt body come from different
-   texts.
+   source state names the text the plan used. The carrier is one
+   saved-text value per root (read result, recorded state, parse result),
+   made in this phase and moved into the root's attempt
+   ([S130 band §2](s130-src-defects.md#2-one-text-per-plan-root-l-1)).
+   **Not built** (checked 2026-12-13; L-1, condition 65):
+   `retire_undeclared_children` reads each root's file for its `mod` list,
+   and the rebuild reads the file again in `read_saved_source`, which also
+   records the source state. A save that lands between the two reads can
+   make the `mod` list and the rebuilt body come from different texts.
 2. For each root, it writes the saved `mod` and `mod-` list onto the root's
    live table, SM-1 item 1's carrier. A `mod` that became `mod-` is visible
    to every later reader at once.
@@ -713,8 +723,8 @@ roots. That is the set the order check already feeds (REPL lifecycle §1.2,
 - Its failure dependencies hold the retired module, whose ancestors
   selection reads (§5). The save that restores the declaration therefore
   selects it again.
-- A REPL module recorded absent keeps its generation as today. It holds no
-  compiled definition (REPL lifecycle §1.2, *Reload set*).
+- A REPL module whose file is missing is rebuilt from the session's own text (S130;
+  REPL lifecycle §1.2, *Reload set*).
 
 The follow-on is the one route for retirement's dependents. It does not
 wait for row AC-1, which this design is built ahead of, and it reaches a
@@ -1168,8 +1178,9 @@ the term stays unattributed until a profile shows the mechanism.
     attributes it and `test` commits the red cell: a located diagnostic
     naming the module capacity at the first definition past it, under
     `--run` and the REPL. The failing cell is the record, and it needs no
-    action. The fix goes to the owner `qa` attributes, next sprint unless
-    it is scheduled.
+    action. Its design, including the part that needs `cranelisp-types`
+    and `cranelisp-typecheck`, is
+    [S130 band §5](s130-src-defects.md#5-the-module-capacity-diagnostic).
 
 ## 5. Lookup dependencies and failure records (row AC-1)
 

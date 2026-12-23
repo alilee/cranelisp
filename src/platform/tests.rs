@@ -281,6 +281,53 @@ fn test_load_stdio_platform_dll() {
     assert_eq!(platform.layout_hash, None);
 }
 
+// spec: spec/08-modules.md §8.9.3 — GOT symbol encoding: a retained
+// platform's table answers the symbol its library exports the table's own
+// slots under, for a name with a hyphen too.
+#[test]
+fn a_retained_platforms_table_answers_its_librarys_export() {
+    let project_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let platform_dirs = [project_root.join("target/debug")];
+    for name in ["stdio", "test-capture"] {
+        let Some(dll) = resolve_platform_path(name, project_root, &[], &platform_dirs) else {
+            eprintln!("skipping test: {name} platform DLL not built");
+            continue;
+        };
+        let symbol_tables = dashmap::DashMap::new();
+        crate::bootstrap::mount_synthetic_modules(
+            &symbol_tables,
+            &std::sync::atomic::AtomicU32::new(0),
+        )
+        .expect("test bootstrap mount");
+        load_and_stage_platform(
+            &symbol_tables,
+            &cranelisp_types::ModuleAliases::default(),
+            name,
+            &PlatformSearch {
+                project_root,
+                lib_dirs: &[],
+                platform_dirs: &platform_dirs,
+            },
+            Span::SYNTHETIC,
+        )
+        .unwrap()
+        .retain(&symbol_tables, None);
+
+        let table = symbol_tables.get(&platform_module_path(name)).unwrap();
+        let symbol = table.got_data_symbol();
+        assert_eq!(symbol.as_ref(), format!("__cranelisp_got_platform_{name}"));
+        // SAFETY: the library is already loaded, so this takes a second handle
+        // to it; only the export's address is read.
+        let exported = unsafe {
+            *libloading::Library::new(&dll)
+                .unwrap()
+                .get::<*const u8>(symbol.as_ref().as_bytes())
+                .unwrap_or_else(|e| panic!("{name} exports {symbol}: {e}"))
+        };
+        assert_eq!(table.got.base_ptr(), exported, "{name}");
+    }
+}
+
 // spec: 10-io §10.9.1 — register platform functions in typechecker
 #[test]
 fn test_register_platform_in_tc() {
@@ -790,4 +837,54 @@ fn platform_sig_concrete_still_mints() {
     let (outcome, installed) = install_fixture_fn(&desc);
     assert!(outcome.is_ok(), "a concrete signature mints: {outcome:?}");
     assert!(installed);
+}
+
+fn effect<'a>(
+    name: &'a str,
+    sig: &'a str,
+    class: cranelisp_types::SchedulingClass,
+) -> PlatformFnSpec<'a> {
+    PlatformFnSpec {
+        name,
+        type_sig: sig,
+        docstring: "",
+        param_names: &[],
+        scheduling_class: class,
+        poll_shape: false,
+    }
+}
+
+// spec: design/int/s130-src-defects.md §7.1, §7.2 — a platform's interface
+// key covers every staged fact with its slot: the same effects give the same
+// key, and slot order, signature text or scheduling class each change it.
+#[test]
+fn a_platform_interface_key_covers_every_staged_effect_and_its_slot() {
+    use cranelisp_types::SchedulingClass::{Commutative, Sequential};
+    let io = "(Fn [] (primitives/IO primitives/Int))";
+    let key = |effects: &[PlatformFnSpec<'_>]| {
+        PlatformInterface::of(effects, Vec::new()).key().to_string()
+    };
+    let base = key(&[effect("one", io, Sequential), effect("two", io, Sequential)]);
+    assert!(base.starts_with("platform:"), "{base}");
+    assert_eq!(
+        key(&[effect("one", io, Sequential), effect("two", io, Sequential)]),
+        base,
+        "an identical interface keeps its key"
+    );
+    let swapped = key(&[effect("two", io, Sequential), effect("one", io, Sequential)]);
+    let retyped = key(&[
+        effect("one", "(Fn [] (primitives/IO primitives/Bool))", Sequential),
+        effect("two", io, Sequential),
+    ]);
+    let reclassed = key(&[
+        effect("one", io, Commutative),
+        effect("two", io, Sequential),
+    ]);
+    for (label, other) in [
+        ("slot order", swapped),
+        ("signature", retyped),
+        ("class", reclassed),
+    ] {
+        assert_ne!(other, base, "{label}");
+    }
 }

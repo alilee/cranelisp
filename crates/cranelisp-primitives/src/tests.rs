@@ -452,6 +452,26 @@ fn primitives_got_base_is_the_exported_static_slab() {
     );
 }
 
+// spec: spec/08-modules.md §8.9.3 — GOT symbol encoding: the table's answer is the
+// name linked code resolves to the slab.
+#[test]
+fn primitives_table_answers_the_symbol_its_slab_is_exported_under() {
+    unsafe extern "C" {
+        // Resolved by the linker, so a renamed export fails to link here.
+        #[link_name = "__cranelisp_got_primitives"]
+        static LINKED_SLAB: [std::sync::atomic::AtomicPtr<u8>; GOT_TABLE_SIZE];
+    }
+    assert_eq!(
+        PRIMITIVES_TABLE.got_data_symbol().as_ref(),
+        "__cranelisp_got_primitives"
+    );
+    assert_eq!(
+        PRIMITIVES_TABLE.got.base_ptr(),
+        (&raw const LINKED_SLAB).cast::<u8>(),
+        "the symbol the table answers must link to the table's own slots"
+    );
+}
+
 #[test]
 fn static_slab_slots_populated_after_force() {
     // Forcing the LazyLock populates the slab's slots with the harvested

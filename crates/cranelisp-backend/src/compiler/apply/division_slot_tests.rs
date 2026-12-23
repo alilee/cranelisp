@@ -61,6 +61,7 @@ fn int(value: i64, at: u32) -> Expr {
 
 fn var(name: &str, at: u32, ty: Type) -> Expr {
     Expr::Var {
+        scope: cranelisp_types::ReferenceScope::Enclosing,
         name: Symbol::from(name),
         span: Span::new(at, at + 1),
         resolved_call: None,
@@ -230,13 +231,13 @@ fn run_in(use_: Use, a: i64, b: i64, local_div: bool) -> (i64, String) {
         }
         tables.insert(user.clone(), st);
     }
-    let got_user = crate::compiler::got_data_symbol_name(&user);
-    let got_prims = crate::compiler::got_data_symbol_name(&prims);
-    let bases = [&user, &prims].map(|m| tables.get(m).expect("table").got.base_ptr());
-    let extras = [
-        (got_user.as_str(), bases[0]),
-        (got_prims.as_str(), bases[1]),
-    ];
+    let gots = [&user, &prims].map(|m| {
+        let table = tables.get(m).expect("table");
+        (table.got_data_symbol(), table.got.base_ptr())
+    });
+    let extras = gots
+        .each_ref()
+        .map(|(symbol, base)| (symbol.as_ref(), *base));
     let mut jit = Jit::new_with_symbols(&extras).expect("JIT construction");
     let name = Symbol::from("divide");
     let targets = crate::test_support::binding_targets(&user, &names);

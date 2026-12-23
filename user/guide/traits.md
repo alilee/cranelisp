@@ -279,13 +279,29 @@ A remaining inference limitation affects a plain function whose result comes
 from an overloaded call. If the result stays ambiguous, add an explicit result
 type or constrain the call's type; see [ambiguous types](../../spec/03-types.md#311-ambiguous-types).
 
-## Specified but unavailable: impl-fixed trait variables
+## Impl-fixed trait variables — `(Trait [a])`
 
-The bracketed head `(deftrait (Lookup [a]) …)` is specified but not implemented.
-It describes a variable fixed by each implementing type, unlike the
-higher-kinded `(Functor f)` form. Do not use it in programs yet; see
-[spec §7.3.6](../../spec/07-traits.md#736-inline-constraints-on-type-arguments) for the
-specified form.
+Use a bracketed head when each implementing type chooses an associated type.
+Here `Table` determines that the result of `lookup` is `Int`:
+
+<!-- sample: {"kind":"definition","group":"lookup"} -->
+```clojure
+(deftrait (Lookup [a]) (lookup [self] a))
+(deftype Table [:Int value])
+(impl Lookup Table (defn lookup [t] (Table.value t)))
+```
+
+<!-- sample: {"kind":"repl","group":"lookup"} -->
+```
+user> (lookup (Table 9))
+:primitives/Int 9
+```
+
+All methods in one implementation share that binding, including inherited
+defaults. An undetermined or conflicting binding is refused. This differs from
+`(Functor f)`, where `f` is a type constructor, and from a method-local variable,
+which remains caller-chosen. See
+[impl-fixed binding](../../spec/07-traits.md#736-inline-constraints-on-type-arguments).
 
 ## Numeric operators and integer division
 
@@ -327,6 +343,18 @@ support `Eq`, `Ord` and `Display` when their payload types support the
 corresponding trait. `Option` also supports `Default` without a payload bound:
 its default is `None`. Import the defining library module when it is not
 already in the prelude; the [stdlib map](../../stdlib/plan-stdlib.md) lists them.
+
+`Result`, `Ok` and `Err` are library definitions in `fn.result`, also exported
+by the default prelude; they are not in `primitives`. With an empty prelude,
+import them explicitly or define your own result type. For example:
+
+<!-- sample: {"kind":"repl"} -->
+```
+user> (import [fn.result [Result Ok Err]])
+user> :(Result Int String) (Ok 7)
+:(fn.result/Result primitives/Int primitives/String) (Result.Ok 7)
+```
+
 For example, with the default prelude:
 
 <!-- sample: {"kind":"repl"} -->

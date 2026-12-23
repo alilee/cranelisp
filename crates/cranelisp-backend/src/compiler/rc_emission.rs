@@ -5,7 +5,7 @@
 use cranelift::prelude::*;
 use cranelift_module::{FuncId, Module};
 
-use cranelisp_types::{ConcreteType, CranelispError};
+use cranelisp_types::{ConcreteType, CranelispError, Span};
 
 use crate::heap;
 
@@ -18,7 +18,9 @@ use super::FnCompiler;
 /// release them is the glue pointer the allocating site stored in the box: a
 /// bare `heap::emit_rc_dec(.., None)` frees the box and STRANDS everything
 /// under it. Emission: `atomic dec` → on rc→0 `fence`, load
-/// `DROP_GLUE_PTR`, `call_indirect` it when non-zero, then `dealloc`.
+/// `DROP_GLUE_PTR`; when it is zero, `dealloc`; otherwise hand the box to the
+/// release drain with the closure discharge, so a chain of closures releases
+/// at any depth (`transitive-drop-glue.md` §3.5.1).
 ///
 /// Free-fn form because the two capture drop-glue mirrors build their bodies in
 /// a SEPARATE Cranelift context, not `self.builder` (the `emit_capture_inc_into`
@@ -28,7 +30,8 @@ pub(crate) fn emit_closure_dec_into<M: Module>(
     module: &mut M,
     closure_val: Value,
     dealloc_id: FuncId,
-) {
+    span: Span,
+) -> Result<(), CranelispError> {
     use cranelift_codegen::ir::AtomicRmwOp;
     use cranelisp_intrinsics::alloc::HeapClosure;
     use cranelisp_types::HeapHeader;
@@ -70,17 +73,11 @@ pub(crate) fn emit_closure_dec_into<M: Module>(
         .ins()
         .brif(has_glue, glue_block, &[], dealloc_block, &[]);
 
-    // Call drop glue: (closure_ptr: i64) -> ()
     builder.switch_to_block(glue_block);
     builder.seal_block(glue_block);
-
-    let mut glue_sig = module.make_signature();
-    glue_sig.params.push(AbiParam::new(types::I64));
-    let glue_sig_ref = builder.import_signature(glue_sig);
-    builder
-        .ins()
-        .call_indirect(glue_sig_ref, drop_glue_ptr, &[closure_val]);
-    builder.ins().jump(dealloc_block, &[]);
+    let discharge = closure_discharge(module, dealloc_id, span)?;
+    crate::drop_glue::emit_defer_to_drain(builder, module, closure_val, discharge, span)?;
+    builder.ins().jump(cont_block, &[]);
 
     // Dealloc the closure.
     builder.switch_to_block(dealloc_block);
@@ -92,6 +89,53 @@ pub(crate) fn emit_closure_dec_into<M: Module>(
     // Continue.
     builder.switch_to_block(cont_block);
     builder.seal_block(cont_block);
+    Ok(())
+}
+
+/// The compilation's one closure discharge, defined on first use: call the
+/// box's capture glue, then free the box. Every `Fn` type shares the closure
+/// layout, so one body serves every closure release.
+fn closure_discharge<M: Module>(
+    module: &mut M,
+    dealloc_id: FuncId,
+    span: Span,
+) -> Result<FuncId, CranelispError> {
+    use cranelift_module::{FuncOrDataId, Linkage};
+    use cranelisp_intrinsics::alloc::HeapClosure;
+
+    let name = super::local_function_name(super::LocalFunction::ClosureDischarge);
+    if let Some(FuncOrDataId::Func(id)) = module.get_name(&name) {
+        return Ok(id);
+    }
+    let refuse = |what: &str, e: cranelift_module::ModuleError| CranelispError::CodegenError {
+        message: format!("failed to {what} the closure discharge: {e}"),
+        location: cranelisp_types::ErrorLocation::from_span(span),
+    };
+    let mut sig = module.make_signature();
+    sig.params.push(AbiParam::new(types::I64));
+    let id = module
+        .declare_function(&name, Linkage::Local, &sig)
+        .map_err(|e| refuse("declare", e))?;
+    let mut ctx = module.make_context();
+    ctx.func.signature = sig.clone();
+    let mut fb_ctx = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+    let entry = builder.create_block();
+    builder.append_block_params_for_function_params(entry);
+    builder.switch_to_block(entry);
+    builder.seal_block(entry);
+    let closure = builder.block_params(entry)[0];
+    let glue = heap::heap_load(&mut builder, closure, HeapClosure::DROP_GLUE_PTR_OFFSET);
+    let glue_sig = builder.import_signature(sig);
+    builder.ins().call_indirect(glue_sig, glue, &[closure]);
+    let dealloc = module.declare_func_in_func(dealloc_id, builder.func);
+    builder.ins().call(dealloc, &[closure]);
+    builder.ins().return_(&[]);
+    builder.finalize();
+    module
+        .define_function(id, &mut ctx)
+        .map_err(|e| refuse("define", e))?;
+    Ok(id)
 }
 
 impl<'a, M: Module, C, L> FnCompiler<'a, M, C, L>
@@ -149,8 +193,19 @@ where
     /// - Closure parameters received from callers (type unknown at compile time)
     /// - Temporary closure expressions used as callees
     /// - Any closure variable where the static drop glue is not available
-    pub(crate) fn emit_closure_dec_inline(&mut self, closure_val: Value, dealloc_id: FuncId) {
-        emit_closure_dec_into(&mut self.builder, self.module, closure_val, dealloc_id);
+    pub(crate) fn emit_closure_dec_inline(
+        &mut self,
+        closure_val: Value,
+        dealloc_id: FuncId,
+        span: Span,
+    ) -> Result<(), CranelispError> {
+        emit_closure_dec_into(
+            &mut self.builder,
+            self.module,
+            closure_val,
+            dealloc_id,
+            span,
+        )
     }
 }
 
@@ -166,3 +221,6 @@ where
 /// S118 slice S1 — the canonical glue-call emitter (§10 row 3).
 #[cfg(test)]
 mod glue_call_emitter_tests;
+
+#[cfg(test)]
+mod closure_deferral_tests;

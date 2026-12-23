@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use cranelisp_types::{MonoExpr, Symbol};
+use cranelisp_types::{MonoExpr, Symbol, VarRef};
 
 use super::free_vars::find_free_vars;
 
@@ -224,21 +224,24 @@ pub(crate) fn find_sparkable_args_with(
 /// var refs and non-`Apply` nodes are excluded.
 fn is_worth_sparking(expr: &MonoExpr, constructors: &HashSet<Symbol>) -> bool {
     match expr {
-        MonoExpr::Apply { callee, .. } => {
-            if let MonoExpr::Var { name, .. } = callee.as_ref() {
-                // Cheap builtins and constructors are not worth sparking. The
-                // ctor-exclusion set holds bare terminal names (§10.4); compare
-                // the callee through the SAME `bare_member_name` grammar so a
-                // dotted / FQ / bare sum-ctor call all match.
-                !CHEAP_BUILTINS.contains(&name.as_ref())
+        MonoExpr::Apply { callee, .. } => match callee.as_ref() {
+            // Cheap builtins and constructors are not worth sparking. The
+            // ctor-exclusion set holds bare terminal names (§10.4); compare the
+            // callee's storage symbol through the SAME `bare_member_name`
+            // grammar so a canonical sum-ctor key matches.
+            MonoExpr::Var {
+                resolution: VarRef::Global(fq),
+                ..
+            } => {
+                !CHEAP_BUILTINS.contains(&fq.symbol.as_ref())
                     && !constructors.contains(&Symbol::from(cranelisp_types::bare_member_name(
-                        name.as_ref(),
+                        fq.symbol.as_ref(),
                     )))
-            } else {
-                // Non-variable callee (computed function) — conservatively spark.
-                true
             }
-        }
+            // A local callee is a closure call, and a computed callee is
+            // unknown: conservatively spark.
+            _ => true,
+        },
         // Non-Apply expressions are not worth sparking.
         _ => false,
     }

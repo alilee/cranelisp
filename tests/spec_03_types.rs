@@ -1544,7 +1544,7 @@ fn lambda_applied_in_place_at_generic_arg_accepted() {
          (§3.3.4/§3.10 MUST (f)/(h); the 0596 over-fire); got:\n{c1}"
     );
     assert!(
-        !c1.contains("codegen") && !c1.contains("__expr"),
+        !c1.contains("codegen") && !c1.contains("__expr") && !c1.contains("(expression)"),
         "the acceptance MUST be clean — never a codegen frame (§3.10); got:\n{c1}"
     );
     assert!(
@@ -1648,6 +1648,7 @@ fn passed_uninstantiated_poly_fn_unpinned_ambiguity_neg() {
     assert!(
         !combined.contains("GOT slot")
             && !combined.contains("__expr")
+            && !combined.contains("(expression)")
             && !combined.contains("codegen error"),
         "the unpinned passed-closure rejection MUST be a clean §3.11 ambiguity, \
          never a backend GOT-slot/__expr/codegen frame (§3.11.1 / MUST (k)); \
@@ -1774,7 +1775,14 @@ fn single_poly_instance_used_at_two_types_value_restriction_neg() {
             combined.to_lowercase().contains("type") && combined.contains("mismatch"),
             "{mode}: one instance used at String and Int must produce a type mismatch:\n{combined}"
         );
-        for forbidden in ["GOT slot", "GOT-slot", "__expr", "codegen error", "backend"] {
+        for forbidden in [
+            "GOT slot",
+            "GOT-slot",
+            "__expr",
+            "(expression)",
+            "codegen error",
+            "backend",
+        ] {
             assert!(
                 !combined.contains(forbidden),
                 "{mode}: value-restriction rejection leaked {forbidden}:\n{combined}"
@@ -1801,6 +1809,7 @@ fn rank2_argument_applied_at_two_types_neg() {
     assert!(
         !combined.contains("GOT slot")
             && !combined.contains("__expr")
+            && !combined.contains("(expression)")
             && !combined.contains("codegen error"),
         "the rank-2-argument rejection MUST be a clean type error, never a \
          backend frame (§3.3.4 MUST (j)); got:\n{combined}"
@@ -1889,6 +1898,7 @@ fn result_only_var_unresolved_use_ambiguity_not_rank1_neg() {
             "GOT slot",
             "GOT-slot",
             "__expr",
+            "(expression)",
             "codegen error",
             "backend",
             "rank-2",
@@ -2106,7 +2116,10 @@ fn unresolved_return_type_dispatch_ambiguity_error_neg() {
     let repl = repl_prims(&format!("{ZEROABLE_FIXTURE}(zed)\n"));
     let rc = format!("{}{}", repl.stdout, repl.stderr);
     assert!(
-        !rc.contains("GOT slot") && !rc.contains("__expr") && !rc.contains("codegen error"),
+        !rc.contains("GOT slot")
+            && !rc.contains("__expr")
+            && !rc.contains("(expression)")
+            && !rc.contains("codegen error"),
         "REPL: unresolved `(zed)` MUST NOT leak a backend GOT-slot/__expr/codegen \
          frame (§3.3.3 MUST (e), 0568); got:\n{rc}"
     );
@@ -2135,7 +2148,10 @@ fn unresolved_return_type_dispatch_ambiguity_error_neg() {
              MUST (e)); got success:\n{c}"
         );
         assert!(
-            !c.contains("GOT slot") && !c.contains("__expr") && !c.contains("has no `main`"),
+            !c.contains("GOT slot")
+                && !c.contains("__expr")
+                && !c.contains("(expression)")
+                && !c.contains("has no `main`"),
             "--{mode}: the rejection MUST NOT leak a backend/module frame — it \
              MUST be the §3.11 ambiguity, mode-uniform (§3.3.3 MUST (e)); got:\n{c}"
         );
@@ -2168,7 +2184,7 @@ fn value_position_constraint_does_not_disambiguate_neg() {
          got:\n{c}"
     );
     assert!(
-        !c.contains("GOT slot") && !c.contains("__expr"),
+        !c.contains("GOT slot") && !c.contains("__expr") && !c.contains("(expression)"),
         "`:Zeroable (zed)` MUST NOT leak a backend GOT-slot/__expr frame (§3.3.3 \
          MUST (e)); got:\n{c}"
     );
@@ -3403,4 +3419,547 @@ fn dotted_method_call_with_no_impl_neg() {
             );
         }
     }
+}
+
+fn s130_capture(forms: &str, expression: &str, mode: &str) -> helpers::e2e::CrOutput {
+    let cr = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .env("CRANELISP_NO_LENIENT", "1");
+    if mode == "repl" {
+        cr.stdin(&format!("{forms}\n{expression}\n/quit\n"))
+            .output()
+    } else {
+        let cr = cr.user(&format!(
+            "{forms}\n(defn main [] (primitives/pure {expression}))\n"
+        ));
+        if mode == "link" {
+            cr.link_then_run("user.cl").output()
+        } else {
+            cr.run("user.cl").output()
+        }
+    }
+}
+fn s130_value(out: &helpers::e2e::CrOutput, mode: &str, n: i32) -> bool {
+    let text = format!("{}{}", out.stdout, out.stderr);
+    !text.to_lowercase().contains("error")
+        && if mode == "repl" {
+            out.status.success() && out.stdout.contains(&format!(":primitives/Int {n}"))
+        } else {
+            out.status.code() == Some(n)
+        }
+}
+fn s130_refusal(out: &helpers::e2e::CrOutput, names: &[&str]) -> bool {
+    let t = format!("{}{}", out.stdout, out.stderr);
+    let diagnostics = t
+        .lines()
+        .filter(|l| l.to_lowercase().contains("error"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    !diagnostics.is_empty()
+        && names.iter().all(|n| {
+            if *n == "error" {
+                diagnostics.to_lowercase().contains(n)
+            } else {
+                diagnostics.contains(n)
+            }
+        })
+        && !t.contains("codegen")
+}
+fn s130_record(errors: &mut Vec<String>, label: &str, ok: bool, out: &helpers::e2e::CrOutput) {
+    eprintln!("{label}: {:?}\n{}\n{}", out.status, out.stdout, out.stderr);
+    if !ok {
+        errors.push(format!(
+            "{label}: {:?}\n{}\n{}",
+            out.status, out.stdout, out.stderr
+        ));
+    }
+}
+
+// spec: spec/02-grammar.md §2.4; spec/03-types.md §3.9.4; repl/spec/01-display-format.md §1.4
+#[test]
+fn bound_type_variable_in_a_type_annotation() {
+    let mut errors = Vec::new();
+    for mode in ["run", "repl"] {
+        let out = s130_capture(
+            r#"(deftype IB [:primitives/Int v])
+(deftype SB [:primitives/String v])
+(deftrait Disp (disp [x] primitives/Int))
+(impl Disp primitives/Int (defn disp [x] x))
+(impl Disp IB (defn disp [x] 1))
+(deftrait Eqq (eqq [x] primitives/Bool))
+(impl Eqq primitives/Int (defn eqq [x] true))
+(defn f [:Disp a] (disp a))
+(defn k [x] 7)
+(defn k2 [x y] x)
+(defn fi [:primitives/Int x] x)
+(defn fb [:IB x] 1)
+"#,
+            r#"(:(Fn [:user/Disp a] primitives/Int) f 3)"#,
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "value annotation",
+            s130_value(&out, mode, 3),
+            &out,
+        );
+    }
+    for mode in ["run", "repl"] {
+        let out = s130_capture(
+            r#"(deftype IB [:primitives/Int v])
+(deftype SB [:primitives/String v])
+(deftrait Disp (disp [x] primitives/Int))
+(impl Disp primitives/Int (defn disp [x] x))
+(impl Disp IB (defn disp [x] 1))
+(deftrait Eqq (eqq [x] primitives/Bool))
+(impl Eqq primitives/Int (defn eqq [x] true))
+(defn f [:Disp a] (disp a))
+(defn k [x] 7)
+(defn k2 [x y] x)
+(defn fi [:primitives/Int x] x)
+(defn fb [:IB x] 1)
+(defn ap [:(Fn [:user/Disp a] primitives/Int) g :a x] (g x))"#,
+            r#"(ap fi 3)"#,
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "parameter annotation",
+            s130_value(&out, mode, 3),
+            &out,
+        );
+    }
+    for mode in ["run", "repl"] {
+        let out = s130_capture(
+            r#"(deftype IB [:primitives/Int v])
+(deftype SB [:primitives/String v])
+(deftrait Disp (disp [x] primitives/Int))
+(impl Disp primitives/Int (defn disp [x] x))
+(impl Disp IB (defn disp [x] 1))
+(deftrait Eqq (eqq [x] primitives/Bool))
+(impl Eqq primitives/Int (defn eqq [x] true))
+(defn f [:Disp a] (disp a))
+(defn k [x] 7)
+(defn k2 [x y] x)
+(defn fi [:primitives/Int x] x)
+(defn fb [:IB x] 1)
+(defn ap [:(Fn [:user/Disp a] primitives/Int) g :a x] (g x))"#,
+            r#"(ap k "s")"#,
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "bound retained",
+            s130_refusal(&out, &["Disp"]),
+            &out,
+        );
+    }
+    for mode in ["run", "repl"] {
+        let out = s130_capture(
+            r#"(deftype IB [:primitives/Int v])
+(deftype SB [:primitives/String v])
+(deftrait Disp (disp [x] primitives/Int))
+(impl Disp primitives/Int (defn disp [x] x))
+(impl Disp IB (defn disp [x] 1))
+(deftrait Eqq (eqq [x] primitives/Bool))
+(impl Eqq primitives/Int (defn eqq [x] true))
+(defn f [:Disp a] (disp a))
+(defn k [x] 7)
+(defn k2 [x y] x)
+(defn fi [:primitives/Int x] x)
+(defn fb [:IB x] 1)
+(defn ap0 [:(Fn [a] primitives/Int) g :a x] (g x))"#,
+            r#"(ap0 k "s")"#,
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "unbounded control",
+            s130_value(&out, mode, 7),
+            &out,
+        );
+    }
+    for mode in ["run", "repl"] {
+        let out = s130_capture(
+            r#"(deftype IB [:primitives/Int v])
+(deftype SB [:primitives/String v])
+(deftrait Disp (disp [x] primitives/Int))
+(impl Disp primitives/Int (defn disp [x] x))
+(impl Disp IB (defn disp [x] 1))
+(deftrait Eqq (eqq [x] primitives/Bool))
+(impl Eqq primitives/Int (defn eqq [x] true))
+(defn f [:Disp a] (disp a))
+(defn k [x] 7)
+(defn k2 [x y] x)
+(defn fi [:primitives/Int x] x)
+(defn fb [:IB x] 1)
+(defn ap2 [:(Fn [:user/Disp :user/Eqq a] primitives/Int) g :a x] (g x))"#,
+            r#"(ap2 fi 3)"#,
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "stacked bounds",
+            s130_value(&out, mode, 3),
+            &out,
+        );
+    }
+    for mode in ["run", "repl"] {
+        let out = s130_capture(
+            r#"(deftype IB [:primitives/Int v])
+(deftype SB [:primitives/String v])
+(deftrait Disp (disp [x] primitives/Int))
+(impl Disp primitives/Int (defn disp [x] x))
+(impl Disp IB (defn disp [x] 1))
+(deftrait Eqq (eqq [x] primitives/Bool))
+(impl Eqq primitives/Int (defn eqq [x] true))
+(defn f [:Disp a] (disp a))
+(defn k [x] 7)
+(defn k2 [x y] x)
+(defn fi [:primitives/Int x] x)
+(defn fb [:IB x] 1)
+(defn ap2 [:(Fn [:user/Disp :user/Eqq a] primitives/Int) g :a x] (g x))"#,
+            r#"(ap2 fb (IB 0))"#,
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "second bound",
+            s130_refusal(&out, &["Eqq"]),
+            &out,
+        );
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+    let o = s130_capture(
+        r#"(deftype IB [:primitives/Int v])
+(deftype SB [:primitives/String v])
+(deftrait Disp (disp [x] primitives/Int))
+(impl Disp primitives/Int (defn disp [x] x))
+(impl Disp IB (defn disp [x] 1))
+(deftrait Eqq (eqq [x] primitives/Bool))
+(impl Eqq primitives/Int (defn eqq [x] true))
+(defn f [:Disp a] (disp a))
+(defn k [x] 7)
+(defn k2 [x y] x)
+(defn fi [:primitives/Int x] x)
+(defn fb [:IB x] 1)"#,
+        "f",
+        "repl",
+    );
+    assert!(
+        o.stdout
+            .contains(":(Fn [:user/Disp a] primitives/Int) user/f"),
+        "{}",
+        o.stdout
+    );
+}
+
+// spec: spec/03-types.md §3.9.4
+#[test]
+fn bound_type_variable_in_a_trait_method_signature() {
+    let mut errors = Vec::new();
+    for mode in ["run", "repl"] {
+        let out = s130_capture(
+            r#"(deftype IB [:primitives/Int v])
+(deftype SB [:primitives/String v])
+(deftrait Disp (disp [x] primitives/Int))
+(impl Disp primitives/Int (defn disp [x] x))
+(impl Disp IB (defn disp [x] 1))
+(deftrait Eqq (eqq [x] primitives/Bool))
+(impl Eqq primitives/Int (defn eqq [x] true))
+(defn f [:Disp a] (disp a))
+(defn k [x] 7)
+(defn k2 [x y] x)
+(defn fi [:primitives/Int x] x)
+(defn fb [:IB x] 1)
+(deftrait Rep (rep-with [self :(Fn [:Disp a] primitives/Int) g :a x] primitives/Int))
+(impl Rep IB (defn rep-with [self g x] (disp x)))
+(impl Rep SB (defn rep-with [self g x] (g x)))"#,
+            r#"(rep-with (IB 0) fi 3)"#,
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "body uses bound",
+            s130_value(&out, mode, 3),
+            &out,
+        );
+    }
+    for mode in ["run", "repl"] {
+        let out = s130_capture(
+            r#"(deftype IB [:primitives/Int v])
+(deftype SB [:primitives/String v])
+(deftrait Disp (disp [x] primitives/Int))
+(impl Disp primitives/Int (defn disp [x] x))
+(impl Disp IB (defn disp [x] 1))
+(deftrait Eqq (eqq [x] primitives/Bool))
+(impl Eqq primitives/Int (defn eqq [x] true))
+(defn f [:Disp a] (disp a))
+(defn k [x] 7)
+(defn k2 [x y] x)
+(defn fi [:primitives/Int x] x)
+(defn fb [:IB x] 1)
+(deftrait Rep (rep-with [self :(Fn [:Disp a] primitives/Int) g :a x] primitives/Int))
+(impl Rep IB (defn rep-with [self g x] (disp x)))
+(impl Rep SB (defn rep-with [self g x] (g x)))"#,
+            r#"(rep-with (IB 0) fb (IB 0))"#,
+            mode,
+        );
+        s130_record(&mut errors, "second type", s130_value(&out, mode, 1), &out);
+    }
+    for mode in ["run", "repl"] {
+        let out = s130_capture(
+            r#"(deftype IB [:primitives/Int v])
+(deftype SB [:primitives/String v])
+(deftrait Disp (disp [x] primitives/Int))
+(impl Disp primitives/Int (defn disp [x] x))
+(impl Disp IB (defn disp [x] 1))
+(deftrait Eqq (eqq [x] primitives/Bool))
+(impl Eqq primitives/Int (defn eqq [x] true))
+(defn f [:Disp a] (disp a))
+(defn k [x] 7)
+(defn k2 [x y] x)
+(defn fi [:primitives/Int x] x)
+(defn fb [:IB x] 1)
+(deftrait Rep (rep-with [self :(Fn [:Disp a] primitives/Int) g :a x] primitives/Int))
+(impl Rep IB (defn rep-with [self g x] (disp x)))
+(impl Rep SB (defn rep-with [self g x] (g x)))"#,
+            r#"(rep-with (SB "a") k "s")"#,
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "bound on call",
+            s130_refusal(&out, &["Disp"]),
+            &out,
+        );
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+// spec: spec/02-grammar.md §2.4; spec/03-types.md §3.9.4
+#[test]
+fn bound_type_variable_refusals_neg() {
+    let mut errors = Vec::new();
+    for mode in ["run", "repl"] {
+        let out = s130_capture(
+            r#"(deftype IB [:primitives/Int v])
+(deftype SB [:primitives/String v])
+(deftrait Disp (disp [x] primitives/Int))
+(impl Disp primitives/Int (defn disp [x] x))
+(impl Disp IB (defn disp [x] 1))
+(deftrait Eqq (eqq [x] primitives/Bool))
+(impl Eqq primitives/Int (defn eqq [x] true))
+(defn f [:Disp a] (disp a))
+(defn k [x] 7)
+(defn k2 [x y] x)
+"#,
+            r#"(:(Fn [:user/Disp a] primitives/Int) f 3)"#,
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "accepting control",
+            s130_value(&out, mode, 3),
+            &out,
+        );
+    }
+    for mode in ["run", "repl"] {
+        let out = s130_capture(
+            r#"(deftype IB [:primitives/Int v])
+(deftype SB [:primitives/String v])
+(deftrait Disp (disp [x] primitives/Int))
+(impl Disp primitives/Int (defn disp [x] x))
+(impl Disp IB (defn disp [x] 1))
+(deftrait Eqq (eqq [x] primitives/Bool))
+(impl Eqq primitives/Int (defn eqq [x] true))
+(defn f [:Disp a] (disp a))
+(defn k [x] 7)
+(defn k2 [x y] x)
+"#,
+            r#"(:(Fn [:user/Disp primitives/Int] primitives/Int) k 3)"#,
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "invalid bound subject or reference",
+            s130_refusal(&out, &["error"]),
+            &out,
+        );
+    }
+    for mode in ["run", "repl"] {
+        let out = s130_capture(
+            r#"(deftype IB [:primitives/Int v])
+(deftype SB [:primitives/String v])
+(deftrait Disp (disp [x] primitives/Int))
+(impl Disp primitives/Int (defn disp [x] x))
+(impl Disp IB (defn disp [x] 1))
+(deftrait Eqq (eqq [x] primitives/Bool))
+(impl Eqq primitives/Int (defn eqq [x] true))
+(defn f [:Disp a] (disp a))
+(defn k [x] 7)
+(defn k2 [x y] x)
+"#,
+            r#"(:(Fn [:user/Disp self] primitives/Int) k 3)"#,
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "invalid bound subject or reference",
+            s130_refusal(&out, &["error"]),
+            &out,
+        );
+    }
+    for mode in ["run", "repl"] {
+        let out = s130_capture(
+            r#"(deftype IB [:primitives/Int v])
+(deftype SB [:primitives/String v])
+(deftrait Disp (disp [x] primitives/Int))
+(impl Disp primitives/Int (defn disp [x] x))
+(impl Disp IB (defn disp [x] 1))
+(deftrait Eqq (eqq [x] primitives/Bool))
+(impl Eqq primitives/Int (defn eqq [x] true))
+(defn f [:Disp a] (disp a))
+(defn k [x] 7)
+(defn k2 [x y] x)
+"#,
+            r#"(:(Fn [:primitives/Int a] primitives/Int) k 3)"#,
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "invalid bound subject or reference",
+            s130_refusal(&out, &["error"]),
+            &out,
+        );
+    }
+    for mode in ["run", "repl"] {
+        let out = s130_capture(
+            r#"(deftype IB [:primitives/Int v])
+(deftype SB [:primitives/String v])
+(deftrait Disp (disp [x] primitives/Int))
+(impl Disp primitives/Int (defn disp [x] x))
+(impl Disp IB (defn disp [x] 1))
+(deftrait Eqq (eqq [x] primitives/Bool))
+(impl Eqq primitives/Int (defn eqq [x] true))
+(defn f [:Disp a] (disp a))
+(defn k [x] 7)
+(defn k2 [x y] x)
+(defn two [:(Fn [:user/Disp a] primitives/Int) g] (k2 (g 1) (g (IB 0))))"#,
+            r#"0"#,
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "one type per call",
+            s130_refusal(&out, &["error"]),
+            &out,
+        );
+    }
+    for mode in ["run", "repl"] {
+        let out = s130_capture(
+            r#"(deftype IB [:primitives/Int v])
+(deftype SB [:primitives/String v])
+(deftrait Disp (disp [x] primitives/Int))
+(impl Disp primitives/Int (defn disp [x] x))
+(impl Disp IB (defn disp [x] 1))
+(deftrait Eqq (eqq [x] primitives/Bool))
+(impl Eqq primitives/Int (defn eqq [x] true))
+(defn f [:Disp a] (disp a))
+(defn k [x] 7)
+(defn k2 [x y] x)
+(defn bad [:(Fn [:user/Disp a] primitives/Int) g :a x] (g x x))"#,
+            r#"0"#,
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "body arity",
+            s130_refusal(&out, &["error"]),
+            &out,
+        );
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+// spec: spec/03-types.md §3.5.2; spec/08-modules.md §8.6.6
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program/order.rs found=S130 owner=/dev
+#[test]
+fn s130_definition_reached_through_a_self_alias_is_generalised_before_its_caller() {
+    let mut failures = Vec::new();
+    for qualifier in ["t/", "m/", ""] {
+        for negative in [false, true] {
+            for mode in ["run", "link", "repl"] {
+                let body = if negative {
+                    format!("(primitives/add-i64 ({qualifier}id \"s\") 1)")
+                } else {
+                    format!(
+                        "(primitives/add-i64 ({qualifier}k ({qualifier}id 4) \"s\") ({qualifier}k ({qualifier}id 1) 2))"
+                    )
+                };
+                let source = format!(
+                    "(import [(m t) []])\n(defn w [] {body})\n(defn k [a b] a)\n(defn id [x] x)\n"
+                );
+                let cr = Cranelisp::new()
+                    .env("CRANELISP_NO_LENIENT", "1")
+                    .file("m.cl", &source);
+                let o = if mode == "repl" {
+                    cr.stdin("(m/w)\n/quit\n").output()
+                } else {
+                    let cr = cr.user("(import [m [w]])\n(defn main [] (primitives/pure (w)))\n");
+                    if mode == "run" {
+                        cr.run("user.cl").output()
+                    } else {
+                        cr.link_then_run("user.cl").output()
+                    }
+                };
+                s130_record(
+                    &mut failures,
+                    qualifier,
+                    if negative {
+                        s130_refusal(&o, &["error"])
+                    } else {
+                        s130_value(&o, mode, 5)
+                    },
+                    &o,
+                );
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// spec: spec/03-types.md §3.6.6 — constrained functions cannot be used as values.
+// defect: class=mode-divergence locus=crates/cranelisp-typecheck found=S130 owner=/dev
+#[test]
+fn constrained_function_as_a_value_is_refused_run_and_repl_neg() {
+    let forms = "(deftrait Disp (disp [x] primitives/Int))\n\
+                 (impl Disp primitives/Int (defn disp [x] x))\n\
+                 (defn f [:Disp x] (disp x))\n\
+                 (defn fi [:primitives/Int x] x)\n\
+                 (defn ap [g x] (g x))";
+    let mut failures = Vec::new();
+    for mode in ["run", "repl"] {
+        for expression in ["(f 3)", "(let [g fi] (g 3))", "(ap fi 3)"] {
+            let out = s130_capture(forms, expression, mode);
+            s130_record(
+                &mut failures,
+                &format!("{mode}: control {expression}"),
+                s130_value(&out, mode, 3),
+                &out,
+            );
+        }
+        for expression in ["(let [g f] (g 3))", "(ap f 3)"] {
+            let out = s130_capture(forms, expression, mode);
+            let refused = s130_refusal(&out, &["constrained", "value"])
+                && out.status.code() == Some(if mode == "run" { 1 } else { 0 });
+            s130_record(
+                &mut failures,
+                &format!("{mode}: refuse {expression}"),
+                refused,
+                &out,
+            );
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }

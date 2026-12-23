@@ -172,3 +172,198 @@ fn non_unit_type_binding_recipe_installs_without_rewrapping() {
         Decl::Type(_)
     ));
 }
+
+// --- Row R18-1: a synthesised constructor body carries its declaration's types ---
+
+/// `qa`'s shared fixture (S130 evidence delta §7.2): a two-constructor type
+/// whose fielded constructor holds two fields of different types, neither
+/// the type itself.
+fn shape_entries() -> Vec<(Symbol, AdtEntrySpec<()>)> {
+    build_adt_entries::<()>(
+        &fq("Shape"),
+        &[],
+        &[],
+        None,
+        &[
+            AdtCtorSpec::new(
+                Symbol::from("Labelled"),
+                vec![
+                    FieldInfo {
+                        name: Symbol::from("size"),
+                        ty: Type::Int,
+                    },
+                    FieldInfo {
+                        name: Symbol::from("label"),
+                        ty: Type::String,
+                    },
+                ],
+                None,
+            ),
+            AdtCtorSpec::new(Symbol::from("Empty"), Vec::new(), None),
+        ],
+        Visibility::Public,
+    )
+}
+
+fn constructor_body(entries: &[(Symbol, AdtEntrySpec<()>)], key: &str) -> Expr {
+    let (_, AdtEntrySpec::Callable(spec)) = entries
+        .iter()
+        .find(|(entry_key, _)| entry_key.as_ref() == key)
+        .expect("constructor entry")
+    else {
+        panic!("a constructor is a callable recipe");
+    };
+    spec.synth.variant.body.clone()
+}
+
+fn no_maps<V>() -> HashMap<Span, V> {
+    HashMap::new()
+}
+
+fn strict_view(body: &Expr) -> Result<crate::MonoExpr, crate::ViewBuildError> {
+    crate::MonoExpr::from_expr(body, &no_maps(), &no_maps(), &no_maps())
+}
+
+// Cell Y1.
+#[test]
+fn each_node_of_a_constructor_body_carries_its_schemes_type_for_that_position() {
+    let entries = shape_entries();
+    let shape = Type::ADT(fq("Shape"), vec![]);
+
+    let Expr::ConstrADT {
+        fields,
+        inferred_type,
+        ..
+    } = constructor_body(&entries, "Shape.Labelled")
+    else {
+        panic!("a constructor body is a construction");
+    };
+    assert_eq!(inferred_type.as_deref(), Some(&shape));
+    assert_eq!(
+        fields
+            .iter()
+            .map(|field| field.inferred_type().cloned())
+            .collect::<Vec<_>>(),
+        vec![Some(Type::Int), Some(Type::String)]
+    );
+
+    let Expr::ConstrADT {
+        fields,
+        inferred_type,
+        ..
+    } = constructor_body(&entries, "Shape.Empty")
+    else {
+        panic!("a constructor body is a construction");
+    };
+    assert!(fields.is_empty());
+    assert_eq!(inferred_type.as_deref(), Some(&shape));
+}
+
+// A generic declaration's body carries its scheme's own variables, which the
+// instance site replaces; it is not a concrete body.
+#[test]
+fn a_generic_constructor_body_carries_its_schemes_variables() {
+    let entries = build_adt_entries::<()>(
+        &fq("Box"),
+        &[Symbol::from("a")],
+        &[4],
+        None,
+        &[AdtCtorSpec::new(
+            Symbol::from("Box"),
+            vec![FieldInfo {
+                name: Symbol::from("value"),
+                ty: Type::Var(4),
+            }],
+            None,
+        )],
+        Visibility::Public,
+    );
+    let Expr::ConstrADT {
+        fields,
+        inferred_type,
+        ..
+    } = constructor_body(&entries, "Box")
+    else {
+        panic!("a constructor body is a construction");
+    };
+    assert_eq!(
+        inferred_type.as_deref(),
+        Some(&Type::ADT(fq("Box"), vec![Type::Var(4)]))
+    );
+    assert_eq!(fields[0].inferred_type(), Some(&Type::Var(4)));
+    assert!(!crate::is_strict_type_concrete(&constructor_body(
+        &entries, "Box"
+    )));
+}
+
+// Cell Y3, types side: the strict builder accepts the stamped body with empty
+// resolution maps, and the view's node types are the stamps.
+#[test]
+fn the_strict_view_of_a_constructor_body_holds_the_stamped_types() {
+    let entries = shape_entries();
+    let shape = crate::ConcreteType::from_type(&Type::ADT(fq("Shape"), vec![])).unwrap();
+
+    let crate::MonoExpr::ConstrADT { fields, ty, .. } =
+        strict_view(&constructor_body(&entries, "Shape.Labelled")).unwrap()
+    else {
+        panic!("expected a construction");
+    };
+    assert_eq!(ty, shape);
+    assert_eq!(
+        fields
+            .iter()
+            .map(|field| field.ty().clone())
+            .collect::<Vec<_>>(),
+        vec![crate::ConcreteType::Int, crate::ConcreteType::String]
+    );
+    for (field, name) in fields.iter().zip(["size", "label"]) {
+        assert!(matches!(
+            field,
+            crate::MonoExpr::Var {
+                resolution: crate::VarRef::Local { binder, binding_span },
+                ..
+            } if binder.as_ref() == name && *binding_span == Span::SYNTHETIC
+        ));
+    }
+
+    assert_eq!(
+        strict_view(&constructor_body(&entries, "Shape.Empty"))
+            .unwrap()
+            .ty(),
+        &shape
+    );
+}
+
+// Cell Y4, types side: one node with an absent type, and one with a residual
+// type, is refused as not concrete and does not panic. The fully stamped body
+// is the control.
+#[test]
+fn a_constructor_body_with_an_absent_or_residual_node_type_is_refused() {
+    let stamped = constructor_body(&shape_entries(), "Shape.Labelled");
+    assert!(strict_view(&stamped).is_ok());
+
+    for replacement in [None, Some(Box::new(Type::Var(9)))] {
+        let mut on_a_field = stamped.clone();
+        let Expr::ConstrADT { fields, .. } = &mut on_a_field else {
+            unreachable!()
+        };
+        fields[1].set_inferred_type(replacement.clone());
+        assert!(
+            matches!(
+                strict_view(&on_a_field),
+                Err(crate::ViewBuildError::NotConcrete(_))
+            ),
+            "field typed {replacement:?}"
+        );
+
+        let mut on_the_root = stamped.clone();
+        on_the_root.set_inferred_type(replacement.clone());
+        assert!(
+            matches!(
+                strict_view(&on_the_root),
+                Err(crate::ViewBuildError::NotConcrete(_))
+            ),
+            "construction typed {replacement:?}"
+        );
+    }
+}

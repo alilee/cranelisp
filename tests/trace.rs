@@ -2472,7 +2472,13 @@ fn s126_disasm_whole_scalar_control() {
 }
 
 fn s126_test_drain_fixture(owed: bool) -> Cranelisp {
-    let cr = s124_prelude_child_fixture(false);
+    let cr = s124_prelude_child_fixture(false)
+        .file("m/c.cl", "(import [prelude []])\n(import [primitives [Int]])\n(import [p [f]])\n(defn run [:(Fn [Int] Int) h] (trace (h 1)))\n")
+        .prelude(if owed {
+            "(export [primitives [*]])\n(export [p [f]])\n(defn run [:(Fn [Int] Int) h] (trace (h 1)))\n"
+        } else {
+            "(export [primitives [*]])\n(export [p [f]])\n(export [m.c [run]])\n"
+        });
     let app = format!(
         r#"{S124_COUNT_NAMED}
 (import [primitives [eq-i64 Option None Some]])
@@ -2480,12 +2486,7 @@ fn s126_test_drain_fixture(owed: bool) -> Cranelisp {
 (defn test-one-pf-frame [] (if (eq-i64 (frames) 1) None (Some "p/f frame missing")))
 "#
     );
-    let cr = cr.file("app.cl", &app);
-    if owed {
-        cr
-    } else {
-        cr.prelude("(export [primitives [*]])\n(export [p [f]])\n")
-    }
+    cr.file("app.cl", &app.replace("m.c/run", "run"))
 }
 
 fn s126_test_drain(owed: bool) {
@@ -2512,14 +2513,18 @@ fn s126_test_drain(owed: bool) {
         .stderr
         .lines()
         .filter(|line| {
-            line.starts_with("[GOT] ") && line.contains(" JitWrite\tmodule=m.c symbol=run ")
+            line.starts_with("[GOT] ")
+                && line.contains(&format!(
+                    " JitWrite\tmodule={} symbol=run ",
+                    if owed { "prelude" } else { "m.c" }
+                ))
         })
         .count();
-    eprintln!("C-TEST-DRAIN: owed={owed}, executing-child m.c/run JitWrites={writes}");
+    eprintln!("C-TEST-DRAIN: owed={owed}, executing-child run JitWrites={writes}");
     assert_eq!(
         writes,
         if owed { 2 } else { 1 },
-        "C-TEST-DRAIN: executing child's m.c/run writes (compile, then drain if owed):\n{}",
+        "C-TEST-DRAIN: executing child's trace-bearing run writes (compile, then drain if owed):\n{}",
         out.stderr
     );
 }
@@ -2533,7 +2538,7 @@ fn s126_test_runner_drain_records_dependency_frame() {
 }
 
 // spec: spec/04-expressions.md §4.12.3; design/int/s125-binary-clean.md §6.2 item 4 — C-TEST-DRAIN control
-// Without m in prelude exports, m.c is never owed: exactly one compile write.
+// The opted-out m.c imports p directly: exactly one compile write.
 #[test]
 fn s126_test_runner_drain_unowed_control() {
     s126_test_drain(false);

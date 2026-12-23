@@ -5,6 +5,8 @@
 ;; Bindings are sequential: later bindings can see earlier ones.
 ;; Let introduces local scope -- names are not visible outside the let body.
 ;; Names can be shadowed by inner let bindings.
+;; Reserved words cannot be used as names (spec/02-grammar.md §2.9).
+;; Try `(let [if 1] if)` in a scratch copy: it is refused at the binder.
 
 ;; Single binding
 (defn single-bind []

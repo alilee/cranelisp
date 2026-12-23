@@ -59,7 +59,7 @@ re-resolution. The `Option`-and-fallback convention was replaced by exhaustive
 matches on the closed carrier sums, which makes "unresolved" unconstructable at
 this boundary rather than merely rejected. A direct call matches the fetched
 entry's life exhaustively and never looks a function up by its written name
-([compile-to-module](compile-to-module.md) §19; designed S127, not yet built).
+([compile-to-module](compile-to-module.md) §19).
 
 **Why it is structural, not stylistic.** A second resolver has to agree with
 typecheck's, and repeatedly did not — the recurring "two resolvers, one name"
@@ -74,6 +74,10 @@ identity by bare written-name equality and a shadowed call looped forever.
 slot behind a local binder is backend-owned — the carrier ships binder
 *identity*, not a slot. A binder absent from the scope stack is a producer
 contract breach and fails hard with the binder named, not a soft codegen error.
+Which references reach the scope stack is the verdict's judgment: only a
+`VarRef::Local` does, by its binder, and a resolved variable carries no
+spelling to match
+([binding scope](binding-scope.md#which-references-are-local-rows-mh-1-mh-1b)).
 
 **Keyed type and constructor reads fail in every profile** (user ruling,
 2026-11-15). `constructor_metas` and
@@ -397,14 +401,16 @@ node's glue releases its field (count 1) before the body runs. The next
   and every update copies. That follows from §12.7.2.1 (failure does not
   return the original vector) and is a point for `docs` and `training`.
 
-**The measurement runs on today's source.** The robust form's ownership path
-is emulated at the site by wrapping the current `vec-set`'s result in the
-success constructor: `(match (Some (vec-set v i x)) …)`. The vector moves into
-a fresh node and the match takes it apart exactly as the built form will.
+**The measurement ran before the robust form was built, and passed**
+([S126 evidence delta](../../tests/plan/s126-evidence-delta.md) §5). The
+robust form's ownership path was emulated at the site by wrapping the earlier
+`vec-set`'s result in the success constructor:
+`(match (Some (vec-set v i x)) …)`. The vector moves into a fresh node and the
+match takes it apart, as with the built form.
 
 | Program | Shape | Purpose |
 |---|---|---|
-| M0 | `(fill (vec-set v i i) (+ i 1) n)`, a tail self-call | control: today's linear loop |
+| M0 | `(fill (vec-set v i i) (+ i 1) n)`, a tail self-call | control: a linear loop |
 | M1 | `(match (Some (vec-set v i i)) [(Some w) (fill w (+ i 1) n)] [None <a fresh empty vector>])` | subject |
 | M2 | M1 with the failure arm `[None v]` | detection proof: the observable sees a copying loop |
 
@@ -419,10 +425,8 @@ qualified `primitives` names, with no dependency on the standard library.
   `reuse_miss` of at least `n`. Then, with statistics off and one run each,
   M1's wall time at `n = 100000` is under 30 times its time at `n = 10000`
   (linear is about 10, quadratic about 100).
-- **Pass:** the ruling holds and §7.2 is built as designed; `qa` re-runs M1 on
-  the built form as a cell. **Fail** (M1 misses): the shape returns to `arch`
-  and the user with N2, as architecture review §5 risk 1 states.
-- **Requested from `sprint`**, for the single agent that runs tests.
+- **On the built form**, condition C-VSET-LINEAR repeats M1 and M2. If M1
+  misses, the shape returns to `arch` and the user.
 
 ### 7.4 The match fallthrough is a trap
 
@@ -487,7 +491,7 @@ No spelling-to-primitive map and no operator wrapper path exist.
   ([R13](../arch/safety-invariants.md#4-the-foundational-invariant-register);
   `arch`'s): emitted code names no entry that ends the process.
 - *Residual.* A site that declares a name itself, outside the loop, is not
-  stopped by construction. §7.8's owed module row measures it.
+  stopped by construction. §7.8's module row measures it.
 
 ### 7.7 Arithmetic emitted inline
 
@@ -689,16 +693,16 @@ also appears is row SD-1's cell, not this one.
 | S122 delivery record | `s122-closure.md` | Retired: anchors only, each pointing at its rule's current home; the record is in Git history. |
 | Compilation entry shape | `compile-to-module.md` | The one entry's contract and phase order, constructor codegen, GOT emission, finalisation and publication, and its error contract. §8 and §11, per-function artefacts and the slot-checked disassembly (row PF-1). §18, intrinsic calls (one catalog-driven declaration per entry, values converted at the call, the Vec scalar and counted entries, the poll leaf as an address; row B18). Both in source (`d9f9515a`). |
 | JIT/object convergence | `jit-object-convergence.md` | The convergence invariant, what may differ at the fixup boundary, and the falsifier that has no executing guard. §3: the JIT compiles every call far (built, row B13, `790f4c9a`). |
-| Per-module GOT | `per-module-got.md` | The two-GOT model as emitted, and why it is shaped that way. |
+| Per-module GOT | `per-module-got.md` | The two-GOT model as emitted, and why it is shaped that way. §5, the symbol's name read from the module's table (row GS-1): built in this crate in S130; the binary's step follows. |
 | Module caching | `module-caching.md` | Cache keys, serialisation, invalidation, the load path. |
 | Executable generation | `executable-generation.md` | `--link` mode. |
 | RC discipline | `ring2-rc.md` | The calling convention as emitted, extern consumption, the IO extern's balance and the RC emission primitives. |
 | Ownership codegen | `ownership-codegen.md` | The mechanisms that read ownership facts without deciding a count, and each one's disposition under Principle 27 (§0): confined atomicity retired at S123 W4, stack placement at S124 B1, value flattening at S124 B5 and the spark density axis at S124 B9. The borrowed-sibling carrier left at S124 B8 (§9). Also the reuse counters, the redefinition slots and the supporting contracts. |
 | Sum representation | `sum-representation.md` | **Built in S129** (rows SR-2, SR-4, SR-4a, SR-6). Every decision about whether a sum-type word is a tag or a block reads the type's case: classification, construction, match, glue, the `IO` glue, the per-value `Pure` witness, descriptors and the schema; the S129 measurements and the sites the compiler will not find after the threshold leaves. |
-| Transitive drop glue | `transitive-drop-glue.md` | One named drop function per concrete owning type; declaration-first construction; no depth cutoff, no shallow fallback. |
+| Transitive drop glue | `transitive-drop-glue.md` | One named drop function per concrete owning type; declaration-first construction; no depth cutoff, no shallow fallback. §3.5, release at any depth through a per-thread drain (row DG-1). In source. |
 | Platform releases | `platform-releases.md` | **Built in S128** (row HR-1). The release unit: canonical glue for each owning entry of a platform's schema, keyed by the schema's own key text, compiled at the settle before execution and at link and never cached; why successive units for one platform do not collide; why `CACHE_SCHEMA_VERSION` does not step. |
 | Non-concrete release | `non-concrete-release-contract.md` | Category before operation, no fabricated concreteness, the IO node's release, and the S124 structural close: the census with its frame record, the constructor field channel, concrete binder types and the narrowings B4 left (B4′), all built (§7.3–§7.4, landed order §7.7). The lifecycle disposition and refusal frame stay open. |
-| Binder identity | `binding-scope.md` | A binder is its slot, never its name. Delivered. |
+| Binder identity | `binding-scope.md` | A binder is its slot, never its name. Which references are local is keyed on typecheck's verdict, because `MonoExpr::Var` has no name (rows MH-1, MH-1b). In source. |
 | Binding-indirection consume | `binding-indirection-consume.md` | Retired (S123 W2); a stub kept for cited section numbers until those citations move. |
 | S115 carrier and RC record | `s115-carrier-and-rc-sweep.md` | Retained S115 carrier-attribution and RC-leak evidence, the auto-curry emission totality table and the R4 mangle-family census. |
 | Failed-member attribution | `s117-failed-member-attribution.md` | Retired: anchors only; the contract is `compile-to-module.md` §15. |

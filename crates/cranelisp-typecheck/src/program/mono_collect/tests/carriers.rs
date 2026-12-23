@@ -4,6 +4,7 @@
 //! must record none.
 
 use super::*;
+use cranelisp_types::ReferenceScope;
 use cranelisp_types::{Realization, Scheme};
 
 // spec: design/typecheck/checked-body-publication.md §5;
@@ -45,6 +46,8 @@ fn same_module_mono_lookup_selects_the_exact_checked_publication() {
                 span: Span::new(offset, offset + 20),
             })
             .unwrap();
+        // Generalised at its writeback, which settles its variable.
+        tc.state.subst.quantify(&Type::Var(var), &HashSet::new());
         let handle = bodies.registered_for_check(&publication).unwrap();
         handle.finish(
             DefnVariant {
@@ -103,7 +106,7 @@ fn builtin_qualified_extern_keeps_abi_name_and_exact_storage_home() {
 
     let view = main_codegen_view_of(&tc, "main");
     let mut targets = Vec::new();
-    collect_resolved_targets(&view.body, &mut targets);
+    collect_resolved_targets(&view, &mut targets);
     assert!(
         targets.iter().any(|(label, fq)| {
             label == "@apply"
@@ -142,7 +145,7 @@ fn builtin_renamed_import_uses_terminal_abi_name_and_storage_home() {
 
     let view = main_codegen_view_of(&tc, "main");
     let mut targets = Vec::new();
-    collect_resolved_targets(&view.body, &mut targets);
+    collect_resolved_targets(&view, &mut targets);
     assert!(targets.iter().any(|(label, fq)| {
         label == "@apply"
             && fq.as_ref()
@@ -168,7 +171,7 @@ fn builtin_immediate_autocurry_keeps_exact_storage_home() {
 
     let view = main_codegen_view_of(&tc, "main");
     let mut targets = Vec::new();
-    collect_resolved_targets(&view.body, &mut targets);
+    collect_resolved_targets(&view, &mut targets);
     assert!(
         targets.iter().any(|(label, fq)| {
             label == "@apply"
@@ -220,7 +223,7 @@ fn resolved_target_operator_call_carries_primitive_fq_at_apply_span() {
 
     let view = main_codegen_view_of(&tc, "main");
     let mut targets = Vec::new();
-    collect_resolved_targets(&view.body, &mut targets);
+    collect_resolved_targets(&view, &mut targets);
     let apply_fq = targets
         .iter()
         .find(|(label, _)| label == "@apply")
@@ -229,7 +232,7 @@ fn resolved_target_operator_call_carries_primitive_fq_at_apply_span() {
         apply_fq,
         Some(FQSymbol {
             module: ModuleFullPath::from("test"),
-            symbol: Symbol::from("Num.+$primitives/Int"),
+            symbol: Symbol::from("Num.+$primitives/Int$test"),
         }),
         "operator (+ 1 2) Apply must carry its implementation's identity \
          (leg 1); collected: {targets:?}"
@@ -310,7 +313,7 @@ fn resolved_target_self_recursion_carries_own_fq_at_var_span() {
 
     let view = main_codegen_view_of(&tc, "fact");
     let mut targets = Vec::new();
-    collect_resolved_targets(&view.body, &mut targets);
+    collect_resolved_targets(&view, &mut targets);
     let self_fq = targets
         .iter()
         .find(|(label, _)| label == "fact")
@@ -344,7 +347,7 @@ fn local_var_ref_carries_binding_form_span_per_frame() {
     check_src(&mut tc, "(defn f [x] (let [y x] (add-i64 x y)))");
     let view = main_codegen_view_of(&tc, "f");
     let mut vars = Vec::new();
-    collect_var_resolutions(&view.body, &mut vars);
+    collect_var_resolutions(&view, &mut vars);
 
     let x_span = vars.iter().find_map(|(n, r)| match (n.as_str(), r) {
         ("x", cranelisp_types::VarRef::Local { binding_span, .. }) => Some(*binding_span),
@@ -391,7 +394,7 @@ fn self_recursion_carveout_skips_nested_let_shadow() {
     check_src(&mut tc, "(defn f [] (let [f (fn [x] x)] (f 3)))");
     let view = main_codegen_view_of(&tc, "f");
     let mut targets = Vec::new();
-    collect_resolved_targets(&view.body, &mut targets);
+    collect_resolved_targets(&view, &mut targets);
     assert!(
         targets.iter().any(|(l, _)| l == "f"),
         "the inner `(f 3)` callee `Var` must be present in the view; \
@@ -433,7 +436,7 @@ fn self_recursion_carveout_skips_param_shadow() {
     );
     let view = main_codegen_view_of(&tc, "f");
     let mut targets = Vec::new();
-    collect_resolved_targets(&view.body, &mut targets);
+    collect_resolved_targets(&view, &mut targets);
     assert!(
         targets.iter().any(|(l, _)| l == "f"),
         "the `(f 3)` callee `Var` must be present in the view; \
@@ -463,7 +466,7 @@ fn self_recursion_carveout_fires_for_genuine_recursion() {
     );
     let view = main_codegen_view_of(&tc, "f");
     let mut targets = Vec::new();
-    collect_resolved_targets(&view.body, &mut targets);
+    collect_resolved_targets(&view, &mut targets);
     let f_carrier = targets
         .iter()
         .find(|(l, _)| l == "f")
@@ -505,6 +508,7 @@ fn resolved_target_dotted_ctor_carries_member_key_at_var_span() {
                         type_expr: TypeExpr::Named(cranelisp_types::TypeRef::new(
                             None,
                             TypeName::from("Int"),
+                            ReferenceScope::Enclosing,
                         )),
                         span: Span::SYNTHETIC,
                     }],
@@ -537,7 +541,7 @@ fn resolved_target_dotted_ctor_carries_member_key_at_var_span() {
 
     let view = main_codegen_view_of(&tc, "use-some");
     let mut targets = Vec::new();
-    collect_resolved_targets(&view.body, &mut targets);
+    collect_resolved_targets(&view, &mut targets);
     let dotted_fq = targets
         .iter()
         .find(|(label, _)| label == "Maybe.Some")
@@ -579,7 +583,7 @@ fn resolved_target_autocurry_imported_target_records_targets_home() {
 
     let view = main_codegen_view_of(&tc, "main");
     let mut targets = Vec::new();
-    collect_resolved_targets(&view.body, &mut targets);
+    collect_resolved_targets(&view, &mut targets);
     let want = FQSymbol {
         module: ModuleFullPath::from("lib"),
         symbol: Symbol::from("adder"),
@@ -610,7 +614,7 @@ fn resolved_target_fn_value_mono_rewrite_carries_mangled_carrier() {
     );
     let view = main_codegen_view_of(&tc, "use1");
     let mut targets = Vec::new();
-    collect_resolved_targets(&view.body, &mut targets);
+    collect_resolved_targets(&view, &mut targets);
     let iden_int = "(test/iden [primitives/Int] primitives/Int)";
     let want = FQSymbol {
         module: ModuleFullPath::from("test"),
@@ -653,7 +657,7 @@ fn resolved_target_bare_ctor_carrier_is_canonical_member_key() {
     );
     let view = main_codegen_view_of(&tc, "use-some");
     let mut targets = Vec::new();
-    collect_resolved_targets(&view.body, &mut targets);
+    collect_resolved_targets(&view, &mut targets);
     let bare_fq = targets
         .iter()
         .find(|(l, _)| l == "Some")
@@ -685,7 +689,7 @@ fn resolved_target_bare_accessor_carrier_is_canonical_member_key() {
     );
     let view = main_codegen_view_of(&tc, "get-v");
     let mut targets = Vec::new();
-    collect_resolved_targets(&view.body, &mut targets);
+    collect_resolved_targets(&view, &mut targets);
     let accessor_fq = targets
         .iter()
         .find(|(l, _)| l == "v")
@@ -728,7 +732,7 @@ fn resolved_target_renamed_import_carrier_is_source_storage_key() {
     check_src(&mut tc, "(defn use-bar [] (bar))");
     let view = main_codegen_view_of(&tc, "use-bar");
     let mut targets = Vec::new();
-    collect_resolved_targets(&view.body, &mut targets);
+    collect_resolved_targets(&view, &mut targets);
     let bar_fq = targets
         .iter()
         .find(|(l, _)| l == "bar")
@@ -765,7 +769,13 @@ fn resolved_target_builtin_fq_ignores_shadowing_user_fn() {
     let shadow_view = MonoDefnVariant {
         name: Symbol::from("add-i64"),
         params: vec![Symbol::from("a"), Symbol::from("b")],
-        body: MonoExpr::synthetic_local_from_expr(&shadow_body, &HashMap::new()),
+        body: MonoExpr::from_expr(
+            &shadow_body,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        )
+        .expect("a typed literal has a view"),
         span: Span::SYNTHETIC,
         mode_summary: None,
     };
@@ -794,7 +804,7 @@ fn resolved_target_builtin_fq_ignores_shadowing_user_fn() {
 
     let view = main_codegen_view_of(&tc, "main");
     let mut targets = Vec::new();
-    collect_resolved_targets(&view.body, &mut targets);
+    collect_resolved_targets(&view, &mut targets);
     let apply_fq = targets
         .iter()
         .find(|(label, _)| label == "@apply")
@@ -803,7 +813,7 @@ fn resolved_target_builtin_fq_ignores_shadowing_user_fn() {
         apply_fq,
         Some(FQSymbol {
             module: ModuleFullPath::from("test"),
-            symbol: Symbol::from("Num.+$primitives/Int"),
+            symbol: Symbol::from("Num.+$primitives/Int$test"),
         }),
         "the selected implementation's identity is kept, not the caller's \
          test/add-i64; collected: {targets:?}"
@@ -849,7 +859,8 @@ fn builtin_settled_autocurry_retry_keeps_renamed_nonprimitive_home() {
         &tc.module_aliases,
         &tc.prelude_fallback,
     );
-    env.resolve_auto_curry(&mut tc.state, AutoCurryDrain::Final);
+    env.resolve_auto_curry(&mut tc.state, AutoCurryDrain::Final)
+        .expect("the builtin settles");
 
     assert_eq!(
         tc.state.method_resolutions.apply_refs.get(&call_span),

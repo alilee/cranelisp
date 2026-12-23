@@ -51,12 +51,12 @@ user> (let [t (trace (identity 7))] (match (children t) [(SCons call _) [(name c
 Continue through `(children call)` for descendants and the tail of `SCons`
 for siblings. `SNil` ends each list.
 
-For a readable report, the optional `core.trace` module supplies `trace-show`
+For a readable report, the optional `core.tracing` module supplies `trace-show`
 for one node and `trace-show-tree` for a tree. Both return strings:
 
 <!-- sample: {"kind":"definition"} -->
 ```clojure
-(import [core.trace [trace-show-tree]])
+(import [core.tracing [trace-show-tree]])
 (defn identity [x] x)
 (trace-show-tree (trace (identity 7)))
 ```
@@ -72,7 +72,7 @@ elapsed nanoseconds. This is sample trace data; a live trace's durations vary:
 ```
 user> (import [primitives [TraceCall]])
 user> (import [macros [SCons SNil]])
-user> (import [core.trace [trace-show-tree]])
+user> (import [core.tracing [trace-show-tree]])
 user> (trace-show-tree (TraceCall "::trace::" SNil "7" (SCons (TraceCall "user/identity" (SCons "7" SNil) "7" SNil 0) SNil) 0))
 :primitives/String "(user/identity 7) => 7 [0ms]
 "

@@ -34,7 +34,6 @@ fn operand_types(combinator: IoCombinator) -> Vec<ConcreteType> {
             io_string(),
             ConcreteType::Fn(vec![ConcreteType::String], Box::new(io_string())),
         ],
-        IoCombinator::Race => vec![io_string(), io_string()],
         IoCombinator::Select => vec![primitives_adt("Vec", vec![io_string()])],
         IoCombinator::Sleep => vec![ConcreteType::Int],
         IoCombinator::Pure => vec![ConcreteType::String],
@@ -44,7 +43,6 @@ fn operand_types(combinator: IoCombinator) -> Vec<ConcreteType> {
 fn name_of(combinator: IoCombinator) -> &'static str {
     match combinator {
         IoCombinator::Bind => "bind",
-        IoCombinator::Race => "race",
         IoCombinator::Select => "select",
         IoCombinator::Sleep => "sleep",
         IoCombinator::Pure => "pure",
@@ -137,7 +135,6 @@ fn render_in(
         .iter()
         .zip(&types)
         .map(|(p, ty)| MonoExpr::Var {
-            name: p.clone(),
             span: Span::SYNTHETIC,
             resolved_call: None,
             ty: ty.clone(),
@@ -154,7 +151,6 @@ fn render_in(
     let call = MonoExpr::Apply {
         dispatch: ApplyRef::Dispatch(target.clone()),
         callee: Box::new(MonoExpr::Var {
-            name: Symbol::from(name),
             span: Span::new(1, 2),
             resolved_call: None,
             ty: ConcreteType::Fn(types.clone(), Box::new(result_ty.clone())),
@@ -238,7 +234,7 @@ fn render_in(
 // the result disposer derived from the first operand's type.
 #[test]
 fn wrapper_and_direct_application_emit_one_io_node() {
-    for combinator in [IoCombinator::Bind, IoCombinator::Race, IoCombinator::Select] {
+    for combinator in [IoCombinator::Bind, IoCombinator::Select] {
         let direct = render(combinator, Path::Direct);
         let wrapper = render(combinator, Path::Wrapper);
         assert!(

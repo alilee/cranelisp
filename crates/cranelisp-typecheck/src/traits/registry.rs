@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 
 use cranelisp_types::{
-    Binding, CranelispError, Decl, ErrorLocation, FQTraitName, Scheme, Span, Symbol, TraitDecl,
-    TraitMethodKind, TraitMethodRecord, TraitMethodSig, TraitName, TraitRecord, Type, TypeId,
-    Visibility,
+    Binding, CranelispError, Decl, ErrorLocation, FQTraitName, Scheme, Span, Symbol, TraitBound,
+    TraitDecl, TraitHead, TraitMethodKind, TraitMethodRecord, TraitMethodSig, TraitName,
+    TraitRecord, Type, TypeId,
 };
 
 use super::*;
@@ -17,22 +17,41 @@ use crate::checker::{CheckState, TypeCheckEnv};
 /// Populated when a constrained scheme is instantiated, consulted during generalize.
 #[derive(Debug, Clone, Default)]
 pub struct ActiveConstraints {
-    /// TypeId -> list of required fully-qualified trait names
-    pub(crate) constraints: HashMap<TypeId, Vec<FQTraitName>>,
+    /// Each variable's bounds. An impl-fixed bound carries its binding, which
+    /// shares type variables with the inferred types.
+    pub(crate) constraints: HashMap<TypeId, Vec<TraitBound>>,
+    /// The span of the site that introduced each bound, index-aligned with
+    /// `constraints` (traits §1.5): written only by [`Self::add`].
+    spans: HashMap<TypeId, Vec<Span>>,
 }
 
 impl ActiveConstraints {
-    /// Add a constraint on a type variable (idempotent — duplicates are ignored).
-    pub fn add(&mut self, var_id: TypeId, trait_name: FQTraitName) {
-        let traits = self.constraints.entry(var_id).or_default();
-        if !traits.contains(&trait_name) {
-            traits.push(trait_name);
+    /// Add a bound on a type variable, introduced at `span` (idempotent — an
+    /// equal bound is ignored and keeps its first span).
+    pub fn add(&mut self, var_id: TypeId, bound: TraitBound, span: Span) {
+        let bounds = self.constraints.entry(var_id).or_default();
+        if !bounds.contains(&bound) {
+            bounds.push(bound);
+            self.spans.entry(var_id).or_default().push(span);
         }
     }
 
+    /// Every bound with the span that introduced it.
+    pub(crate) fn all_with_spans(&self) -> impl Iterator<Item = (TypeId, &TraitBound, Span)> {
+        self.constraints.iter().flat_map(|(var, bounds)| {
+            let spans = self.spans.get(var);
+            bounds.iter().enumerate().map(move |(index, bound)| {
+                let span = spans
+                    .and_then(|spans| spans.get(index))
+                    .copied()
+                    .unwrap_or(Span::SYNTHETIC);
+                (*var, bound, span)
+            })
+        })
+    }
+
     /// Get constraints for a type variable.
-    #[allow(dead_code)]
-    pub fn get(&self, var_id: TypeId) -> Option<&Vec<FQTraitName>> {
+    pub fn get(&self, var_id: TypeId) -> Option<&Vec<TraitBound>> {
         self.constraints.get(&var_id)
     }
 
@@ -40,34 +59,22 @@ impl ActiveConstraints {
     #[allow(dead_code)]
     pub fn clear(&mut self) {
         self.constraints.clear();
+        self.spans.clear();
     }
 
-    /// Iterate over all (var_id, traits) pairs.
-    pub fn all(&self) -> impl Iterator<Item = (&TypeId, &Vec<FQTraitName>)> {
+    /// Iterate over all (var_id, bounds) pairs.
+    pub fn all(&self) -> impl Iterator<Item = (&TypeId, &Vec<TraitBound>)> {
         self.constraints.iter()
-    }
-
-    /// Collect constraints for a set of type variable IDs.
-    /// Returns a constraints map suitable for Scheme.constraints.
-    /// Note: does NOT follow the substitution — use `TypeChecker::generalize`
-    /// for correct constraint propagation through unified vars.
-    #[allow(dead_code)]
-    pub fn collect_for_vars(&self, vars: &[TypeId]) -> HashMap<TypeId, Vec<FQTraitName>> {
-        let mut result = HashMap::new();
-        for &var_id in vars {
-            if let Some(traits) = self.constraints.get(&var_id)
-                && !traits.is_empty()
-            {
-                result.insert(var_id, traits.clone());
-            }
-        }
-        result
     }
 }
 
 // ---------------------------------------------------------------------------
 // Trait Registration
 // ---------------------------------------------------------------------------
+
+/// A `Constructor`-headed trait's methods, each with its `hkt_param_index`
+/// set, and their records, built with nothing written.
+type HktMethodEntries = (Vec<TraitMethodSig>, Vec<(Symbol, TraitMethodRecord)>);
 
 impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEnv<'_, C, L> {
     /// Register a trait declaration.
@@ -98,18 +105,26 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // 07-traits §7.1 duplicate-trait rule, preserved for real conflicts).
         if let Some(Binding {
             declaration: Decl::Trait(TraitRecord { info: existing, .. }),
+            visibility,
             ..
         }) = self.probe_module_entry_owned(&state.current_module, decl.name.as_ref())
         {
-            if trait_decl_matches(&existing, decl) {
-                // Idempotent retry-from-top re-submission — already registered
-                // identically. Nothing to do.
+            if !(trait_decl_matches(&existing, decl)
+                && self.same_interface(state, &existing, visibility, decl)?)
+            {
+                return Err(CranelispError::TypeError {
+                    message: format!("trait {} already defined", decl.name),
+                    location: ErrorLocation::from_span(decl.span),
+                });
+            }
+            // The same interface. Declared earlier in the table this check
+            // writes (a retry from the top, or twice in one input): nothing
+            // to write. Declared in the live table: stage it as a first
+            // declaration would, so its publication carries this
+            // declaration's documentation and default bodies (row RT-1).
+            if self.written_table_declares(state, decl.name.as_ref()) {
                 return Ok(());
             }
-            return Err(CranelispError::TypeError {
-                message: format!("trait {} already defined", decl.name),
-                location: ErrorLocation::from_span(decl.span),
-            });
         }
 
         let methods = self.classify_trait_methods(state, decl)?;
@@ -125,7 +140,8 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // — non-empty ⟺ HKT — never re-scanning method-body usage (Principle 24
         // "Resolve once"; the former usage-derived kind derivation here and the
         // one at `impl_check.rs` collapse onto this single declaration fact).
-        if !decl.type_params.is_empty() {
+        if let TraitHead::Constructor(con) = &decl.head {
+            let con_params = std::slice::from_ref(con);
             if let Some(method) = methods
                 .iter()
                 .find(|method| method_default_body(method).is_some())
@@ -141,16 +157,15 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             let con_applied = methods.iter().any(|m| {
                 m.params
                     .iter()
-                    .any(|(_, p)| type_expr_uses_con_var(p, &decl.type_params))
+                    .any(|(_, p)| type_expr_uses_con_var(p, con_params))
                     || method_result_constraint(m)
-                        .is_some_and(|ret| type_expr_uses_con_var(ret, &decl.type_params))
+                        .is_some_and(|ret| type_expr_uses_con_var(ret, con_params))
             });
             if !con_applied {
                 // §7.2.1 malformed: a head type variable that is never applied is
                 // not the higher-kinded form, and there is no kind-`*` trait with
                 // a head type variable — conventional traits use the bare head and
                 // `self`. Naming the fix (spec §7.1 example).
-                let con = &decl.type_params[0];
                 let example_method = decl.methods.first().map(|m| m.name.as_ref()).unwrap_or("m");
                 return Err(CranelispError::TypeError {
                     message: format!(
@@ -165,7 +180,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             }
             // Genuinely higher-kinded (con_var applied) — the declaration-derived
             // kind. `register_hkt_trait` only ever sees an applied-con_var decl.
-            return self.register_hkt_trait(state, decl, methods);
+            return self.register_hkt_trait(state, decl, con, methods);
         }
 
         // §7.1.1 OCCURRENCE RULE (S115 W4, FIXME 0709; `design/typecheck/traits.md`
@@ -213,8 +228,29 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // METHOD-LEVEL TYPE VARIABLES ARE UNAFFECTED: the rule bites only on the
         // ABSENCE of the implementing type. `(map-val [:(Fn [a] b) f x] self)` is
         // well-formed — `x` is bare and the return is `self`.
+        // An applied parameter annotation reads as a bound when its head is
+        // no type and names a trait, the one being declared included, as
+        // the parameter path reads it (spec §3.9.3, type before trait).
+        // The head is read where it was written (typecheck §3.10, MH-1): a
+        // template's `Q` is its own module's, never the trait declared here.
+        let reads_as_bound = |head: &cranelisp_types::TypeRef| {
+            self.type_head_identity(state, head, decl.span).is_err()
+                && ((head.module.is_none()
+                    && match &head.scope {
+                        cranelisp_types::ReferenceScope::Enclosing => true,
+                        cranelisp_types::ReferenceScope::Module(m) => *m == state.current_module,
+                    }
+                    && head.name.as_ref() == decl.name.as_ref())
+                    || self
+                        .resolve_annotation_trait(
+                            state,
+                            &cranelisp_types::TypeExpr::Named(head.clone()),
+                            decl.span,
+                        )
+                        .is_some())
+        };
         for method in &methods {
-            if !method_mentions_self(method) {
+            if !method_mentions_self(method, reads_as_bound) {
                 return Err(CranelispError::TypeError {
                     message: format!(
                         "trait `{}` method `{}`: no occurrence of the implementing \
@@ -229,8 +265,35 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             }
         }
 
-        // Allocate a fresh type variable for the trait's type parameter
+        // The implementing type, and for an impl-fixed head the binder: two
+        // trait-wide variables every method signature shares (traits §3.3.1).
         let (_, type_var_id) = self.fresh_var_id();
+        let binder = match &decl.head {
+            TraitHead::ImplFixed(name) => Some((name.clone(), self.fresh_var_id().1)),
+            TraitHead::Plain | TraitHead::Constructor(_) => None,
+        };
+
+        // The trait is installed before its methods resolve, so a method's
+        // signature may bound a variable by the trait itself (`:Eq2 y`, cell
+        // A3). A method that fails to resolve retracts it: the retry probe
+        // above never meets a trait whose methods are missing.
+        let trait_symbol = Symbol::from(decl.name.as_ref());
+        self.current_symbol_table_mut(state)
+            .install_binding(
+                trait_symbol.clone(),
+                Binding::new(
+                    Decl::Trait(TraitRecord::new(
+                        cranelisp_types::TraitDeclInfo {
+                            name: decl.name.clone(),
+                            head: decl.head.clone(),
+                            methods: methods.clone(),
+                        },
+                        decl.docstring.clone(),
+                    )),
+                    decl.visibility,
+                ),
+            )
+            .map_err(crate::result::lifecycle_error)?;
 
         // Register each method with a constrained polymorphic scheme. The
         // method binding inherits the trait's visibility (a Private trait's
@@ -246,20 +309,131 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                     &decl.name,
                     method,
                     type_var_id,
-                    &decl.type_params,
-                    decl.visibility,
+                    binder.as_ref(),
                     decl.span,
                 )
                 .map(|record| (method.name.clone(), record))
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, _>>();
+        let method_entries = match method_entries {
+            Ok(entries) => entries,
+            Err(error) => {
+                self.current_symbol_table_mut(state)
+                    .remove_non_callable(&trait_symbol)
+                    .map_err(crate::result::lifecycle_error)?;
+                return Err(error);
+            }
+        };
+        for (name, record) in method_entries {
+            self.current_symbol_table_mut(state)
+                .install_trait_method(name, record, decl.visibility)
+                .map_err(crate::result::lifecycle_error)?;
+        }
+        Ok(())
+    }
+
+    /// Whether `decl`, whose method names and arities agree with the
+    /// registered `existing`, declares the same interface (traits §2
+    /// "Interface identity"; spec §7.1.6): the incoming method schemes are
+    /// built as registration builds them, nothing written, and compared with
+    /// the registered records under one renaming across the whole interface,
+    /// receiver to receiver and binder to binder. Visibility is compared
+    /// first, then each method's classification, before the head is read; the
+    /// head's kind and the method names already agree.
+    fn same_interface(
+        &self,
+        state: &mut CheckState,
+        existing: &cranelisp_types::TraitDeclInfo,
+        existing_visibility: cranelisp_types::Visibility,
+        decl: &TraitDecl,
+    ) -> Result<bool, CranelispError> {
+        if existing_visibility != decl.visibility {
+            return Ok(false);
+        }
+        let methods = self.classify_trait_methods(state, decl)?;
+        // Each method is required or has a default, as registered, before the
+        // head is read: a higher-kinded head builds its records only for
+        // required methods (traits §2, row TD7).
+        let classified_alike = methods.iter().all(|written| {
+            existing
+                .methods
+                .iter()
+                .find(|registered| registered.name == written.name)
+                .is_some_and(|registered| {
+                    method_default_body(written).is_some()
+                        == method_default_body(registered).is_some()
+                })
+        });
+        if !classified_alike {
+            return Ok(false);
+        }
+        let binder = match &decl.head {
+            TraitHead::Constructor(con) => {
+                let (_, entries) = self.build_hkt_method_entries(state, decl, con, methods)?;
+                let mut renaming = Renaming::default();
+                for (name, incoming) in entries {
+                    let Some(record) = self.registered_method(state, decl, &name) else {
+                        return Ok(false);
+                    };
+                    if !renaming.records(&record, &incoming) {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+            TraitHead::ImplFixed(name) => Some((name.clone(), self.fresh_var_id().1)),
+            TraitHead::Plain => None,
+        };
+        let (_, type_var_id) = self.fresh_var_id();
+        let mut renaming = Renaming::default();
+        for written in &methods {
+            let incoming = self.build_trait_method_entry(
+                state,
+                &decl.name,
+                written,
+                type_var_id,
+                binder.as_ref(),
+                decl.span,
+            )?;
+            let Some(record) = self.registered_method(state, decl, &written.name) else {
+                return Ok(false);
+            };
+            if !renaming.records(&record, &incoming) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The current module's record of `decl`'s method `method`.
+    fn registered_method(
+        &self,
+        state: &CheckState,
+        decl: &TraitDecl,
+        method: &Symbol,
+    ) -> Option<TraitMethodRecord> {
+        let key = cranelisp_types::member_key(decl.name.as_ref(), method.as_ref());
+        self.probe_module_entry_owned(&state.current_module, key.as_ref())
+            .and_then(|binding| binding.trait_method().cloned())
+    }
+
+    /// Register an HKT trait where type_params are type constructor variables.
+    /// E.g., `(deftrait (Functor f) (fmap [(Fn [a] b) (f a)] (f b)))`
+    fn register_hkt_trait(
+        &self,
+        state: &mut CheckState,
+        decl: &TraitDecl,
+        con: &Symbol,
+        methods: Vec<TraitMethodSig>,
+    ) -> Result<(), CranelispError> {
+        let (methods, method_entries) = self.build_hkt_method_entries(state, decl, con, methods)?;
         for (name, record) in method_entries {
             self.current_symbol_table_mut(state)
                 .install_trait_method(name, record, decl.visibility)
                 .map_err(crate::result::lifecycle_error)?;
         }
 
-        // Register in symbol table as TraitDecl entry
+        // Register in symbol table as TraitDecl entry (with hkt_param_index)
         self.current_symbol_table_mut(state)
             .install_binding(
                 Symbol::from(decl.name.as_ref()),
@@ -267,7 +441,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                     Decl::Trait(TraitRecord::new(
                         cranelisp_types::TraitDeclInfo {
                             name: decl.name.clone(),
-                            type_params: decl.type_params.clone(),
+                            head: decl.head.clone(),
                             methods,
                         },
                         decl.docstring.clone(),
@@ -280,20 +454,19 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         Ok(())
     }
 
-    /// Register an HKT trait where type_params are type constructor variables.
-    /// E.g., `(deftrait (Functor f) (fmap [(Fn [a] b) (f a)] (f b)))`
-    fn register_hkt_trait(
+    /// The method records of a `Constructor`-headed trait, built with nothing
+    /// written, and its methods with each `hkt_param_index` set. Registration
+    /// and the interface comparison share it (traits §2).
+    fn build_hkt_method_entries(
         &self,
         state: &mut CheckState,
         decl: &TraitDecl,
+        con: &Symbol,
         methods: Vec<TraitMethodSig>,
-    ) -> Result<(), CranelispError> {
-        // Create fresh type var IDs for each constructor param
-        let mut con_var_map: HashMap<Symbol, TypeId> = HashMap::new();
-        for param_name in &decl.type_params {
-            let (_, id) = self.fresh_var_id();
-            con_var_map.insert(param_name.clone(), id);
-        }
+    ) -> Result<HktMethodEntries, CranelispError> {
+        let con_params = std::slice::from_ref(con);
+        let (_, con_id) = self.fresh_var_id();
+        let con_var_map: HashMap<Symbol, TypeId> = HashMap::from([(con.clone(), con_id)]);
         let module = state.current_module.clone();
 
         // Build a modified decl with hkt_param_index set on each method
@@ -335,13 +508,8 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             // signature resolves so a bad written type reports itself. A method whose
             // constructor variable occurs only in its result is refused at the
             // method (spec §7.2.2, S125-Q3; ACT-0985 item 3).
-            let Some(param_idx) = find_hkt_param_index(&method.params, &decl.type_params) else {
-                let variables = decl
-                    .type_params
-                    .iter()
-                    .map(|name| format!("`{name}`"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
+            let Some(param_idx) = find_hkt_param_index(&method.params, con_params) else {
+                let variables = format!("`{con}`");
                 return Err(CranelispError::TypeError {
                     message: format!(
                         "method `{}` of higher-kinded trait `{}` applies its constructor \
@@ -360,12 +528,15 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             all_vars.sort();
             all_vars.dedup();
 
-            // Add trait constraint to constructor vars
+            // The constructor variable is the receiver, bounded by the trait.
             let fq_trait_name = FQTraitName::new(state.current_module.clone(), decl.name.clone());
-            let mut constraints: HashMap<TypeId, Vec<FQTraitName>> = HashMap::new();
-            for &con_id in con_var_map.values() {
-                constraints.insert(con_id, vec![fq_trait_name.clone()]);
-            }
+            let constraints: HashMap<TypeId, Vec<TraitBound>> = HashMap::from([(
+                con_id,
+                vec![TraitBound {
+                    trait_name: fq_trait_name.clone(),
+                    binding: None,
+                }],
+            )]);
 
             let method_scheme = Scheme {
                 type_vars: all_vars,
@@ -375,71 +546,73 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
 
             // Register the method name as a symbol with trait_origin. The method
             // inherits the trait's visibility (I-1 — see `register_trait_decl`).
-            method_entries.push((
-                method.name.clone(),
-                TraitMethodRecord::new(
-                    method_scheme,
-                    method.params.iter().map(|(n, _)| n.clone()).collect(),
-                    method.docstring.clone(),
-                    fq_trait_name.clone(),
-                ),
-            ));
+            let record = TraitMethodRecord::new(
+                method_scheme,
+                con_id,
+                method.params.iter().map(|(n, _)| n.clone()).collect(),
+                method.docstring.clone(),
+                fq_trait_name.clone(),
+            )
+            .ok_or_else(|| receiver_not_bound(&decl.name, &method))?;
+            method_entries.push((method.name.clone(), record));
 
             // trait_origin is already set on the ModuleEntry::Def above,
             // so no separate reverse lookup registration is needed.
         }
-
-        for (name, record) in method_entries {
-            self.current_symbol_table_mut(state)
-                .install_trait_method(name, record, decl.visibility)
-                .map_err(crate::result::lifecycle_error)?;
-        }
-
-        // Register in symbol table as TraitDecl entry (with hkt_param_index)
-        self.current_symbol_table_mut(state)
-            .install_binding(
-                Symbol::from(decl.name.as_ref()),
-                Binding::new(
-                    Decl::Trait(TraitRecord::new(
-                        cranelisp_types::TraitDeclInfo {
-                            name: decl.name.clone(),
-                            type_params: decl.type_params.clone(),
-                            methods,
-                        },
-                        decl.docstring.clone(),
-                    )),
-                    decl.visibility,
-                ),
-            )
-            .map_err(crate::result::lifecycle_error)?;
-
-        Ok(())
+        Ok((methods, method_entries))
     }
 
     /// Register a single trait method with its constrained polymorphic scheme.
-    #[allow(clippy::too_many_arguments)]
+    ///
+    /// The implementing-type variable `type_var_id` is the record's receiver
+    /// and carries the trait's bound. Under an impl-fixed head that bound's
+    /// binding is the trait-wide `binder` variable, which the scheme
+    /// quantifies whether or not the method's type mentions it.
     fn build_trait_method_entry(
         &self,
         state: &mut CheckState,
         trait_name: &TraitName,
         method: &TraitMethodSig,
         type_var_id: TypeId,
-        trait_type_params: &[Symbol],
-        _visibility: Visibility,
+        binder: Option<&(Symbol, TypeId)>,
         span: Span,
     ) -> Result<TraitMethodRecord, CranelispError> {
-        let method_type =
-            self.build_method_type(state, method, type_var_id, trait_type_params, span)?;
+        let (method_type, declared) =
+            self.build_method_type(state, method, type_var_id, binder, span)?;
 
         // Build FQTraitName using the current module (where the trait is being defined)
         let fq_trait_name = FQTraitName::new(state.current_module.clone(), trait_name.clone());
 
-        let mut constraints = HashMap::new();
-        constraints.insert(type_var_id, vec![fq_trait_name.clone()]);
+        let mut constraints: HashMap<TypeId, Vec<TraitBound>> = HashMap::from([(
+            type_var_id,
+            vec![TraitBound {
+                trait_name: fq_trait_name.clone(),
+                binding: binder.map(|(_, id)| Type::Var(*id)),
+            }],
+        )]);
+        // A bound written inside the signature is part of the method's
+        // contract and joins the scheme on its subject (traits §3.3.4).
+        for (subject, bound) in declared {
+            let bucket = constraints.entry(subject).or_default();
+            if !bucket.contains(&bound) {
+                bucket.push(bound);
+            }
+        }
+        // Every variable of the signature is quantified, a variable that
+        // occurs only in a bound's binding included, so each call
+        // instantiates it afresh (traits §3.3.4).
+        let binding_vars = constraints
+            .values()
+            .flatten()
+            .filter_map(|bound| bound.binding.as_ref())
+            .flat_map(cranelisp_types::free_vars);
         let mut type_vars: Vec<TypeId> = cranelisp_types::free_vars(&method_type)
             .into_iter()
+            .chain(binding_vars)
+            .chain(binder.map(|(_, id)| *id))
             .collect();
         type_vars.sort();
+        type_vars.dedup();
 
         let method_scheme = Scheme {
             type_vars,
@@ -447,10 +620,11 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             ty: method_type,
         };
 
-        // Register the method name as a symbol with trait_origin. The method
-        // inherits the trait's visibility (I-1 — see `register_trait_decl`).
-        Ok(TraitMethodRecord::new(
+        // The method inherits the trait's visibility at installation (I-1 —
+        // see `register_trait_decl`).
+        TraitMethodRecord::new(
             method_scheme,
+            type_var_id,
             method
                 .params
                 .iter()
@@ -458,22 +632,25 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 .collect::<Vec<_>>(),
             method.docstring.clone(),
             fq_trait_name,
-        ))
+        )
+        .ok_or_else(|| receiver_not_bound(trait_name, method))
     }
 
     /// Build the function type for a trait method.
     ///
-    /// Resolves `Self` type expressions to the type variable.
-    /// TypeVars matching the trait's type parameters map to self_type;
-    /// other TypeVars get fresh type variables (I3 fix).
+    /// Resolves `Self` type expressions to the type variable. An impl-fixed
+    /// binder resolves to its trait-wide variable; other TypeVars get fresh
+    /// type variables (I3 fix). Each bound written on a type variable inside
+    /// the signature is returned resolved, with its subject variable: it is
+    /// declared at this site (traits §3.3.4).
     fn build_method_type(
         &self,
         state: &mut CheckState,
         method: &TraitMethodSig,
         type_var_id: TypeId,
-        trait_type_params: &[Symbol],
+        binder: Option<&(Symbol, TypeId)>,
         span: Span,
-    ) -> Result<Type, CranelispError> {
+    ) -> Result<(Type, Vec<(TypeId, TraitBound)>), CranelispError> {
         // FIXME 0590: route through the ONE resolver via the trait-sig wrapper.
         // `Self` and every trait type-parameter name (`trait_type_params`)
         // substitute `self_type` (here a var `Type::Var(type_var_id)`). Free
@@ -482,23 +659,26 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // through the shared `scope_resolve_in` seam (FIXME 0436 / spec §8.5).
         let self_type = Type::Var(type_var_id);
         let module = state.current_module.clone();
-        let mut var_map: HashMap<Symbol, TypeId> = HashMap::new();
+        let mut var_map: HashMap<Symbol, TypeId> = binder.cloned().into_iter().collect();
+        let trait_type_params: &[Symbol] = &[];
+        let written_bounds = std::cell::RefCell::new(Vec::new());
 
-        let param_types: Vec<Type> = method
-            .params
-            .iter()
-            .map(|(_, p)| {
-                self.resolve_trait_sig_type_expr(
-                    p,
-                    &mut var_map,
-                    &module,
-                    &self_type,
-                    trait_type_params,
-                    span,
-                )
-                .map_err(|failure| failure.into_form_error(state))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        // A parameter resolves through the one parameter-annotation path
+        // (traits §3.3.5): a bound it writes, on a fresh variable or on a
+        // written one, is part of the method's contract.
+        let mut declared = Vec::new();
+        let mut param_types = Vec::with_capacity(method.params.len());
+        for (_, written) in &method.params {
+            let annotation = self.resolve_param_annotation(
+                state,
+                written,
+                &mut var_map,
+                Some(&self_type),
+                span,
+            )?;
+            declared.extend(annotation.bounds);
+            param_types.push(annotation.ty);
+        }
 
         let ret_type = if let Some(result_constraint) = method_result_constraint(method) {
             self.resolve_trait_sig_type_expr(
@@ -507,6 +687,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 &module,
                 &self_type,
                 trait_type_params,
+                &written_bounds,
                 span,
             )
             .map_err(|failure| failure.into_form_error(state))?
@@ -514,7 +695,11 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             self.fresh_var()
         };
 
-        Ok(Type::Fn(param_types, Box::new(ret_type)))
+        for written in written_bounds.into_inner() {
+            let bound = self.resolve_bound(state, &written.bound, &mut var_map, &module, span)?;
+            declared.push((written.subject_var, bound));
+        }
+        Ok((Type::Fn(param_types, Box::new(ret_type)), declared))
     }
 
     fn classify_trait_methods(
@@ -532,18 +717,16 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                         ..
                     } => TraitMethodKind::Default {
                         body: cranelisp_frontend::build_expr(subject)?,
-                        result_constraint: Some(cranelisp_frontend::parse_type_expr(
-                            &annotation.format_flat(),
-                        )?),
+                        result_constraint: Some(build_tail_type_expr(annotation)?),
                     },
                     tail => {
-                        let parsed = cranelisp_frontend::parse_type_expr(&tail.format_flat()).ok();
+                        let parsed = build_tail_type_expr(tail).ok();
                         if let Some(ret_type) = parsed.filter(|ty| {
                             self.probe_trait_sig_type_expr(
                                 &method.params,
                                 ty,
                                 &state.current_module,
-                                &decl.type_params,
+                                &decl.head,
                                 method.span,
                             )
                         }) {
@@ -569,5 +752,141 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
     }
 }
 
+/// A method tail read as a type expression, built from the written form so
+/// every reference keeps the scope it was written in (typecheck §3.10): a
+/// template's `T` read at its module stays read there. The frontend's type
+/// builder is reached through the annotation of an expression.
+fn build_tail_type_expr(
+    tail: &cranelisp_types::Sexp,
+) -> Result<cranelisp_types::TypeExpr, CranelispError> {
+    let span = tail.span();
+    let carrier = cranelisp_types::Sexp::Annotated {
+        annotation: Box::new(tail.clone()),
+        subject: Box::new(cranelisp_types::Sexp::Bool(true, span)),
+        span,
+    };
+    match cranelisp_frontend::build_expr(&carrier)? {
+        cranelisp_types::Expr::Annotate { annotation, .. } => Ok(annotation),
+        _ => unreachable!("an annotated form builds an annotation"),
+    }
+}
+
+/// The located internal error for a method record whose scheme does not
+/// quantify and bound its receiver: registration resolved `self` somewhere the
+/// occurrence check did not see (traits §3.3.1). No declaration reaches it.
+fn receiver_not_bound(trait_name: &TraitName, method: &TraitMethodSig) -> CranelispError {
+    CranelispError::TypeError {
+        message: format!(
+            "internal error: trait `{trait_name}` method `{}`: the method's scheme does not \
+             bound its receiver by the trait",
+            method.name
+        ),
+        location: ErrorLocation::from_span(method.span),
+    }
+}
+
 #[cfg(test)]
 mod tests;
+
+/// One renaming of variables between two declarations of a trait, shared by
+/// every method so the receiver and the binder correspond across the whole
+/// interface (traits §2 "Interface identity").
+#[derive(Default)]
+pub(super) struct Renaming {
+    forward: HashMap<TypeId, TypeId>,
+    reverse: HashMap<TypeId, TypeId>,
+}
+
+impl Renaming {
+    fn bind(&mut self, left: TypeId, right: TypeId) -> bool {
+        match (self.forward.get(&left), self.reverse.get(&right)) {
+            (None, None) => {
+                self.forward.insert(left, right);
+                self.reverse.insert(right, left);
+                true
+            }
+            (Some(mapped), Some(back)) => *mapped == right && *back == left,
+            _ => false,
+        }
+    }
+
+    /// Whether two types are equal under this renaming.
+    pub(super) fn types(&mut self, left: &Type, right: &Type) -> bool {
+        match (left, right) {
+            (Type::Var(l), Type::Var(r)) => self.bind(*l, *r),
+            (Type::TyConApp(l, la), Type::TyConApp(r, ra)) => self.bind(*l, *r) && self.all(la, ra),
+            (Type::Fn(lp, lr), Type::Fn(rp, rr)) => self.all(lp, rp) && self.types(lr, rr),
+            (Type::ADT(ln, la), Type::ADT(rn, ra)) => ln == rn && self.all(la, ra),
+            (Type::Int, Type::Int)
+            | (Type::Bool, Type::Bool)
+            | (Type::String, Type::String)
+            | (Type::Float, Type::Float) => true,
+            _ => false,
+        }
+    }
+
+    fn all(&mut self, left: &[Type], right: &[Type]) -> bool {
+        left.len() == right.len() && left.iter().zip(right).all(|(l, r)| self.types(l, r))
+    }
+
+    /// The two records' schemes under this renaming, receiver to receiver.
+    fn records(&mut self, left: &TraitMethodRecord, right: &TraitMethodRecord) -> bool {
+        left.trait_name == right.trait_name
+            && self.bind(left.receiver(), right.receiver())
+            && self.schemes(&left.scheme, &right.scheme)
+    }
+
+    /// Whether two schemes are equal under this renaming: the types first,
+    /// then the bounds, each matched on a variable the renaming has reached,
+    /// until no further variable is reached.
+    pub(super) fn schemes(&mut self, left: &Scheme, right: &Scheme) -> bool {
+        if left.type_vars.len() != right.type_vars.len()
+            || left.constraints.len() != right.constraints.len()
+            || !self.types(&left.ty, &right.ty)
+        {
+            return false;
+        }
+        let mut pending: Vec<&TypeId> = left.constraints.keys().collect();
+        // One order, whatever the map's (traits §7.0.11).
+        pending.sort();
+        loop {
+            let before = pending.len();
+            let mut unreached = Vec::new();
+            for var in pending {
+                let Some(mapped) = self.forward.get(var).copied() else {
+                    unreached.push(var);
+                    continue;
+                };
+                let (Some(lb), Some(rb)) =
+                    (left.constraints.get(var), right.constraints.get(&mapped))
+                else {
+                    return false;
+                };
+                if lb.len() != rb.len() || !self.bounds(lb, rb) {
+                    return false;
+                }
+            }
+            if unreached.is_empty() {
+                return true;
+            }
+            if unreached.len() == before {
+                return false;
+            }
+            pending = unreached;
+        }
+    }
+
+    /// Each left bound meets a right bound of its trait whose binding agrees.
+    fn bounds(&mut self, left: &[TraitBound], right: &[TraitBound]) -> bool {
+        left.iter().all(|lb| {
+            right.iter().any(|rb| {
+                lb.trait_name == rb.trait_name
+                    && match (&lb.binding, &rb.binding) {
+                        (None, None) => true,
+                        (Some(l), Some(r)) => self.types(l, r),
+                        _ => false,
+                    }
+            })
+        })
+    }
+}

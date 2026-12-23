@@ -24,32 +24,6 @@ fn target(module: &ModuleFullPath, name: &Symbol) -> CallableTarget {
     })
 }
 
-// spec: design/backend/module-caching.md §13.4 — GOT data symbol naming
-#[test]
-fn test_got_data_symbol_name() {
-    // Canonical home is `crate::compiler::got_data_symbol_name` (S75 W3 —
-    // the cache re-export collapsed to a single `pub(crate)` home).
-    use crate::compiler::got_data_symbol_name;
-    assert_eq!(
-        got_data_symbol_name(&ModuleFullPath::from("user")),
-        "__cranelisp_got_user"
-    );
-    // S119 (FIXME 0748): the dotted separator escapes injectively (`.` → `_d`)
-    // so `core.numerics` can never collide with a `core_numerics` module.
-    assert_eq!(
-        got_data_symbol_name(&ModuleFullPath::from("core.numerics")),
-        "__cranelisp_got_core_dnumerics"
-    );
-    assert_eq!(
-        got_data_symbol_name(&ModuleFullPath::from("")),
-        "__cranelisp_got__entry"
-    );
-    assert_eq!(
-        got_data_symbol_name(&ModuleFullPath::from("prelude")),
-        "__cranelisp_got_prelude"
-    );
-}
-
 /// Helper: create an ObjectModule for testing.
 fn test_object_module() -> ObjectModule {
     use cranelift_module::default_libcall_names;
@@ -200,6 +174,7 @@ fn test_compile_module_to_object_with_params() {
         variants: vec![DefnVariant {
             params: vec![(Symbol::from("x"), None)],
             body: Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("x"),
                 span: Span::new(20, 21),
                 resolved_call: None,

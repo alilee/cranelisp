@@ -14,6 +14,14 @@
 
 use super::*;
 
+/// What one visit to a queued overloaded call may do (traits §7.0.7): select
+/// and type it, which every other decision waits for, or make its instance.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OverloadStep {
+    Select,
+    Mint,
+}
+
 impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEnv<'_, C, L> {
     /// Rehydrate an overload-arm template from its committed declaration
     /// family. This is the restart path: private clause labels used while the
@@ -299,8 +307,9 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         Ok(())
     }
 
-    /// For a single multi-sig defn, resolve each variant's concrete param/return
-    /// types by applying substitution, and check for duplicate signatures.
+    /// For a single multi-sig defn, resolve each variant's settled param/return
+    /// types by applying substitution. Overlap was judged at registration on
+    /// the written signatures (monomorphisation §11.3.3).
     ///
     /// Returns a vec of `(concrete_params, concrete_ret, internal_name, variant_index)`
     /// for each variant.
@@ -311,7 +320,6 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         bodies: &BodyLedger,
     ) -> Result<Vec<ResolvedVariant>, CranelispError> {
         let mut resolved = Vec::new();
-        let mut sig_set: Vec<Vec<Type>> = Vec::new();
 
         for (i, variant) in defn.variants.iter().enumerate() {
             let internal_name = Symbol::from(format!("{}__v{}", defn.name, i));
@@ -332,59 +340,6 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 .map(|t| self.apply_subst(state, t))
                 .collect();
             let concrete_ret = self.apply_subst(state, &registration.ret_ty);
-
-            // §5.1.1 dispatch coherence — the DEFINITION-SITE overlap check
-            // (S112 leg a, MS-6/CP-2; spec §5.1.2 MUST "reported at the
-            // definition, both colliding clauses named").
-            //
-            // Strict-equal signatures are the exact-duplicate subcase.
-            if let Some(prev) = sig_set.iter().position(|s| s == &concrete_params) {
-                return Err(CranelispError::TypeError {
-                    message: format!(
-                        "duplicate signature for '{}': arity clauses #{} and #{} \
-                         both have parameter types ({})",
-                        defn.name,
-                        prev + 1,
-                        i + 1,
-                        concrete_params
-                            .iter()
-                            .map(|t| format!("{t}"))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                    location: ErrorLocation::from_span(variant.span),
-                });
-            }
-            // The general case: two SAME-ARITY clauses whose signatures can
-            // UNIFY are a dispatch-ambiguity — a call matching one matches both,
-            // regardless of which clause is concrete vs written-var/constrained
-            // (`[:Int x]` + `[:a x]`, the CP-2 constrained×concrete overlap).
-            // Reported HERE at the definition (both clauses named by arity index),
-            // NOT deferred to a call-site `Ambiguous` — the spec MUST that the old
-            // strict-equal-only check under-implemented.
-            if let Some(prev) = sig_set.iter().position(|s| {
-                s.len() == concrete_params.len()
-                    && s.iter()
-                        .zip(concrete_params.iter())
-                        .all(|(a, b)| types_compatible(a, b))
-            }) {
-                return Err(CranelispError::TypeError {
-                    message: format!(
-                        "ambiguous dispatch for '{}': the {}-arg arity clauses \
-                         #{} and #{} have unifiable (overlapping) parameter types \
-                         — a call matching one matches both signatures (spec \
-                         §5.1.1 dispatch coherence); make their parameter types \
-                         disjoint",
-                        defn.name,
-                        concrete_params.len(),
-                        prev + 1,
-                        i + 1
-                    ),
-                    location: ErrorLocation::from_span(variant.span),
-                });
-            }
-            sig_set.push(concrete_params.clone());
-
             resolved.push((concrete_params, concrete_ret, internal_name, i));
         }
 
@@ -484,14 +439,12 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         Ok(())
     }
 
-    /// Resolve pending overload dispatch resolutions through the shared drain.
+    /// Select a clause for every queued overloaded call that has one now: the
+    /// overload step of one drain round (`design/typecheck/traits.md`
+    /// §7.0.3). Returns whether any call made progress. The top-level drain
+    /// and an instance's recheck, which isolates its own queue, both run it.
     ///
-    /// Top-level finalization owns the sole module-wide invocation (§5.1.2).
-    /// Mono rechecks and locally-settled impl/default/HKT bodies first isolate
-    /// their own pending queue, then invoke this worker without consuming the
-    /// module queue.
-    ///
-    /// Two passes over the pending list (S112 leg a §11.3(B)/§11.4):
+    /// Two passes over the queue (S112 leg a §11.3(B)/§11.4):
     ///
     /// 1. **Self-calls (monomorphic recursion).** A cross-clause sibling self-call
     ///    inside the SAME multi-sig `defn` is monomorphic recursion within the
@@ -502,67 +455,127 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
     /// 2. **External calls.** A call to a CONCRETE clause (own-annotated, or pinned
     ///    concrete by a self-call in pass 1 — `rp4`/`rp15`) unifies + dispatches to
     ///    the concrete mangle. A call to a genuinely-polymorphic / trait-constrained
-    ///    TEMPLATE clause monomorphises at this call's args (fresh instantiation) so
-    ///    distinct external calls at distinct types never conflict, and dispatches
-    ///    to the minted instance.
+    ///    TEMPLATE clause is typed by a fresh instantiation, so distinct
+    ///    external calls at distinct types never conflict.
+    ///
+    /// A call that several clauses can still take stays queued, and so does
+    /// one typed by a template clause: [`Self::mint_overloads`] makes its
+    /// instance. A call that no clause can take is refused, since no later
+    /// decision can help it.
     pub(crate) fn resolve_pending_overloads(
         &self,
         state: &mut CheckState,
         bodies: Option<&BodyLedger>,
+    ) -> Result<bool, CranelispError> {
+        let (self_calls, external): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut state.pending_overload_resolutions)
+                .into_iter()
+                .partition(|pending| pending.is_self_call);
+        let mut waiting = Vec::new();
+        let mut progress = false;
+        for mut pending in self_calls.into_iter().chain(external) {
+            let typed = pending.typed;
+            let settled = state.rigid_where_written(pending.span, |state| {
+                self.resolve_one_overload_call(state, &mut pending, bodies, OverloadStep::Select)
+            })?;
+            if settled {
+                progress = true;
+            } else {
+                progress |= pending.typed != typed;
+                waiting.push(pending);
+            }
+        }
+        state.pending_overload_resolutions.splice(0..0, waiting);
+        Ok(progress)
+    }
+
+    /// Make the instance of every clause call still queued, once nothing is
+    /// undecided (traits §7.0.7, step 7), and empty the queue. A call whose
+    /// clause has become concrete names the clause. One with no demand is a
+    /// generic caller's, which each instance of that caller makes again.
+    pub(crate) fn mint_overloads(
+        &self,
+        state: &mut CheckState,
+        bodies: Option<&BodyLedger>,
     ) -> Result<(), CranelispError> {
-        let pending = std::mem::take(&mut state.pending_overload_resolutions);
-
-        // Pass 1 — self-calls (monomorphic recursion).
-        for (span, base_name, arg_types, ret_type_var, is_self, callee_span) in &pending {
-            if !is_self {
-                continue;
+        for mut pending in std::mem::take(&mut state.pending_overload_resolutions) {
+            if pending.typed && !pending.is_self_call {
+                self.resolve_one_overload_call(state, &mut pending, bodies, OverloadStep::Mint)?;
             }
-            self.resolve_one_overload_call(
-                state,
-                *span,
-                base_name,
-                arg_types,
-                ret_type_var,
-                true,
-                *callee_span,
-                bodies,
-            )?;
         }
-        // Pass 2 — external calls.
-        for (span, base_name, arg_types, ret_type_var, is_self, callee_span) in &pending {
-            if *is_self {
-                continue;
-            }
-            self.resolve_one_overload_call(
-                state,
-                *span,
-                base_name,
-                arg_types,
-                ret_type_var,
-                false,
-                *callee_span,
-                bodies,
-            )?;
-        }
-
         Ok(())
     }
 
-    /// Resolve one pending overload call (`resolve_pending_overloads` worker).
-    /// `is_self_call` selects monomorphic-recursion UNIFY (self-call) vs the
+    /// End a drain's overload work: a call that several clauses can still
+    /// take is ambiguous. A call left with its clause selected is a generic
+    /// caller's, and each instance of that caller selects again.
+    pub(crate) fn refuse_ambiguous_overloads(
+        &self,
+        state: &CheckState,
+    ) -> Result<(), CranelispError> {
+        for pending in &state.pending_overload_resolutions {
+            let args: Vec<Type> = pending
+                .arg_types
+                .iter()
+                .map(|ty| apply(&state.subst, ty))
+                .collect();
+            let variants = state
+                .resolved_overloads
+                .get(&pending.base_name)
+                .map_or(&[][..], Vec::as_slice);
+            if let OverloadSelection::Ambiguous(count) =
+                select_unique_overload_variant(variants, &args)
+            {
+                return Err(CranelispError::TypeError {
+                    message: format!(
+                        "ambiguous call to '{}' — {} matching signatures",
+                        pending.base_name, count
+                    ),
+                    location: ErrorLocation::from_span(pending.span),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// A template clause's type for one external call: its quantified
+    /// variables renamed, and what the drain has still to decide copied with
+    /// an obligation at the call, as any use of a definition does (inference
+    /// §3). The clause's bounds are judged at the mint.
+    fn instantiate_clause(
+        &self,
+        state: &mut CheckState,
+        scheme: &cranelisp_types::Scheme,
+        call: Span,
+    ) -> Type {
+        let (renaming, used) = self.use_substitution(state, scheme);
+        let ty = apply(&used, &scheme.ty);
+        let copies = self.copy_undecided(state, [&ty], renaming, call);
+        apply(&copies, &ty)
+    }
+
+    /// Settle one queued overload call (`resolve_pending_overloads` worker), or
+    /// report that it still waits. `is_self_call` selects
+    /// monomorphic-recursion UNIFY (self-call) vs the
     /// concrete-or-monomorphise external dispatch bifurcation.
-    #[allow(clippy::too_many_arguments)]
     fn resolve_one_overload_call(
         &self,
         state: &mut CheckState,
-        span: Span,
-        base_name: &Symbol,
-        arg_types: &[Type],
-        ret_type_var: &Type,
-        is_self_call: bool,
-        callee_span: Span,
+        pending: &mut crate::checker::PendingOverload,
         bodies: Option<&BodyLedger>,
-    ) -> Result<(), CranelispError> {
+        step: OverloadStep,
+    ) -> Result<bool, CranelispError> {
+        let crate::checker::PendingOverload {
+            span,
+            base_name,
+            arg_types,
+            result: ret_type_var,
+            is_self_call,
+            callee_span,
+            typed,
+        } = pending;
+        let (span, is_self_call, callee_span) = (*span, *is_self_call, *callee_span);
+        let (base_name, ret_type_var) = (&*base_name, &*ret_type_var);
         let concrete_args: Vec<Type> = arg_types.iter().map(|t| apply(&state.subst, t)).collect();
 
         let variants = state
@@ -578,15 +591,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         let (param_types, ret_ty, mangled_name) =
             match select_unique_overload_variant(&variants, &concrete_args) {
                 OverloadSelection::Unique(v) => v.clone(),
-                OverloadSelection::Ambiguous(count) => {
-                    return Err(CranelispError::TypeError {
-                        message: format!(
-                            "ambiguous call to '{}' — {} matching signatures",
-                            base_name, count
-                        ),
-                        location: ErrorLocation::from_span(span),
-                    });
-                }
+                OverloadSelection::Ambiguous(_) => return Ok(false),
                 OverloadSelection::NoMatch => {
                     // If exactly one variant matches by ARITY, the wrong-type call
                     // is a TYPE mismatch, not a no-signature (wrong-arity) miss —
@@ -602,11 +607,12 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                         .collect();
                     if let [only] = arity_only.as_slice() {
                         for (p, a) in only.0.iter().zip(concrete_args.iter()) {
-                            self.unify(
+                            self.unify_required(
                                 state,
-                                crate::checker::Expected(p),
-                                crate::checker::Actual(a),
+                                p,
+                                a,
                                 span,
+                                crate::traits::Unknown::Required,
                             )?;
                         }
                     }
@@ -614,11 +620,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                         message: format!(
                             "no matching signature for '{}' with arg types ({})",
                             base_name,
-                            concrete_args
-                                .iter()
-                                .map(|t| format!("{t}"))
-                                .collect::<Vec<_>>()
-                                .join(", ")
+                            crate::message_types::message_type_list(&concrete_args).join(", ")
                         ),
                         location: ErrorLocation::from_span(span),
                     });
@@ -631,23 +633,24 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 message: format!("internal: selected overload arm missing from `{base_name}`"),
                 location: ErrorLocation::from_span(span),
             })?;
-        let owner_module = state
+        // The family's resolved identity, as its rehydration recorded it;
+        // never rebuilt from the written spelling (FD1).
+        let owner = state
             .overload_homes
             .get(base_name)
             .cloned()
-            .unwrap_or_else(|| state.current_module.clone());
-        let owner_symbol = Symbol::from(
-            base_name
-                .as_ref()
-                .rsplit('/')
-                .next()
-                .unwrap_or(base_name.as_ref()),
-        );
+            .unwrap_or_else(|| FQSymbol {
+                module: state.current_module.clone(),
+                symbol: Symbol::from(
+                    base_name
+                        .as_ref()
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(base_name.as_ref()),
+                ),
+            });
         let selected_target = CallableTarget::OverloadArm {
-            owner: FQSymbol {
-                module: owner_module,
-                symbol: owner_symbol,
-            },
+            owner,
             arm: CallableArmId::from_ordinal(variant_index)
                 .map_err(crate::result::lifecycle_error)?,
         };
@@ -662,12 +665,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             // 2-arg clause is itself pinned by its call to the concrete 3-arg
             // sibling). This unify IS the back-flow and MUST run during the drain.
             for (p, a) in param_types.iter().zip(concrete_args.iter()) {
-                self.unify(
-                    state,
-                    crate::checker::Expected(p),
-                    crate::checker::Actual(a),
-                    span,
-                )?;
+                self.unify_required(state, p, a, span, crate::traits::Unknown::Required)?;
             }
             self.unify(
                 state,
@@ -696,11 +694,8 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 .deferred_self_call_dispatch
                 .push((span, base_name.clone(), variant_index));
             // FIXME 0719 (§11.8.11) — RETYPE THE CALLEE NODE from settled state.
-            // Mirror of the inline dispatch arm in `infer.rs::infer_apply`
-            // ("Retype the callee (the overloaded base `Var`) to the sibling
-            // clause's concrete signature — `from_expr` requires every node
-            // concrete, and the base otherwise carries the polymorphic union").
-            // The deferred arm skipped it, so the callee `Var` kept the
+            // `from_expr` requires every node concrete, and the base otherwise
+            // carries the polymorphic union. Without it the callee `Var` kept the
             // PRE-DISPATCH instantiation of the overloaded base. That is
             // invisible while the same vars happen to be pinned globally by a
             // top-level concrete call — and fatal one indirection out
@@ -732,7 +727,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 Type::Fn(settled_params, Box::new(settled_ret)),
             );
 
-            return Ok(());
+            return Ok(true);
         }
 
         // External call — bifurcate on the selected arm's lifecycle. Its
@@ -757,7 +752,15 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 template.template_target = Some(selected_target.clone());
             }
         }
-        if selected_template.is_none() {
+        // A clause of this cluster that is no template is concrete: the
+        // committed family it replaces does not answer for it.
+        let declared_here = self
+            .current_symbol_table(state)
+            .view()
+            .lookup(&mangled_name)
+            .and_then(Binding::callable)
+            .is_some_and(|callable| matches!(callable.arm.life, Life::Declared { .. }));
+        if selected_template.is_none() && !declared_here {
             selected_template = self.owned_overload_template(&selected_target);
         }
         if selected_template.is_none() {
@@ -766,12 +769,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             // name `finalize_multi_sig_concrete_variants` registers the entry
             // under (one `mangle_sig` source, Principle 7 ⇒ no SigDispatch rewrite).
             for (p, a) in param_types.iter().zip(concrete_args.iter()) {
-                self.unify(
-                    state,
-                    crate::checker::Expected(p),
-                    crate::checker::Actual(a),
-                    span,
-                )?;
+                self.unify_required(state, p, a, span, crate::traits::Unknown::Required)?;
             }
             self.unify(
                 state,
@@ -811,7 +809,11 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             // key by storage identity). Local bases have no `overload_homes` entry
             // → no override. Also cures the W2a scoped-drain carrier's same
             // current-module face (this is the ONE drain both use).
-            if let Some(home) = state.overload_homes.get(base_name).cloned() {
+            if let Some(home) = state
+                .overload_homes
+                .get(base_name)
+                .map(|home| home.module.clone())
+            {
                 state.method_resolutions.apply_refs.insert(
                     span,
                     cranelisp_types::ApplyRef::Dispatch(FQSymbol {
@@ -851,8 +853,38 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             // template and this call is rechecked when a concrete caller mints
             // it; do not mint a lossy partial overload instance now.
             let Some(template) = selected_template else {
-                return Ok(());
+                return Ok(false);
             };
+            // The call is typed by the selected clause first (monomorphisation
+            // §11.4): a fresh instance meets the arguments and the call's
+            // result, and leaves the clause's own parameters unpinned.
+            if !std::mem::replace(typed, true)
+                && let Type::Fn(params, ret) =
+                    self.instantiate_clause(state, &template.core.scheme, span)
+            {
+                for (param, arg) in params.iter().zip(concrete_args.iter()) {
+                    self.unify_required(state, param, arg, span, crate::traits::Unknown::Required)?;
+                }
+                // As in the direct form, and as a discharged copy reports it: the
+                // result is what the call's context finds.
+                self.unify(
+                    state,
+                    crate::checker::Expected(ret_type_var),
+                    crate::checker::Actual(&ret),
+                    span,
+                )?;
+            }
+            if step == OverloadStep::Select {
+                return Ok(false);
+            }
+            // An instance is identified by its clause's quantified variables
+            // alone, so it waits until the drain has decided the others.
+            if cranelisp_types::free_vars(&template.core.scheme.ty)
+                .iter()
+                .any(|var| !template.core.scheme.type_vars.contains(var))
+            {
+                return Ok(false);
+            }
             let expected_template = selected_target.clone();
             let use_type = Type::Fn(
                 concrete_args.clone(),
@@ -865,7 +897,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 &use_type,
                 span,
             ) else {
-                return Ok(());
+                return Ok(false);
             };
             let expected_instance = Self::demand_instance_key(&demand, &template.core.scheme)?;
             // The module-wide drain may already have minted this exact template
@@ -888,41 +920,49 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                         } if link.template == expected_template
                     )
                 });
-            let instance = if already_minted {
-                expected_instance
-            } else {
-                let template_home = match &selected_target {
-                    CallableTarget::OverloadArm { owner, .. } => owner.module.clone(),
-                    _ => state.current_module.clone(),
-                };
-                let imported_home =
-                    (template_home != state.current_module).then_some(template_home);
-                // The drain's template arm settles outside the finalize
-                // windows; its mint reads a window of its own when none is
-                // being driven.
-                let saved_window = match (&state.mono_window, bodies) {
-                    (None, Some(ledger)) => {
-                        let window = self.cluster_template_window(state, ledger);
-                        Some(state.mono_window.replace(window))
+            // One still being made is redirected to as well, so a ring of
+            // clause calls closes (monomorphisation §3.10.3). Its type is the
+            // demand's, so nothing is read from it.
+            let instance =
+                if already_minted || crate::traits::is_being_made(state, &expected_instance) {
+                    expected_instance
+                } else {
+                    let template_home = match &selected_target {
+                        CallableTarget::OverloadArm { owner, .. } => owner.module.clone(),
+                        _ => state.current_module.clone(),
+                    };
+                    let imported_home =
+                        (template_home != state.current_module).then_some(template_home);
+                    // The drain's template arm settles outside the finalize
+                    // windows; its mint reads a window of its own when none is
+                    // being driven.
+                    let saved_window = match (&state.mono_window, bodies) {
+                        (None, Some(ledger)) => {
+                            let window = self.cluster_template_window(state, ledger);
+                            Some(state.mono_window.replace(window))
+                        }
+                        _ => None,
+                    };
+                    // The recheck's bindings are the instance's own: a mint decides
+                    // nothing for the cluster.
+                    let before = state.subst.clone();
+                    let minted = self.monomorphise_call(
+                        state,
+                        &mangled_name,
+                        &demand,
+                        imported_home.as_ref(),
+                        Some(base_name),
+                        Some(template),
+                    );
+                    if let Some(saved) = saved_window {
+                        state.mono_window = saved;
                     }
-                    _ => None,
+                    state.subst = before;
+                    match minted? {
+                        Some(md) => md.defn.name.clone(),
+                        None => mangled_name.clone(),
+                    }
                 };
-                let minted = self.monomorphise_call(
-                    state,
-                    &mangled_name,
-                    &demand,
-                    imported_home.as_ref(),
-                    Some(base_name),
-                    Some(template),
-                );
-                if let Some(saved) = saved_window {
-                    state.mono_window = saved;
-                }
-                match minted? {
-                    Some(md) => md.defn.name.clone(),
-                    None => mangled_name.clone(),
-                }
-            };
             // Pin the caller's deferred return var to the instance's concrete
             // return so the caller generalises over the settled type.
             // The instance is in the write module (§3.7 fact 1, defect 1071).
@@ -961,7 +1001,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 Type::Fn(concrete_args.clone(), Box::new(inst_ret)),
             );
         }
-        Ok(())
+        Ok(true)
     }
 }
 

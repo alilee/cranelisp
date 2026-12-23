@@ -445,17 +445,26 @@ fn coherence_refusal(t: &str) -> bool {
         && lower.contains("impl")
 }
 
+fn coherence_file_messages(diagnostic: &str) -> String {
+    diagnostic
+        .lines()
+        .filter_map(|line| line.split_once("type error: ").map(|(_, message)| message))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn coherence_no_internal_tokens(t: &str) -> bool {
-    ![
-        "ModuleError",
-        "impl$",
-        "cache",
-        "staging",
-        "Staged",
-        "impl_shell",
-    ]
-    .iter()
-    .any(|token| t.contains(token))
+    !t.is_empty()
+        && ![
+            "ModuleError",
+            "impl$",
+            "cache",
+            "staging",
+            "Staged",
+            "impl_shell",
+        ]
+        .iter()
+        .any(|token| t.contains(token))
 }
 
 fn coherence_repl_attempt() -> CrOutput {
@@ -572,7 +581,7 @@ fn two_modules_with_impls_of_one_pair_meet_refused() {
                     "one refusal diagnostic",
                 ),
                 (
-                    coherence_no_internal_tokens(&diagnostic),
+                    coherence_no_internal_tokens(&coherence_file_messages(&diagnostic)),
                     "no internal diagnostic tokens",
                 ),
             ],
@@ -621,7 +630,7 @@ fn two_library_modules_with_impls_of_one_pair_meet_refused() {
                 "refusal names a and b, not just trait home t",
             ),
             (
-                coherence_no_internal_tokens(&diagnostic),
+                coherence_no_internal_tokens(&coherence_file_messages(&diagnostic)),
                 "no internal diagnostic tokens",
             ),
         ],
@@ -831,4 +840,377 @@ fn session_starting_with_a_saved_impl_for_another_modules_pair_refused() {
             ),
         ],
     );
+}
+
+#[path = "helpers/s130.rs"]
+mod s130_evidence;
+
+// spec: repl/spec/18-redefinition.md §18.7 — RI1, refusal preserves every materialized method type and saved source.
+// defect: class=wrong-accept locus=crates/cranelisp-typecheck/src/traits/impl_check.rs found=S130 owner=/dev
+#[test]
+fn s130_ri1_reimpl_type_changes_are_refused_without_damage() {
+    use s130_evidence as e;
+    let mut evidence = e::Evidence::default();
+    for (name, setup, before, change, after, n) in [
+        (
+            "direct",
+            "(deftrait Z (zz [self] 7)) (impl Z primitives/Int) (defn u [] (primitives/add-i64 1 (zz 3)))",
+            "(u)",
+            "(impl Z primitives/Int (defn zz [x] \"abc\"))",
+            "(u)",
+            8,
+        ),
+        (
+            "reverse",
+            "(deftrait Z (zz [self] \"abc\")) (impl Z primitives/Int) (defn u [] (primitives/str-len (zz 3)))",
+            "(u)",
+            "(impl Z primitives/Int (defn zz [x] 7))",
+            "(u)",
+            3,
+        ),
+        (
+            "value",
+            "(deftrait Z (zz [self] 7)) (impl Z primitives/Int) (defn u [] (let [f zz] (primitives/add-i64 1 (f 3))))",
+            "(u)",
+            "(impl Z primitives/Int (defn zz [x] \"abc\"))",
+            "(u)",
+            8,
+        ),
+        (
+            "generic-caller",
+            "(deftrait Z (zz [self] 7)) (impl Z primitives/Int) (defn g [:Z x] (zz x)) (defn u [] (primitives/add-i64 1 (g 3)))",
+            "(u)",
+            "(impl Z primitives/Int (defn zz [x] \"abc\"))",
+            "(u)",
+            8,
+        ),
+        (
+            "begin",
+            "(deftrait Z (zz [self] 7)) (impl Z primitives/Int) (defn u [] (primitives/add-i64 1 (zz 3)))",
+            "(u)",
+            "(begin (impl Z primitives/Int (defn zz [x] \"abc\")) (u))",
+            "(u)",
+            8,
+        ),
+        (
+            "no-caller",
+            "(deftrait Z (zz [self] 7)) (impl Z primitives/Int)",
+            "0",
+            "(impl Z primitives/Int (defn zz [x] \"abc\"))",
+            "(zz 3)",
+            7,
+        ),
+    ] {
+        let o = e::reentry(setup, before, change, after);
+        evidence.leg(
+            &format!("RI1 {name} setup"),
+            e::clean(e::turn(&o, 0))
+                && e::value(e::turn(&o, 1), if name == "no-caller" { 0 } else { n }),
+            &o,
+        );
+        let refusal = e::turn(&o, 3);
+        evidence.leg(
+            &format!("RI1 {name} refusal naming both types"),
+            refusal.to_lowercase().contains("error")
+                && refusal.contains("does not conform")
+                && refusal.contains("zz")
+                && refusal.contains("Int")
+                && refusal.contains("String")
+                && !refusal.contains("internal"),
+            &o,
+        );
+        evidence.leg(
+            &format!("RI1 {name} prior dispatch"),
+            o.status.success() && e::clean(e::turn(&o, 4)) && e::value(e::turn(&o, 4), n),
+            &o,
+        );
+        evidence.leg(&format!("RI1 {name} byte-identical"), e::preserved(&o), &o);
+        let next = e::restart(o, after);
+        evidence.leg(
+            &format!("RI1 {name} restart"),
+            next.status.success() && e::clean(&e::text(&next)) && e::value(&next.stdout, n),
+            &next,
+        );
+    }
+    for (name, bounded, change_bounded) in
+        [("bound-added", false, true), ("bound-removed", true, false)]
+    {
+        let plain = "(impl G (Box a) (defn gg [b] 7))";
+        let bound = "(impl G (Box :V a) (defn gg [b] 7))";
+        let setup = format!(
+            "(deftype (Box a) (Bx [:a v])) (deftrait V (vv [self] primitives/Int)) (impl V primitives/Int (defn vv [x] 1)) (deftrait G (gg [self] primitives/Int)) {}",
+            if bounded { bound } else { plain }
+        );
+        let o = e::reentry(
+            &setup,
+            "(gg (Bx 3))",
+            if change_bounded { bound } else { plain },
+            "(gg (Bx 3))",
+        );
+        evidence.leg(
+            &format!("RI1 {name} setup"),
+            e::clean(e::turn(&o, 0)) && e::value(e::turn(&o, 1), 7),
+            &o,
+        );
+        evidence.leg(
+            &format!("RI1 {name} refused"),
+            e::turn(&o, 3).to_lowercase().contains("error") && !e::turn(&o, 3).contains("internal"),
+            &o,
+        );
+        evidence.leg(
+            &format!("RI1 {name} prior dispatch and file"),
+            e::value(e::turn(&o, 4), 7) && e::preserved(&o),
+            &o,
+        );
+        let next = e::restart(o, "(gg (Bx 3))");
+        evidence.leg(
+            &format!("RI1 {name} restart"),
+            next.status.success() && e::clean(&e::text(&next)) && e::value(&next.stdout, 7),
+            &next,
+        );
+    }
+    for (name, setup, change, expr, n) in [
+        (
+            "same-type",
+            "(deftrait Z (zz [self] 7)) (impl Z primitives/Int) (defn u [] (primitives/add-i64 1 (zz 3)))",
+            "(impl Z primitives/Int (defn zz [x] 40))",
+            "(u)",
+            41,
+        ),
+        (
+            "new-name",
+            "(deftrait Z (zz [self] 7)) (impl Z primitives/Int) (defn u [] (primitives/add-i64 1 (zz 3)))",
+            "(begin (deftrait Z2 (zs [self] \"abc\")) (impl Z2 primitives/Int) (defn u [] (primitives/str-len (zs 3))))",
+            "(primitives/add-i64 (u) (zz 3))",
+            10,
+        ),
+    ] {
+        let o = e::reentry(setup, "0", change, expr);
+        evidence.leg(
+            &format!("RI1 twin {name} live"),
+            e::clean(&e::text(&o)) && e::value(e::turn(&o, 4), n),
+            &o,
+        );
+        let next = e::restart(o, expr);
+        evidence.leg(
+            &format!("RI1 twin {name} restart"),
+            e::clean(&e::text(&next)) && e::value(&next.stdout, n),
+            &next,
+        );
+    }
+    let o = e::bare().user("(deftrait Z (zz [self] \"abc\"))\n(impl Z primitives/Int)\n(defn u [] (primitives/str-len (zz 3)))\n").stdin("(u)\n/quit\n").output();
+    evidence.leg(
+        "RI1 twin file edited consistently then restarted",
+        e::clean(&e::text(&o)) && e::value(&o.stdout, 3),
+        &o,
+    );
+    evidence.finish();
+}
+
+// spec: repl/spec/18-redefinition.md §18.7 — RI2, changed impl-fixed binding is refused and the old pair survives.
+#[test]
+fn s130_ri2_changed_impl_fixed_binding_is_refused() {
+    use s130_evidence as e;
+    let mut evidence = e::Evidence::default();
+    let o = e::reentry(
+        "(deftrait (Lk [e]) (el [self] e)) (impl Lk primitives/Int (defn el [x] 7))",
+        "(el 3)",
+        "(impl Lk primitives/Int (defn el [x] \"abc\"))",
+        "(el 3)",
+    );
+    evidence.leg("RI2 setup", e::value(e::turn(&o, 1), 7), &o);
+    evidence.leg(
+        "RI2 refusal",
+        e::turn(&o, 3).contains("impl of trait `user/Lk` for `primitives/Int` fixes the trait's variable to primitives/String, which disagrees with the implementation it replaces, which fixes it to primitives/Int for `primitives/Int` (spec §7.3.6)")
+            && e::turn(&o, 3).contains("error")
+            && !e::turn(&o, 3).contains("disagrees with the implementation of the pair it replaces"),
+        &o,
+    );
+    evidence.leg(
+        "RI2 retained pair and bytes",
+        e::value(e::turn(&o, 4), 7) && e::preserved(&o),
+        &o,
+    );
+    let next = e::restart(o, "(el 3)");
+    evidence.leg(
+        "RI2 restart",
+        e::clean(&e::text(&next)) && e::value(&next.stdout, 7),
+        &next,
+    );
+    evidence.finish();
+}
+
+// spec: repl/spec/18-redefinition.md §18.7 — RG1, replacing a method template replaces already-used instances.
+// defect: class=partial-record-update locus=src/redefine.rs found=S130 owner=/dev
+#[test]
+fn s130_rg1_reimpl_replaces_existing_method_instances() {
+    use s130_evidence as e;
+    let mut evidence = e::Evidence::default();
+    let world = "(deftype (Box a) (Bx [:a v])) (deftrait G (gg [self] primitives/Int))";
+    for name in [
+        "direct",
+        "inherited",
+        "value",
+        "bounded-caller",
+        "unused",
+        "imported",
+        "plain-target-generic-method",
+        "two-level",
+    ] {
+        let (setup, before, change, after, expected) = match name {
+            "inherited" => ("(deftype (Box a) (Bx [:a v])) (deftrait G (gg [self] 1)) (impl G (Box a))".into(), "(gg (Bx 3))", "(begin (deftrait G (gg [self] 2)) (impl G (Box a)))", "(gg (Bx 3))",2),
+            "plain-target-generic-method" => ("(deftrait P (pp [self :a y] primitives/Int)) (impl P primitives/Int (defn pp [x y] 1))".into(), "(pp 3 4)", "(impl P primitives/Int (defn pp [x y] 2))", "(pp 3 4)",2),
+            "two-level" => ("(deftrait P (pp [self :a y] primitives/Int)) (impl P primitives/Int (defn pp [x y] (if (primitives/eq-i64 x 0) 3 (primitives/add-i64 40 (pp 0 y)))))".into(), "(pp 1 4)", "(impl P primitives/Int (defn pp [x y] (if (primitives/eq-i64 x 0) 3 (primitives/add-i64 60 (pp 0 y)))))", "(pp 1 4)",63),
+            "unused" => (format!("{world} (impl G (Box a) (defn gg [b] 1))"), "0", "(impl G (Box a) (defn gg [b] 2))", "(gg (Bx 3))",2),
+            _ => (format!("{world} (impl G (Box a) (defn gg [b] 1)) (defn bc [:G x] (gg x)) (defn old [] (let [f gg] (primitives/add-i64 0 (f (Bx 3)))))"), if name=="unused" {"0"} else if name=="value" {"(old)"} else if name=="bounded-caller" {"(bc (Bx 3))"} else {"(gg (Bx 3))"}, "(impl G (Box a) (defn gg [b] 2))", if name=="value" {"(old)"} else if name=="bounded-caller" {"(bc (Bx 3))"} else {"(gg (Bx 3))"},2),
+        };
+        // The imported trait has the same implementation in user; only its owner changes.
+        let o = if name == "imported" {
+            e::bare().file("m.cl", &(world.to_owned()+"\n")).stdin("(import [m [Box Bx G gg]])\n(impl G (Box a) (defn gg [b] 1))\n(gg (Bx 3))\n(impl G (Box a) (defn gg [b] 2))\n(gg (Bx 3))\n(gg (Bx \"s\"))\n/quit\n").output()
+        } else {
+            let observers = if ["plain-target-generic-method", "two-level"].contains(&name) {
+                format!(
+                    "{after}\n{}",
+                    if name == "two-level" {
+                        "(pp 1 \"s\")"
+                    } else {
+                        "(pp 3 \"s\")"
+                    }
+                )
+            } else {
+                format!(
+                    "{after}\n(gg (Bx \"s\"))\n(defn n [] (gg (Bx 3)))\n(n)\n(let [f gg] (primitives/add-i64 0 (f (Bx 3))))"
+                )
+            };
+            e::reentry(&setup, before, change, &observers)
+        };
+        let answer_turn = 4;
+        evidence.leg(
+            &format!("RG1 {name} setup"),
+            e::clean(e::turn(&o, 0))
+                && e::value(
+                    e::turn(&o, if name == "imported" { 2 } else { 1 }),
+                    if name == "unused" {
+                        0
+                    } else if name == "two-level" {
+                        43
+                    } else {
+                        1
+                    },
+                ),
+            &o,
+        );
+        evidence.leg(
+            &format!("RG1 {name} used type"),
+            e::clean(e::turn(&o, answer_turn)) && e::value(e::turn(&o, answer_turn), expected),
+            &o,
+        );
+        evidence.leg(
+            &format!("RG1 {name} new type live"),
+            e::clean(e::turn(&o, 5)) && e::value(e::turn(&o, 5), expected),
+            &o,
+        );
+        if !["imported", "plain-target-generic-method", "two-level"].contains(&name) {
+            evidence.leg(
+                &format!("RG1 {name} new definition live"),
+                e::value(e::turn(&o, 7), 2),
+                &o,
+            );
+            evidence.leg(
+                &format!("RG1 {name} fresh value live"),
+                e::value(e::turn(&o, 8), 2),
+                &o,
+            );
+        }
+        let expr = if name == "plain-target-generic-method" {
+            "(pp 3 4)"
+        } else if name == "two-level" {
+            "(pp 1 4)"
+        } else {
+            "(gg (Bx 3))"
+        };
+        if !["plain-target-generic-method", "two-level"].contains(&name) {
+            let live = o
+                .run_again()
+                .stdin("(gg (Bx 3))\n(gg (Bx \"s\"))\n/quit\n")
+                .output();
+            evidence.leg(
+                &format!("RG1 {name} restart both types"),
+                e::clean(&e::text(&live))
+                    && live.stdout.matches(":primitives/Int 2\n").count() == 2,
+                &live,
+            );
+        } else {
+            let next = e::restart(o, expr);
+            evidence.leg(
+                &format!("RG1 {name} restart"),
+                e::clean(&e::text(&next)) && e::value(&next.stdout, expected),
+                &next,
+            );
+        }
+    }
+    for (name, setup, before, change, after) in [
+        (
+            "plain-target",
+            "(deftype Bi B) (deftrait G (gg [self] primitives/Int)) (impl G Bi (defn gg [x] 1))",
+            "(gg B)",
+            "(impl G Bi (defn gg [x] 2))",
+            "(gg B)",
+        ),
+        (
+            "ordinary-generic",
+            "(defn f [x] (let [y x] 1)) (defn u [] (f 3))",
+            "(u)",
+            "(defn f [x] (let [y x] 2))",
+            "(u)",
+        ),
+    ] {
+        let o = e::reentry(setup, before, change, after);
+        evidence.leg(
+            &format!("RG1 control {name} setup"),
+            e::value(e::turn(&o, 1), 1),
+            &o,
+        );
+        evidence.leg(
+            &format!("RG1 control {name} live"),
+            e::clean(e::turn(&o, 3)) && e::value(e::turn(&o, 4), 2),
+            &o,
+        );
+        let next = e::restart(o, after);
+        evidence.leg(
+            &format!("RG1 control {name} restart"),
+            e::clean(&e::text(&next)) && e::value(&next.stdout, 2),
+            &next,
+        );
+    }
+    evidence.finish();
+}
+
+// spec: spec/07-traits.md §7.3 — coherence diagnostic checks exclude location text and retain forbidden message tokens.
+#[test]
+fn coherence_message_check_distinguishes_location_from_message() {
+    let diagnostic = |message: &str| {
+        format!(
+            "x.cl:1:1: error: module error in /tmp/cache/staging/x.cl: at 0..1: module 'x' failed: type error: {message}"
+        )
+    };
+    assert!(coherence_no_internal_tokens(&coherence_file_messages(
+        &diagnostic("conflicting implementations")
+    )));
+    for token in [
+        "cache",
+        "ModuleError",
+        "impl$",
+        "staging",
+        "Staged",
+        "impl_shell",
+    ] {
+        assert!(
+            !coherence_no_internal_tokens(&coherence_file_messages(&diagnostic(token))),
+            "message token {token} must be rejected"
+        );
+    }
+    assert!(!coherence_no_internal_tokens(&coherence_file_messages(
+        "no diagnostic"
+    )));
 }

@@ -56,11 +56,12 @@ persisted-source reload/restart or a new canonical name. This restriction does
 not change the distinct-canonical, same-spelling candidate rule in
 [`spec/08-modules.md` §8.6.4](../../spec/08-modules.md#864-module-scope-candidate-registration).
 
-These redefinition permissions do not authorize a later child declaration
-`(mod q)` after an earlier import of root `q` through bare `q`. Language
-[§8.11.2.1](../../spec/08-modules.md#81121-bare-name-precedence-current-module-relative-submodule-wins)
-governs that declaration's ambiguous-import refusal and the unchanged state of
-the refused turn.
+A child declaration installs no implicit short alias. A later `(mod q)`
+after an import of top-level `q` or `q.r` does not retarget that import and
+MUST NOT be refused on that account. The child is addressed by its full path
+or an explicitly declared alias, in both the session and its saved source.
+Language [§8.11.2.1](../../spec/08-modules.md#81121-module-path-ambiguity)
+governs module paths. [S130 — cell allocated, red: condition 96, cell C8 (S130 evidence delta §6.19)]
 
 The future-only macro and trait-default template rules (§18.4, §18.6)
 deliberately leave already-generated definitions at their materialized bodies
@@ -255,7 +256,7 @@ watcher reload does not establish it (§14.8). The implementation MUST NOT
 reinterpret existing values under an unversioned changed layout.
 
 ### 18.6 Trait Declaration Re-establishment
-<!-- coverage: [Uncovered S121 — kept at S127: trait re-declaration has no cell. The impl-fixed binder that S127 adds to the interface comparison has none either, and none is allocated while the implementation of S127-Q2 is carried (S127 evidence delta §13.6)] -->
+<!-- coverage: [S130 — cells allocated, red: condition 93 (S130 evidence delta §6.15), four cells for a renamed binder, a moved binder, a changed parameter or result type and a docstring; the impl-fixed binder's legs join them when its head parses] -->
 
 A committed trait's **interface is immutable**. Re-establishment under the same
 canonical name requires equivalent visibility, declaration-head role
@@ -272,6 +273,15 @@ realizations only: existing impl methods keep their materialized bodies until
 an explicit conforming re-`impl`, reload, or restart materializes the latest
 template. Existing impls that explicitly override the method remain governed
 by their own bodies.
+
+A same-interface default-body edit MUST be refused if any loaded impl that
+inherits the changed default could not inherit the replacement. This check
+includes loaded impls in every module, whether the default requires a concrete
+target type or another trait. An impl that explicitly overrides the method
+does not block the edit. A successful edit leaves existing materialized bodies
+unchanged, as above; checking admission does not replace them. Impls in files
+not loaded into the session are checked when those files are loaded. Refusal
+leaves the prior declaration, live impl bodies and backing source unchanged.
 
 An interface-changing re-`deftrait` is rejected atomically regardless of
 callers or existing impls. The prior trait declaration, method declarations,
@@ -292,6 +302,11 @@ current default template. [Tested+Neg
 `tests/impl_redefinition_dispatch.rs::reimpl_same_type_hot_reloads_dispatch`,
 `tests/impl_redefinition_dispatch.rs::reimpl_omitting_a_method_reverts_it_to_the_trait_default`,
 `tests/impl_redefinition_dispatch.rs::reimpl_default_then_override_then_default_cycles`]
+
+Default overrides conform under
+[language §7.1.5](../../spec/07-traits.md#715-default-method-implementations):
+they owe none of the default body's argument requirements but preserve its
+independently fixed result type even when that body cannot accept the target.
 
 A conforming re-`impl` MUST preserve every materialized method's language
 type and the impl-fixed binding for the pair, so already checked callers retain
@@ -333,3 +348,6 @@ Persisted macro invocations and impls that omit a default method are
 reconstructed under §15.4's template qualification. Impl coherence on reload
 and restart is governed by
 [language §7.3](../../spec/07-traits.md#73-trait-implementation).
+The template qualification does not waive §18.6's admission check on a default
+edit against loaded inheriting impls; files outside the session are checked
+when loaded.

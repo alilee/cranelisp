@@ -27,6 +27,7 @@ fn none_target() -> FQSymbol {
 /// over `main/Option` with `None` at `none_tag` and `Some` at `some_tag`.
 fn build_none(none_tag: usize, some_tag: usize, as_call: bool) -> i64 {
     let var = Expr::Var {
+        scope: cranelisp_types::ReferenceScope::Enclosing,
         name: Symbol::from("None"),
         span: ctor_span(),
         resolved_call: None,

@@ -72,3 +72,7 @@ done
 
 # Stale schema fixture owns an isolated manifest, like function-types.
 cargo build --offline --manifest-path platforms/schema-stale/Cargo.toml --target-dir target
+
+# S130 platform-key discriminator: same public name, reversed effect slots.
+cargo build --offline --manifest-path tests/fixtures/platform-swap/Cargo.toml --target-dir target/s130-swap-first
+cargo build --offline --manifest-path tests/fixtures/platform-swap/Cargo.toml --features reversed --target-dir target/s130-swap-second

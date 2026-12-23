@@ -3,8 +3,8 @@ function %build(i64, i64, i64) -> i64 system_v {
     sig0 = (i64, i64) -> i64 system_v
     sig1 = (i64, i64) -> i64 system_v
     sig2 = (i64) system_v
-    fn0 = u0:24 sig0
-    fn1 = u0:22 sig1
+    fn0 = u0:25 sig0
+    fn1 = u0:23 sig1
     fn2 = u0:10 sig2
 
 block0(v0: i64, v1: i64, v2: i64):
@@ -97,16 +97,16 @@ function %main() -> i64 system_v {
     sig13 = (i64, i64, i64, i64) -> i64 system_v
     sig14 = (i64) -> i64 system_v
     fn0 = u0:9 sig0
-    fn1 = u0:20 sig2
+    fn1 = u0:21 sig2
     fn2 = u0:10 sig3
     fn3 = u0:0 sig4
     fn4 = u0:10 sig5
-    fn5 = colocated u0:49 sig6
-    fn6 = colocated u0:50 sig7
+    fn5 = colocated u0:50 sig6
+    fn6 = colocated u0:51 sig7
     fn7 = u0:0 sig8
     fn8 = u0:10 sig9
-    fn9 = colocated u0:49 sig10
-    fn10 = colocated u0:51 sig11
+    fn9 = colocated u0:50 sig10
+    fn10 = colocated u0:53 sig11
     fn11 = u0:10 sig12
     fn12 = u0:0 sig14
 
@@ -356,10 +356,10 @@ function %sum(i64, i64, i64, i64) -> i64 system_v {
     sig1 = (i64) -> i64 system_v
     sig2 = (i64) system_v
     sig3 = (i64) system_v
-    fn0 = colocated u0:49 sig0
+    fn0 = colocated u0:50 sig0
     fn1 = u0:0 sig1
     fn2 = u0:10 sig2
-    fn3 = colocated u0:51 sig3
+    fn3 = colocated u0:53 sig3
 
 block0(v0: i64, v1: i64, v2: i64, v3: i64):
     jump block1(v0, v1, v2, v3)

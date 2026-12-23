@@ -4,6 +4,7 @@
 //! propagation) — `design/typecheck/typecheck.md` §5.1.
 
 use super::*;
+use cranelisp_types::ReferenceScope;
 
 // spec: design/typecheck/typecheck.md §5.1 — single defn CheckBody pass
 #[test]
@@ -80,7 +81,7 @@ fn test_check_form_trait_decl_check_body_noop() {
     assert!(tc.state.expr_types.is_empty());
 }
 
-// spec: design/typecheck/typecheck.md §5.1 — Expr wrapped as __expr
+// spec: design/typecheck/typecheck.md §5.1 — Expr wrapped as a synthetic definition
 #[test]
 fn test_check_form_expr_register_and_check() {
     let mut tc = tc_with_prims();
@@ -94,7 +95,7 @@ fn test_check_form_expr_register_and_check() {
         inferred_type: None,
     };
     let synthetic_defn = Defn {
-        name: Symbol::from("__expr"),
+        name: Symbol::from(cranelisp_types::EXPRESSION_WRAPPER),
         docstring: None,
         variants: vec![DefnVariant {
             params: vec![],
@@ -113,7 +114,7 @@ fn test_check_form_expr_register_and_check() {
     assert!(
         accumulator
             .bodies
-            .registration_for_publication(&Symbol::from("__expr"))
+            .registration_for_publication(&Symbol::from(cranelisp_types::EXPRESSION_WRAPPER))
             .is_some()
     );
 
@@ -159,8 +160,8 @@ fn test_check_form_two_pass_mutual_reference() {
             .is_some()
     );
 
-    // Pass 2: Check bodies of both
-    for form in &program {
+    // Pass 2: check both bodies, callee first as a cluster does
+    for form in program.iter().rev() {
         let result = tc.check_form_body(form, &mut accumulator).unwrap();
         tc.merge_form_result(&module, &mut accumulator, result);
     }
@@ -220,10 +221,15 @@ fn test_check_form_trait_decl_before_impl() {
     // Then register TraitImpl(Eq for Int) — should succeed because decl was registered first
     let impl_ = TraitImpl {
         head_con_var: None,
-        trait_name: cranelisp_types::TraitRef::new(None, TraitName::from("Eq")),
+        trait_name: cranelisp_types::TraitRef::new(
+            None,
+            TraitName::from("Eq"),
+            ReferenceScope::Enclosing,
+        ),
         target: cranelisp_types::TypeExpr::Named(cranelisp_types::TypeRef::new(
             None,
             TypeName::from("Int"),
+            ReferenceScope::Enclosing,
         )),
         type_constraints: vec![],
         methods: vec![Defn {
@@ -322,8 +328,8 @@ fn test_check_form_multi_defn_shared_substitution() {
         tc.merge_form_result(&module, &mut accumulator, result);
     }
 
-    // Pass 2: Check all bodies
-    for form in &program {
+    // Pass 2: check all bodies, callees first as a cluster does
+    for form in program.iter().rev() {
         let result = tc.check_form_body(form, &mut accumulator).unwrap();
         tc.merge_form_result(&module, &mut accumulator, result);
     }
@@ -505,10 +511,15 @@ fn test_check_form_trait_impl_unknown_trait_error() {
     // TraitImpl referencing undeclared trait
     let impl_ = TraitImpl {
         head_con_var: None,
-        trait_name: cranelisp_types::TraitRef::new(None, TraitName::from("NonexistentTrait")),
+        trait_name: cranelisp_types::TraitRef::new(
+            None,
+            TraitName::from("NonexistentTrait"),
+            ReferenceScope::Enclosing,
+        ),
         target: cranelisp_types::TypeExpr::Named(cranelisp_types::TypeRef::new(
             None,
             TypeName::from("Int"),
+            ReferenceScope::Enclosing,
         )),
         type_constraints: vec![],
         methods: vec![],

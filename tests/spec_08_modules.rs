@@ -380,7 +380,7 @@ fn inline_mod_extracts_backing_file_and_rewrites_parent() {
             "app.cl",
             "(import [primitives [pure]])\n\
              (mod child (defn helper [] 7))\n\
-             (defn main [] (primitives/pure (child/helper)))",
+             (defn main [] (primitives/pure (app.child/helper)))",
         )
         .run("app.cl");
     let out = cr.output().assert_exit(7);
@@ -411,7 +411,7 @@ fn inline_mod_extracts_backing_file_and_rewrites_parent() {
     );
     assert!(
         parent.contains("(import [primitives [pure]])")
-            && parent.contains("(defn main [] (primitives/pure (child/helper)))"),
+            && parent.contains("(defn main [] (primitives/pure (app.child/helper)))"),
         "surrounding forms MUST be preserved intact (FIXME 0336 corrupts `main`), got:\n{parent}"
     );
 }
@@ -427,7 +427,7 @@ fn inline_mod_extraction_is_idempotent_on_rerun() {
             "app.cl",
             "(import [primitives [pure]])\n\
              (mod child (defn helper [] 7))\n\
-             (defn main [] (primitives/pure (child/helper)))",
+             (defn main [] (primitives/pure (app.child/helper)))",
         )
         .run("app.cl");
     let first = cr.output().assert_exit(7);
@@ -616,7 +616,7 @@ fn project_root_shadows_stdlib() {
     let cr = Cranelisp::new()
         .file(
             "main.cl",
-            "(import [primitives [pure]])\n(mod helper)\n(defn main [] (primitives/pure (helper/val)))",
+            "(import [primitives [pure]])\n(mod helper)\n(defn main [] (primitives/pure (main.helper/val)))",
         )
         .file("main/helper.cl", "(defn val [] 100)")
         // Stdlib copy with a DIFFERENT value — if the resolver picked
@@ -1683,8 +1683,8 @@ fn qualified_name_to_undeclared_registered_child_resolves_to_root_module() {
     let value = "(q/g)";
     let pattern_subject = program("", pattern);
     let value_subject = program("", value);
-    let pattern_control = program("(mod q)\n", pattern);
-    let value_control = program("(mod q)\n", value);
+    let pattern_control = program("(mod q)\n", &pattern.replace("q/", "a.q/"));
+    let value_control = program("(mod q)\n", &value.replace("q/", "a.q/"));
     assert_all_legs(&[
         (
             "pattern subject, `a` declares no `(mod q)`: exits 9",
@@ -1697,12 +1697,12 @@ fn qualified_name_to_undeclared_registered_child_resolves_to_root_module() {
             &value_subject,
         ),
         (
-            "pattern control, `a` declares `(mod q)`: exits 9",
+            "pattern control `(a.q/C)`,  `a` declares `(mod q)`: exits 9",
             pattern_control.status.code() == Some(9),
             &pattern_control,
         ),
         (
-            "value control `(q/g)`, `a` declares `(mod q)`: exits 11 (the child `a.q`)",
+            "value control `(a.q/g)`, `a` declares `(mod q)`: exits 11 (the child `a.q`)",
             value_control.status.code() == Some(11),
             &value_control,
         ),
@@ -1740,11 +1740,23 @@ fn import_and_export_of_undeclared_file_backed_child_resolve_to_root_module() {
     let import = |decl: &str| {
         program(
             "",
-            &format!("{decl}(import [q [g]])\n(defn h [] (g))\n"),
+            &format!(
+                "{decl}(import [{} [g]])\n(defn h [] (g))\n",
+                if decl.is_empty() { "q" } else { "a.q" }
+            ),
             "h",
         )
     };
-    let export = |decl: &str| program("", &format!("{decl}(export [q [g]])\n"), "g");
+    let export = |decl: &str| {
+        program(
+            "",
+            &format!(
+                "{decl}(export [{} [g]])\n",
+                if decl.is_empty() { "q" } else { "a.q" }
+            ),
+            "g",
+        )
+    };
     let import_subject = import("");
     let export_subject = export("");
     let import_control = import("(mod q)\n");
@@ -1752,22 +1764,22 @@ fn import_and_export_of_undeclared_file_backed_child_resolve_to_root_module() {
     // The root `q` is loaded before `a` declares and imports its child.
     let root_first = program(
         "(import [q [anchor-99]])\n",
-        "(mod q)\n(import [q [g]])\n(defn h [] (g))\n",
+        "(mod q)\n(import [a.q [g]])\n(defn h [] (g))\n",
         "h",
     );
     let alias = program(
         "",
-        "(mod q)\n(import [(q qq) [g]])\n(defn h [] (qq/g))\n",
+        "(mod q)\n(import [(a.q qq) [g]])\n(defn h [] (qq/g))\n",
         "h",
     );
     assert_all_legs(&[
         (
-            "root first: `main` loads the root `q`, then `a` declares `(mod q)` and imports `[q [g]]`: exits 11 (the child `a.q`)",
+            "root first: `main` loads the root `q`, then `a` declares `(mod q)` and imports `[a.q [g]]`: exits 11 (the child `a.q`)",
             root_first.status.code() == Some(11),
             &root_first,
         ),
         (
-            "alias: `a` declares `(mod q)` and calls `(qq/g)` through `(import [(q qq) [g]])`: exits 11 (the child `a.q`)",
+            "alias: `a` declares `(mod q)` and calls `(qq/g)` through `(import [(a.q qq) [g]])`: exits 11 (the child `a.q`)",
             alias.status.code() == Some(11),
             &alias,
         ),
@@ -2830,7 +2842,7 @@ fn bare_mod_decl_resolves_nested_child_for_entry_main() {
     Cranelisp::new()
         .file(
             "main.cl",
-            "(import [primitives [pure]])\n(mod child)\n(defn main [] (primitives/pure (child/answer)))",
+            "(import [primitives [pure]])\n(mod child)\n(defn main [] (primitives/pure (main.child/answer)))",
         )
         .file("main/child.cl", "(defn answer [] 42)")
         .run("main.cl")
@@ -2849,7 +2861,7 @@ fn bare_mod_decl_neg_does_not_resolve_sibling_file() {
     let out = Cranelisp::new()
         .file(
             "main.cl",
-            "(import [primitives [pure]])\n(mod child)\n(defn main [] (primitives/pure (child/answer)))",
+            "(import [primitives [pure]])\n(mod child)\n(defn main [] (primitives/pure (main.child/answer)))",
         )
         // A SIBLING child.cl exists, but no NESTED main/child.cl. Per §8.2.5
         // the bare `(mod child)` seeks ONLY main/child.cl and must NOT fall
@@ -3237,30 +3249,6 @@ fn mutual_import_pair_diagnoses_cycle_not_hang() {
 // handed to /frontend with this minimal repro.
 // =============================================================================
 
-// spec: spec/08-modules.md §8.2.6 + §8.5.1 — a `(mod child)` submodule is
-// referable BOTH by its bare short-name alias (`child/val`) AND by its full
-// qualified path (`app.child/val`); the two MUST resolve to the same loaded
-// submodule symbol. The REPL displays the full qualified module path, so the
-// bare alias and the qualified form must be interchangeable name-positions.
-#[test]
-fn import_mod_target_qualified_and_bare_equiv() {
-    // Entry module `app` (the `--run app.cl` target) declares an inline
-    // submodule `child`; `app.child` is its full identity, `child` the alias.
-    // `child/val` (bare alias) and `app.child/val` (qualified) MUST both
-    // resolve to the same defn → 7 + 7 = 14.
-    Cranelisp::new()
-        .file(
-            "app.cl",
-            "(import [primitives [add-i64]])\n\
-             (import [primitives [pure]])\n\
-             (mod child (defn val [] 7))\n\
-             (defn main [] (primitives/pure (add-i64 (child/val) (app.child/val))))\n",
-        )
-        .run("app.cl")
-        .output()
-        .assert_exit(14);
-}
-
 // =============================================================================
 // §8.11.2 — bare (current-module-relative) submodule re-export resolution
 // (S96 Phase 6 user-proxy validation; PRE-EXISTING, unrelated to S96).
@@ -3313,7 +3301,7 @@ fn bare_relative_submodule_reexport_resolves() {
         .file(
             "shell.cl",
             "(mod child)\n\
-             (export [child [foo]])",
+             (export [shell.child [foo]])",
         )
         .file(
             "shell/child.cl",
@@ -3322,10 +3310,7 @@ fn bare_relative_submodule_reexport_resolves() {
         )
         .run("main.cl")
         .output()
-        // CORRECT: the bare `child` in `(export [child [foo]])` resolves to the
-        // current module's `(mod child)` submodule (§8.11.2 step 1); `foo` is
-        // re-exported through `shell`; main exits 42. Before the fix this failed
-        // with "module 'child' not found (re-exported by 'shell')".
+        // The full path re-exports the declared child through shell (§8.4).
         .assert_exit(42);
 }
 
@@ -4237,7 +4222,7 @@ fn same_named_ctors_bare_value_poisoned_lists_alternatives_neg() {
         "the poison error MUST list the canonical alternatives; {text}"
     );
     assert!(
-        !text.contains("__expr"),
+        !text.contains("__expr") && !text.contains("(expression)"),
         "the diagnostic MUST NOT leak the internal `__expr` binder (0568); {text}"
     );
 }
@@ -4783,13 +4768,9 @@ fn prelude_importing_x(opt_out: bool) -> Cranelisp {
 /// `prelude` and `x` as whole words.
 fn names_prelude_x_cycle(text: &str) -> bool {
     text.lines().any(|line| {
-        let words: Vec<&str> = line
-            .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
-            .collect();
-        line.to_lowercase().contains("circular")
-            && words.contains(&"prelude")
-            && words.contains(&"x")
-    })
+        line.trim_end()
+            .ends_with("circular dependency detected: x -> prelude -> x")
+    }) && (text.contains("[errors: x.cl]") || text.contains("module 'x' failed:"))
 }
 
 /// Each fresh-load mode's output for the project, with whether `(x/one)` was
@@ -7193,7 +7174,7 @@ fn s124_child_project() -> Cranelisp {
     Cranelisp::new().use_workspace_platforms()
         .with_prelude(PreludeVariant::None)
         .lib_dir("lib")
-        .file("lib/m.cl", "(mod- t)\n(import [t [v]])\n(defn f [] (v))\n")
+        .file("lib/m.cl", "(mod- t)\n(import [m.t [v]])\n(defn f [] (v))\n")
         .file("lib/m/t.cl", "(defn v [] 5)\n")
         .file(
             "proj/main.cl",
@@ -7277,7 +7258,10 @@ fn s124_declared_child_not_replaced_by_earlier_library_file() {
 #[test]
 fn s124_declared_child_project_module_override_control() {
     s124_child_project()
-        .file("proj/m.cl", "(mod- t)\n(import [t [v]])\n(defn f [] (v))\n")
+        .file(
+            "proj/m.cl",
+            "(mod- t)\n(import [m.t [v]])\n(defn f [] (v))\n",
+        )
         .file("proj/m/t.cl", "(defn v [] 6)\n")
         .run("proj/main.cl")
         .output()
@@ -8171,3 +8155,1346 @@ fn qualified_constrained_call_imported_twin_link() {
 fn qualified_constrained_call_imported_twin_repl() {
     check_qualified_constrained_namesake("repl", true);
 }
+
+fn s130_capture(forms: &str, expression: &str, mode: &str) -> helpers::e2e::CrOutput {
+    let cr = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .env("CRANELISP_NO_LENIENT", "1");
+    if mode == "repl" {
+        cr.stdin(&format!("{forms}\n{expression}\n/quit\n"))
+            .output()
+    } else {
+        let cr = cr.user(&format!(
+            "{forms}\n(defn main [] (primitives/pure {expression}))\n"
+        ));
+        if mode == "link" {
+            cr.link_then_run("user.cl").output()
+        } else {
+            cr.run("user.cl").output()
+        }
+    }
+}
+fn s130_value(out: &helpers::e2e::CrOutput, mode: &str, n: i32) -> bool {
+    let text = format!("{}{}", out.stdout, out.stderr);
+    !text.to_lowercase().contains("error")
+        && if mode == "repl" {
+            out.status.success() && out.stdout.contains(&format!(":primitives/Int {n}"))
+        } else {
+            out.status.code() == Some(n)
+        }
+}
+fn s130_refusal(out: &helpers::e2e::CrOutput, names: &[&str]) -> bool {
+    let t = format!("{}{}", out.stdout, out.stderr);
+    let diagnostics = t
+        .lines()
+        .filter(|l| l.to_lowercase().contains("error"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    !diagnostics.is_empty()
+        && names.iter().all(|n| {
+            if *n == "error" {
+                diagnostics.to_lowercase().contains(n)
+            } else {
+                diagnostics.contains(n)
+            }
+        })
+        && !t.contains("codegen")
+}
+fn s130_record(errors: &mut Vec<String>, label: &str, ok: bool, out: &helpers::e2e::CrOutput) {
+    eprintln!("{label}: {:?}\n{}\n{}", out.status, out.stdout, out.stderr);
+    if !ok {
+        errors.push(format!(
+            "{label}: {:?}\n{}\n{}",
+            out.status, out.stdout, out.stderr
+        ));
+    }
+}
+
+// spec: spec/08-modules.md §8.8.3; §8.5.4 — absent primitive members are named
+#[test]
+fn empty_prelude_has_no_result_type() {
+    let mut errors = Vec::new();
+    for mode in ["run", "repl"] {
+        for (expression, member) in [
+            (
+                "(match (primitives/Ok 1) [(primitives/Ok x) x (primitives/Err e) (primitives/str-len e)])",
+                "Ok",
+            ),
+            (
+                "((fn [:(primitives/Result primitives/Int primitives/String) x] 1) 0)",
+                "Result",
+            ),
+        ] {
+            let o = s130_capture("", expression, mode);
+            s130_record(
+                &mut errors,
+                expression,
+                s130_refusal(&o, &["module 'primitives' has no member", member]),
+                &o,
+            );
+        }
+        let o = s130_capture(
+            "",
+            "(match (primitives/Some 1) [(primitives/Some x) x primitives/None 0])",
+            mode,
+        );
+        s130_record(&mut errors, "Option remains", s130_value(&o, mode, 1), &o);
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+// spec: spec/08-modules.md §8.8.3; §8.5.4 — absent primitive members are named
+#[test]
+fn empty_prelude_has_no_race() {
+    let mut errors = Vec::new();
+    for mode in ["run", "repl"] {
+        let o = s130_capture(
+            "",
+            "(primitives/race (primitives/pure 1) (primitives/pure 1))",
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "race is absent",
+            s130_refusal(&o, &["module 'primitives' has no member", "race"]),
+            &o,
+        );
+        let o = s130_capture(
+            "",
+            "(primitives/select [(primitives/pure 1) (primitives/pure 1)])",
+            mode,
+        );
+        // Batch capture wraps this IO description in pure, so its exit is zero.
+        s130_record(
+            &mut errors,
+            "select remains",
+            s130_value(&o, mode, if mode == "repl" { 1 } else { 0 }),
+            &o,
+        );
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+fn s130_path_project(top: bool) -> Cranelisp {
+    let child = "(mod r)\n(defn g [] 11)\n(deftype T [:primitives/Int v])\n(deftrait Tr (tr [x] primitives/Int))\n";
+    let mut cr = Cranelisp::new()
+        .env("CRANELISP_NO_LENIENT", "1")
+        .file("a/q.cl", child)
+        .file("a/q/r.cl", "(defn h [] 11)\n");
+    if top {
+        cr = cr
+            .file("q.cl", &child.replace("11", "99"))
+            .file("q/r.cl", "(defn h [] 99)\n");
+    }
+    cr
+}
+fn s130_path_run(cr: Cranelisp, a: &str, expr: &str) -> helpers::e2e::CrOutput {
+    cr.file("a.cl", a)
+        .user(&format!("(defn main [] (primitives/pure {expr}))\n"))
+        .run("user.cl")
+        .output()
+}
+
+// spec: spec/08-modules.md §8.11.2.1, §8.6.6, §8.2.1
+// defect: class=wrong-scope-lookup locus=src/ found=S130 owner=/dev
+#[test]
+fn s130_declared_child_installs_no_short_name() {
+    let mut errors = Vec::new();
+    for declaration in [
+        "(mod q)",
+        "(mod- q)",
+        "(mod q (mod r) (defn g [] 11) (deftype T [:primitives/Int v]) (deftrait Tr (tr [x] primitives/Int)))",
+        "last",
+    ] {
+        for (forms, expr, n) in [
+            ("(defn value [] (q/g))", "(a/value)", 99),
+            ("(defn value [] (q.r/h))", "(a/value)", 99),
+            ("(import [q [g]])\n(defn value [] (g))", "(a/value)", 99),
+            (
+                "(import [(q qq) [g]])\n(defn value [] (g))",
+                "(a/value)",
+                99,
+            ),
+            ("(export [q [g]])", "(a/g)", 99),
+            ("(defn value [:q/T t] (q/T.v t))", "(a/value (q/T 99))", 99),
+            (
+                "(deftype Local L0)\n(impl q/Tr Local (defn tr [x] 99))",
+                "(q/tr a/L0)",
+                99,
+            ),
+            ("(defn value [] (a.q/g))", "(a/value)", 11),
+            ("(defn value [] (a.q.r/h))", "(a/value)", 11),
+            ("(import [a.q.r [h]])\n(defn value [] (h))", "(a/value)", 11),
+            (
+                "(import [(a.q lq) []])\n(defn value [] (lq/g))",
+                "(a/value)",
+                11,
+            ),
+            (
+                "(import [(a.q lq) []])\n(defn value [] (lq.r/h))",
+                "(a/value)",
+                11,
+            ),
+        ] {
+            let source = if declaration == "last" {
+                format!("{forms}\n(mod q)\n")
+            } else {
+                format!("{declaration}\n{forms}\n")
+            };
+            let o = s130_path_run(s130_path_project(true), &source, expr);
+            s130_record(
+                &mut errors,
+                &format!("{declaration}: {forms}"),
+                s130_value(&o, "run", n),
+                &o,
+            );
+        }
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+// spec: spec/08-modules.md §8.11.2.1, §8.3.8
+// defect: class=wrong-scope-lookup locus=src/ found=S130 owner=/dev
+#[test]
+fn s130_child_named_as_an_ancestor_captures_no_path() {
+    let mut errors = Vec::new();
+    for child in ["a", "z"] {
+        for nested in [false, true] {
+            let cr = Cranelisp::new()
+                .env("CRANELISP_NO_LENIENT", "1")
+                .file(&format!("a/{child}.cl"), "(defn g [] 11)\n")
+                .file(&format!("a/b/{child}.cl"), "(defn g [] 11)\n");
+            let cr = if nested {
+                cr.file("a.cl", "(mod b)\n(defn g [] 99)\n").file(
+                    "a/b.cl",
+                    &format!("(mod {child})\n(import [super [g]])\n(defn value [] (g))\n"),
+                )
+            } else {
+                cr.file(
+                    "a.cl",
+                    &format!("(mod {child})\n(defn g [] 99)\n(defn value [] (a/g))\n"),
+                )
+            };
+            let expr = if nested { "(a.b/value)" } else { "(a/value)" };
+            let o = cr
+                .user(&format!("(defn main [] (primitives/pure {expr}))\n"))
+                .run("user.cl")
+                .output();
+            s130_record(&mut errors, child, s130_value(&o, "run", 99), &o);
+        }
+    }
+    for nested in [false, true] {
+        let cr = Cranelisp::new()
+            .env("CRANELISP_NO_LENIENT", "1")
+            .file("a.cl", "(mod a)\n(mod b)\n(defn g [] 99)\n")
+            .file("a/a.cl", "(defn g [] 11)\n")
+            .file(
+                "a/b.cl",
+                "(mod a)\n(import [super [g]])\n(defn value [] (g))\n",
+            )
+            .file("a/b/a.cl", "(defn g [] 11)\n");
+        let expr = if nested { "(a.b.a/g)" } else { "(a.a/g)" };
+        let o = cr
+            .user(&format!("(defn main [] (primitives/pure {expr}))\n"))
+            .run("user.cl")
+            .output();
+        s130_record(
+            &mut errors,
+            "full child path control",
+            s130_value(&o, "run", 11),
+            &o,
+        );
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+// spec: spec/08-modules.md §8.11.2.1
+// defect: class=silent-accept locus=src/ found=S130 owner=/dev
+#[test]
+fn s130_child_short_name_with_no_top_level_module_is_refused_neg() {
+    let mut errors = Vec::new();
+    for (forms, expr) in [
+        ("", "(q/g)"),
+        ("", "(q.r/h)"),
+        ("(import [q [g]])", "(g)"),
+        ("(import [q.r [h]])", "(h)"),
+        ("(export [q.r [h]])", "(h)"),
+    ] {
+        for control in [false, true] {
+            let forms = if control {
+                forms.replace("q", "a.q")
+            } else {
+                forms.to_string()
+            };
+            let expr = if control {
+                expr.replace("q", "a.q")
+            } else {
+                expr.to_string()
+            };
+            let a = format!("(mod q)\n{forms}\n(defn value [] {expr})\n");
+            let cr = s130_path_project(false)
+                .file("a.cl", &a)
+                .user("(defn main [] (primitives/pure (a/value)))\n")
+                .run("user.cl")
+                .timeout(std::time::Duration::from_secs(3));
+            match cr.try_output() {
+                Ok(o) => s130_record(
+                    &mut errors,
+                    &a,
+                    if control {
+                        s130_value(&o, "run", 11)
+                    } else {
+                        s130_refusal(&o, &["q", "not found"])
+                    },
+                    &o,
+                ),
+                Err(e) => errors.push(format!("{a}: {e}")),
+            }
+        }
+    }
+    for control in [false, true] {
+        let path = if control { "user.q.r" } else { "q.r" };
+        let o = Cranelisp::new()
+            .env("CRANELISP_NO_LENIENT", "1")
+            .user("")
+            .file("user/q.cl", "(mod r)\n(defn g [] 11)\n")
+            .file("user/q/r.cl", "(defn h [] 11)\n")
+            .stdin(&format!("(mod q)\n(import [{path} [h]])\n(h)\n/quit\n"))
+            .output();
+        let saved = o.read_tmp("user.cl");
+        s130_record(
+            &mut errors,
+            "prompt import",
+            if control {
+                s130_value(&o, "repl", 11)
+            } else {
+                s130_refusal(&o, &["not found"]) && !saved.contains("(import [q.r")
+            },
+            &o,
+        );
+    }
+    for (form, expression) in [
+        ("", "(q/g)"),
+        ("", "(q.r/h)"),
+        ("(import [q [g]])", "(g)"),
+        ("(import [q.r [h]])", "(h)"),
+        ("(export [q.r [h]])", "(user/h)"),
+    ] {
+        for control in [false, true] {
+            let form = if control {
+                form.replace("q", "user.q")
+            } else {
+                form.to_string()
+            };
+            let expression = if control {
+                expression
+                    .replace("(q/", "(user.q/")
+                    .replace("(q.r/", "(user.q.r/")
+            } else {
+                expression.to_string()
+            };
+            let o = Cranelisp::new()
+                .env("CRANELISP_NO_LENIENT", "1")
+                .user("(mod q)\n")
+                .file("user/q.cl", "(mod r)\n(defn g [] 11)\n")
+                .file("user/q/r.cl", "(defn h [] 11)\n")
+                .stdin(&format!("{form}\n{expression}\n/quit\n"))
+                .output();
+            let saved = o.read_tmp("user.cl");
+            s130_record(
+                &mut errors,
+                &format!("prompt {form} {expression}"),
+                if control {
+                    s130_value(&o, "repl", 11)
+                } else {
+                    s130_refusal(&o, &["q", "not found"])
+                        && (form.is_empty() || !saved.contains(&form))
+                },
+                &o,
+            );
+        }
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+// spec: spec/08-modules.md §8.11.2.1, §8.6.6
+// defect: class=resolver-mirror locus=src/ found=S130 owner=/dev
+#[test]
+fn s130_alias_led_import_path_reads_through_the_alias() {
+    let mut errors = Vec::new();
+    for (target, n) in [("b", 12), ("a.q", 11)] {
+        for (body, expr) in [
+            ("(import [p.r [h]])", "(h)"),
+            ("(import [p [g]])", "(g)"),
+            ("(export [p.r [h]])", "(a/h)"),
+            ("", "(p.r/h)"),
+            ("(import [b.r [h]])", "(h)"),
+        ] {
+            for late in [false, true] {
+                let alias = format!("(import [({target} p) []])");
+                let body = if late {
+                    format!("{body}\n{alias}")
+                } else {
+                    format!("{alias}\n{body}")
+                };
+                let a = format!("(mod q)\n{body}\n(defn value [] {expr})\n");
+                let expected = if body.contains("[b.r") { 12 } else { n };
+                let cr = s130_path_project(false)
+                    .file("b.cl", "(mod r)\n(defn g [] 12)\n")
+                    .file("b/r.cl", "(defn h [] 12)\n")
+                    .file("a.cl", &a)
+                    .user("(defn main [] (primitives/pure (a/value)))\n")
+                    .run("user.cl")
+                    .timeout(std::time::Duration::from_secs(2));
+                match cr.try_output() {
+                    Ok(o) => s130_record(&mut errors, &a, s130_value(&o, "run", expected), &o),
+                    Err(e) => errors.push(format!("{a}: {e}")),
+                }
+            }
+        }
+    }
+    let o = Cranelisp::new()
+        .env("CRANELISP_NO_LENIENT", "1")
+        .file("b.cl", "(mod r)\n(defn g [] 12)\n")
+        .file("b/r.cl", "(defn h [] 12)\n")
+        .stdin("(import [(b p) []])\n(import [p.r [h]])\n(h)\n/quit\n")
+        .output();
+    s130_record(
+        &mut errors,
+        "alias at prompt",
+        s130_value(&o, "repl", 12),
+        &o,
+    );
+    // A mount is a declared alias too; keep the mounted target outside the project tier.
+    let o = Cranelisp::new()
+        .env("CRANELISP_NO_LENIENT", "1")
+        .file("b.cl", "(mod r)\n")
+        .file("b/r.cl", "(defn h [] 12)\n")
+        .file("mount.cl", "(export [(b p) []])\n")
+        .user("(import [mount.p.r [h]])\n(defn main [] (primitives/pure (h)))\n")
+        .run("user.cl")
+        .timeout(std::time::Duration::from_secs(2))
+        .try_output();
+    match o {
+        Ok(o) => s130_record(&mut errors, "mount alias", s130_value(&o, "run", 12), &o),
+        Err(e) => errors.push(e.to_string()),
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+// spec: spec/08-modules.md §8.3.8, §8.6.6
+// defect: class=wrong-reject locus=crates/cranelisp-types found=S130 owner=/arch
+#[test]
+fn s130_super_qualifier_names_the_parent() {
+    let mut errors = Vec::new();
+    let parent = "(mod b)\n(defn f [] 7)\n(deftype T (K [:primitives/Int v]))\n(deftrait Tr (tr [x] primitives/Int))\n";
+    for alias in [false, true] {
+        for super_file in [false, true] {
+            for (forms, expr) in [
+                ("", "(super/f)"),
+                ("(import [super [K]])", "(match (K 7) [(super/K v) v])"),
+                (
+                    "(import [super [K]])\n(defn read [:super/T t] 7)",
+                    "(read (K 7))",
+                ),
+                (
+                    "(deftype Local L0)\n(impl super/Tr Local (defn tr [x] 7))",
+                    "(super/tr L0)",
+                ),
+                ("", "(a/f)"),
+                ("(import [super [f]])", "(f)"),
+                ("(import [(super p) []])", "(p/f)"),
+            ] {
+                let cr = Cranelisp::new()
+                    .env("CRANELISP_NO_LENIENT", "1")
+                    .file("a.cl", parent)
+                    .file("x.cl", "(defn f [] 99)\n");
+                let cr = if super_file {
+                    cr.file("super.cl", "(defn f [] 42)\n")
+                } else {
+                    cr
+                };
+                if alias && expr == "(a/f)" {
+                    continue;
+                }
+                let alias = if alias { "(import [(x a) []])" } else { "" };
+                let o = cr
+                    .file(
+                        "a/b.cl",
+                        &format!("{alias}\n{forms}\n(defn value [] {expr})\n"),
+                    )
+                    .user("(defn main [] (primitives/pure (a.b/value)))\n")
+                    .run("user.cl")
+                    .output();
+                s130_record(&mut errors, expr, s130_value(&o, "run", 7), &o);
+            }
+        }
+    }
+    for super_file in [false, true] {
+        for (forms, expr) in [
+            ("", "(super/f)"),
+            ("(defn read [:super/T t] 7)", "7"),
+            (
+                "(deftype T (K [:primitives/Int v]))",
+                "(match (K 7) [(super/K v) v])",
+            ),
+            ("", "(super/mm)"),
+        ] {
+            let cr = Cranelisp::new()
+                .env("CRANELISP_NO_LENIENT", "1")
+                .env("CRANELISP_MODULE_TRACE", "1");
+            let cr = if super_file {
+                cr.file(
+                    "super.cl",
+                    "(defn f [] 42)\n(deftype T (K [:primitives/Int v]))\n(defmacro mm [] (macros/SexpInt 42))\n",
+                )
+            } else {
+                cr
+            };
+            let o = cr
+                .user(&format!(
+                    "{forms}\n(defn main [] (primitives/pure {expr}))\n"
+                ))
+                .run("user.cl")
+                .output();
+            let t = format!("{}{}", o.stdout, o.stderr);
+            s130_record(
+                &mut errors,
+                "parentless super is a located error",
+                s130_refusal(&o, &["super"])
+                    && t.contains("user.cl:")
+                    && !t.contains("unknown")
+                    && !t.contains("undefined")
+                    && !o.tmp_exists(".cranelisp-cache/super.meta.json"),
+                &o,
+            );
+        }
+    }
+    let o = Cranelisp::new()
+        .env("CRANELISP_NO_LENIENT", "1")
+        .file("a.cl", parent)
+        .file("a/b.cl", "")
+        .stdin("/mod a.b\n/sig super/f\n/quit\n")
+        .output();
+    s130_record(
+        &mut errors,
+        "signature in child",
+        o.stdout.contains("a/f") && !o.stdout.to_lowercase().contains("unknown"),
+        &o,
+    );
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+// spec: spec/08-modules.md §8.6.6, §8.11.2.1; repl/spec/05-error-presentation.md §5.1
+// defect: class=resolver-mirror locus=src/process_form/dependency.rs found=S130 owner=/dev
+#[test]
+fn s130_drive_alias_identity_run_and_repl() {
+    let mut errors = Vec::new();
+    for mode in ["run", "repl"] {
+        for present in [false, true] {
+            let forms = "(import [(p.x p) []])\n(import [p.r [h]])";
+            let mut cr = Cranelisp::new()
+                .with_prelude(PreludeVariant::None)
+                .env("CRANELISP_NO_LENIENT", "1")
+                .file("p.cl", "(mod x)\n")
+                .file("p/x.cl", "(mod r)\n")
+                .timeout(std::time::Duration::from_secs(5));
+            if present {
+                cr = cr.file("p/x/r.cl", "(defn h [] 17)\n");
+            }
+            let o = if mode == "run" {
+                cr.user(&format!("{forms}\n(defn main [] (primitives/pure (h)))\n"))
+                    .run("user.cl")
+                    .output()
+            } else {
+                cr.stdin(&format!("{forms}\n(h)\n/quit\n")).output()
+            };
+            let text = format!("{}{}", o.stdout, o.stderr);
+            let ok = if present {
+                s130_value(&o, mode, 17)
+            } else {
+                s130_refusal(&o, &["not found", "p.x.r"])
+                    && o.status.code() == Some(if mode == "run" { 1 } else { 0 })
+                    && text.contains("p/x.cl")
+                    && text.contains("at 0..7:")
+            };
+            s130_record(
+                &mut errors,
+                &format!("self-led {mode}, present={present}"),
+                ok,
+                &o,
+            );
+        }
+        for expr in ["(h)", "(p.r/h)"] {
+            let forms = "(import [(b p) []])\n(import [(c b) []])\n(import [p.r [h]])";
+            let cr = Cranelisp::new()
+                .with_prelude(PreludeVariant::None)
+                .env("CRANELISP_NO_LENIENT", "1")
+                .file("b.cl", "(mod r)\n")
+                .file("c.cl", "(mod r)\n")
+                .file("b/r.cl", "(defn h [] 23)\n")
+                .file("c/r.cl", "(defn h [] 47)\n")
+                .timeout(std::time::Duration::from_secs(5));
+            let o = if mode == "run" {
+                cr.user(&format!(
+                    "{forms}\n(defn main [] (primitives/pure {expr}))\n"
+                ))
+                .run("user.cl")
+                .output()
+            } else {
+                cr.stdin(&format!("{forms}\n{expr}\n/quit\n")).output()
+            };
+            s130_record(
+                &mut errors,
+                &format!("chained {mode} {expr}"),
+                s130_value(&o, mode, 23),
+                &o,
+            );
+        }
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+// spec: spec/08-modules.md §8.6.6; repl/spec/05-error-presentation.md §5.1
+// defect: class=unbounded-search locus=src/process_form/dependency.rs::follow_mounts found=S130 owner=/dev
+#[test]
+fn s130_self_extending_mount_is_a_located_refusal_run_and_repl() {
+    let mut errors = Vec::new();
+    for mode in ["run", "repl"] {
+        for target in ["p.s.a", "p.k"] {
+            let cr = Cranelisp::new()
+                .with_prelude(PreludeVariant::None)
+                .env("CRANELISP_NO_LENIENT", "1")
+                .file("p.cl", &format!("(export [({target} s) []])\n"))
+                .timeout(std::time::Duration::from_secs(5));
+            let cr = if mode == "run" {
+                cr.user("(import [p.s [h]])\n(defn main [] (primitives/pure (h)))\n")
+                    .run("user.cl")
+            } else {
+                cr.stdin("(import [p.s [h]])\n/quit\n")
+            };
+            match cr.try_output() {
+                Ok(o) => {
+                    let text = format!("{}{}", o.stdout, o.stderr);
+                    let reason = if target == "p.s.a" {
+                        text.contains("export mounts do not settle")
+                            && text.contains("p.s -> p.s.a -> p.s.a.a")
+                    } else {
+                        !text.contains("do not settle") && !text.contains("form a cycle")
+                    };
+                    let located = text.contains("at 9..16:")
+                        && (mode == "repl" || text.contains("user.cl:1:10:"));
+                    s130_record(
+                        &mut errors,
+                        &format!("{mode} {target}"),
+                        s130_refusal(
+                            &o,
+                            &[if target == "p.k" { "p.k" } else { "p.s" }, "not found"],
+                        ) && reason
+                            && located
+                            && o.status.code() == Some(if mode == "run" { 1 } else { 0 }),
+                        &o,
+                    );
+                }
+                Err(e) => errors.push(format!("{mode} {target}: {e}")),
+            }
+        }
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+// spec: spec/08-modules.md §8.1.1, §8.3, §8.5 — DE1: an ancestor may use a dotted entry's members, imports and types at startup.
+// QA: tests/plan/s130-evidence-delta.md §13.21, §13.23, §13.29. This holds the composed shape, not the registration-order race.
+#[test]
+fn s130_de1_dotted_entry_members_are_available_to_its_ancestor() {
+    let mut failures = Vec::new();
+    for (leg, ancestor) in [
+        ("qualified", "(defn g [] (a.b/f))"),
+        ("import", "(import [a.b [f]])\n(defn g [] (f))"),
+        (
+            "type",
+            "(defn take [:a.b/Token x] (match x [(a.b/Token n) n]))\n(defn g [] (take (a.b/Token 7)))",
+        ),
+    ] {
+        for declaration_first in [true, false] {
+            let ancestor = if declaration_first {
+                format!("(mod b)\n{ancestor}\n")
+            } else {
+                format!("{ancestor}\n(mod b)\n")
+            };
+            for mode in ["run", "link", "repl"] {
+                let cr = Cranelisp::new()
+                    .with_prelude(PreludeVariant::None)
+                    .env("CRANELISP_NO_LENIENT", "1")
+                    .timeout(Duration::from_secs(20))
+                    .file("a.cl", &ancestor)
+                    .file("a/b.cl", "(deftype Token (Token [:primitives/Int n]))\n(defn f [] 7)\n(defn main [] (primitives/pure (f)))\n");
+                let out = match mode {
+                    "run" => cr.run("a.b").output(),
+                    "link" => cr.link("a.b").cli_flag("-o").cli_flag("de1-entry").output(),
+                    "repl" => cr
+                        .repl()
+                        .cli_flag("a.b")
+                        .stdin("(f)\n919191\n/quit\n")
+                        .output(),
+                    _ => unreachable!(),
+                };
+                let value_ok = if mode == "link" {
+                    if out.status.success() && out.tmp_exists("de1-entry") {
+                        let linked = std::process::Command::new(out.tmpdir.join("de1-entry"))
+                            .current_dir(&out.tmpdir)
+                            .stdin(std::process::Stdio::null())
+                            .output()
+                            .inspect(|out| {
+                                helpers::e2e::assert_no_concrete_instance_demand(
+                                    &String::from_utf8_lossy(&out.stdout),
+                                    &String::from_utf8_lossy(&out.stderr),
+                                )
+                            })
+                            .expect("run DE1's explicit output path");
+                        let ok = linked.status.code() == Some(7)
+                            && linked.stdout.is_empty()
+                            && linked.stderr.is_empty();
+                        if !ok {
+                            failures.push(format!("DE1 {leg} declaration_first={declaration_first} executable: {linked:?}"));
+                        }
+                        ok && !format!("{}{}", out.stdout, out.stderr)
+                            .to_lowercase()
+                            .contains("error")
+                    } else {
+                        false
+                    }
+                } else {
+                    s130_value(&out, mode, 7)
+                        && (mode != "repl" || out.stdout.contains(":primitives/Int 919191"))
+                };
+                s130_record(
+                    &mut failures,
+                    &format!("DE1 {leg} declaration_first={declaration_first} {mode}"),
+                    value_ok,
+                    &out,
+                );
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// spec: spec/08-modules.md §8.1.1 — a dotted entry must compile its ancestor and report a failure there.
+// spec: repl/spec/00-cli-invocation.md §0.2.1.1, §0.5.6 — DE1's explicit output path preserves dotted entry resolution.
+// QA: tests/plan/s130-evidence-delta.md §13.29 — detects bypassing the ancestor by linking the file target.
+#[test]
+fn s130_de1_dotted_link_entry_neg_refuses_an_error_in_its_ancestor() {
+    let out = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .env("CRANELISP_NO_LENIENT", "1")
+        .timeout(Duration::from_secs(20))
+        .file("a.cl", "(mod b)\n(defn g [] missing-in-ancestor)\n")
+        .file(
+            "a/b.cl",
+            "(defn f [] 7)\n(defn main [] (primitives/pure (f)))\n",
+        )
+        .link("a.b")
+        .cli_flag("-o")
+        .cli_flag("de1-entry")
+        .output();
+    assert_eq!(out.status.code(), Some(1), "{}\n{}", out.stdout, out.stderr);
+    assert!(
+        s130_refusal(&out, &["missing-in-ancestor"])
+            && format!("{}{}", out.stdout, out.stderr).contains("a.cl:2:"),
+        "the ancestor error must be located in a.cl:2; stdout={} stderr={}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(
+        !out.tmp_exists("de1-entry"),
+        "a refused link must not produce an executable"
+    );
+}
+
+#[path = "helpers/s130.rs"]
+mod s130_evidence;
+
+const S130_TL1_INSTANCE_LIB: &str = "(deftype (Opt a) Nn (Sm [:a v]))\n(deftrait D (dd [self] primitives/Int))\n(impl D (Opt a) (defn dd [x] 7))\n(defn e1 [x] (dd Nn))\n(defn ea ([x] (dd Nn)) ([x y] 0))\n";
+
+// spec: repl/spec/05-error-presentation.md §5.3; spec/07-traits.md §7.1.5 — a determined default result used as String is refused at the importing call.
+// QA: tests/plan/s130-evidence-delta.md §13.187 — step-1 control; no foreign-instance refusal or step-10 claim.
+#[test]
+fn s130_tl1_old_default_result_mismatch_is_at_importing_call() {
+    use s130_evidence as e;
+    let lib = "(deftrait Z (zz [self] 7))\n(impl Z primitives/Int)\n(defn ea ([x] (ea x x)) ([x y] (zz x)))\n(defn e1 [x] (zz x))\n";
+    let mut ev = e::Evidence::default();
+    for name in ["ea", "e1"] {
+        for mode in ["run", "link", "repl"] {
+            let mut default_diagnostic = None;
+            for &plain in if name == "e1" {
+                &[false, true][..]
+            } else {
+                &[false][..]
+            } {
+                for twin in [false, true] {
+                    let call = format!("({name} 3)");
+                    let expr = if twin {
+                        format!("(primitives/add-i64 1 {call})")
+                    } else {
+                        format!("(use-str {call})")
+                    };
+                    let prefix = format!(
+                        "(import [lib [{name}]])\n(defn use-str [:primitives/String x] (primitives/str-len x))\n;; {}\n",
+                        "p".repeat(600)
+                    );
+                    let source = format!("{prefix}(defn main [] (primitives/pure {expr}))\n");
+                    let turn = format!("(let [padding \"{}\"] {expr})", "p".repeat(600));
+                    let plain_lib = lib.replace("(defn e1 [x] (zz x))", "(defn e1 [x] 7)");
+                    let cr = e::bare()
+                        .file("lib.cl", if plain { &plain_lib } else { lib })
+                        .file("main.cl", &source);
+                    let o = match mode {
+                        "run" => cr.run("main.cl").output(),
+                        "link" => cr.link_then_run("main.cl").output(),
+                        _ => cr.stdin(&format!("{prefix}\n{turn}\n/quit\n")).output(),
+                    };
+                    let t = e::text(&o);
+                    if twin {
+                        ev.leg(
+                            &format!("old TL1 {name} {mode} twin answers 8"),
+                            e::clean(&t)
+                                && o.status.code() == Some(if mode == "repl" { 0 } else { 8 })
+                                && (mode != "repl" || e::value(&t, 8)),
+                            &o,
+                        );
+                    } else {
+                        let refused = e::mismatch(&t)
+                            && t.contains("String")
+                            && t.contains("Int")
+                            && o.status.code() == Some(if mode == "repl" { 0 } else { 1 });
+                        ev.leg(&format!("old TL1 {name} {mode} mismatch"), refused, &o);
+                        let subject = if name == "e1" { &expr } else { &call };
+                        let place = if mode == "repl" {
+                            let start = turn.find(subject).unwrap();
+                            format!("at {start}..{}:", start + subject.len())
+                        } else {
+                            format!(
+                                "main.cl:4:{}:",
+                                source.lines().nth(3).unwrap().find(subject).unwrap() + 1
+                            )
+                        };
+                        let span = if mode == "repl" {
+                            place.clone()
+                        } else {
+                            let start = source.find(subject).unwrap();
+                            format!("at {start}..{}:", start + subject.len())
+                        };
+                        ev.leg(&format!("step-1 control {name} {mode} plain={plain} importing use {place} {span}"),
+                        refused && t.contains(&place) && t.contains(&span) && !t.contains("lib.cl"), &o);
+                        if name == "e1" {
+                            let diagnostic = t.lines().find_map(|line| {
+                                line.find("error:")
+                                    .or_else(|| line.find("Error:"))
+                                    .map(|at| {
+                                        line[at..].replace(
+                                            o.tmpdir.to_string_lossy().as_ref(),
+                                            "<PROJECT>",
+                                        )
+                                    })
+                            });
+                            if plain {
+                                ev.leg(&format!("step-1 control e1 {mode} plain-function twin has identical words"),
+                                diagnostic.is_some() && diagnostic == default_diagnostic, &o);
+                            } else {
+                                default_diagnostic = diagnostic;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ev.finish();
+}
+
+// spec: repl/spec/05-error-presentation.md §5.3; design/typecheck/traits.md §7.0.10 PL1, PL5 — foreign instance ambiguity belongs to the importing call, local ambiguity to the template.
+// defect: class=unanchored-expansion-diagnostic locus=crates/cranelisp-typecheck/src/traits/monomorphise.rs found=S130 owner=/dev
+#[test]
+fn s130_tl1_imported_template_ambiguity_is_at_the_call() {
+    use s130_evidence as e;
+    let mut ev = e::Evidence::default();
+    for name in ["e1", "ea"] {
+        for mode in ["run", "link", "repl"] {
+            let call = format!("({name} 3)");
+            let prefix = format!(
+                "(import [lib [{name}]])\n;; padding\n(defn unrelated [] \"{}\")\n",
+                "p".repeat(600)
+            );
+            let source = format!("{prefix}(defn main [] (primitives/pure {call}))\n");
+            let template = S130_TL1_INSTANCE_LIB
+                .find(&format!("(defn {name}"))
+                .unwrap();
+            let unrelated = source.find("(defn unrelated").unwrap();
+            assert!(
+                template > unrelated && S130_TL1_INSTANCE_LIB.len() < prefix.len(),
+                "old template offsets must fall in the unrelated form"
+            );
+            let turn = format!("(let [padding \"{}\"] {call})", "p".repeat(600));
+            let cr = e::bare()
+                .file("lib.cl", S130_TL1_INSTANCE_LIB)
+                .file("main.cl", &source);
+            let o = match mode {
+                "run" => cr.run("main.cl").output(),
+                "link" => cr.link_then_run("main.cl").output(),
+                _ => cr
+                    .stdin(&format!("(import [lib [{name}]])\n{turn}\n/quit\n"))
+                    .output(),
+            };
+            let text = e::text(&o);
+            let place = if mode == "repl" {
+                let start = turn.find(&call).unwrap();
+                format!("at {start}..{}:", start + call.len())
+            } else {
+                format!(
+                    "main.cl:4:{}:",
+                    source.lines().nth(3).unwrap().find(&call).unwrap() + 1
+                )
+            };
+            let refused = text.to_lowercase().contains("ambiguous")
+                && text.matches(&format!("lib/{name}")).count() == 1;
+            ev.leg(
+                &format!("TL1 {name} {mode} intended ambiguity and one name"),
+                refused,
+                &o,
+            );
+            ev.leg(
+                &format!("TL1 {name} {mode} call location {place}"),
+                refused && text.contains(&place),
+                &o,
+            );
+            // No instance is demanded by this import-only consumer.
+            let cr = e::bare()
+                .file("lib.cl", S130_TL1_INSTANCE_LIB)
+                .user("(import [lib []])\n(defn main [] (primitives/pure 0))\n");
+            let control = if mode == "link" {
+                cr.link_then_run("user.cl").output()
+            } else if mode == "run" {
+                cr.run("user.cl").output()
+            } else {
+                cr.stdin("0\n/quit\n").output()
+            };
+            ev.leg(
+                &format!("TL1 {name} {mode} library accepted alone"),
+                control.status.success() && e::clean(&e::text(&control)),
+                &control,
+            );
+            let local = format!("{S130_TL1_INSTANCE_LIB}(defn main [] (primitives/pure {call}))\n");
+            let cr = e::bare().file("local.cl", &local);
+            let control = if mode == "link" {
+                cr.link_then_run("local.cl").output()
+            } else if mode == "run" {
+                cr.run("local.cl").output()
+            } else {
+                cr.stdin(&format!("(begin {S130_TL1_INSTANCE_LIB}{call})\n/quit\n"))
+                    .output()
+            };
+            let text = e::text(&control);
+            let clause = if name == "e1" {
+                "(defn e1 [x] (dd Nn))"
+            } else {
+                "([x] (dd Nn))"
+            };
+            let start = S130_TL1_INSTANCE_LIB.find(clause).unwrap();
+            let place = if mode == "repl" {
+                format!("at {}..{}:", start + 7, start + 7 + clause.len())
+            } else {
+                let line = S130_TL1_INSTANCE_LIB[..start]
+                    .bytes()
+                    .filter(|c| *c == b'\n')
+                    .count()
+                    + 1;
+                let column = S130_TL1_INSTANCE_LIB[..start]
+                    .rsplit('\n')
+                    .next()
+                    .unwrap()
+                    .len()
+                    + 1;
+                format!("local.cl:{line}:{column}:")
+            };
+            ev.leg(
+                &format!("TL1 {name} {mode} local template control"),
+                text.to_lowercase().contains("ambiguous") && text.contains(&place),
+                &control,
+            );
+        }
+    }
+    ev.finish();
+}
+
+// spec: repl/spec/05-error-presentation.md §5.3; spec/07-traits.md §7.1.5 — TL2, an inherited imported default's refusal is at the impl form.
+// defect: class=unanchored-expansion-diagnostic locus=crates/cranelisp-typecheck/src/traits/impl_check.rs found=S130 owner=/dev
+#[test]
+fn s130_tl2_imported_inherited_default_refusal_is_at_impl() {
+    use s130_evidence as e;
+    let mut evidence = e::Evidence::default();
+    let lib = "(deftrait Y (yy [self] primitives/Int))\n(impl Y primitives/Int (defn yy [x] 5))\n(deftrait Z (zz [self] (yy self)))\n";
+    for mode in ["run", "link", "repl"] {
+        for wrong in [false, true] {
+            let implementation = format!(
+                "(impl Z primitives/{})",
+                if wrong { "String" } else { "Int" }
+            );
+            let source = format!(
+                "(import [lib [Z zz]])\n(defn padpad [] \"{}\")\n{implementation}\n(defn main [] (primitives/pure (zz 3)))\n",
+                "x".repeat(180)
+            );
+            let c = e::bare().file("lib.cl", lib).file("main.cl", &source);
+            let o = match mode {
+                "run" => c.run("main.cl").output(),
+                "link" => c.link_then_run("main.cl").output(),
+                _ => c
+                    .stdin(&format!(
+                        "(import [lib [Z zz]])\n{implementation}\n(zz 3)\n/quit\n"
+                    ))
+                    .output(),
+            };
+            let t = e::text(&o);
+            let ok = if wrong {
+                let diagnostic = if mode == "repl" { e::turn(&o, 1) } else { &t };
+                let place = if mode == "repl" {
+                    format!("at 0..{}:", implementation.len())
+                } else {
+                    "main.cl:3:1:".to_owned()
+                };
+                let message = "impl of trait `Z` for `primitives/String`: method `zz` does not conform: no impl of trait lib/Y for type String";
+                diagnostic.contains(&format!("{message}\n"))
+                    && diagnostic.contains(&place)
+                    && !diagnostic.contains(&format!(
+                        "at {}..{}:",
+                        lib.find("(yy self)").unwrap(),
+                        lib.find("(yy self)").unwrap() + "(yy self)".len()
+                    ))
+                    && !diagnostic.contains("internal")
+            } else {
+                s130_value(&o, mode, 5) && e::clean(&t)
+            };
+            evidence.leg(&format!("TL2 {mode} wrong={wrong}"), ok, &o);
+        }
+    }
+    evidence.finish();
+}
+
+// spec: spec/03-types.md §3.11; repl/spec/05-error-presentation.md §5.3 — a user-written binder keeps its name in an ambiguity diagnostic.
+// defect: class=wrong-diagnostic locus=crates/cranelisp-typecheck/src/program/finalize/ambiguity.rs found=S130 owner=/dev
+#[test]
+fn s130_tl2_user_binder_beginning_with_underscores_is_named() {
+    use s130_evidence as e;
+    let mut evidence = e::Evidence::default();
+    for mode in ["run", "link", "repl"] {
+        for name in ["k", "__k"] {
+            let definition = format!("(defn main [] ((fn [{name}] (cst {name})) []))");
+            let start = definition.rfind(name).unwrap();
+            let message = format!(
+                "ambiguous type: the parameter `{name}` in `main` remains unpinned after inference — the equivalent standalone function would also fail to infer it (spec §3.11); add a `:Type` annotation to `{name}`"
+            );
+            let old = "ambiguous type; add an annotation to pin the type of the polymorphic value bound in `main` (spec §3.11)";
+            let cr = e::bare().file("main.cl", &format!("(defn cst [x] 3)\n{definition}\n"));
+            let out = match mode {
+                "run" => cr.run("main.cl").output(),
+                "link" => cr.link("main.cl").output(),
+                _ => e::bare()
+                    .stdin(&format!("(defn cst [x] 3)\n{definition}\n/quit\n"))
+                    .output(),
+            };
+            let text = e::text(&out);
+            let diagnostic = if mode == "repl" {
+                e::turn(&out, 1)
+            } else {
+                &text
+            };
+            let place = if mode == "repl" {
+                format!("at {start}..{}:", start + name.len())
+            } else {
+                format!("main.cl:2:{}:", start + 1)
+            };
+            evidence.leg(
+                &format!("TL2 binder {name} {mode} full text and place"),
+                diagnostic.contains(&format!("{message}\n"))
+                    && diagnostic.contains(&place)
+                    && !diagnostic.contains(old),
+                &out,
+            );
+        }
+    }
+    evidence.finish();
+}
+
+// spec: spec/07-traits.md §7.3.5; repl/spec/05-error-presentation.md §5.3 — RS1: form-time and settlement-time parameter refusals have the same conformance prefix.
+// defect: class=wrong-diagnostic locus=crates/cranelisp-typecheck/src/program/finalize.rs found=S130 owner=/dev
+#[test]
+fn s130_tl2_rs1_late_parameter_refusal_keeps_conformance_prefix() {
+    use s130_evidence as e;
+    let setup = "(deftype (Box a) (Bx [:a v])) (deftrait V (vv [self] primitives/Int)) (impl V primitives/Int (defn vv [x] 1)) (deftrait E (ee [self] primitives/Int)) (deftrait W (ww [self] primitives/Int))";
+    let bound = "(impl E (Box a) (defn ee [x] (match x [(Bx v) (vv v)])))";
+    let subject = "(impl W (Box primitives/Bool) (defn ww [:E x] 5))";
+    let mut evidence = e::Evidence::default();
+    for mode in ["run", "link", "repl"] {
+        let module = if mode == "repl" { "user" } else { "main" };
+        let reason = format!(
+            "no impl of trait `{module}/V` for type `primitives/Bool`, which the implementation of `{module}/E` for `({module}/Box a)` requires (the bound on parameter `x`)"
+        );
+        let prefix =
+            format!("impl of trait `W` for `{module}/Box`: method `ww` does not conform: ");
+        for late in [false, true] {
+            let forms = if late {
+                format!("{setup} {subject} {bound}")
+            } else {
+                format!("{setup} {bound} {subject}")
+            };
+            let input = format!("(begin {forms})");
+            let start = input.find("(defn ww").unwrap();
+            let cr = e::bare().file(
+                "main.cl",
+                &format!("{input}\n(defn main [] (primitives/pure 0))\n"),
+            );
+            let out = match mode {
+                "run" => cr.run("main.cl").output(),
+                "link" => cr.link("main.cl").output(),
+                _ => e::bare().stdin(&format!("{input}\n/quit\n")).output(),
+            };
+            let text = e::text(&out);
+            let diagnostic = if mode == "repl" {
+                e::turn(&out, 0)
+            } else {
+                &text
+            };
+            let place = if mode == "repl" {
+                format!("at {start}..{}:", start + "(defn ww [:E x] 5)".len())
+            } else {
+                format!("main.cl:1:{}:", start + 1)
+            };
+            evidence.leg(
+                &format!("RS1 {mode} late={late} exact text and place"),
+                diagnostic.contains(&format!("{prefix}{reason}\n"))
+                    && diagnostic.contains(&place)
+                    && !diagnostic.contains(&format!("type error: {reason}\n"))
+                    && !diagnostic.contains(&format!(
+                        "at {start}..{}: {reason}\n",
+                        start + "(defn ww [:E x] 5)".len()
+                    )),
+                &out,
+            );
+        }
+    }
+    evidence.finish();
+}
+
+#[path = "helpers/s130_imports.rs"]
+mod s130_imports;
+
+#[path = "helpers/s130.rs"]
+mod s130_mod_evidence;
+
+// spec: spec/08-modules.md §8.5.4; repl/spec/15-session-persistence.md §15.1 — MD1: a refused child declaration never spoils later turns or the saved entry.
+// defect: class=partial-record-update locus=src/eval.rs found=S130 owner=/dev
+#[test]
+fn s130_md1_refused_mod_preserves_session_and_retry() {
+    use s130_mod_evidence as e;
+    let mut evidence = e::Evidence::default();
+    for cached in [false, true] {
+        for bad in [false, true] {
+            let good = "(defn c [] 3)\n";
+            let mut cr = e::bare();
+            if cached {
+                let o = cr
+                    .file("user/m.cl", good)
+                    .stdin("(mod m)\n(user.m/c)\n/quit\n")
+                    .output();
+                evidence.leg("MD1 cached setup", e::value(&o.stdout, 3), &o);
+                cr = o.run_again().file("user.cl", "");
+            }
+            if bad {
+                cr = cr.file("user/m.cl", "(defn c [] (bad))\n");
+            } else if cached {
+                cr = cr.file("user/m.cl", "");
+            }
+            let script = if !bad && cached {
+                format!(
+                    "/sh rm '{}'\n(mod m)\n1\n(defn k [] 7)\n(k)\n/quit\n",
+                    cr.tmpdir_path().join("user/m.cl").display()
+                )
+            } else {
+                "(mod m)\n1\n(defn k [] 7)\n(k)\n/quit\n".to_string()
+            };
+            let o = cr.stdin(&script).output();
+            let t = e::text(&o);
+            evidence.leg(
+                &format!("MD1 bad={bad} cached={cached} refuses and continues"),
+                o.status.success()
+                    && t.to_lowercase().contains("error")
+                    && e::value(&o.stdout, 1)
+                    && e::value(&o.stdout, 7),
+                &o,
+            );
+            evidence.leg(
+                "MD1 saved source",
+                o.tmp_exists("user.cl")
+                    && !o.read_tmp("user.cl").contains("(mod m)")
+                    && o.read_tmp("user.cl").contains("(defn k [] 7)"),
+                &o,
+            );
+            let o = e::restart(o, "(k)");
+            evidence.leg(
+                "MD1 restart clean",
+                e::clean(&e::text(&o)) && e::value(&o.stdout, 7),
+                &o,
+            );
+            let o = o
+                .run_again()
+                .file("user/m.cl", good)
+                .stdin("(mod m)\n(user.m/c)\n(k)\n/quit\n")
+                .output();
+            evidence.leg(
+                "MD1 retry accepts created or mended child",
+                e::clean(&e::text(&o))
+                    && e::value(&o.stdout, 3)
+                    && e::value(&o.stdout, 7)
+                    && o.read_tmp("user.cl").contains("(mod m)"),
+                &o,
+            );
+        }
+    }
+    let o = e::bare()
+        .file("user/m.cl", "(defn c [] 3)\n")
+        .stdin("(mod m)\n(defn k [] 7)\n(user.m/c)\n(k)\n/quit\n")
+        .output();
+    evidence.leg(
+        "MD1 existing-child control",
+        e::clean(&e::text(&o)) && e::value(&o.stdout, 3) && e::value(&o.stdout, 7),
+        &o,
+    );
+    evidence.finish();
+}
+
+// spec: spec/08-modules.md §8.2.2, §8.5.4; repl/spec/15-session-persistence.md §15.1; repl/spec/14-file-watching.md §14.5 — Q-0087: failing typed bodies remain on disk, declare the child and lock until a compiling save.
+#[test]
+fn s130_md1_inline_failure_keeps_failing_body_and_locks() {
+    use helpers::e2e::Stage::*;
+    use s130_mod_evidence as e;
+    let mut evidence = e::Evidence::default();
+    for existing in [false, true] {
+        let mut cr = e::bare();
+        if existing {
+            cr = cr.file("user/ii.cl", ";; user's broken file\n(defn c [] (bad))\n");
+        }
+        let o = cr.staged_output(&[
+            Line("(mod ii (defn c [] (bad)))"),
+            Line("1"),
+            Line("(defn k [] 7)"),
+            Observe(|root| {
+                assert_eq!(
+                    std::fs::read_to_string(root.join("user/ii.cl")).unwrap(),
+                    "(defn c [] (bad))"
+                );
+                let parent = std::fs::read_to_string(root.join("user.cl")).unwrap();
+                assert!(
+                    parent.contains("(mod ii)") && !parent.contains("defn k"),
+                    "{parent}"
+                );
+                Ok(())
+            }),
+            Write("user/ii.cl", b"(defn c [] 4)"),
+            LineUntilOutput("", "[updated: ii.cl]"),
+            Line("(user.ii/c)"),
+            Line("/quit"),
+        ]);
+        evidence.leg(
+            &format!("MD1 inline existing={existing} locks then recovers"),
+            !e::value(&o.stdout, 1)
+                && e::text(&o).contains("[errors: ii.cl]")
+                && e::value(&o.stdout, 4),
+            &o,
+        );
+        let mut cr = o.run_again();
+        for cold in [false, true] {
+            if cold {
+                cr = cr.cli_flag("--no-cache");
+            }
+            let next = cr.stdin("(user.ii/c)\n/quit\n").output();
+            evidence.leg(
+                "MD1 recovered restart",
+                e::clean(&e::text(&next)) && e::value(&next.stdout, 4),
+                &next,
+            );
+            cr = next.run_again();
+        }
+    }
+    evidence.finish();
+}
+
+#[cfg(unix)]
+fn s130_md1_refuse_inline_write(root: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::copy(root.join("user.cl"), root.join("before.cl")).map_err(|e| e.to_string())?;
+    std::fs::remove_file(root.join("user/ii.cl")).map_err(|e| e.to_string())?;
+    std::fs::set_permissions(root.join("user"), std::fs::Permissions::from_mode(0o500))
+        .map_err(|e| e.to_string())
+}
+#[cfg(unix)]
+fn s130_md1_allow_inline_write(root: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(root.join("user"), std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| e.to_string())
+}
+
+// Control for part P: green on cranelisp-src-exp.
+// spec: spec/08-modules.md §8.5.4; repl/spec/15-session-persistence.md §15.1 — MD1 review finding: refusal restores an earlier accepted declaration, including one loaded from a file.
+#[cfg(unix)]
+#[test]
+fn s130_md1_refused_redeclaration_keeps_accepted_inline_child() {
+    use helpers::e2e::Stage::*;
+    use s130_mod_evidence as e;
+    let mut evidence = e::Evidence::default();
+    for from_file in [false, true] {
+        let mut cr = e::bare();
+        if from_file {
+            cr = cr.user("(mod ii)\n").file("user/ii.cl", "(defn c [] 3)\n");
+        }
+        let mut stages = vec![];
+        if !from_file {
+            stages.push(Line("(mod ii (defn c [] 3))"));
+        }
+        stages.extend([
+            Line("(user.ii/c)"),
+            Observe(s130_md1_refuse_inline_write),
+            Line("(mod ii (defn c [] 4))"),
+            Observe(s130_md1_allow_inline_write),
+            Line("818181"),
+            Line("(defn k [] 7)"),
+            Line("(user.ii/c)"),
+        ]);
+        let o = cr.staged_output(&stages);
+        let t = e::text(&o);
+        evidence.leg(
+            &format!("MD1 prior declaration from_file={from_file}"),
+            t.contains("Permission denied")
+                && e::value(&o.stdout, 818181)
+                && !t.contains("[errors:")
+                && e::value(&o.stdout, 3)
+                && o.read_tmp("before.cl").contains("(mod ii)")
+                && o.read_tmp("user.cl").contains("(mod ii)")
+                && !o.read_tmp("user.cl").contains("(mod ii (defn c [] 4))"),
+            &o,
+        );
+        let o = o
+            .run_again()
+            .file("user/ii.cl", "(defn c [] 3)\n")
+            .stdin("(user.ii/c)\n(k)\n/quit\n")
+            .output();
+        evidence.leg(
+            "MD1 retained child restart",
+            e::clean(&e::text(&o)) && e::value(&o.stdout, 3) && e::value(&o.stdout, 7),
+            &o,
+        );
+    }
+    evidence.finish();
+}
+
+#[path = "helpers/s130_prelude.rs"]
+mod s130_prelude;

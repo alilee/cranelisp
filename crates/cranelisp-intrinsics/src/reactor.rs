@@ -16,8 +16,7 @@
 //! reactor in int could never drive a linked program's effects. Hosting it here
 //! (unconditionally compiled, linkable into `--link` output) serves `--run`,
 //! REPL and `--link` from one placement. Int passes no construction
-//! parameters: [`block_on_reactor`] reads the drive mode, backstop and degree
-//! from `CRANELISP_*` environment variables.
+//! parameters: [`block_on_reactor`] reads the backstop and degree switches.
 //!
 //! ## The pieces
 //!
@@ -1956,42 +1955,8 @@ impl ReactorEnv<'_> {
     }
 }
 
-/// Default upper bound on a single `mio::poll` block — a liveness backstop so a
-/// misbehaving leaf can never wedge the reactor (acceptance: no deadlock/hang).
+/// The longest single `mio::poll` block: the loop turns at least this often.
 const MAX_TURN_BLOCK: Duration = Duration::from_secs(5);
-
-/// Default `OneShot` wall-clock **backstop** for one `block_on_reactor` — a
-/// liveness guard catching an **armed-but-never-readies** poll leaf (a leaf armed
-/// on an fd/timer that never fires — a hung peer, a wrong fd) under a one-shot
-/// `--run`/REPL drive. Per `reactor.md` §8, the primary liveness rule is
-/// now the **structural armed-ness deadlock detector** ([`reactor_is_armed`]) which
-/// trips the instant a `Pending` top future has NOTHING armed — it fires
-/// immediately, not after this wall-clock delay. This backstop is the SECONDARY
-/// guard the detector cannot cover (an armed leaf that never readies), retained
-/// only in [`DriveMode::OneShot`]; a [`DriveMode::Server`] drive disables it so a
-/// legitimately-idle armed `accept` loop runs indefinitely.
-///
-/// **This is NOT a cap on total drive time.** It measures only time during which
-/// NO blocking branch is in flight (`pending_bridges == 0`), even if supervised
-/// strands remain. A legitimately slow blocking I/O branch on rayon (the wakeable bridge)
-/// holds the no-progress deadline off for as long as the branch runs, so blocking
-/// I/O is **uncapped by design** — matching the feature-off sync stepper.
-const MAX_TOTAL_BLOCK: Duration = Duration::from_secs(30);
-
-/// How `block_on_reactor` treats the wall-clock backstop (`reactor.md §8.2`
-/// mode knob). The structural armed-ness deadlock detector
-/// ([`reactor_is_armed`]) is ALWAYS active in both modes; the mode governs ONLY the
-/// secondary wall-clock backstop for an armed-but-never-readies hang.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DriveMode {
-    /// `--run` / `--link` exe entry / REPL per-form eval: the armed-ness detector
-    /// PLUS the wall-clock backstop (a batch program that arms an fd and hangs is a
-    /// real hang worth a guard).
-    OneShot,
-    /// A long-running accept-loop drive: the armed-ness detector ONLY, no wall-clock
-    /// cap — an idle-but-armed server runs forever (production-shaped).
-    Server,
-}
 
 /// The structural armed-ness predicate (`reactor.md §8.2`): the reactor is *armed*
 /// (legitimately waiting, can be woken) when any of the four readiness sources is
@@ -2011,72 +1976,40 @@ fn reactor_is_armed(
         || pool.any_waiter_parked()
 }
 
-/// One drive-iteration decision for the `OneShot` no-progress wall-clock backstop
-/// (`reactor.md §8.3`).
-///
-/// **Deliberately does NOT take the supervisor.** A merely non-empty supervisor
-/// (parked/armed handler strands) must NOT hold the backstop off: a one-shot
-/// *armed-but-hung* strand — e.g. a handler parked reading a peer that never sends
-/// — is exactly the hang the `OneShot` backstop exists to catch (§8.3). The
-/// armed-ness DEADLOCK detector ([`reactor_is_armed`]) separately keeps such a
-/// strand from being mis-read as a deadlock (a non-empty supervisor is `armed`, so
-/// the drive keeps turning); this predicate is the orthogonal wall-clock hang
-/// guard, and it is held off ONLY by genuine off-thread blocking work
-/// (`pending_bridges > 0`) — a rayon bridge, uncapped to match feature-off (§2.6).
-/// A finite program whose supervised strands genuinely PROGRESS drains and returns
-/// before the window elapses; only an armed-but-hung strand reaches [`Fire`].
-///
-/// (Supersedes the earlier `!supervisor.is_empty()` hold-off, which contradicted
-/// §8.3 by suppressing the backstop for any lingering strand — filed to /design as
-/// the §2.12/§2.4-comment reconciliation.)
-///
-/// [`Fire`]: BackstopAction::Fire
+/// What the drive does about its backstop on one iteration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BackstopAction {
-    /// Genuine off-thread blocking work in flight — reset the no-progress anchor.
+    /// A blocking branch is running: restart the window.
     HoldOff,
-    /// `OneShot`, no bridge, no progress past the window — abort the drive.
-    Fire,
-    /// No bridge but within the window, or `Server` mode (no wall-clock cap).
+    /// The window, carried here, has passed: end the drive.
+    Fire(Duration),
+    /// No backstop is set, or its window has not passed.
     Wait,
 }
 
-fn oneshot_backstop_action(
-    drive_mode: DriveMode,
+/// Decide the backstop for one iteration (`reactor.md` §8.2).
+///
+/// Takes no supervisor input: a live strand does not hold the backstop off,
+/// because a strand armed on something that never readies is what it catches.
+fn backstop_action(
+    backstop: Option<Duration>,
     pending_bridges: usize,
     elapsed: Duration,
-    backstop: Duration,
 ) -> BackstopAction {
-    if pending_bridges > 0 {
-        BackstopAction::HoldOff
-    } else if drive_mode == DriveMode::OneShot && elapsed > backstop {
-        BackstopAction::Fire
-    } else {
-        BackstopAction::Wait
+    match backstop {
+        _ if pending_bridges > 0 => BackstopAction::HoldOff,
+        Some(window) if elapsed > window => BackstopAction::Fire(window),
+        _ => BackstopAction::Wait,
     }
 }
 
-/// Read the `OneShot`/`Server` drive-mode knob from the `CRANELISP_DRIVE_MODE`
-/// reactor-construction surface (`reactor.md §8.3`). `server` ⇒
-/// [`DriveMode::Server`]; anything else (incl. unset / `oneshot`) ⇒
-/// [`DriveMode::OneShot`] (the default — no batch program loses its hang guard).
-fn read_drive_mode_env() -> DriveMode {
-    match runtime_switches::value(Switch::DriveMode) {
-        Some(s) if s.trim().eq_ignore_ascii_case("server") => DriveMode::Server,
-        _ => DriveMode::OneShot,
-    }
-}
-
-/// Read the scaled `OneShot` wall-clock backstop from `CRANELISP_REACTOR_BACKSTOP_MS`
-/// (`reactor.md §8.3`). Unset / unparsable / zero ⇒ [`MAX_TOTAL_BLOCK`]
-/// (30s default). The /qa suite sets a low value so the OneShot-backstop witness
-/// fits the suite-time budget instead of waiting the real 30s.
-fn read_backstop_env() -> Duration {
-    runtime_switches::value(Switch::ReactorBackstopMs)
+/// The backstop window a `CRANELISP_REACTOR_BACKSTOP_MS` value asks for: a
+/// positive whole number of milliseconds, else none.
+fn parse_backstop(value: Option<&str>) -> Option<Duration> {
+    value
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|&ms| ms > 0)
         .map(Duration::from_millis)
-        .unwrap_or(MAX_TOTAL_BLOCK)
 }
 
 /// Drive `make_future` to completion on a fresh reactor, turning the mio loop
@@ -2092,50 +2025,28 @@ pub(crate) fn block_on_reactor<F, T>(make_future: F) -> std::io::Result<T>
 where
     F: AsyncFnOnce(&ReactorEnv<'_>) -> T,
 {
-    // `reactor.md §8.3`: the drive mode + the scaled backstop are read
-    // from the reactor-construction env surface (the same channel as
-    // `CRANELISP_DEGREE`). `Server` disables the wall-clock backstop so an idle-but-
-    // armed `accept` loop runs indefinitely; `OneShot` (default) keeps it as a hang
-    // guard for `--run`/REPL. Production drive ⇒ a fired backstop exits the process
-    // cleanly (`OnBackstop::ExitProcess`) — no `SIGABRT`/core-dump latency.
     block_on_reactor_capped(
         make_future,
-        read_drive_mode_env(),
-        read_backstop_env(),
+        parse_backstop(runtime_switches::value(Switch::ReactorBackstopMs)),
         OnBackstop::ExitProcess,
     )
 }
 
-/// How a fired `OneShot` backstop TERMINATES the drive ([`block_on_reactor_capped`]
-/// `Fire` arm). The production entry [`block_on_reactor`] uses [`ExitProcess`] (a
-/// clean, fast, non-core-dumping process exit — the backstop is a deliberate
-/// host-policy termination of a hung batch program, not a crash); the liveness unit
-/// tests drive `block_on_reactor_capped` directly with [`Panic`] so `#[should_panic]`
-/// can observe the trip inside the test process without killing the runner.
-///
-/// [`ExitProcess`]: OnBackstop::ExitProcess
-/// [`Panic`]: OnBackstop::Panic
+/// How a fired backstop ends the drive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OnBackstop {
     /// End the process through the terminator (status 70) — production drive.
     ExitProcess,
-    /// `panic!` — the unit-test seam (catchable via `#[should_panic]`).
-    /// Constructed only by the `#[cfg(test)]` liveness units.
+    /// `panic!`, so a unit test can observe the trip in its own process.
     #[cfg_attr(not(test), allow(dead_code))]
     Panic,
 }
 
-/// [`block_on_reactor`] with an injectable drive-mode + wall-clock backstop — the
-/// seam the liveness unit tests drive with a lowered cap. The structural armed-ness
-/// deadlock detector ([`reactor_is_armed`]) is ALWAYS active; `drive_mode` governs
-/// only the secondary wall-clock backstop (a **no-progress** guard held off while a
-/// blocking branch is in flight, so a slow blocking I/O branch is uncapped —
-/// matching feature-off — and firing only for an armed-but-never-readies leaf under
-/// [`DriveMode::OneShot`]).
+/// [`block_on_reactor`] with the backstop and its ending supplied, for unit
+/// tests. The deadlock detector ([`reactor_is_armed`]) is always on.
 fn block_on_reactor_capped<F, T>(
     make_future: F,
-    drive_mode: DriveMode,
-    max_total_block: Duration,
+    backstop: Option<Duration>,
     on_backstop: OnBackstop,
 ) -> std::io::Result<T>
 where
@@ -2204,13 +2115,9 @@ where
     let mut future = Box::pin(make_future(&env));
     let mut cx = Context::from_waker(&task_waker);
 
-    // The no-progress deadline anchor. It is RESET to "now" on every iteration in
-    // which a blocking branch is in flight (`bridge_join.live_count() > 0`), so the cap
-    // never accumulates time against a legitimately-slow blocking I/O branch on
-    // rayon — blocking I/O is uncapped by design (matching feature-off). The cap
-    // therefore measures only contiguous no-bridge time and fires solely for a
-    // genuinely-stuck poll leaf (I1; `reactor.md` §2.6).
-    let mut no_progress_since = std::time::Instant::now();
+    // The backstop window starts when the drive does, and again after each turn
+    // on which a blocking branch is running. Other progress does not restart it.
+    let mut window_start = std::time::Instant::now();
     // The top future's value once it completes. Once `Some`, we STOP polling the
     // top future (polling a completed future panics) but keep DRAINING the
     // supervisor — a finite program's detached strands must run to completion
@@ -2254,53 +2161,21 @@ where
             return Ok(v);
         }
 
-        // Only genuine off-thread blocking work (a rayon bridge) holds the
-        // no-progress deadline off (a slow blocking I/O branch is uncapped, matching
-        // feature-off, §2.6). A merely non-empty supervisor does NOT hold it off: a
-        // parked/hung handler strand (armed on an fd/timer that never readies) is
-        // exactly the `OneShot` armed-but-hung case the backstop must catch (§8.3).
-        // Such a strand is kept from being mis-read as a *deadlock* by the armed-ness
-        // detector below (a non-empty supervisor is `armed`), but the wall-clock hang
-        // guard still applies under a one-shot drive. A finite program whose
-        // supervised strands genuinely progress drains and returns (above) well
-        // before the window; only an armed-but-hung strand reaches the Fire arm.
-        //
-        // `reactor.md §8.3`: the wall-clock cap is the SECONDARY guard
-        // (an armed-but-never-readies leaf/strand), retained ONLY in `OneShot` mode. A
-        // `Server`-mode drive disables it, so a legitimately-idle armed `accept` loop
-        // (listener fd in `fd_waiters`) runs indefinitely — the production shape. The
-        // PRIMARY liveness rule is the armed-ness detector below.
-        match oneshot_backstop_action(
-            drive_mode,
-            bridge_join.live_count(),
-            no_progress_since.elapsed(),
-            max_total_block,
-        ) {
-            BackstopAction::HoldOff => no_progress_since = std::time::Instant::now(),
-            BackstopAction::Fire => {
-                // No bridge, no progress for the backstop window — an
-                // armed-but-never-readies (or genuinely-stuck) leaf/strand under a
-                // one-shot drive. Drop any in-flight strands and terminate.
+        match backstop_action(backstop, bridge_join.live_count(), window_start.elapsed()) {
+            BackstopAction::HoldOff => window_start = std::time::Instant::now(),
+            BackstopAction::Fire(window) => {
                 supervisor.clear();
                 let msg = format!(
-                    "block_on_reactor: OneShot backstop exceeded {max_total_block:?} — leaf never completed"
+                    "block_on_reactor: backstop exceeded {window:?} — the program has not \
+                     completed ({})",
+                    Switch::ReactorBackstopMs.name()
                 );
                 match on_backstop {
-                    // Production drive (`--run`/`--link`/REPL eval, via
-                    // `block_on_reactor`): the backstop firing is a deliberate
-                    // host-policy termination of a hung batch program — NOT a
-                    // bug/crash. Exit CLEANLY (non-zero, diagnostic to stderr)
-                    // rather than `panic!` into the `cannot_unwind`
-                    // `cranelisp_run_program` boundary, which raises `SIGABRT` and
-                    // core-dumps the (large) process — ~1s of latency that made a
-                    // hung program appear to linger past its own deadline (
-                    // `reactor.md §8.3`: "aborts the drive by ≈backstop").
+                    // Not a panic: the program boundary cannot unwind, so a
+                    // panic would abort and core-dump.
                     OnBackstop::ExitProcess => {
                         crate::panic::terminate(crate::panic::Fault::BackstopExpired(&msg))
                     }
-                    // Unit-test seam (`block_on_reactor_capped` called directly):
-                    // panic so `#[should_panic]` can observe the trip within the
-                    // test process without killing the runner.
                     OnBackstop::Panic => panic!("{msg}"),
                 }
             }
@@ -2311,15 +2186,9 @@ where
         // live). SAFETY: the future is not being polled here, so the host-handle
         // raw alias is dormant; no two `&mut` coexist.
         let r = unsafe { &mut *reactor_ptr };
-        // The PRIMARY liveness rule (`reactor.md §8.2`): the structural
-        // armed-ness deadlock detector. A `Pending` top future with NOTHING armed
-        // (no fd/timer waiter, no rayon bridge, no detached strand, no parked permit
-        // waiter) can NEVER be woken — a true deadlock, detectable the instant it
-        // occurs (no wall-clock wait). This fires in BOTH modes (it is not a
-        // wall-clock cap): an idle server is *armed* (its listener fd is a waiter),
-        // so it never trips here; only a genuinely-stuck reactor does. The `!woken`
-        // guard excludes a parked launcher just satisfied by a Permit release (§2.13
-        // — it must re-poll, not panic).
+        // The deadlock detector (`reactor.md` §8.2): nothing armed can ever wake
+        // a `Pending` top future. The `!woken` guard excludes a parked launcher
+        // just satisfied by a permit release, which must re-poll (§2.13).
         if top_result.is_none()
             && !woken.load(std::sync::atomic::Ordering::SeqCst)
             && !reactor_is_armed(r, &bridge_join, &supervisor, &pool)
@@ -2330,19 +2199,12 @@ where
                  (block_on_reactor: future Pending with nothing registered to wake it)"
             );
         }
-        // Cap the per-turn mio block so the OneShot backstop check can fire at its
-        // deadline, not `MAX_TURN_BLOCK` later (`reactor.md §8.3`): without this a 2s
-        // backstop with a 5s turn block would only be checked every 5s. In `Server`
-        // mode there is no wall-clock backstop, so the full `MAX_TURN_BLOCK` re-check
-        // cadence applies. The reactor's own timer wheel further clamps this to the
-        // soonest armed timer, so a poll leaf's deadline is never overshot.
-        let turn_block = if drive_mode == DriveMode::OneShot {
-            max_total_block
-                .saturating_sub(no_progress_since.elapsed())
+        // Cap the block at the remaining window, so a set backstop fires on time.
+        let turn_block = backstop.map_or(MAX_TURN_BLOCK, |window| {
+            window
+                .saturating_sub(window_start.elapsed())
                 .min(MAX_TURN_BLOCK)
-        } else {
-            MAX_TURN_BLOCK
-        };
+        });
         r.turn(turn_block);
     }
 }

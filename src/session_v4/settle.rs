@@ -14,11 +14,14 @@ use crate::eval::FailedLoad;
 use crate::scheduler::ResetModule;
 
 /// Edge 5's chained diagnostic for a load refused by `failed`'s own failure:
-/// names the failed module and carries its error, at its location
-/// (spec §8.5.4).
+/// names the failed module and carries its error, whose position is stated
+/// once, by the location (spec §8.5.4; repl §5.5).
 pub(crate) fn chained_failure(failed: &ModuleFullPath, error: &CranelispError) -> CranelispError {
     CranelispError::ModuleError {
-        message: format!("module '{failed}' failed: {error}"),
+        message: format!(
+            "module '{failed}' failed: {}",
+            crate::scheduler::wrapped_message(error)
+        ),
         location: error.location().clone(),
     }
 }
@@ -172,15 +175,12 @@ impl CompilerSession {
         if self.shared.scheduler.failed_modules().is_subset(held) {
             return Ok(());
         }
-        let reset = self.shared.scheduler.reset_failed_modules(held);
+        let (reset, dropped) = self.reset_failed(held, None);
         let error = root_failure(&reset).unwrap_or_else(|| CranelispError::ModuleError {
             message: "a module this input loaded failed".to_string(),
             location: ErrorLocation::from_span(cranelisp_types::Span::SYNTHETIC),
         });
-        let error = match self.purge_never_compiled(&reset, None) {
-            Ok(()) => error,
-            Err(purge_error) => purge_error,
-        };
+        let error = dropped.err().unwrap_or(error);
         Err(FailedLoad { error, reset })
     }
 
@@ -206,6 +206,7 @@ impl CompilerSession {
             self.ancestor_held.refused.remove(&module);
             self.failure_dependencies.remove(&module);
             self.reload_references.remove(&module);
+            self.unsaved_texts.remove(&module);
             let mut file_to_module = self
                 .shared
                 .file_to_module

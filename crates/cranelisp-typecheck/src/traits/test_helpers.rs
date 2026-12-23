@@ -13,6 +13,7 @@ use cranelisp_types::{
     Defn, DefnVariant, Expr, FQTraitName, FQTypeName, ModuleFullPath, Span, Symbol, TraitDecl,
     TraitImpl, TraitName, TypeExpr, TypeName, UnresolvedTraitMethodSig, Visibility,
 };
+use cranelisp_types::{ReferenceScope, TraitHead};
 
 pub(crate) fn parse_trait_decl(source: &str) -> TraitDecl {
     let sexps = cranelisp_frontend::parse(source).expect("trait source parses");
@@ -43,17 +44,29 @@ pub(crate) fn parse_trait_impl(source: &str) -> TraitImpl {
 pub(crate) fn type_expr_sexp(ty: TypeExpr) -> cranelisp_types::Sexp {
     use cranelisp_types::Sexp;
     match ty {
-        TypeExpr::SelfType => Sexp::Symbol("self".to_string(), Span::SYNTHETIC),
-        TypeExpr::Named(name) => Sexp::Symbol(name.to_string(), Span::SYNTHETIC),
-        TypeExpr::TypeVar(name) => Sexp::Symbol(name.to_string(), Span::SYNTHETIC),
+        TypeExpr::SelfType => Sexp::Symbol(
+            "self".to_string(),
+            Span::SYNTHETIC,
+            ReferenceScope::Enclosing,
+        ),
+        TypeExpr::Named(name) => {
+            Sexp::Symbol(name.to_string(), Span::SYNTHETIC, ReferenceScope::Enclosing)
+        }
+        TypeExpr::TypeVar(name) => {
+            Sexp::Symbol(name.to_string(), Span::SYNTHETIC, ReferenceScope::Enclosing)
+        }
         TypeExpr::Applied(name, args) => {
-            let mut items = vec![Sexp::Symbol(name.to_string(), Span::SYNTHETIC)];
+            let mut items = vec![Sexp::Symbol(
+                name.to_string(),
+                Span::SYNTHETIC,
+                ReferenceScope::Enclosing,
+            )];
             items.extend(args.into_iter().map(type_expr_sexp));
             Sexp::List(items, Span::SYNTHETIC)
         }
         TypeExpr::FnType(params, ret) => Sexp::List(
             vec![
-                Sexp::Symbol("Fn".to_string(), Span::SYNTHETIC),
+                Sexp::Symbol("Fn".to_string(), Span::SYNTHETIC, ReferenceScope::Enclosing),
                 Sexp::Bracket(
                     params.into_iter().map(type_expr_sexp).collect(),
                     Span::SYNTHETIC,
@@ -62,7 +75,9 @@ pub(crate) fn type_expr_sexp(ty: TypeExpr) -> cranelisp_types::Sexp {
             ],
             Span::SYNTHETIC,
         ),
-        TypeExpr::Bounds(_) => panic!("trait test fixture cannot spell a bounds tail"),
+        TypeExpr::Bounds(_) | TypeExpr::BoundedVar(..) => {
+            panic!("trait test fixture cannot spell a bounds tail")
+        }
     }
 }
 
@@ -115,10 +130,10 @@ pub(crate) fn make_test_trait_decl() -> TraitDecl {
     TraitDecl {
         name: TraitName::from("TestTrait"),
         docstring: None,
-        // Conventional (kind-`*`) trait: bare head, empty `type_params`, `self`
-        // for the implementing type (S112 settled model — the old
-        // `type_params: ["a"]` + bare-`a` form is now a declaration-time reject).
-        type_params: vec![],
+        // Conventional (kind-`*`) trait: bare head, `self` for the implementing
+        // type (S112 settled model — the old `(T a)` + bare-`a` form is now a
+        // declaration-time reject).
+        head: TraitHead::Plain,
         methods: vec![UnresolvedTraitMethodSig {
             name: Symbol::from("test-op"),
             docstring: None,
@@ -142,7 +157,7 @@ pub(crate) fn make_nullary_return_poly_trait_decl() -> TraitDecl {
     TraitDecl {
         name: TraitName::from("NullaryRP"),
         docstring: None,
-        type_params: vec![],
+        head: TraitHead::Plain,
         methods: vec![UnresolvedTraitMethodSig {
             name: Symbol::from("z"),
             docstring: None,
@@ -162,8 +177,16 @@ pub(crate) fn register_nullary_rp_int_impl(tc: &mut TestFixture) {
         .unwrap();
     let impl_ = TraitImpl {
         head_con_var: None,
-        trait_name: cranelisp_types::TraitRef::new(None, TraitName::from("NullaryRP")),
-        target: TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from("Int"))),
+        trait_name: cranelisp_types::TraitRef::new(
+            None,
+            TraitName::from("NullaryRP"),
+            ReferenceScope::Enclosing,
+        ),
+        target: TypeExpr::Named(cranelisp_types::TypeRef::new(
+            None,
+            TypeName::from("Int"),
+            ReferenceScope::Enclosing,
+        )),
         type_constraints: vec![],
         methods: vec![Defn {
             name: Symbol::from("z"),
@@ -223,8 +246,8 @@ pub(crate) fn register_num_for_int(tc: &mut TestFixture) {
         docstring: None,
         // Conventional (kind-`*`) trait: the `Num self` constraint rides `self`
         // for constrained-fn detection (S112 settled model requires `SelfType`,
-        // not merely empty `type_params`).
-        type_params: vec![],
+        // not merely a plain head).
+        head: TraitHead::Plain,
         methods: vec![UnresolvedTraitMethodSig {
             name: Symbol::from("+"),
             docstring: None,
@@ -243,8 +266,16 @@ pub(crate) fn register_num_for_int(tc: &mut TestFixture) {
 
     let impl_ = TraitImpl {
         head_con_var: None,
-        trait_name: cranelisp_types::TraitRef::new(None, TraitName::from("Num")),
-        target: TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from("Int"))),
+        trait_name: cranelisp_types::TraitRef::new(
+            None,
+            TraitName::from("Num"),
+            ReferenceScope::Enclosing,
+        ),
+        target: TypeExpr::Named(cranelisp_types::TypeRef::new(
+            None,
+            TypeName::from("Int"),
+            ReferenceScope::Enclosing,
+        )),
         type_constraints: vec![],
         methods: vec![Defn {
             name: Symbol::from("+"),
@@ -283,8 +314,16 @@ pub(crate) fn register_num_for_int(tc: &mut TestFixture) {
 pub(crate) fn register_num_impl_for_float(tc: &mut TestFixture) {
     let impl_ = TraitImpl {
         head_con_var: None,
-        trait_name: cranelisp_types::TraitRef::new(None, TraitName::from("Num")),
-        target: TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from("Float"))),
+        trait_name: cranelisp_types::TraitRef::new(
+            None,
+            TraitName::from("Num"),
+            ReferenceScope::Enclosing,
+        ),
+        target: TypeExpr::Named(cranelisp_types::TypeRef::new(
+            None,
+            TypeName::from("Float"),
+            ReferenceScope::Enclosing,
+        )),
         type_constraints: vec![],
         methods: vec![Defn {
             name: Symbol::from("+"),
@@ -367,4 +406,13 @@ pub(crate) fn assert_types_concrete(expr: &cranelisp_types::Expr) {
         }
         _ => {}
     }
+}
+
+/// A trait method's type at a use with arguments `args`, whose context fixes
+/// no result.
+pub(crate) fn method_type(args: &[cranelisp_types::Type]) -> cranelisp_types::Type {
+    cranelisp_types::Type::Fn(
+        args.to_vec(),
+        Box::new(cranelisp_types::Type::Var(u32::MAX as _)),
+    )
 }

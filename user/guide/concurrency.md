@@ -129,12 +129,14 @@ the composed effect runs only when it is sequenced into the program.
 | `select` | `(Fn [(Vec (IO a))] (IO a))` | N-ary race over a `Vec`; first to finish wins, all losers cancelled. An **empty** `Vec` never completes, but can be cancelled (see below). |
 | `timeout` | `(Fn [Int (IO a)] (IO (Option a)))` | Stdlib: `(Some v)` if the work wins, `None` if the *d*-ms timer fires first (cancelling the work). |
 
-`sleep`, `race`, and `select` are `primitives` builtins — no platform DLL, no
-environment variable needed. Import them by name:
+`sleep` and `select` are `primitives` builtins. `race` is a standard-library
+function in `core.io`, implemented as `(select [a b])`. Import `race` explicitly;
+it is not in the default prelude. None needs a platform DLL. Import them by name:
 
 <!-- sample: {"kind":"definition"} -->
 ```clojure
-(import [primitives [pure bind sleep race select]])
+(import [primitives [pure bind sleep select]])
+(import [core.io [race]])
 ```
 
 ### `race` — the faster branch wins
@@ -143,7 +145,8 @@ Define each branch as a named helper so it reads as a self-contained unit of wor
 
 <!-- sample: {"kind":"definition"} -->
 ```clojure
-(import [primitives [pure bind sleep race]])
+(import [primitives [pure bind sleep]])
+(import [core.io [race]])
 
 (defn fast [] (bind (sleep 50)  (fn [_] (pure 111))))   ;; ready after ~50ms
 (defn slow [] (bind (sleep 300) (fn [_] (pure 222))))   ;; ready after ~300ms
@@ -225,13 +228,15 @@ CRANELISP_LIB=stdlib cranelisp --run timeout.cl
 #### Free-standing code writes the pattern inline
 
 `timeout` requires the standard library. **Free-standing code** (anything not using
-stdlib — including the `examples/` and `tests/`) writes the timeout *pattern* inline:
-race the work against a `sleep` deadline branch, using a sentinel value to mark which
-won.
+stdlib — including the `examples/` and `tests/`) defines `race` over `select`
+and writes the timeout *pattern* inline. Race the work against a `sleep` deadline
+branch, using a sentinel value to mark which won.
 
 <!-- sample: {"kind":"definition"} -->
 ```clojure
-(import [primitives [pure bind sleep race]])
+(import [primitives [pure bind sleep]])
+(import [primitives [select]])
+(defn race [a b] (select [a b]))
 
 (defn work     [] (bind (sleep 300) (fn [_] (pure 7))))    ;; the real work
 (defn deadline [] (bind (sleep 50)  (fn [_] (pure 99))))   ;; 99 = "timed out"
@@ -277,7 +282,8 @@ branch is cancelled:
 <!-- sample: {"kind":"definition"} -->
 ```clojure
 (platform stdio)
-(import [primitives [pure bind sleep race]])
+(import [primitives [pure bind sleep]])
+(import [core.io [race]])
 (import [platform.stdio [print]])
 
 (defn slow-print []
@@ -347,17 +353,32 @@ A trace evaluates CPU work sequentially throughout its body and called
 functions. Its timings do not represent ordinary parallel execution. See
 [tracing](tracing.md) for coverage and result inspection.
 
+## Waiting and deadlines
+
+A program waiting on pending input or output keeps waiting: the runtime has
+no default time limit under `--run`, in a linked executable or at the REPL.
+An idle listener needs no special mode. If your program needs a deadline,
+write one with [`timeout`](#timeout--bound-work-by-a-deadline) or a `race`
+against `sleep`, or use a platform operation that provides a deadline.
+
+For debugging a program that never completes, you can opt into
+`CRANELISP_REACTOR_BACKSTOP_MS=N`. This limits a reactor drive's waiting time;
+progress does not restart the window, and time spent in blocking I/O is
+uncapped. Exceeding the limit exits `70` with a message naming the switch.
+It ends the process rather than returning a timeout value to your program.
+See the [runtime switch reference](../cli-reference.md#scheduling-switches)
+and [reactor §8](../../design/intrinsics/reactor.md#8-liveness--no-progress-detection-not-a-wall-clock-cap).
+
+`CRANELISP_DRIVE_MODE` is retired; a leftover setting is ignored. A previously
+linked executable retains its old limit until you relink it. The debugging
+limit is also fixed at link time; changing it when launching a linked
+executable has no effect.
+
 ## Honest scope — current limitations
 
 Cranelisp's concurrency works as described above, but there are real edges. The docs
 state them plainly rather than imply production-unattended readiness.
 
-- **An idle server stays up but does not self-exit.** A long-running `accept` loop
-  with no traffic now stays alive indefinitely (the earlier ~30-second no-progress
-  watchdog was retired). The flip side: a foreground `cranelisp --run` of a server
-  will **not exit on its own** — it is waiting for the next connection. Run it under
-  a process manager, or drive it from a test harness that kills it on completion (as
-  `tests/exemplar_web.rs` does), rather than expecting it to return.
 - **No disconnect or shutdown-signal effect yet.** No platform yet provides an effect
   that completes when a client disconnects or when the process receives a shutdown
   signal. Until one does, a program cannot race a handler against a disconnect, and

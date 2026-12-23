@@ -94,11 +94,15 @@ pub struct ProcessedCluster {
 
     /// The 0611 carrier — return-poly dispatch sites still UNRESOLVED at
     /// finalize (`design/typecheck/return-poly-dispatch-signal.md`). EMPTY for
-    /// every valid program. The eval driver consults these at the `__expr`
+    /// every valid program. The eval driver consults these at the `(expression)`
     /// eval-result boundary it owns (class (b), Principle 19) so a bare `(zed)`
     /// dies with the §3.11 ambiguity instead of leaking the backend
-    /// `__expr`-has-no-GOT-slot error.
+    /// `(expression)`-has-no-GOT-slot error.
     pub(crate) unresolved_dispatch: Vec<cranelisp_typecheck::UnresolvedDispatchSite>,
+
+    /// Row UV-1: the call at the root of an evaluated expression whose value
+    /// finalize left undecided (traits §7.0.9). The eval driver refuses it.
+    pub(crate) undecided_value: Option<cranelisp_types::Span>,
 
     /// Sprint 117 W3a transaction carrier. Typecheck writes and the complete
     /// slot/redefinition plan remain private until the exact batch compiles.
@@ -184,7 +188,7 @@ impl ProcessedCluster {
     }
 
     /// Read-only access to the 0611 unresolved-return-poly-dispatch carrier —
-    /// consumed by the eval driver at the `__expr` eval-result boundary.
+    /// consumed by the eval driver at the `(expression)` eval-result boundary.
     pub(crate) fn unresolved_dispatch(&self) -> &[cranelisp_typecheck::UnresolvedDispatchSite] {
         &self.unresolved_dispatch
     }
@@ -213,6 +217,7 @@ impl ProcessedCluster {
             introspection_records,
             entry_ownership: Vec::new(),
             unresolved_dispatch: Vec::new(),
+            undecided_value: None,
             prepared: None,
             pending_codegen_notification: None,
         }
@@ -229,6 +234,7 @@ impl ProcessedCluster {
             introspection_records: Vec::new(),
             entry_ownership: Vec::new(),
             unresolved_dispatch: Vec::new(),
+            undecided_value: None,
             prepared: None,
             pending_codegen_notification: None,
         }
@@ -294,7 +300,7 @@ pub fn process_cluster(
     // before this pass stages the same key again (row SH-1; s117 §2.4.1,
     // drain site 4).
     crate::worker::drain_pending_rollbacks(shared);
-    cranelisp_types::ensure_module_exists(&shared.symbol_tables, scope);
+    crate::worker::debug_assert_has_table(&shared.symbol_tables, scope);
 
     let lib_dirs = shared
         .lib_dirs

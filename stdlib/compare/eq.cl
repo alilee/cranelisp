@@ -25,8 +25,8 @@
   (defn = [a b] (str-eq a b)))
 
 ;; ── The seeded data types ─────────────────────────────────────────────
-;; `Option`, `Result` and `Pair` are seeded by `primitives`, so their impls
-;; live with the trait: wherever `Eq` is reachable, so are these. Two values
+;; `Option` and `Pair` are seeded by `primitives`, so their impls live with
+;; the trait: wherever `Eq` is reachable, so are these. Two values
 ;; are equal when they have the same constructor and equal payloads.
 
 (impl Eq (Option :Eq a)
@@ -34,12 +34,6 @@
     (match x
       [None (match y [None true _ false])
        (Some u) (match y [(Some v) (= u v) _ false])])))
-
-(impl Eq (Result :Eq a :Eq e)
-  (defn = [x y]
-    (match x
-      [(Ok u) (match y [(Ok v) (= u v) _ false])
-       (Err u) (match y [(Err v) (= u v) _ false])])))
 
 (impl Eq (Pair :Eq a :Eq b)
   (defn = [x y]

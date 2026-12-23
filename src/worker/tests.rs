@@ -671,182 +671,158 @@ fn same_type_mode_change_rematerializes_instance_in_its_slot() {
     session.shutdown();
 }
 
-// spec: spec/05-definitions.md §5.1.2; design/int/s122-closure.md §2 — an
-// overload arm made concrete in-place by sibling-call back-flow is already the
-// replacement candidate's realization. Same-type replacement preparation must
-// use that checked arm to rematerialize the exact historical instance rather
-// than decline its demand.
-#[test]
-fn same_type_backflow_concrete_arm_replacement_uses_staged_arm() {
-    use crate::session_v4::{CompilerSession, RunMode, SessionSettings};
-    use cranelisp_types::CodegenBehaviour;
+/// A family whose first clause its own call to the second settles at one type.
+/// The clause is concrete, so its use needs no instance.
+const SETTLED_CLAUSE: &str = "(defn rp4 \
+    ([p rot] (let [q (rp4 p rot 0)] p)) \
+    ([p rot idx] (primitives/add-i64 p (primitives/add-i64 rot idx))))";
 
-    let root = tempfile::tempdir().unwrap();
+fn settled_clause_session(
+    root: &std::path::Path,
+    caller: bool,
+) -> crate::session_v4::CompilerSession {
+    use crate::session_v4::{CompilerSession, RunMode, SessionSettings};
     let mut session = CompilerSession::new(
         SessionSettings {
             no_color: true,
             no_cache: true,
-            codegen_behaviour: CodegenBehaviour::InMemoryAndObject,
+            codegen_behaviour: cranelisp_types::CodegenBehaviour::InMemoryAndObject,
             priority_workers: 1,
             nice_workers: 0,
             run_mode: RunMode::Repl,
         },
-        root.path().to_path_buf(),
+        root.to_path_buf(),
         "user",
     )
     .unwrap();
     session.set_lib_dirs(Vec::new());
-    let original = "(defn rp4 \
-        ([p rot] (let [q (rp4 p rot 0)] p)) \
-        ([p rot idx] (primitives/add-i64 p (primitives/add-i64 rot idx))))";
+    session.eval(SETTLED_CLAUSE).unwrap();
+    if caller {
+        session.eval("(defn call-rp4 [] (rp4 3 4))").unwrap();
+    }
     session
-        .eval(&format!("{original}\n(defn call-rp4 [] (rp4 3 4))"))
-        .unwrap();
-    let mut prior_result = session.eval("(call-rp4)").unwrap().unwrap();
-    assert_eq!(prior_result.value(), 3);
-    prior_result.release_program_result();
+}
 
-    let module = ModuleFullPath::from("user");
-    let family = FQSymbol {
-        module: module.clone(),
-        symbol: Symbol::from("rp4"),
-    };
-    let prior_key = Symbol::from("(user/rp4 [primitives/Int primitives/Int] primitives/Int)");
-    let (prior_scheme, prior_link) = {
-        let mut live = session.shared.symbol_tables.get_mut(&module).unwrap();
-        let family_binding = live.get("rp4").unwrap().clone();
-        let Decl::Overloaded(declaration) = &family_binding.declaration else {
-            panic!("rp4 must be an overload family");
-        };
-        let arm = &declaration.arms[0];
-        let Life::Concrete {
-            realization: Realization::Body { view, .. },
-            minted_from: None,
-            ast,
-            callees,
-            mode_summary: None,
-            ..
-        } = &arm.callable.life
-        else {
-            panic!(
-                "fresh back-flow-pinned arm must be concrete and unlinked, got {:?}",
-                arm.callable.life
-            );
-        };
-        let link = cranelisp_types::InstanceLink::from_type_args(
-            CallableTarget::OverloadArm {
-                owner: family.clone(),
-                arm: arm.id,
-            },
-            Vec::new(),
-        );
-        let prior_summary = cranelisp_types::ModeSummary {
-            param_modes: vec![cranelisp_types::Mode::Copy; 2],
-            result: cranelisp_types::ResultMode::AliasOf(0),
-            param_flow: vec![cranelisp_types::ParamFlow::Consumed; 2],
-            spark_ops: vec![false; 2],
-            result_unique: false,
-        };
-        let mut prior_view = view.clone();
-        prior_view.mode_summary = Some(prior_summary.clone());
-        let (installed, _) = live
-            .install_instance(
-                link.clone(),
-                arm.callable.scheme.clone(),
-                arm.callable.param_names.clone(),
-                declaration.docstring.clone(),
-                declaration.seq,
-                CallableOrigin::Plain,
-                Realization::Body {
-                    view: prior_view.clone(),
-                    code: None,
-                },
-                ast.clone(),
-                callees.clone(),
-                family_binding.visibility,
-            )
-            .unwrap();
-        assert_eq!(installed, prior_key);
-        live.publish_body_ownership(
-            &binding_target(&module, prior_key.clone()),
-            prior_summary,
-            prior_view,
-        )
-        .unwrap();
-        let generated = live.get(prior_key.as_ref()).unwrap();
-        let generated = generated.callable().unwrap();
-        let Life::Concrete {
-            minted_from: Some(link),
-            ..
-        } = &generated.arm.life
-        else {
-            panic!(
-                "generated rp4 instance must retain its backlink, got {:?}",
-                generated.arm.life
-            );
-        };
-        assert_eq!(link.instance_key(&arm.callable.scheme).unwrap(), prior_key);
-        (generated.arm.scheme.clone(), link.clone())
-    };
+fn answer(session: &mut crate::session_v4::CompilerSession, source: &str) -> i64 {
+    let mut result = session.eval(source).unwrap().unwrap();
+    let value = result.value();
+    result.release_program_result();
+    value
+}
 
-    let replacement = build_program_compat(&cranelisp_frontend::parse(original).unwrap()).unwrap();
-    let checked = check_cluster_to_staging(
-        &session.shared.symbol_tables,
-        &session.shared.module_aliases,
-        &session.shared.prelude_fallback,
-        &module,
-        &replacement,
-        None,
-    )
-    .unwrap()
-    .unwrap()
-    .unwrap();
-    let Decl::Overloaded(staged_declaration) = &checked.staging.get("rp4").unwrap().declaration
-    else {
-        panic!("replacement rp4 must remain an overload family");
-    };
-    let staged_arm = &staged_declaration.arms[0].callable;
-    assert!(matches!(
-        staged_arm.life,
-        Life::Concrete {
-            minted_from: None,
-            ..
-        }
-    ));
-    assert_eq!(staged_arm.scheme.ty, prior_scheme.ty);
-    assert_eq!(staged_arm.scheme.type_vars, prior_scheme.type_vars);
-    assert_eq!(
-        prior_link.instance_key(&staged_arm.scheme).unwrap(),
-        prior_key
+// spec: design/int/s130-src-defects.md §26 — no program makes an instance of a
+// clause that is already concrete, so a replacement that meets one by hand
+// refuses the turn as a named internal state and changes nothing. With the type
+// changed and no caller, nothing after the refusal would stop the turn.
+// `tests/helpers/e2e.rs` looks for the refusal's first words in every program's
+// output: change both together.
+#[test]
+fn a_demand_for_an_instance_of_a_concrete_clause_is_refused() {
+    let changed = SETTLED_CLAUSE.replace(
+        "(primitives/add-i64 p (primitives/add-i64 rot idx))",
+        "(let [r (primitives/add-i64 p (primitives/add-i64 rot idx))] true)",
     );
-    assert!(checked.staging.get(prior_key.as_ref()).is_none());
-    let staged_target = CallableTarget::OverloadArm {
-        owner: family,
-        arm: staged_declaration.arms[0].id,
-    };
-    drop(checked);
+    assert_ne!(changed, SETTLED_CLAUSE);
+    for (replacement, caller) in [(SETTLED_CLAUSE, true), (&changed, false)] {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = settled_clause_session(root.path(), caller);
+        let module = ModuleFullPath::from("user");
+        let key = Symbol::from("(user/rp4 [primitives/Int primitives/Int] primitives/Int)");
+        {
+            let mut live = session.shared.symbol_tables.get_mut(&module).unwrap();
+            let family = live.get("rp4").unwrap().clone();
+            let Decl::Overloaded(declaration) = &family.declaration else {
+                panic!("rp4 is a family");
+            };
+            let arm = &declaration.arms[0];
+            let Life::Concrete {
+                realization: Realization::Body { view, .. },
+                minted_from: None,
+                ast,
+                callees,
+                ..
+            } = &arm.callable.life
+            else {
+                panic!("the clause is concrete: {:?}", arm.callable.life);
+            };
+            let link = cranelisp_types::InstanceLink::from_type_args(
+                CallableTarget::OverloadArm {
+                    owner: FQSymbol {
+                        module: module.clone(),
+                        symbol: Symbol::from("rp4"),
+                    },
+                    arm: arm.id,
+                },
+                Vec::new(),
+            );
+            let (installed, _) = live
+                .install_instance(
+                    link,
+                    arm.callable.scheme.clone(),
+                    arm.callable.param_names.clone(),
+                    declaration.docstring.clone(),
+                    declaration.seq,
+                    CallableOrigin::Plain,
+                    Realization::Body {
+                        view: view.clone(),
+                        code: None,
+                    },
+                    ast.clone(),
+                    callees.clone(),
+                )
+                .unwrap();
+            assert_eq!(installed, key);
+        }
+        let held = |session: &crate::session_v4::CompilerSession| {
+            let live = session.shared.symbol_tables.get(&module).unwrap();
+            let pointers: Vec<usize> = match &live.get("rp4").unwrap().declaration {
+                Decl::Overloaded(declaration) => declaration
+                    .arms
+                    .iter()
+                    .filter_map(|arm| match &arm.callable.life {
+                        Life::Concrete { slot, .. } => Some(live.got.load_slot(slot.index())),
+                        _ => None,
+                    })
+                    .map(|pointer| pointer as usize)
+                    .collect(),
+                other => panic!("rp4 is a family: {other:?}"),
+            };
+            (
+                format!("{:?}", live.get("rp4").unwrap().declaration),
+                format!("{:?}", live.get(key.as_ref()).unwrap().declaration),
+                pointers,
+            )
+        };
+        let before = held(&session);
+        let Err(refused) = session.eval(replacement) else {
+            panic!("caller={caller}: the turn is accepted");
+        };
+        assert!(
+            refused.to_string().contains(
+                "internal: the demand for instance \
+                 `(user/rp4 [primitives/Int primitives/Int] primitives/Int)` names clause 0 of \
+                 `user/rp4`, which is concrete and has no instances"
+            ),
+            "caller={caller}: {refused}"
+        );
+        assert_eq!(held(&session), before, "caller={caller}");
+        let call = if caller { "(call-rp4)" } else { "(rp4 3 4)" };
+        assert_eq!(answer(&mut session, call), 3, "caller={caller}");
+        session.shutdown();
+    }
+}
 
-    let (prepared, check) = prepare_cluster_commit(
-        &session.shared.symbol_tables,
-        &session.shared.module_aliases,
-        &session.shared.prelude_fallback,
-        &module,
-        &replacement,
-        &session.shared,
-    )
-    .unwrap()
-    .unwrap()
-    .unwrap();
-    assert!(check.warnings.is_empty());
-    assert!(prepared.batch.targets().contains(&staged_target));
-
-    let mut processed =
-        crate::cluster::ProcessedCluster::from_parts(check.warnings, Vec::new(), Vec::new());
-    processed.set_prepared(prepared);
-    compile_and_publish_prepared(&mut processed, &session.shared, true).unwrap();
-    let mut replaced_result = session.eval("(call-rp4)").unwrap().unwrap();
-    assert_eq!(replaced_result.value(), 3);
-    replaced_result.release_program_result();
+// spec: repl/spec/18-redefinition.md §18.3 — §26's control, by a program: the
+// same family entered again, with a caller, is accepted and answers through it.
+#[test]
+fn a_family_with_a_settled_clause_is_entered_again() {
+    let root = tempfile::tempdir().unwrap();
+    let mut session = settled_clause_session(root.path(), true);
+    assert_eq!(answer(&mut session, "(call-rp4)"), 3);
+    let again = SETTLED_CLAUSE.replace("0)] p)", "0)] (primitives/add-i64 p 100))");
+    assert_ne!(again, SETTLED_CLAUSE);
+    session.eval(&again).unwrap();
+    assert_eq!(answer(&mut session, "(call-rp4)"), 103);
     session.shutdown();
 }
 
@@ -1907,7 +1883,11 @@ fn inline_jit_codegen_for_names_compiles_single_defn() {
     crate::repl::test_support::install_macro_fixture(
         &mut st,
         macro_name.as_ref(),
-        Sexp::Symbol("__macro_demo".to_string(), Span::SYNTHETIC),
+        Sexp::Symbol(
+            "__macro_demo".to_string(),
+            Span::SYNTHETIC,
+            cranelisp_types::ReferenceScope::Enclosing,
+        ),
         vec![Vec::new()],
         Visibility::Public,
     );
@@ -1999,7 +1979,11 @@ fn compiled_piece() -> (CallableTarget, cranelisp_backend::FunctionArtifacts) {
     crate::repl::test_support::install_macro_fixture(
         &mut st,
         owner.symbol.as_ref(),
-        Sexp::Symbol("__macro_piece".to_string(), Span::SYNTHETIC),
+        Sexp::Symbol(
+            "__macro_piece".to_string(),
+            Span::SYNTHETIC,
+            cranelisp_types::ReferenceScope::Enclosing,
+        ),
         vec![Vec::new()],
         Visibility::Public,
     );
@@ -2123,12 +2107,12 @@ fn introspection_reads_code_from_symbol_table_not_codegen_products() {
     );
 }
 
-// spec: design/int/int.md §4.2 + §8.1 — REPL `__expr` flows through
+// spec: design/int/int.md §4.2 + §8.1 — REPL `(expression)` flows through
 // `compile_to_module` on the same per-symbol path as any name (no special
 // case in `finalize_module`).
 #[test]
 fn repl_expr_finalize_module_no_longer_uses_special_case() {
-    // A staged `__expr` (as `wrap_exprs_as_defns` produces) is in the
+    // A staged `(expression)` (as `wrap_exprs_as_defns` produces) is in the
     // derived batch and compiles through the same write path as any name.
     use cranelisp_types::{DefnVariant, Expr};
 
@@ -2138,7 +2122,7 @@ fn repl_expr_finalize_module_no_longer_uses_special_case() {
 
     let mut st = crate::code::SessionSymbolTable::new_with_params(module.clone());
     let slot = 0;
-    let expr_name = Symbol::from("__expr");
+    let expr_name = Symbol::from(cranelisp_types::EXPRESSION_WRAPPER);
     let expr_variant = DefnVariant {
         params: vec![],
         body: Expr::IntLit {
@@ -2155,29 +2139,31 @@ fn repl_expr_finalize_module_no_longer_uses_special_case() {
         Some(expr_variant.clone()),
         slot,
     );
-    // A staged `__expr` is in the batch like any staged body — no special case.
+    // A staged `(expression)` is in the batch like any staged body — no special case.
     let names = derive_codegen_batch(&st);
     symbol_tables.insert(module.clone(), st);
     assert!(
         names.contains(&binding_target(&module, expr_name.clone())),
-        "__expr must appear in the derived codegen batch alongside any named defn; got {names:?}"
+        "the wrapper must appear in the derived codegen batch alongside any named defn; got {names:?}"
     );
 
     inline_jit_codegen_for_names(&module, &names, &symbol_tables, None, None)
-        .expect("__expr compiles through the uniform G6 path");
+        .expect("the wrapper compiles through the uniform G6 path");
 
     let table = symbol_tables.get(&module).expect("symbol table present");
-    let entry = table.get(expr_name.as_ref()).expect("__expr entry present");
+    let entry = table
+        .get(expr_name.as_ref())
+        .expect("the wrapper is present");
     if has_compiled_owner(entry) {
         let slot = entry
             .callable_got_slot()
-            .expect("callable __expr Def carries a GOT slot after codegen");
+            .expect("callable wrapper carries a GOT slot after codegen");
         assert!(
             !table.got.load_slot(slot).is_null(),
-            "__expr code pointer must be non-null"
+            "the wrapper's code pointer must be non-null"
         );
     } else {
-        panic!("expected __expr concrete Body with a compiled owner; got {entry:?}");
+        panic!("expected the wrapper's concrete Body with a compiled owner; got {entry:?}");
     }
 }
 
@@ -2260,7 +2246,7 @@ fn parametric_impl_turn_does_not_compile_live_sibling_impl() {
 
     let shared = test_shared_state();
     let module = ModuleFullPath::from("user");
-    let sibling = Symbol::from("Size.size$primitives/Int");
+    let sibling = Symbol::from("Size.size$primitives/Int$user");
     let mut live = crate::code::SessionSymbolTable::new_with_params(module.clone());
     install_body_fixture(&mut live, sibling.clone(), CallableOrigin::Plain, None, 0);
     live.publish_compiled_owner(
@@ -2301,7 +2287,7 @@ fn unstaged_codegen_target_is_refused_before_codegen() {
     refuse_unstaged_codegen_targets(&staging, &staged).expect("the staged set passes");
 
     let mut planted = staged;
-    planted.push(binding_target(&module, "Size.size$primitives/Int"));
+    planted.push(binding_target(&module, "Size.size$primitives/Int$user"));
     let error = refuse_unstaged_codegen_targets(&staging, &planted)
         .expect_err("an unstaged target is refused");
     assert!(
@@ -2388,13 +2374,13 @@ fn writer_records_imports_in_source_order() {
 
     // Two imports with distinct spans so we can assert order.
     let import_a = ImportSpec {
-        module_path: "core".into(),
+        module: cranelisp_types::ModuleReference::Path("core".into()),
         alias: None,
         names: ImportNames::Specific(vec![crate::imports::plain_entry("a")]),
         span: Span::new(10, 20),
     };
     let import_b = ImportSpec {
-        module_path: "extras".into(),
+        module: cranelisp_types::ModuleReference::Path("extras".into()),
         alias: None,
         names: ImportNames::Specific(vec![crate::imports::plain_entry("b")]),
         span: Span::new(30, 40),
@@ -2406,12 +2392,12 @@ fn writer_records_imports_in_source_order() {
     let st = symbol_tables.get(&module).expect("symbol table present");
     assert_eq!(st.imports.len(), 2, "both imports must be recorded");
     assert_eq!(
-        st.imports[0].module_path.as_ref(),
+        written_module(&st.imports[0].module),
         "core",
         "first-recorded import must come first (source-order invariant)"
     );
     assert_eq!(
-        st.imports[1].module_path.as_ref(),
+        written_module(&st.imports[1].module),
         "extras",
         "second-recorded import must come second"
     );
@@ -2453,7 +2439,7 @@ fn writer_does_not_record_implicit_prelude_in_imports() {
 
     // User-authored import: routed through the writer.
     let user_import = ImportSpec {
-        module_path: "user-dep".into(),
+        module: cranelisp_types::ModuleReference::Path("user-dep".into()),
         alias: None,
         names: ImportNames::Glob,
         span: Span::new(0, 30),
@@ -2466,7 +2452,7 @@ fn writer_does_not_record_implicit_prelude_in_imports() {
     // routed through the writer; only `register_imports` consumes it.
     // Simulate the call site by NOT calling the writer for this spec.
     let _implicit_prelude = ImportSpec {
-        module_path: "prelude".into(),
+        module: cranelisp_types::ModuleReference::Path("prelude".into()),
         alias: None,
         names: ImportNames::Glob,
         span: Span::SYNTHETIC,
@@ -2479,14 +2465,14 @@ fn writer_does_not_record_implicit_prelude_in_imports() {
         1,
         "implicit prelude must NOT appear in SymbolTable.imports (option (b) per CP3)"
     );
-    assert_eq!(st.imports[0].module_path.as_ref(), "user-dep");
+    assert_eq!(written_module(&st.imports[0].module), "user-dep");
     // Belt-and-braces: even if a future bug routes the prelude through,
     // the regenerator filter in `save.rs::generate_imports` strips it —
     // assert no `prelude` entry exists at this stage.
     assert!(
         !st.imports
             .iter()
-            .any(|s| s.module_path.as_ref() == "prelude"),
+            .any(|s| written_module(&s.module) == "prelude"),
         "no `prelude` ImportSpec must appear in SymbolTable.imports"
     );
 }
@@ -2554,7 +2540,7 @@ fn save_generate_module_source_reads_structural_decls_from_symbol_table() {
     // Populate the structural-decl fields directly on the SymbolTable
     // (this is the post-Step-5a invariant — no separate ModuleStructure).
     st.imports.push(ImportSpec {
-        module_path: "core".into(),
+        module: cranelisp_types::ModuleReference::Path("core".into()),
         alias: None,
         names: ImportNames::Specific(vec![
             crate::imports::plain_entry("foo"),
@@ -2563,7 +2549,7 @@ fn save_generate_module_source_reads_structural_decls_from_symbol_table() {
         span: Span::SYNTHETIC,
     });
     st.exports.push(cranelisp_types::ExportSpec {
-        module_path: "user".into(),
+        module: cranelisp_types::ModuleReference::Path("user".into()),
         alias: None,
         names: ImportNames::Specific(vec![crate::imports::plain_entry("foo")]),
         span: Span::SYNTHETIC,
@@ -2576,7 +2562,7 @@ fn save_generate_module_source_reads_structural_decls_from_symbol_table() {
     });
 
     let introspection = dashmap::DashMap::new();
-    let source = crate::save::generate_module_source(&st, Some(&introspection), &module)
+    let source = crate::save::saved_source(&st, Some(&introspection), &module, None)
         .expect("a module with only structural declarations regenerates");
 
     // Sections must appear (per design/int/session-persistence.md §1.3).
@@ -2658,7 +2644,7 @@ fn worker_cache_write_stamps_schema_version_and_round_trips_structural_decls() {
     let module = ModuleFullPath::from("user");
     let mut st = crate::code::SessionSymbolTable::new_with_params(module.clone());
     st.imports.push(ImportSpec {
-        module_path: "core".into(),
+        module: cranelisp_types::ModuleReference::Path("core".into()),
         alias: None,
         names: ImportNames::Glob,
         span: Span::new(0, 25),
@@ -2693,7 +2679,7 @@ fn worker_cache_write_stamps_schema_version_and_round_trips_structural_decls() {
         1,
         "structural decl `imports` must round-trip through the cache"
     );
-    assert_eq!(loaded.imports[0].module_path.as_ref(), "core");
+    assert_eq!(written_module(&loaded.imports[0].module), "core");
     assert_eq!(
         loaded.submodules.len(),
         1,
@@ -2786,31 +2772,31 @@ fn register_transitive_cached_imports_filters_synthetic_modules() {
     let span = Span::new(0, 1);
     let imports = vec![
         ImportSpec {
-            module_path: "primitives".into(),
+            module: cranelisp_types::ModuleReference::Path("primitives".into()),
             alias: None,
             names: ImportNames::Glob,
             span,
         },
         ImportSpec {
-            module_path: "macros".into(),
+            module: cranelisp_types::ModuleReference::Path("macros".into()),
             alias: None,
             names: ImportNames::Glob,
             span,
         },
         ImportSpec {
-            module_path: "prelude".into(),
+            module: cranelisp_types::ModuleReference::Path("prelude".into()),
             alias: None,
             names: ImportNames::Glob,
             span,
         },
         ImportSpec {
-            module_path: "platform.test-capture".into(),
+            module: cranelisp_types::ModuleReference::Path("platform.test-capture".into()),
             alias: None,
             names: ImportNames::Glob,
             span,
         },
         ImportSpec {
-            module_path: "definitely-not-a-real-module".into(),
+            module: cranelisp_types::ModuleReference::Path("definitely-not-a-real-module".into()),
             alias: None,
             names: ImportNames::Glob,
             span,
@@ -2825,7 +2811,7 @@ fn register_transitive_cached_imports_filters_synthetic_modules() {
     // `register_transitive_cached_imports` must keep the synthetic
     // module names + missing-file case as no-ops.
     for spec in &imports {
-        let dep_str = spec.module_path.as_ref();
+        let dep_str = written_module(&spec.module);
         let is_filtered = dep_str == "primitives"
             || dep_str == "macros"
             || dep_str.starts_with("platform.")
@@ -3048,7 +3034,7 @@ fn test_shared_state() -> crate::session_v4::SharedState {
     use std::sync::atomic::{AtomicBool, AtomicU32};
     crate::session_v4::SharedState {
         this: std::sync::Weak::new(),
-        pending_shell_rollbacks: Default::default(),
+        parked_shell_homes: Default::default(),
         scheduler: crate::scheduler::CompileScheduler::new(),
         project_root: std::path::PathBuf::new(),
         lib_dirs: Mutex::new(Vec::new()),
@@ -3065,6 +3051,7 @@ fn test_shared_state() -> crate::session_v4::SharedState {
         typecheck_products: dashmap::DashMap::new(),
         kept_dlls: Mutex::new(Vec::new()),
         owed_platform_releases: Default::default(),
+        platform_interfaces: Default::default(),
         introspection: Some(dashmap::DashMap::new()),
         importable_indices: crate::session_v4::ImportableIndices::default(),
         retained_code: Mutex::new(Vec::new()),
@@ -3181,6 +3168,7 @@ fn install_transaction_entry(
         DefnVariant {
             params: Vec::new(),
             body: Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("missing-local"),
                 span: Span::SYNTHETIC,
                 inferred_type: Some(Box::new(ty.clone())),
@@ -3632,7 +3620,7 @@ fn suppress_panic_banner_is_thread_local_and_raii_scoped() {
 // pins the bucket for one representative entry of every category the
 // formerly-independent sites covered, so a new
 // `DefKind` variant or a re-bucketing change is a one-site edit (Principle
-// 7) rather than the N-site drift that produced the S91 `__expr` bug.
+// 7) rather than the N-site drift that produced the S91 `(expression)` bug.
 #[test]
 fn classify_listing_entry_buckets_every_category() {
     use crate::session_v4::SymbolCategory;
@@ -3663,7 +3651,11 @@ fn classify_listing_entry_buckets_every_category() {
     let mac = crate::repl::test_support::install_macro_fixture(
         &mut table,
         "m",
-        Sexp::Symbol("m".to_string(), Span::SYNTHETIC),
+        Sexp::Symbol(
+            "m".to_string(),
+            Span::SYNTHETIC,
+            cranelisp_types::ReferenceScope::Enclosing,
+        ),
         Vec::new(),
         Visibility::Public,
     );
@@ -3712,7 +3704,7 @@ fn classify_listing_entry_buckets_every_category() {
         Decl::Trait(TraitRecord::new(
             TraitDeclInfo {
                 name: TraitName::from("Display"),
-                type_params: Vec::new(),
+                head: cranelisp_types::TraitHead::Plain,
                 methods: Vec::new(),
             },
             None,
@@ -4177,7 +4169,7 @@ fn declaring(
     table.imports = imports
         .iter()
         .map(|(target, names)| ImportSpec {
-            module_path: ModuleFullPath::from(*target),
+            module: cranelisp_types::ModuleReference::Path(ModuleFullPath::from(*target)),
             alias: None,
             names: names.clone(),
             span: Span::SYNTHETIC,
@@ -4186,7 +4178,7 @@ fn declaring(
     table.exports = exports
         .iter()
         .map(|target| cranelisp_types::ExportSpec {
-            module_path: ModuleFullPath::from(*target),
+            module: cranelisp_types::ModuleReference::Path(ModuleFullPath::from(*target)),
             alias: None,
             names: ImportNames::Glob,
             span: Span::SYNTHETIC,
@@ -4235,7 +4227,7 @@ fn publication_cycle_follows_the_prelude_edge_of_a_module_with_the_bit() {
     let x_with_bit = declaring("x", &[], &[]);
     assert_eq!(
         prelude_cycle_of(std::slice::from_ref(&x_with_bit), &["x"], &prelude).as_deref(),
-        Some("prelude -> x -> prelude")
+        Some("x -> prelude -> x")
     );
     let x_opted_out = declaring("x", &[NULL_IMPORT_OF_PRELUDE], &[]);
     assert_eq!(prelude_cycle_of(&[x_opted_out], &[], &prelude), None);
@@ -4455,7 +4447,7 @@ mod covered_set_at_planning {
 
     fn named_import(target: &str) -> ImportSpec {
         ImportSpec {
-            module_path: m(target),
+            module: cranelisp_types::ModuleReference::Path(m(target)),
             alias: None,
             names: ImportNames::Specific(vec![crate::imports::plain_entry("f")]),
             span: Span::SYNTHETIC,
@@ -5442,7 +5434,7 @@ mod covered_set_at_planning {
         shared.symbol_tables.insert(m("user"), user);
         let mut restored = crate::code::SessionSymbolTable::new_with_params(m("r"));
         restored.exports = vec![ExportSpec {
-            module_path: m("x"),
+            module: cranelisp_types::ModuleReference::Path(m("x")),
             alias: None,
             names: ImportNames::Glob,
             span: Span::SYNTHETIC,
@@ -5795,8 +5787,17 @@ fn session_linker_holds_every_symbol_group() {
         )
         .expect("platform fixture installs");
     let effect_ptr = dlsym_host_symbol as *const u8;
+    // Over a static slab, as a loaded platform's table is.
+    static SLAB: [std::sync::atomic::AtomicPtr<u8>; cranelisp_types::GOT_TABLE_SIZE] =
+        [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) };
+            cranelisp_types::GOT_TABLE_SIZE];
+    const EXPORT: &str = "__cranelisp_got_platform_fixture";
+    table.got = std::sync::Arc::new(cranelisp_types::GotTable::with_static_backing(
+        &SLAB,
+        EXPORT.into(),
+    ));
     table.got.store_slot(3, effect_ptr);
-    tables.insert(platform.clone(), table);
+    tables.insert(platform, table);
 
     let linker = session_linker(&tables).expect("linker builds");
     let intrinsic = &cranelisp_intrinsics::intrinsics_table()[0];
@@ -5807,16 +5808,48 @@ fn session_linker_holds_every_symbol_group() {
     );
     assert!(linker.get_symbol("sconcat").is_ok_and(|ptr| !ptr.is_null()));
     assert_eq!(linker.get_symbol("effect").ok(), Some(effect_ptr));
-    let got_name = cranelisp_types::got_data_symbol_name(&platform);
     assert_eq!(
-        linker.get_symbol(&got_name).ok(),
-        Some(tables.get(&platform).unwrap().got.base_ptr())
+        linker.get_symbol(EXPORT).ok(),
+        Some(SLAB.as_ptr().cast::<u8>())
     );
     assert!(
         linker
             .get_symbol("__cranelisp_unsupplied_host_extern__")
             .is_err(),
         "a name the host cannot supply is absent"
+    );
+}
+
+// spec: spec/08-modules.md §8.9.3 — GOT symbol encoding: the source module
+// `platform-x`, whose `-` escapes to `h`, and the platform `hx` each resolve
+// to their own GOT.
+#[test]
+fn session_linker_keeps_a_platform_like_name_and_a_platform_apart() {
+    static SLAB: [std::sync::atomic::AtomicPtr<u8>; cranelisp_types::GOT_TABLE_SIZE] =
+        [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) };
+            cranelisp_types::GOT_TABLE_SIZE];
+    const EXPORT: &str = "__cranelisp_got_platform_hx";
+    let tables = host_extern_tables();
+    let source = ModuleFullPath::from("platform-x");
+    let platform = ModuleFullPath::from("platform.hx");
+    let source_table = crate::code::SessionSymbolTable::new_with_params(source.clone());
+    let source_got = source_table.got.base_ptr();
+    let mut platform_table = crate::code::SessionSymbolTable::new_with_params(platform.clone());
+    platform_table.got = std::sync::Arc::new(cranelisp_types::GotTable::with_static_backing(
+        &SLAB,
+        EXPORT.into(),
+    ));
+    tables.insert(source, source_table);
+    tables.insert(platform, platform_table);
+
+    let linker = session_linker(&tables).expect("linker builds");
+    assert_eq!(
+        linker.get_symbol(EXPORT).ok(),
+        Some(SLAB.as_ptr().cast::<u8>())
+    );
+    assert_eq!(
+        linker.get_symbol("__cranelisp_got__u000070latform_hx").ok(),
+        Some(source_got)
     );
 }
 
@@ -5939,5 +5972,467 @@ fn publication_refuses_a_definition_beside_a_foreign_export_of_its_name() {
             outcome.expect("no export under `f`");
             assert!(published);
         }
+    }
+}
+
+/// A spec's module as written: its path, or `super`.
+fn written_module(reference: &cranelisp_types::ModuleReference) -> &str {
+    match reference {
+        cranelisp_types::ModuleReference::Path(path) => path.as_ref(),
+        cranelisp_types::ModuleReference::Parent(_) => "super",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The module-capacity diagnostic: the conversion
+// (`design/int/s130-src-defects.md` §5.2, §5.6 cells 1 and 2).
+// ---------------------------------------------------------------------------
+
+fn capacity_exhaustion(module: &str, definition: &str) -> cranelisp_types::GotExhausted {
+    exhaustion_for_test(module, definition)
+}
+
+// spec: repl/spec/05-error-presentation.md §5.1 — a capacity refusal is not a type error.
+#[test]
+fn capacity_check_error_folds_to_the_capacity_variant() {
+    let exhausted = capacity_exhaustion("proj.widget", "overflow");
+    let error = check_error_to_cranelisp_error(cranelisp_typecheck::CheckError::ModuleCapacity(
+        exhausted.clone(),
+    ));
+    let CranelispError::ModuleCapacity {
+        exhausted: folded, ..
+    } = &error
+    else {
+        panic!("expected the capacity variant, got {error:?}");
+    };
+    assert_eq!(folded, &exhausted);
+    let rendered = error.to_string();
+    assert!(
+        !rendered.contains("type error") && !rendered.contains("unknown CheckError"),
+        "{rendered}"
+    );
+}
+
+// spec: repl/spec/05-error-presentation.md §5.1 — only a failed mint is a capacity refusal.
+#[test]
+fn publication_error_keeps_an_exhaustion_and_nothing_else() {
+    let exhausted = capacity_exhaustion("m", "f");
+    let mint = cranelisp_types::LifecycleError::SlotMint(
+        cranelisp_types::SlotMintError::Exhausted(exhausted.clone()),
+    );
+    assert!(matches!(
+        publication_error(mint),
+        CranelispError::ModuleCapacity { exhausted: e, .. } if e == exhausted
+    ));
+    let other = cranelisp_types::LifecycleError::MissingBinding {
+        symbol: Symbol::from("f"),
+    };
+    assert!(matches!(
+        publication_error(other),
+        CranelispError::ModuleError { .. }
+    ));
+}
+
+// spec: repl/spec/05-error-presentation.md §5.1 — a staging past a full live
+// table is refused for capacity, naming the staged key.
+#[test]
+fn commit_past_a_full_live_table_is_a_capacity_refusal_naming_the_staged_key() {
+    let module = ModuleFullPath::from("user");
+    let mut live = crate::code::SessionSymbolTable::new_with_params(module.clone());
+    for index in 0..cranelisp_types::GOT_TABLE_SIZE {
+        install_body_fixture(
+            &mut live,
+            format!("f{index}"),
+            CallableOrigin::Plain,
+            None,
+            index,
+        );
+    }
+    let symbol_tables = dashmap::DashMap::new();
+    symbol_tables.insert(module.clone(), live);
+    let mut staging = crate::code::SessionSymbolTable::new_with_params(module.clone());
+    install_body_fixture(&mut staging, "overflow", CallableOrigin::Plain, None, 0);
+
+    let error = commit_staging_to_live(&symbol_tables, &module, staging, None)
+        .expect_err("a full table refuses a new slot");
+    let CranelispError::ModuleCapacity { exhausted, .. } = &error else {
+        panic!("expected the capacity variant, not a module error: {error:?}");
+    };
+    assert_eq!(exhausted.module, module);
+    assert_eq!(exhausted.definition, Symbol::from("overflow"));
+}
+
+// ---------------------------------------------------------------------------
+// One attempt in flight per module (`design/int/int.md` §7.1, rule 6;
+// `design/int/s130-src-defects.md` §1.5 item 7). A pool pass is held at the
+// typecheck hook while its module is re-registered or held for a rebuild.
+// ---------------------------------------------------------------------------
+
+/// A session whose one priority worker runs `m`'s pass; `m`'s first pass is
+/// held at the typecheck hook until `release` is sent.
+struct HeldPass {
+    session: crate::session_v4::CompilerSession,
+    module: ModuleFullPath,
+    held: std::sync::Arc<std::sync::Barrier>,
+    release: std::sync::mpsc::Sender<()>,
+    _root: tempfile::TempDir,
+}
+
+fn held_pass(first_source: &str) -> HeldPass {
+    use crate::session_v4::{CompilerSession, RunMode, SessionSettings};
+    use cranelisp_types::CodegenBehaviour;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
+    let root = tempfile::tempdir().unwrap();
+    let session = CompilerSession::new(
+        SessionSettings {
+            no_color: true,
+            no_cache: true,
+            codegen_behaviour: CodegenBehaviour::InMemoryAndObject,
+            priority_workers: 1,
+            nice_workers: 0,
+            run_mode: RunMode::Run,
+        },
+        root.path().to_path_buf(),
+        "main",
+    )
+    .unwrap();
+    let module = ModuleFullPath::from("m");
+    let held = Arc::new(Barrier::new(2));
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Mutex::new(released);
+    let first = AtomicBool::new(true);
+    let (target, reached) = (module.clone(), Arc::clone(&held));
+    *BEFORE_TYPECHECK_WORK.lock().unwrap() = Some(Arc::new(move |m: &ModuleFullPath| {
+        if *m == target && first.swap(false, Ordering::SeqCst) {
+            reached.wait();
+            let _ = released.lock().unwrap().recv();
+        }
+    }));
+    cranelisp_types::ensure_module_exists(&session.shared.symbol_tables, &module);
+    session.shared.scheduler.register_module(
+        module.clone(),
+        Arc::from(cranelisp_frontend::parse(first_source).unwrap()),
+        false,
+    );
+    held.wait();
+    HeldPass {
+        session,
+        module,
+        held,
+        release,
+        _root: root,
+    }
+}
+
+impl Drop for HeldPass {
+    fn drop(&mut self) {
+        *BEFORE_TYPECHECK_WORK.lock().unwrap() = None;
+        let _ = self.release.send(());
+        let _ = &self.held;
+        self.session.shutdown();
+    }
+}
+
+fn source_of(text: &str) -> std::sync::Arc<[Sexp]> {
+    std::sync::Arc::from(cranelisp_frontend::parse(text).unwrap())
+}
+
+const FAILING_PASS: &str = "(defn bad [] (primitives/add-i64 true 1))";
+const NEWER_VERSION: &str = "(defn good [] 1)";
+
+// spec: repl/spec/14-file-watching.md §14.2, §14.3; design/int/int.md §7.1
+// rule 6 — row K1: a superseded pass runs to its end, publishes nothing,
+// records nothing and reports no error, and its replacement starts only after
+// its end report.
+#[test]
+fn a_superseded_pass_runs_to_its_end_and_its_replacement_starts_after_it() {
+    let held = held_pass(FAILING_PASS);
+    let scheduler = &held.session.shared.scheduler;
+    let m = &held.module;
+    assert!(scheduler.re_register_module(m, source_of(NEWER_VERSION)));
+    assert!(
+        !scheduler.is_queued(m),
+        "the newer version was dispatched beside the running pass"
+    );
+    held.release.send(()).unwrap();
+    scheduler
+        .wait_module_inmem_complete_blocking(m)
+        .expect("the newer version completes");
+    assert!(!scheduler.is_failed(m), "the superseded error was recorded");
+    assert!(scheduler.module_failure(m).is_none());
+    assert!(scheduler.failure_dependencies(m).is_empty());
+    let table = held.session.shared.symbol_tables.get(m).unwrap();
+    assert!(table.get("good").is_some(), "the newer version published");
+    assert!(table.get("bad").is_none(), "the superseded pass published");
+}
+
+// spec: design/int/int.md §7.1 rules 5 and 6 — row K3: the rebuild's hold
+// draws the registration before it waits, and returns only after the held
+// pass's end report; the rebuild then reports its own outcome.
+#[test]
+fn the_rebuilds_hold_registers_first_and_returns_after_the_held_pass_ends() {
+    let held = held_pass(FAILING_PASS);
+    let shared = std::sync::Arc::clone(&held.session.shared);
+    let m = held.module.clone();
+    let before = shared.scheduler.registration_of(&m).unwrap();
+    let (done, holding) = std::sync::mpsc::channel();
+    let hold = {
+        let (shared, m) = (std::sync::Arc::clone(&shared), m.clone());
+        std::thread::spawn(move || {
+            let registration = shared.scheduler.hold_for_rebuild(&m);
+            done.send(registration).unwrap();
+        })
+    };
+    // The hold registers at once, and waits for the running pass.
+    let mut drawn = before;
+    for _ in 0..200 {
+        drawn = shared.scheduler.registration_of(&m).unwrap();
+        if drawn != before {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_ne!(drawn, before, "the hold did not register before it waited");
+    assert!(
+        holding
+            .recv_timeout(std::time::Duration::from_millis(200))
+            .is_err(),
+        "the hold returned while the superseded pass still ran"
+    );
+    held.release.send(()).unwrap();
+    let registration = holding.recv().unwrap();
+    hold.join().unwrap();
+    assert_eq!(registration, drawn);
+    assert!(
+        !shared.scheduler.is_failed(&m),
+        "the held pass's error counted"
+    );
+    assert!(shared.scheduler.release_rebuild(
+        &m,
+        registration,
+        crate::scheduler::SourceContinuation::source(source_of(NEWER_VERSION)),
+    ));
+    shared
+        .scheduler
+        .wait_module_inmem_complete_blocking(&m)
+        .expect("the rebuild reports its own outcome");
+    assert!(!shared.scheduler.is_failed(&m));
+}
+
+// spec: design/int/int.md §7.1 rule 6 — row K4, negative: an unsuperseded
+// pass publishes as today, and fails as today.
+#[test]
+fn an_unsuperseded_pass_publishes_or_fails_as_its_own() {
+    let held = held_pass(NEWER_VERSION);
+    held.release.send(()).unwrap();
+    let scheduler = &held.session.shared.scheduler;
+    scheduler
+        .wait_module_inmem_complete_blocking(&held.module)
+        .unwrap();
+    assert!(
+        held.session
+            .shared
+            .symbol_tables
+            .get(&held.module)
+            .unwrap()
+            .get("good")
+            .is_some()
+    );
+    drop(held);
+
+    let held = held_pass(FAILING_PASS);
+    held.release.send(()).unwrap();
+    let scheduler = &held.session.shared.scheduler;
+    let _ = scheduler.wait_module_inmem_complete_blocking(&held.module);
+    assert!(scheduler.is_failed(&held.module), "its own error counts");
+}
+
+/// A REPL session over a fresh temporary project, with one pool worker.
+fn capacity_session(root: &std::path::Path) -> crate::session_v4::CompilerSession {
+    let mut s = crate::session_v4::CompilerSession::new(
+        crate::session_v4::SessionSettings {
+            no_color: true,
+            no_cache: true,
+            codegen_behaviour: cranelisp_types::CodegenBehaviour::InMemoryAndObject,
+            priority_workers: 1,
+            nice_workers: 0,
+            run_mode: crate::session_v4::RunMode::Repl,
+        },
+        root.to_path_buf(),
+        "user",
+    )
+    .expect("test session bootstrap");
+    s.set_lib_dirs(Vec::new());
+    s
+}
+
+// spec: repl/spec/05-error-presentation.md §5.1; design/int/s130-src-defects.md
+// §5.6 cell 9 (a), the publication route — a `defmacro` entered into a full
+// live table is refused for capacity when its checkpoint publishes, located
+// at the `defmacro` by the one-authored-form rule, not as an invalid macro
+// clause. The checkpoint's own installs are row (b), in `macro_clause.rs`.
+#[test]
+fn a_macro_checkpoint_published_into_a_full_table_is_a_capacity_refusal_at_its_form() {
+    let root = tempfile::tempdir().unwrap();
+    let mut s = capacity_session(root.path());
+    let module = ModuleFullPath::from("user");
+    let mut live = crate::code::SessionSymbolTable::new_with_params(module.clone());
+    for index in 0..cranelisp_types::GOT_TABLE_SIZE {
+        install_body_fixture(
+            &mut live,
+            format!("f{index}"),
+            CallableOrigin::Plain,
+            None,
+            index,
+        );
+    }
+    s.shared.symbol_tables.insert(module, live);
+    let input = "(defmacro mm [] (macros/SexpInt 1))";
+    let Err(error) = s.eval(input) else {
+        panic!("a full table refuses the macro's clause");
+    };
+    let CranelispError::ModuleCapacity { location, .. } = &error else {
+        panic!("expected the capacity variant: {error:?}");
+    };
+    assert_eq!(
+        (location.span.start, location.span.end),
+        (0, input.len() as u32),
+        "located at the `defmacro`"
+    );
+    assert!(
+        !error.to_string().contains("invalid macro clause"),
+        "{error}"
+    );
+    s.shutdown();
+}
+
+/// Fill `module`'s live table with plain bodies until a slot mint is refused.
+fn fill_to_capacity(s: &crate::session_v4::CompilerSession, module: &ModuleFullPath) {
+    let mut live = s.shared.symbol_tables.get_mut(module).expect("live table");
+    for index in 0.. {
+        let variant = trivial_variant();
+        let body = cranelisp_types::test_support::lenient_from_expr(
+            &variant.body,
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+        );
+        let view = cranelisp_types::MonoDefnVariant {
+            name: Symbol::from(format!("fill{index}")),
+            params: Vec::new(),
+            body,
+            span: variant.span,
+            mode_summary: None,
+        };
+        let installed = live.install_concrete(
+            Symbol::from(format!("fill{index}")),
+            synthetic_scheme(),
+            Vec::new(),
+            None,
+            0,
+            CallableOrigin::Plain,
+            Realization::Body { view, code: None },
+            Some(variant),
+            Vec::new(),
+            Visibility::Public,
+        );
+        if installed.is_err() {
+            return;
+        }
+        // A filler has a recorded source, so the backing file regenerates.
+        if let Some(introspection) = s.shared.introspection.as_ref() {
+            let source = format!("(defn fill{index} [] 0)");
+            let mut entry = introspection
+                .entry(FQSymbol {
+                    module: module.clone(),
+                    symbol: Symbol::from(format!("fill{index}")),
+                })
+                .or_default();
+            entry.sexp = cranelisp_frontend::parse(&source)
+                .ok()
+                .map(|mut f| f.remove(0));
+            entry.source = Some(source);
+        }
+    }
+}
+
+// spec: spec/05-definitions.md §5.13.2; repl/spec/05-error-presentation.md
+// §5.1; design/int/s130-src-defects.md §11.3 (*A restore that fails*, the
+// capacity path), §11.5 row 7 — a table one retirement short of capacity
+// holds a two-clause macro; a `begin` redefines it with one clause and then
+// fails. The restore of the two-clause prior needs a fresh slot and is
+// refused for capacity: reported after the stop's error, at the prior's
+// form, and the one-clause macro stays recorded and is saved.
+#[test]
+fn a_restore_refused_by_capacity_is_reported_after_the_stop() {
+    let root = tempfile::tempdir().unwrap();
+    let mut s = capacity_session(root.path());
+    let module = ModuleFullPath::from("user");
+    let prior = "(defmacro m ([] (macros/SexpInt 1)) ([x] (macros/SexpInt 2)))";
+    assert!(s.eval(prior).is_ok(), "the two-clause prior publishes");
+    fill_to_capacity(&s, &module);
+    let Err(error) =
+        s.eval("(begin (primitives/add-i64 true 1) (defmacro m [] (macros/SexpInt 9)))")
+    else {
+        panic!("the begin stops");
+    };
+    let text = error.to_string();
+    let stop = text.find("Bool").expect("the stop's error is reported");
+    let capacity = text
+        .find("has no free slot")
+        .unwrap_or_else(|| panic!("the restore's refusal is a capacity refusal: {text}"));
+    assert!(stop < capacity, "the stop's error comes first: {text}");
+    let restore = &text[capacity..];
+    assert!(
+        !text.contains("invalid macro clause"),
+        "the restore's refusal: {text}"
+    );
+    let location = format!("{}..{}", 0, prior.len());
+    assert!(
+        text[stop..].contains(&location) && !restore.is_empty(),
+        "located at the prior's form ({location}): {text}"
+    );
+    let m = FQSymbol {
+        module: module.clone(),
+        symbol: Symbol::from("m"),
+    };
+    assert!(
+        s.turn_record.installed().contains(&m),
+        "the one-clause macro stays recorded"
+    );
+    let saved = std::fs::read_to_string(root.path().join("user.cl")).unwrap_or_default();
+    assert!(
+        saved.contains("(macros/SexpInt 9)"),
+        "the regenerated file holds the one-clause macro:\n{saved}"
+    );
+    // The table is full, so `(m)`'s own expression cannot be given a slot:
+    // the live binding is read instead.
+    let clauses = s.shared.symbol_tables.get(&module).and_then(|table| {
+        match table.get("m").map(|binding| &binding.declaration) {
+            Some(cranelisp_types::Decl::Macro(declaration)) => Some(declaration.clauses.len()),
+            _ => None,
+        }
+    });
+    assert_eq!(clauses, Some(1), "the one-clause macro stays live");
+    s.shutdown();
+}
+
+// spec: repl/spec/17a-agent-language-awareness.md §17.19 — IX2
+// (`design/int/s130-src-defects.md` §41): one predicate leaves out the names
+// the compiler makes, a macro clause's among them, and no name a program can
+// write, `__x` and `macro-clause` among them.
+#[test]
+fn the_listing_predicate_leaves_out_compiler_names_and_no_program_name() {
+    for compiler in [
+        cranelisp_types::macro_clause_name("m", 0).to_string(),
+        cranelisp_types::macro_clause_name("helper", 2).to_string(),
+        cranelisp_types::EXPRESSION_WRAPPER.to_string(),
+        "f$Int".to_string(),
+    ] {
+        assert!(is_internal_listing_name(&compiler), "{compiler}");
+    }
+    for program in ["__x", "__macro_m", "macro-clause", "m", "macro"] {
+        assert!(!is_internal_listing_name(program), "{program}");
     }
 }

@@ -14,7 +14,11 @@
 
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-use crate::GOT_TABLE_SIZE;
+use crate::{GOT_TABLE_SIZE, LinkerSymbol};
+
+/// What every module's GOT data symbol begins with. The cache linker
+/// recognises a GOT atom by it.
+pub(crate) const GOT_SYMBOL_PREFIX: &str = "__cranelisp_got_";
 
 /// Shared GOT table: array of atomic function pointers.
 ///
@@ -26,16 +30,15 @@ use crate::GOT_TABLE_SIZE;
 /// # Backing (heap vs. static)
 ///
 /// The default constructor [`GotTable::new`] owns a heap-allocated boxed array
-/// — the model for every user/stdlib module's per-module GOT. The synthetic
-/// `primitives` module is the one exception: its GOT must be addressable as a
-/// **link-time symbol** (`__cranelisp_got_primitives`) so that `--link`-mode
-/// binaries can resolve the GOT-indirect extern-primitive dispatch that
-/// `apply.rs` emits in every mode. A heap address can never be a link symbol,
-/// so `cranelisp-primitives` supplies a `&'static` writable slab exported under
-/// the canonical name and constructs its `GotTable` OVER it via
-/// [`GotTable::with_static_backing`]. The two backings are otherwise behaviourally
-/// identical — both expose the same `[AtomicPtr<u8>; GOT_TABLE_SIZE]` slot array
-/// via [`base_ptr`](GotTable::base_ptr), [`store_slot`](GotTable::store_slot),
+/// — the model for every source module's per-module GOT. A module whose GOT
+/// must be a **link-time symbol** supplies a `&'static` writable slab it
+/// exports, and the table is built OVER it with
+/// [`GotTable::with_static_backing`]: `cranelisp-primitives`
+/// (`__cranelisp_got_primitives`) and each loaded platform
+/// (`__cranelisp_got_platform_<name>`). A heap address can never be a link
+/// symbol. The two backings are otherwise behaviourally identical — both
+/// expose the same `[AtomicPtr<u8>; GOT_TABLE_SIZE]` slot array via
+/// [`base_ptr`](GotTable::base_ptr), [`store_slot`](GotTable::store_slot),
 /// and [`load_slot`](GotTable::load_slot).
 pub struct GotTable {
     backing: GotBacking,
@@ -45,11 +48,13 @@ pub struct GotTable {
 enum GotBacking {
     /// Heap-owned boxed array — the default per-module model.
     Heap(Box<[AtomicPtr<u8>; GOT_TABLE_SIZE]>),
-    /// Caller-supplied `'static` slab — the `primitives` model. The caller
-    /// guarantees the reference is `'static`, has exactly `GOT_TABLE_SIZE`
-    /// slots, and lives in a writable section (the trace GOT copy-swap writes
-    /// into it via `memcpy`). See [`GotTable::with_static_backing`].
-    Static(&'static [AtomicPtr<u8>; GOT_TABLE_SIZE]),
+    /// Caller-supplied `'static` slab with the link symbol it is exported
+    /// under: a slab has no table without its name. See
+    /// [`GotTable::with_static_backing`].
+    Static {
+        slab: &'static [AtomicPtr<u8>; GOT_TABLE_SIZE],
+        exported_as: LinkerSymbol,
+    },
 }
 
 impl GotBacking {
@@ -57,7 +62,7 @@ impl GotBacking {
     fn slots(&self) -> &[AtomicPtr<u8>; GOT_TABLE_SIZE] {
         match self {
             GotBacking::Heap(b) => b,
-            GotBacking::Static(s) => s,
+            GotBacking::Static { slab, .. } => slab,
         }
     }
 }
@@ -85,18 +90,20 @@ impl GotTable {
     }
 
     /// Construct a `GotTable` over a caller-supplied `'static` slot array
-    /// instead of a heap allocation.
+    /// that is exported as the link symbol `exported_as`.
     ///
-    /// This is the construction path for the synthetic `primitives` module's
-    /// GOT. The `primitives` GOT must be a
-    /// **link-time symbol** (`__cranelisp_got_primitives`) so `--link`-mode
-    /// binaries can resolve the GOT-indirect extern-primitive dispatch
-    /// `apply.rs` emits uniformly in all modes — a heap address cannot be a
-    /// link symbol. `cranelisp-primitives` therefore exports a writable static
-    /// slab under the canonical name and builds its `GotTable` over it.
+    /// This is the construction path for a GOT that linked code resolves by
+    /// name: the `primitives` module's, and each loaded platform's. The table
+    /// answers `exported_as` as its module's GOT symbol
+    /// ([`SymbolTable::got_data_symbol`](crate::SymbolTable::got_data_symbol)),
+    /// so emitted references and the export agree by construction.
     ///
     /// # Contract — the caller guarantees:
     ///
+    /// - **`exported_as` is the slab's export**: the name it wrote in the
+    ///   slab's `export_name`, or looked the slab up by. It begins
+    ///   `__cranelisp_got_`, the prefix by which the cache linker recognises
+    ///   a GOT atom so that an object's own slab never shadows the live one.
     /// - **`'static`**: the slab outlives every `GotTable` built over it (and
     ///   every JIT/linked-code reader of `base_ptr()`). A process-lifetime
     ///   `static` satisfies this trivially.
@@ -112,9 +119,25 @@ impl GotTable {
     ///   static slab (the slab IS the module's one GOT — the "one GOT per module,
     ///   base address stable for lifetime" invariant). `cranelisp-primitives`
     ///   builds exactly one, inside `PRIMITIVES_TABLE`'s `LazyLock`.
-    pub fn with_static_backing(slab: &'static [AtomicPtr<u8>; GOT_TABLE_SIZE]) -> Self {
+    pub fn with_static_backing(
+        slab: &'static [AtomicPtr<u8>; GOT_TABLE_SIZE],
+        exported_as: LinkerSymbol,
+    ) -> Self {
+        debug_assert!(
+            exported_as.as_ref().starts_with(GOT_SYMBOL_PREFIX),
+            "a GOT export begins {GOT_SYMBOL_PREFIX}: {exported_as}"
+        );
         GotTable {
-            backing: GotBacking::Static(slab),
+            backing: GotBacking::Static { slab, exported_as },
+        }
+    }
+
+    /// The link symbol this table's slab is exported under; `None` for a
+    /// heap table, whose symbol is the escape of its module's path.
+    pub(crate) fn exported_as(&self) -> Option<&LinkerSymbol> {
+        match &self.backing {
+            GotBacking::Heap(_) => None,
+            GotBacking::Static { exported_as, .. } => Some(exported_as),
         }
     }
 

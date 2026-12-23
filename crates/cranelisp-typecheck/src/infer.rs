@@ -4,8 +4,8 @@
 //! 10-40 lines, independently testable. Addresses audit HIGH-1 (monolithic infer_expr).
 
 use cranelisp_types::{
-    ApplyRef, Binding, CallableOrigin, CranelispError, Decl, ErrorLocation, Expr, FQSymbol, Life,
-    MatchArm, Pattern, ResolvedCall, Span, Symbol, TemplateKind, Type, TypeExpr, VarRef,
+    ApplyRef, Binding, CallableOrigin, CranelispError, Decl, ErrorLocation, Expr, FQSymbol,
+    MatchArm, Pattern, ResolvedCall, Span, Symbol, TraitBound, Type, TypeExpr, VarRef,
 };
 
 use crate::checker::{CheckState, TypeCheckEnv};
@@ -49,6 +49,34 @@ fn located(error: cranelisp_types::ResolveError, span: Span) -> CranelispError {
     }
 }
 
+/// A family's clauses as `CheckState::overloads` holds them, by label and
+/// arity.
+type OverloadKeys = Vec<(Symbol, usize)>;
+/// A family's clauses as `CheckState::resolved_overloads` holds them.
+type OverloadClauses = Vec<(Vec<Type>, Type, Symbol)>;
+
+/// A published family's clauses as a check's state holds them, each under its
+/// private label.
+fn overload_group<C: cranelisp_types::CodeStore>(
+    name: &Symbol,
+    declaration: &cranelisp_types::OverloadedCallable<C>,
+) -> (OverloadKeys, OverloadClauses) {
+    declaration
+        .arms
+        .iter()
+        .filter_map(|arm| {
+            let Type::Fn(params, result) = &arm.callable.scheme.ty else {
+                return None;
+            };
+            let label = Symbol::from(format!("{name}__arm{}", arm.id.ordinal()));
+            Some((
+                (label.clone(), params.len()),
+                (params.clone(), (**result).clone(), label),
+            ))
+        })
+        .unzip()
+}
+
 impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEnv<'_, C, L> {
     /// Infer the type of an expression. Main dispatch method.
     pub(crate) fn infer_expr(
@@ -60,7 +88,9 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             Expr::IntLit { span, .. } => self.infer_int_lit(state, *span),
             Expr::FloatLit { span, .. } => self.infer_float_lit(state, *span),
             Expr::BoolLit { span, .. } => self.infer_bool_lit(state, *span),
-            Expr::Var { name, span, .. } => self.infer_var(state, name, *span),
+            Expr::Var {
+                name, span, scope, ..
+            } => self.infer_var(state, name, scope, *span),
             Expr::Let {
                 bindings,
                 body,
@@ -257,7 +287,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             module: type_name.module.clone(),
             symbol: storage_key,
         };
-        Ok((fq_ctor, self.instantiate(state, &scheme)))
+        Ok((fq_ctor, self.instantiate(state, &scheme, span)))
     }
 
     // --- Per-variant inference methods ---
@@ -286,13 +316,15 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         &self,
         state: &mut CheckState,
         name: &Symbol,
+        scope: &cranelisp_types::ReferenceScope,
         span: Span,
     ) -> Result<Type, CranelispError> {
         // How the spelling is checked is decided once, before any read
         // (`TypeCheckEnv::normalize_self_qualified`); only its `is_local`
-        // consults the environment.
+        // consults the environment. A reference a macro template wrote is read
+        // at its module (typecheck §3.10).
         let written: &str = name.as_ref();
-        let spelling = self.normalize_self_qualified(state, written);
+        let spelling = self.normalize_self_qualified(state, written, scope);
         let name: &str = spelling.name();
         let undefined = || CranelispError::TypeError {
             message: format!("undefined variable: {name}"),
@@ -356,6 +388,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // accessors §5.2.6).
         if scheme.is_none()
             && dotted_member.is_none()
+            && spelling.referring_module().is_none()
             && self
                 .scope_resolve_candidates(state, name, span)
                 .is_ok_and(|candidates| candidates.len() > 1)
@@ -401,7 +434,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // LOCAL closure, never wrong-reject as "multi-sig cannot be used as a value".
         if !state.in_call_position
             && spelling.resolves_to_carrier_identity(state)
-            && let Some(entry) = self.resolve_entry_scoped(state, name)
+            && let Some(entry) = self.entry_for_spelling(state, spelling, span)
             && matches!(entry.declaration, Decl::Overloaded(_))
         {
             return Err(CranelispError::TypeError {
@@ -418,7 +451,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // Don't instantiate special forms -- they are not callable as values.
         // Per S69 Submission 36: special forms live on `ModuleEntry::SpecialForm`,
         // not as a `DefKind` discriminator.
-        {
+        if spelling.referring_module().is_none() {
             let r = self.current_symbol_table(state);
             let v = r.view();
             if let Some(Binding {
@@ -450,16 +483,13 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // inference (the closure's own scheme — indirect value, no carrier).
         if !state.in_call_position
             && spelling.resolves_to_carrier_identity(state)
-            && let Some(entry) = self.resolve_entry_scoped(state, name)
-            && entry.callable().is_some_and(|callable| {
-                matches!(
-                    callable.arm.life,
-                    Life::Template {
-                        kind: TemplateKind::Constrained(_),
-                        ..
-                    }
-                )
-            })
+            && let Some(entry) = self.entry_for_spelling(state, spelling, span)
+            // The scheme, not the lifecycle: a same-cluster definition is
+            // still declared when its users are checked, and its written-back
+            // scheme already carries its constraints (`determine_fn_state`).
+            && entry
+                .callable()
+                .is_some_and(|callable| !callable.arm.scheme.constraints.is_empty())
         {
             return Err(CranelispError::TypeError {
                 message: format!(
@@ -487,18 +517,25 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         if let Some((fq, _)) = dotted_member {
             // A dotted `Type.member` reference is a table reference — its typed
             // verdict is `VarRef::Global` with the canonical member storage FQ.
-            state
-                .method_resolutions
-                .var_refs
-                .insert(span, VarRef::Global(fq));
+            self.record_global_reference(state, span, fq);
         } else {
             self.record_reference_target(state, spelling, span);
         }
-        self.refuse_qualified_local_verdict(state, written, span)?;
+        self.refuse_qualified_local_verdict(state, written, scope, span)?;
 
-        let ty = self.instantiate(state, &scheme);
+        let ty = if local {
+            self.instantiate(state, &scheme, span)
+        } else {
+            self.instantiate_use(state, &scheme, span)
+        };
         let resolved = self.apply_subst(state, &ty);
         self.record_expr_type(state, span, resolved.clone());
+        // A local bound to a partial application keeps its callee's
+        // variables in a default's reading, so the call's later arguments
+        // meet them as in one step (traits §2, "One reading").
+        if local && state.reading.is_some() && matches!(ty, Type::Fn(..)) {
+            return Ok(ty);
+        }
         Ok(resolved)
     }
 
@@ -722,17 +759,43 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // aborts the whole `check_forms` call and the enclosing `check_defn_body`
         // restores its own saved scope), but the asymmetry is a trap for any
         // future continue-after-form-error mode, so it is made structural here.
+        // Each parameter resolves through the one parameter-annotation path; a
+        // bound it writes is declared for the lambda's body and held rigid
+        // only while that body is inferred (inference §4.6).
+        let mut made_rigid = Vec::new();
         let param_result = (|| -> Result<Vec<Type>, CranelispError> {
             let mut param_types = Vec::new();
             for (param_name, annotation) in params.iter() {
                 let param_ty = if let Some(annotation) = annotation {
-                    self.resolve_annotation_type_expr_in_module(
-                        annotation,
-                        &mut var_map,
-                        &state.current_module,
-                        span,
-                    )
-                    .map_err(|failure| failure.into_form_error(state))?
+                    let annotation =
+                        self.resolve_param_annotation(state, annotation, &mut var_map, None, span)?;
+                    for (subject, bound) in annotation.bounds {
+                        let subject_name = if annotation.ty == Type::Var(subject) {
+                            crate::program::BoundSubject::Parameter(param_name.clone())
+                        } else {
+                            let written = var_map
+                                .iter()
+                                .find(|(_, id)| **id == subject)
+                                .map(|(name, _)| name.clone())
+                                .unwrap_or_else(|| param_name.clone());
+                            crate::program::BoundSubject::WrittenVariable(written)
+                        };
+                        state.active_constraints.add(subject, bound.clone(), span);
+                        if state.body_frame.rigid_vars.insert(subject) {
+                            made_rigid.push(subject);
+                        }
+                        state
+                            .recorded_bounds
+                            .push(crate::program::RecordedBound::Lambda(
+                                crate::program::DeclaredBound {
+                                    subject,
+                                    subject_name,
+                                    bound,
+                                },
+                                span,
+                            ));
+                    }
+                    annotation.ty
                 } else {
                     self.fresh_var()
                 };
@@ -761,6 +824,10 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // Symmetric env-frame teardown — pop the frame pushed above on both the
         // Ok and Err paths (the 0595-item-2 hardening).
         self.pop_scope(state);
+        for subject in &made_rigid {
+            state.body_frame.rigid_vars.remove(subject);
+        }
+        state.hold_rigid_in(body, &made_rigid.into_iter().collect());
         result
     }
 
@@ -783,16 +850,17 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         if state.overloads.contains_key(name) {
             return;
         }
-        let Some((entry, home)) = self.resolve_terminal_entry_scoped(state, name.as_ref()) else {
+        let Some(resolved) = self.resolve_terminal_fq_scoped(state, name.as_ref()) else {
             return;
         };
+        let (entry, home) = (resolved.entry, resolved.canonical);
         // A terminal in the current module — bare, or an own-module spelling
         // the qualified chain resolved to the local home — is the ordinary
         // registration path's. An own-module spelling with no local home
         // reaches only an export, whose foreign home is rehydrated like `m/f`.
         // Under a resolution-scope switch the key is canonical already
         // (`scoped_overload_key`), so this path never sees it.
-        if home == state.current_module {
+        if home.module == state.current_module {
             return;
         }
         if let Decl::Overloaded(declaration) = &entry.declaration {
@@ -810,7 +878,9 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         spelling: crate::checker::ValueSpelling<'_>,
     ) -> Option<Symbol> {
         let local = spelling.is_local(state);
-        let key = if state.current_module != *state.write_module() && !local {
+        let key = if let Some(referring) = spelling.referring_module() {
+            self.canonical_overload_key(state, referring, spelling.name())
+        } else if state.current_module != *state.write_module() && !local {
             self.scoped_overload_key(state, spelling.name())
         } else {
             Some(Symbol::from(spelling.name()))
@@ -868,6 +938,11 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                         .collect(),
                 )
             }
+            Ok(FreeValueTerminals::Candidates(candidates))
+                if spelling.referring_module().is_some() =>
+            {
+                self.classify_scoped_value(state, spelling, candidates)
+            }
             Ok(FreeValueTerminals::Candidates(_)) => {
                 match self.lookup_declared(state, spelling.name()) {
                     Err(error) => FreeValue::Refused(located(error, span)),
@@ -878,6 +953,88 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 }
             }
         }
+    }
+
+    /// A `Scoped` spelling's one answer at its module, or none (typecheck
+    /// §3.10): its declared scheme, an overload family the call gate takes,
+    /// otherwise, for a qualified spelling, the qualified walk's gap taken from
+    /// the referring module (§7.3), or undefined. The current module is never
+    /// tried.
+    fn classify_scoped_value(
+        &self,
+        state: &mut CheckState,
+        spelling: crate::checker::ValueSpelling<'_>,
+        candidates: Vec<cranelisp_types::Resolved<C>>,
+    ) -> FreeValue<C> {
+        if let [resolved] = candidates.as_slice() {
+            if let Some(scheme) = crate::candidate_selection::single_value_scheme(&resolved.entry) {
+                return FreeValue::Declared(scheme.clone());
+            }
+            if self.is_overload_family(state, spelling) {
+                return FreeValue::Family;
+            }
+            return FreeValue::Undefined;
+        }
+        let referring = spelling.referring_module().expect("a scoped spelling");
+        let gap = self
+            .resolve_qualified_walk(
+                state,
+                &cranelisp_types::ReferenceScope::Module(referring.clone()),
+                spelling.name(),
+                |_| None::<()>,
+            )
+            .ok()
+            .flatten()
+            .and_then(|(_, gap)| gap);
+        match gap {
+            Some(gap) => FreeValue::Gap(gap),
+            None => FreeValue::Undefined,
+        }
+    }
+
+    /// The terminal entry a value spelling names, read where the spelling is
+    /// read: a `Scoped` spelling at its module.
+    fn entry_for_spelling(
+        &self,
+        state: &CheckState,
+        spelling: crate::checker::ValueSpelling<'_>,
+        span: Span,
+    ) -> Option<Binding<C>> {
+        match spelling.referring_module() {
+            Some(_) => self
+                .resolve_spelling(state, spelling, span)
+                .ok()
+                .map(|resolved| resolved.entry),
+            None => self.resolve_entry_scoped(state, spelling.name()),
+        }
+    }
+
+    /// The overload queue key of the group `spelling` names when read at
+    /// `referring`: the writer's own group bare, any other under its canonical
+    /// `home/symbol`, rehydrated.
+    fn canonical_overload_key(
+        &self,
+        state: &mut CheckState,
+        referring: &cranelisp_types::ModuleFullPath,
+        spelling: &str,
+    ) -> Option<Symbol> {
+        let resolved = self
+            .scope_resolve_candidates_from(state, referring, spelling, Span::SYNTHETIC)
+            .ok()?
+            .into_iter()
+            .find(|resolved| matches!(resolved.entry.declaration, Decl::Overloaded(_)))?;
+        let Decl::Overloaded(declaration) = &resolved.entry.declaration else {
+            return None;
+        };
+        let canonical = resolved.canonical;
+        if canonical.module == *state.write_module() {
+            return Some(canonical.symbol);
+        }
+        let key = Symbol::from(canonical.to_string());
+        if !state.overloads.contains_key(&key) {
+            self.rehydrate_overload_group(state, &key, &canonical, declaration);
+        }
+        Some(key)
     }
 
     /// The overload queue key for `spelling` under a resolution-scope switch:
@@ -896,7 +1053,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         }
         let key = Symbol::from(canonical.to_string());
         if !state.overloads.contains_key(&key) {
-            self.rehydrate_overload_group(state, &key, &canonical.module, declaration);
+            self.rehydrate_overload_group(state, &key, &canonical, declaration);
         }
         Some(key)
     }
@@ -905,42 +1062,35 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         &self,
         state: &mut CheckState,
         name: &Symbol,
-        home: &cranelisp_types::ModuleFullPath,
+        home: &FQSymbol,
         declaration: &cranelisp_types::OverloadedCallable<C>,
     ) {
         if declaration.arms.is_empty() {
             return;
         }
-        let overload_keys = declaration
-            .arms
-            .iter()
-            .filter_map(|arm| {
-                let Type::Fn(params, _) = &arm.callable.scheme.ty else {
-                    return None;
-                };
-                Some((
-                    Symbol::from(format!("{}__arm{}", name, arm.id.ordinal())),
-                    params.len(),
-                ))
-            })
-            .collect();
-        let resolved = declaration
-            .arms
-            .iter()
-            .filter_map(|arm| {
-                let Type::Fn(params, ret) = &arm.callable.scheme.ty else {
-                    return None;
-                };
-                Some((
-                    params.clone(),
-                    (**ret).clone(),
-                    Symbol::from(format!("{}__arm{}", name, arm.id.ordinal())),
-                ))
-            })
-            .collect();
-        state.overloads.insert(name.clone(), overload_keys);
+        let (keys, resolved) = overload_group(name, declaration);
+        state.overloads.insert(name.clone(), keys);
         state.resolved_overloads.insert(name.clone(), resolved);
         state.overload_homes.insert(name.clone(), home.clone());
+    }
+
+    /// Give `state` the families its module holds as its cluster reads them,
+    /// staging over live, except those it has already: a live family the
+    /// staging table replaces is not loaded (`monomorphisation.md` §3.8.7).
+    pub(crate) fn rehydrate_live_overloads(&self, state: &mut CheckState) {
+        let module = state.current_module.clone();
+        self.for_each_in_module(&module, |name, entry| {
+            if let Decl::Overloaded(declaration) = &entry.declaration
+                && !declaration.arms.is_empty()
+            {
+                let (keys, resolved) = overload_group(name, declaration);
+                state.overloads.entry(name.clone()).or_insert(keys);
+                state
+                    .resolved_overloads
+                    .entry(name.clone())
+                    .or_insert(resolved);
+            }
+        });
     }
 
     /// Feed an already-selected overload declaration and its application into
@@ -962,7 +1112,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             Symbol::from(selected.to_string())
         };
         if let Decl::Overloaded(declaration) = &binding.declaration {
-            self.rehydrate_overload_group(state, &queue_key, &selected.module, declaration);
+            self.rehydrate_overload_group(state, &queue_key, selected, declaration);
         }
         let is_self_call = selected.module == state.current_module
             && state
@@ -976,14 +1126,68 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                             .as_ref()
                             .starts_with(&format!("{}__v", selected.symbol))
                 });
-        state.pending_overload_resolutions.push((
-            application.call_span,
-            queue_key,
-            application.argument_types.clone(),
-            application.result_type.clone(),
-            is_self_call,
-            callee_span,
-        ));
+        state
+            .pending_overload_resolutions
+            .push(crate::checker::PendingOverload {
+                span: application.call_span,
+                base_name: queue_key,
+                arg_types: application.argument_types.clone(),
+                result: application.result_type.clone(),
+                is_self_call,
+                callee_span,
+                typed: false,
+            });
+    }
+
+    /// Call-position trait dispatch for `callee` (typecheck §3.10): from the
+    /// callee's recorded `VarRef::Global` carrier, as the deferred pass does,
+    /// so the spelling is not read again after `infer_var` resolved it. A
+    /// callee with no recorded carrier is resolved from its spelling, unless
+    /// the spelling was read at another module.
+    fn try_resolve_callee_trait_method(
+        &self,
+        state: &mut CheckState,
+        callee: &Expr,
+        name: &Symbol,
+        callee_type: &Type,
+        span: Span,
+    ) -> Result<Option<crate::program::PendingDispatch>, CranelispError> {
+        match state
+            .method_resolutions
+            .var_refs
+            .get(&callee.span())
+            .cloned()
+        {
+            Some(VarRef::Global(selected)) => {
+                self.try_resolve_selected_trait_method(state, &selected, callee_type, span)
+            }
+            Some(VarRef::Local { .. }) => Ok(None),
+            None if is_scoped_var(callee) => Ok(None),
+            None => self.try_resolve_trait_method(state, name, callee_type, span),
+        }
+    }
+
+    /// The constructor a callee names, for the auto-curry refusal: read from
+    /// its recorded carrier, else from its spelling (a probe: a gap or a
+    /// refused parent is dropped).
+    pub(crate) fn callee_constructor_probe(
+        &self,
+        state: &CheckState,
+        callee: &Expr,
+        name: &Symbol,
+        span: Span,
+    ) -> Option<Binding<C>> {
+        match state.method_resolutions.var_refs.get(&callee.span()) {
+            Some(VarRef::Global(selected)) => {
+                self.probe_module_entry_owned(&selected.module, selected.symbol.as_ref())
+            }
+            Some(VarRef::Local { .. }) => None,
+            None if is_scoped_var(callee) => None,
+            None => match self.resolve_constructor_entry(state, name.as_ref(), span) {
+                Ok((entry, _)) => entry,
+                Err(_) => None,
+            },
+        }
     }
 
     fn infer_apply(
@@ -1002,8 +1206,16 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // (`TypeCheckEnv::normalize_self_qualified`): a same-unit family's
         // own-module spelling is its bare queue key, read without the
         // environment; any other own-module spelling stays qualified.
-        let callee_spelling = match callee {
-            Expr::Var { name, .. } => Some(self.normalize_self_qualified(state, name.as_ref())),
+        //
+        // A value annotation on the callee (`(:(Fn [T] R) m x)`) checks its
+        // type and leaves the named callee's dispatch as it is unannotated,
+        // so dispatch reads the name under the annotations. An overload family
+        // is entered only through its bare spelling.
+        let named_callee = under_value_annotations(callee);
+        let callee_spelling = match named_callee {
+            Expr::Var { name, scope, .. } => {
+                Some(self.normalize_self_qualified(state, name.as_ref(), scope))
+            }
             _ => None,
         };
         let normalized_callee: Option<Symbol> =
@@ -1016,8 +1228,9 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // writer's module can reach, and only the writer's own group bare
         // (spec §8.6; Principle 24). The key serves the overload gate only;
         // trait and builtin resolution below read `normalized_callee`.
-        let overload_key: Option<Symbol> =
-            callee_spelling.and_then(|spelling| self.overload_key(state, spelling));
+        let overload_key: Option<Symbol> = callee_spelling
+            .filter(|_| matches!(callee, Expr::Var { .. }))
+            .and_then(|spelling| self.overload_key(state, spelling));
         let callee_is_carrier = |state: &CheckState| {
             callee_spelling.is_some_and(|s| s.resolves_to_carrier_identity(state))
         };
@@ -1037,25 +1250,17 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             let Some(written) = overload_key.as_ref() else {
                 unreachable!("invariant: overload callee is a normalized Var")
             };
-            let owner_module = state
+            // The family's resolved identity, recorded where it was brought
+            // in; the writer's own group is the write module's (FD1).
+            let family = state
                 .overload_homes
                 .get(written)
                 .cloned()
-                .unwrap_or_else(|| state.current_module.clone());
-            let owner_symbol = Symbol::from(
-                written
-                    .as_ref()
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(written.as_ref()),
-            );
-            state.method_resolutions.var_refs.insert(
-                callee.span(),
-                cranelisp_types::VarRef::Global(FQSymbol {
-                    module: owner_module,
-                    symbol: owner_symbol,
-                }),
-            );
+                .unwrap_or_else(|| FQSymbol {
+                    module: state.write_module().clone(),
+                    symbol: written.clone(),
+                });
+            self.record_global_reference(state, callee.span(), family);
             self.record_expr_type(state, callee.span(), ty.clone());
             Ok(ty)
         } else {
@@ -1098,7 +1303,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             let handed_to_overload = state
                 .pending_overload_resolutions
                 .iter()
-                .any(|pending| pending.0 == span);
+                .any(|pending| pending.span == span);
             if still_pending || handed_to_overload {
                 for (arg, arg_ty) in args.iter().zip(arg_types.iter()) {
                     self.record_expr_type(state, arg.span(), self.apply_subst(state, arg_ty));
@@ -1136,12 +1341,10 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // / §5.1.2), never the global overload table. Enter the overload path
         // ONLY when `name` is NOT locally bound at all, OR it is the genuine
         // recursion self-reference (the §5.1.2 back-flow self-call, whose
-        // recursion binding IS a local at `current_defn_frame`). This is the
-        // composition contract with the R1 leg: during a mono recheck the
-        // self-call's base is not locally bound (`recheck_body_for_mono` binds
-        // only the instance mangle), so the guard admits R1's inline path
-        // unchanged — the guard is a strict pre-filter that never fires on R1's or
-        // a genuine self-call's inputs. A shadowed call falls through to ordinary
+        // recursion binding IS a local at `current_defn_frame`). During a
+        // mono recheck the self-call's base is not locally bound
+        // (`recheck_body_for_mono` binds only the instance mangle), so the guard
+        // never fires on a genuine self-call's inputs. A shadowed call falls through to ordinary
         // local inference (indirect call, no carrier — no schema bump).
         if let Some(name) = overload_key.as_ref()
             && state.overloads.contains_key(name)
@@ -1152,14 +1355,14 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             // inside `g`'s genuinely-poly clause) is monomorphic recursion to THIS
             // instance. The textual `current_defn` tag classifies it as *external*
             // (current_defn is the template mangle `g$Var`, not `g`/`g__vN`), so
-            // absent this it would defer a pending entry the sole drain has already
-            // taken — never resolved, leaving a residual var that wrong-rejects with
-            // the internal `g$Var$Int` mangle leaking into the diagnostic. When the
+            // absent this it would join the recheck's own drain as a call to
+            // another instance, which is this one. When the
             // recheck ctx names this base and the call's args EQUAL the instance's
             // concrete params (same arity + same instantiation), resolve inline:
             // unify + dispatch to the instance mangle, exactly as the standalone
             // twin's self-call resolves. A call at DIFFERENT args (a distinct
-            // instance / sibling clause) falls through to the ordinary defer.
+            // instance / sibling clause) is deferred, and the recheck's drain
+            // resolves it.
             if state.mono_recheck_self.as_ref().is_some_and(|recursion| {
                 recursion.base == *name && recursion.params.len() == arg_types.len()
             }) {
@@ -1225,182 +1428,6 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 }
             }
 
-            // §11.8.3 leg R1 — a CROSS-ARITY (or distinct-args) sibling self-call
-            // from a genuinely-poly template clause's mono recheck. The
-            // same-instantiation gate above fires only for THIS instance's exact
-            // arity+args; a sibling at a different arity (`(g2 1 2)` from the 1-arg
-            // clause's recheck) skips it, and pre-R1 re-deferred a pending entry the
-            // sole drain has already taken → orphan → wrong-reject with the internal
-            // `$Var$Int` mangle leaking. Widen the inline match set from "this
-            // instance" to "the base's SETTLED overload clauses" (§11.3.4 recorded
-            // direction): select the sibling by arity+args from `resolved_overloads`
-            // and dispatch to its concrete mangle — a concrete clause directly, a
-            // `$Var` template clause via `monomorphise_call` at the concrete args —
-            // exactly as the standalone twin's ordinary call would. The inline path
-            // (not a post-body scan) is required so the callee node is retyped
-            // concrete for `from_expr`.
-            if let Some(base) = state
-                .mono_recheck_self
-                .as_ref()
-                .map(|recursion| recursion.base.clone())
-                && base == *name
-            {
-                let resolved_args: Vec<Type> = arg_types
-                    .iter()
-                    .map(|a| self.apply_subst(state, a))
-                    .collect();
-                if resolved_args.iter().all(Type::is_concrete)
-                    && let Some(variants) = state.resolved_overloads.get(name).cloned()
-                    && let crate::program::OverloadSelection::Unique((cparams, cret, cmangled)) =
-                        crate::program::select_unique_overload_variant(&variants, &resolved_args)
-                {
-                    let clause_params = cparams.clone();
-                    let clause_mangled = cmangled.clone();
-                    let clause_ret = cret.clone();
-                    let clause_index = variants
-                        .iter()
-                        .position(|(_, _, label)| label == &clause_mangled)
-                        .ok_or_else(|| CranelispError::CodegenError {
-                            message: format!(
-                                "internal: selected overload arm missing from `{name}`"
-                            ),
-                            location: ErrorLocation::from_span(span),
-                        })?;
-                    let selected_arm = cranelisp_types::CallableArmId::from_ordinal(clause_index)
-                        .map_err(crate::result::lifecycle_error)?;
-                    // The group's arm lives in its home; the queue key may be
-                    // its canonical `home/symbol` (an imported recheck).
-                    let selected_target = cranelisp_types::CallableTarget::OverloadArm {
-                        owner: FQSymbol {
-                            module: state
-                                .overload_homes
-                                .get(name)
-                                .cloned()
-                                .unwrap_or_else(|| state.current_module.clone()),
-                            symbol: Symbol::from(
-                                name.as_ref().rsplit('/').next().unwrap_or(name.as_ref()),
-                            ),
-                        },
-                        arm: selected_arm,
-                    };
-                    // Whether an arm needs an instance is a lifecycle fact, not
-                    // a property of the selected call's substituted parameter
-                    // vector.  A template arm naturally has concrete parameters
-                    // here because overload selection just instantiated it.
-                    let clause_identity = FQSymbol {
-                        module: state.current_module.clone(),
-                        symbol: clause_mangled.clone(),
-                    };
-                    let selected_template = state
-                        .mono_window
-                        .as_ref()
-                        .and_then(|window| window.template(&clause_identity).cloned())
-                        .map(|core| crate::traits::TemplateFn {
-                            core,
-                            template_target: Some(selected_target.clone()),
-                        })
-                        .or_else(|| self.owned_overload_template(&selected_target));
-                    // Resolve the selected sibling clause to a CONCRETE dispatch
-                    // target + its concrete signature.
-                    let (dispatch_name, inst_params, inst_ret) = if let Some(template) =
-                        selected_template
-                    {
-                        // Template sibling (constrained / genuinely-poly) —
-                        // monomorphise at the concrete args and dispatch to
-                        // the minted instance.
-                        let use_type = Type::Fn(
-                            resolved_args.clone(),
-                            Box::new(self.apply_subst(state, &clause_ret)),
-                        );
-                        let demand = self.derive_mono_demand(
-                            state,
-                            selected_target.clone(),
-                            &template.core.scheme,
-                            &use_type,
-                            span,
-                        );
-                        let mono = if let Some(demand) = demand {
-                            self.monomorphise_call(
-                                state,
-                                &clause_mangled,
-                                &demand,
-                                None,
-                                Some(name),
-                                Some(template),
-                            )?
-                        } else {
-                            None
-                        };
-                        let instance = match &mono {
-                            Some(md) => md.defn.name.clone(),
-                            None => clause_mangled.clone(),
-                        };
-                        // Instances are installed in the write module (§3.7).
-                        let cm = state.write_module().clone();
-                        let inst_ret = self
-                            .probe_module_entry_owned(&cm, instance.as_ref())
-                            .and_then(|e| {
-                                e.callable()
-                                    .and_then(|callable| match &callable.arm.scheme.ty {
-                                        Type::Fn(_, r) => Some((**r).clone()),
-                                        _ => None,
-                                    })
-                            })
-                            .unwrap_or_else(|| self.apply_subst(state, &clause_ret));
-                        (
-                            cranelisp_types::CallableTarget::Binding(FQSymbol {
-                                module: cm,
-                                symbol: instance,
-                            }),
-                            resolved_args.clone(),
-                            inst_ret,
-                        )
-                    } else {
-                        // Concrete sibling clause — dispatch to its owned arm.
-                        (
-                            selected_target,
-                            clause_params.clone(),
-                            self.apply_subst(state, &clause_ret),
-                        )
-                    };
-                    for (p, a) in inst_params.iter().zip(arg_types.iter()) {
-                        self.unify(
-                            state,
-                            crate::checker::Expected(p),
-                            crate::checker::Actual(a),
-                            span,
-                        )?;
-                    }
-                    self.unify(
-                        state,
-                        crate::checker::Expected(&inst_ret),
-                        crate::checker::Actual(&ret_ty),
-                        span,
-                    )?;
-                    let resolution = ResolvedCall::SigDispatch {
-                        target: dispatch_name,
-                    };
-                    self.record_dispatch_target(state, span, &resolution);
-                    state
-                        .method_resolutions
-                        .resolved_calls
-                        .insert(span, resolution);
-                    for (arg, arg_ty) in args.iter().zip(arg_types.iter()) {
-                        self.record_expr_type(state, arg.span(), self.apply_subst(state, arg_ty));
-                    }
-                    // Retype the callee (the overloaded base `Var`) to the sibling
-                    // clause's concrete signature — `from_expr` requires every node
-                    // concrete, and the base otherwise carries the polymorphic union.
-                    self.record_expr_type(
-                        state,
-                        callee.span(),
-                        Type::Fn(inst_params.clone(), Box::new(inst_ret.clone())),
-                    );
-                    self.record_expr_type(state, span, self.apply_subst(state, &ret_ty));
-                    return Ok(ret_ty);
-                }
-            }
-
             // §5.1.2 self-call tag: a call to overloaded base `name` from inside
             // one of `name`'s OWN clause bodies (the current defn is `name` or a
             // `name__vN` clause) is a monomorphic-recursion sibling self-call — the
@@ -1419,26 +1446,23 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             // cluster's drain runs later in the writer's module (defect 1074).
             // Record the owner now; outside a switch the drain's module is it.
             if state.current_module != *state.write_module() {
-                let body_module = state.current_module.clone();
-                state
-                    .overload_homes
-                    .entry(name.clone())
-                    .or_insert(body_module);
+                let owner = FQSymbol {
+                    module: state.current_module.clone(),
+                    symbol: Symbol::from(name.as_ref().rsplit('/').next().unwrap_or(name.as_ref())),
+                };
+                state.overload_homes.entry(name.clone()).or_insert(owner);
             }
-            state.pending_overload_resolutions.push((
-                span,
-                name.clone(),
-                arg_types.clone(),
-                ret_ty.clone(),
-                is_self_call,
-                // FIXME 0719 — carry the callee `Var`'s own span so the drain can
-                // retype it to the SELECTED clause's signature, exactly as the
-                // inline arm above does. Without it the node keeps the
-                // pre-dispatch instantiation of the overloaded base and a
-                // wrapper-indirected mono instance ships a residual `Var` into
-                // `from_expr`.
-                callee.span(),
-            ));
+            state
+                .pending_overload_resolutions
+                .push(crate::checker::PendingOverload {
+                    span,
+                    base_name: name.clone(),
+                    arg_types: arg_types.clone(),
+                    result: ret_ty.clone(),
+                    is_self_call,
+                    callee_span: callee.span(),
+                    typed: false,
+                });
             // Record arg types in expr_types for each arg
             for (arg, arg_ty) in args.iter().zip(arg_types.iter()) {
                 self.record_expr_type(state, arg.span(), self.apply_subst(state, arg_ty));
@@ -1447,15 +1471,38 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             return Ok(ret_ty);
         }
 
-        // Unify callee with Fn(arg_types, ret_ty).
-        // On failure, try auto-curry: callee may have more params than provided args.
+        // In a default's reading each argument meets its parameter alone, so a
+        // held type drops only what that parameter requires (traits §2).
         let applied_fn = Type::Fn(arg_types.clone(), Box::new(ret_ty.clone()));
-        let unify_result = self.unify(
-            state,
-            crate::checker::Expected(&callee_ty),
-            crate::checker::Actual(&applied_fn),
-            span,
-        );
+        let read_callee = match &callee_ty {
+            Type::Fn(..) => callee_ty.clone(),
+            _ => self.apply_subst(state, &callee_ty),
+        };
+        let read_alone = state.reading.is_some()
+            && matches!(&read_callee, Type::Fn(params, _) if params.len() == arg_types.len());
+        let unify_result = if read_alone {
+            let Type::Fn(params, result) = &read_callee else {
+                unreachable!("invariant: checked above")
+            };
+            for (param, arg) in params.iter().zip(&arg_types) {
+                self.unify_required(state, param, arg, span, crate::traits::Unknown::Required)?;
+            }
+            self.unify(
+                state,
+                crate::checker::Expected(result),
+                crate::checker::Actual(&ret_ty),
+                span,
+            )
+        } else {
+            // Unify callee with Fn(arg_types, ret_ty).
+            // On failure, try auto-curry: callee may have more params than provided args.
+            self.unify(
+                state,
+                crate::checker::Expected(&callee_ty),
+                crate::checker::Actual(&applied_fn),
+                span,
+            )
+        };
 
         if let Err(ref _e) = unify_result {
             if let Some(ty) = self.try_auto_curry(state, callee, &callee_ty, &arg_types, span)? {
@@ -1471,32 +1518,32 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 if let Some(name) = normalized_callee.as_ref()
                     && callee_is_carrier(state)
                 {
-                    // Use the FULL param types from the callee's resolved type
-                    // (not just the applied args) for trait resolution.
-                    let resolved_callee = self.apply_subst(state, &callee_ty);
-                    if let Type::Fn(full_params, _) = &resolved_callee {
-                        let resolved_params: Vec<Type> = full_params
-                            .iter()
-                            .map(|t| self.apply_subst(state, t))
-                            .collect();
-                        let resolution = match self.try_resolve_trait_method(
+                    let resolution = match self.try_resolve_callee_trait_method(
+                        state,
+                        named_callee,
+                        name,
+                        &callee_ty,
+                        span,
+                    )? {
+                        Some(dispatch) => Some(dispatch),
+                        None => self
+                            .resolve_builtin(state, name.as_ref(), span)
+                            .map(crate::program::PendingDispatch::builtin),
+                    };
+                    if let Some(dispatch) = resolution {
+                        let settled = self.settle_dispatch(
                             state,
-                            name,
-                            &resolved_params,
-                            span,
-                        ) {
-                            Ok(Some(r)) => Some(r),
-                            Ok(None) => self
-                                .resolve_builtin(state, name.as_ref(), span)
-                                .map(crate::checker::PendingDispatch::Builtin),
-                            Err(e) => return Err(e),
-                        };
-                        if resolution.is_some() {
-                            // Attach to the last pending_auto_curry entry (the one
-                            // just pushed by try_auto_curry).
-                            if let Some(entry) = state.pending_auto_curry.last_mut() {
-                                entry.5 = resolution;
-                            }
+                            crate::program::DispatchUse {
+                                site: span,
+                                reference: callee.span(),
+                                callee_type: &callee_ty,
+                            },
+                            dispatch,
+                        )?;
+                        // Attach to the last pending_auto_curry entry (the one
+                        // just pushed by try_auto_curry).
+                        if let Some(entry) = state.pending_auto_curry.last_mut() {
+                            entry.5 = Some(settled);
                         }
                     }
                 }
@@ -1520,71 +1567,31 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         if let Some(name) = normalized_callee.as_ref()
             && callee_is_carrier(state)
         {
-            let resolved_args: Vec<Type> = arg_types
-                .iter()
-                .map(|t| self.apply_subst(state, t))
-                .collect();
-
-            if let Some(dispatch) =
-                self.try_resolve_trait_method(state, name, &resolved_args, span)?
-            {
-                let resolution = self.settle_dispatch(state, span, dispatch);
-                // An unannotated default method has a fresh result variable on
-                // the trait's generic carrier. Once dispatch selects a concrete
-                // impl, refine that variable from the selected mangled method's
-                // checked scheme. The impl method is the authoritative inferred
-                // result; leaving the carrier's fresh var untouched reports
-                // values such as `:a 7` even though the method body inferred Int.
-                // The selected scheme is a use like any other: instantiated, so
-                // the method's own quantified variables are never bound by its
-                // callers (design/typecheck/traits.md §3 step 8 reads them at
-                // the settlement point). Its parameters meet the arguments, so
-                // a result that follows the receiver still refines.
-                if let ResolvedCall::TraitMethod {
-                    mangled_name,
-                    impl_module,
-                    ..
-                } = &resolution
-                    && let Some(entry) =
-                        self.probe_module_entry_owned(impl_module, mangled_name.as_ref())
-                    && let Some(callable) = entry.callable()
-                    && let Type::Fn(selected_params, selected_ret) =
-                        self.instantiate(state, &callable.arm.scheme)
-                {
-                    if selected_params.len() == resolved_args.len() {
-                        for (param, arg) in selected_params.iter().zip(&resolved_args) {
-                            self.unify(
-                                state,
-                                crate::checker::Expected(param),
-                                crate::checker::Actual(arg),
-                                span,
-                            )?;
-                        }
-                    }
-                    self.unify(
-                        state,
-                        crate::checker::Expected(selected_ret.as_ref()),
-                        crate::checker::Actual(&ret_ty),
-                        span,
-                    )?;
-                }
-                // Trait method resolution (Ring 2): operators like +, -, =, <
-                // S110 0583 leg 1: record the dispatch-leg carrier at the Apply
-                // span alongside the `resolved_calls` insert (FIXME 0616).
-                state
-                    .method_resolutions
-                    .resolved_calls
-                    .insert(span, resolution);
-            } else if let Some(builtin) = self.resolve_builtin(state, name.as_ref(), span) {
-                // Named primitive resolution (Ring 0-3): add-i64, str-concat,
-                // macros/sconcat, quote-sexp, etc.
-                let resolution = ResolvedCall::BuiltinFn {
-                    name: builtin.jit_name,
-                };
-                state.method_resolutions.apply_refs.insert(
-                    span,
-                    cranelisp_types::ApplyRef::Dispatch(builtin.storage_fq),
-                );
+            // Trait method resolution (Ring 2): operators like +, -, =, <;
+            // else a named primitive (Ring 0-3): add-i64, str-concat,
+            // macros/sconcat, quote-sexp, etc.
+            let dispatch = match self.try_resolve_callee_trait_method(
+                state,
+                named_callee,
+                name,
+                &callee_ty,
+                span,
+            )? {
+                Some(dispatch) => Some(dispatch),
+                None => self
+                    .resolve_builtin(state, name.as_ref(), span)
+                    .map(crate::program::PendingDispatch::builtin),
+            };
+            if let Some(dispatch) = dispatch {
+                let resolution = self.settle_dispatch(
+                    state,
+                    crate::program::DispatchUse {
+                        site: span,
+                        reference: callee.span(),
+                        callee_type: &callee_ty,
+                    },
+                    dispatch,
+                )?;
                 state
                     .method_resolutions
                     .resolved_calls
@@ -1617,7 +1624,13 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         }
 
         // Resolve the callee type through substitution to get concrete Fn type.
-        let resolved_callee = self.apply_subst(state, callee_ty);
+        // A default's reading keeps the callee's own variables: what a
+        // dropped pair makes unknown is one of them, and it stays unknown in
+        // the partial application's type (traits §2, "One reading").
+        let resolved_callee = match callee_ty {
+            Type::Fn(..) if state.reading.is_some() => callee_ty.clone(),
+            _ => self.apply_subst(state, callee_ty),
+        };
         let (params, ret) = match &resolved_callee {
             Type::Fn(params, ret) if arg_types.len() < params.len() => (params, ret),
             _ => return Ok(None),
@@ -1637,8 +1650,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 // curry path here; reject it with a clear arity diagnostic.
                 // A probe: its gap and a rejected dotted parent are dropped;
                 // value position reports the callee itself.
-                if let Ok((Some(entry), _)) =
-                    self.resolve_constructor_entry(state, name.as_ref(), span)
+                if let Some(entry) = self.callee_constructor_probe(state, callee, name, span)
                     && let Some(callable) = entry.callable()
                     && let CallableOrigin::Ctor { field_count, .. } = &callable.origin
                 {
@@ -1661,21 +1673,20 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             }
         };
 
-        // Unify each applied arg with the corresponding parameter.
+        // Each applied argument is a requirement on a value, as in a call
+        // with every argument.
         for (arg_ty, param_ty) in arg_types.iter().zip(params.iter()) {
-            self.unify(
+            self.unify_required(
                 state,
-                crate::checker::Expected(param_ty),
-                crate::checker::Actual(arg_ty),
+                param_ty,
+                arg_ty,
                 span,
+                crate::traits::Unknown::Required,
             )?;
         }
 
         // Build curry return type from remaining params.
-        let remaining: Vec<Type> = params[arg_types.len()..]
-            .iter()
-            .map(|t| self.apply_subst(state, t))
-            .collect();
+        let remaining: Vec<Type> = params[arg_types.len()..].to_vec();
         let curry_ret = Type::Fn(remaining, ret.clone());
 
         // Record auto-curry resolution for the backend.
@@ -1702,6 +1713,9 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
 
         let ty = self.apply_subst(state, &curry_ret);
         self.record_expr_type(state, span, ty.clone());
+        if state.reading.is_some() {
+            return Ok(Some(curry_ret));
+        }
         Ok(Some(ty))
     }
 
@@ -1734,212 +1748,99 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             })
     }
 
-    /// Post-inference pass: resolve trait method calls that couldn't be resolved
-    /// during inference because argument types were still unresolved type variables.
+    /// The trait-method uses in `body` that have no resolution: each saturated
+    /// call whose callee reference names a trait's method, and each such
+    /// reference used as a value (spec §7.6). A partial call is queued as a
+    /// pending curry, not here.
     ///
-    /// Called after a function body is fully checked and all substitutions are
-    /// established. Walks the expression tree, finds Apply nodes whose callee is
-    /// a known trait method but has no entry in method_resolutions, and resolves them.
-    ///
-    /// **F-D2-10 (FIXME 0672) — the settlement re-attempt propagates the no-impl
-    /// error (S114).** A NULLARY return-type-dispatched method (`(zed)` with
-    /// `Self` in return position) defers at `infer_apply` because its return type
-    /// is still a `Var` until a later annotation (`:Widget (zed)`) or call context
-    /// pins it. By this pass the return type is SETTLED (P26 — derive from settled
-    /// state), so `try_resolve_trait_method`'s nullary branch reaches
-    /// the keyed impl probe with the concrete return type — and if there is NO impl,
-    /// returns the located "no impl of trait X for type Y" error naming the owning
-    /// trait. That `Err` is now PROPAGATED (the pre-S114 `if let Ok(Some(..))`
-    /// SWALLOWED it, leaking the unresolved Apply to codegen as `undefined
-    /// function` — the wrong phase; `design/typecheck/typecheck.md`
-    /// §9.1). This makes the nullary case uniform with the unary sibling (F-D2-7),
-    /// which already propagates from `infer_apply`. `Ok(None)` (genuinely still
-    /// deferred — a non-concrete return type, dispatched elsewhere) stays a skip.
-    pub(crate) fn resolve_deferred_trait_calls(
+    /// A reference is judged by the verdict inference recorded for it, so a
+    /// local that shadows a method is no use of the trait (spec §4.6; the
+    /// carrier is the identity, Principle 24).
+    pub(crate) fn unresolved_trait_uses(
         &self,
-        state: &mut CheckState,
-        expr: &Expr,
-    ) -> Result<(), CranelispError> {
-        // Per-node action: try to resolve an as-yet-unresolved trait-method Apply.
-        if let Expr::Apply {
-            callee, args, span, ..
-        } = expr
-            && !state.method_resolutions.resolved_calls.contains_key(span)
-            && let Expr::Var {
+        state: &CheckState,
+        body: &Expr,
+    ) -> Vec<crate::checker::WaitingTraitUse> {
+        let found = references_with_sites(body);
+        let partial: std::collections::HashSet<Span> = state
+            .pending_auto_curry
+            .iter()
+            .chain(&state.deferred_auto_curry)
+            .map(|curry| curry.0)
+            .collect();
+        found
+            .into_iter()
+            .filter(|(name, site, reference)| {
+                !state.method_resolutions.resolved_calls.contains_key(site)
+                    && !partial.contains(site)
+                    && match state.method_resolutions.var_refs.get(reference) {
+                        Some(VarRef::Global(named)) => self.fq_is_trait_method_decl(named),
+                        Some(VarRef::Local { .. }) => false,
+                        None => self.is_trait_method_with_state(state, name),
+                    }
+            })
+            .map(|(name, site, reference)| crate::checker::WaitingTraitUse {
                 name,
-                span: callee_span,
-                ..
-            } = callee.as_ref()
-        // §11.8.8 (W3-review Important-1) — "the carrier is the IDENTITY". This
-        // post-inference pass runs AFTER the `let`/`fn` scope is popped, so
-        // `env.lookup` can no longer see a shadowing local; consult the CARRIER
-        // VERDICT `infer_var` already recorded for the callee `Var` instead. A
-        // callee resolved to a §4.6 LOCAL binding (`(let [+ (fn [a b] 0)]
-        // (+ 1 2))`, and its `((+ 1) 2)` auto-curry sibling) carries
-        // `VarRef::Local` — the call is on the local closure, NOT the trait
-        // method (mis-dispatch → 3, spec §4.6 violation). The recursion-self
-        // carve-out records `VarRef::Global`, so a genuine self-call still
-        // dispatches. This is the post-scope form of the same discriminator
-        // `CheckState::resolves_to_carrier_identity` applies at the
-        // inference-time seams (the infer_apply post-unify + auto-curry blocks)
-        // — it READS the recorded verdict rather than recomputing it.
-        {
-            let resolved_args: Vec<Type> = args
-                .iter()
-                .map(|a| {
-                    state
-                        .expr_types
-                        .get(&a.span())
-                        .map(|t| self.apply_subst(state, t))
-                        .unwrap_or_else(|| Type::Var(0))
-                })
-                .collect();
-            // Propagate the located no-impl error (F-D2-10); skip on `Ok(None)`.
-            if let Some(dispatch) = self.try_resolve_trait_method_from_carrier(
-                state,
-                name,
-                *callee_span,
-                &resolved_args,
-                *span,
-            )? {
-                let resolution = self.settle_dispatch(state, *span, dispatch);
-                // S110 0583 leg 1 (deferred dispatch): carrier at the Apply span.
-                state
-                    .method_resolutions
-                    .resolved_calls
-                    .insert(*span, resolution);
-            }
-        }
-        // Recurse into children via the shared enumeration helper, propagating the
-        // first child error (the F-D2-10 no-impl reject).
-        let mut first_err: Option<CranelispError> = None;
-        crate::program::for_each_child_expr(expr, |child| {
-            if first_err.is_none()
-                && let Err(e) = self.resolve_deferred_trait_calls(state, child)
-            {
-                first_err = Some(e);
-            }
-        });
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+                site,
+                reference,
+            })
+            .collect()
     }
 
-    /// Post-inference pass: resolve trait methods used in **value position**
-    /// (spec §7.6 — trait methods are ordinary first-class values).
-    ///
-    /// Sibling of [`Self::resolve_deferred_trait_calls`], which handles the
-    /// *call* position (a trait method as the callee of an `Apply`). This pass
-    /// handles the complementary case: a trait method name appearing as a bare
-    /// `Expr::Var` that is NOT the callee of an enclosing `Apply` — e.g. the
-    /// binding in `(let [f =] (f "hi" "hi"))`, or a method passed to a HOF
-    /// (`(apply2 + 1 2)`). In those positions the method escapes as a value;
-    /// the backend must emit a zero-capture dispatch-wrapper closure, and
-    /// (Decision 43) backend has no trait knowledge, so typecheck must record
-    /// the concrete impl selection here.
-    ///
-    /// For each value-position `Var` whose resolved name is a trait method and
-    /// whose final `inferred_type` is a function type, the method is resolved
-    /// via [`Self::try_resolve_trait_method`] over the concrete parameter types
-    /// read from that function type. The resulting `ResolvedCall`
-    /// (`BuiltinFn { name }` for primitive-implemented methods, e.g. `eq-f64`/
-    /// `str-eq`, or `TraitMethod { mangled_name }` otherwise) is recorded on the
-    /// Var's span in the same `method_resolutions.resolved_calls` map the call
-    /// path uses; `annotate_expr_from_maps` then overlays it onto
-    /// `Expr::Var.resolved_call`.
-    ///
-    /// Ordinary fn / local Vars are left untouched (`is_trait_method_with_state`
-    /// gates the predicate; a `let`-bound local or user fn is not a trait method
-    /// declaration, so it never matches and keeps `resolved_call: None`).
-    ///
-    /// `in_callee_position` is `true` only for the `callee` child of an `Apply`
-    /// — that child is the call path's responsibility and must be skipped here.
-    pub(crate) fn resolve_value_position_trait_methods(
+    /// Retry each waiting trait-method use once at its reference's current
+    /// type, and settle those whose implementation is now known. Returns the
+    /// uses that still wait. A type with no implementation is a located
+    /// error.
+    pub(crate) fn retry_trait_uses(
         &self,
         state: &mut CheckState,
-        expr: &Expr,
-        in_callee_position: bool,
-    ) -> Result<(), CranelispError> {
-        // A bare Var in value position: try to resolve it as a trait method
-        // used as a first-class value.
-        if let Expr::Var { name, span, .. } = expr
-            && !in_callee_position
-            && !state.method_resolutions.resolved_calls.contains_key(span)
-        {
-            // The Var's final type must be a function type for it to be used
-            // as a callable value. Read it from the side map and substitute.
-            let var_ty = state
-                .expr_types
-                .get(span)
-                .map(|t| self.apply_subst(state, t));
-            if let Some(Type::Fn(params, _)) = var_ty {
-                let resolved_params: Vec<Type> =
-                    params.iter().map(|t| self.apply_subst(state, t)).collect();
-                // F-D2-11 (§3.8 disposition; §7.11.2(c)) — PROPAGATE the located
-                // no-impl `Err`. A trait method used as a first-class VALUE
-                // (`(let [eq =] (eq (Widget 1) (Widget 2)))`) whose concrete types
-                // have NO impl was previously SWALLOWED here (the `if let
-                // Ok(Some(..))` — the W2-review Important-3 sibling of the F-D2-10
-                // call-path swallow): the Var kept NO resolution and WRONG-ACCEPTED
-                // via the downstream primitive-name fallback (`=` → primitive `eq`,
-                // returns false). Widening this pass to `Result` (the same widening
-                // the W2 fix gave the call path — this is why the swallow survived)
-                // lets the located `no impl of trait Eq` error surface, uniform ×3
-                // modes. `Ok(None)` (deferred/return-dispatch) records nothing, as
-                // before; only `Ok(Some)` records a resolution.
-                match self.try_resolve_trait_method_from_carrier(
+        uses: Vec<crate::checker::WaitingTraitUse>,
+    ) -> Result<Vec<crate::checker::WaitingTraitUse>, CranelispError> {
+        let mut waiting = Vec::new();
+        for use_ in uses {
+            let used = self.reference_type(state, use_.reference)?;
+            let used = self.apply_subst(state, &used);
+            let dispatch = self.try_resolve_trait_method_from_carrier(
+                state,
+                &use_.name,
+                use_.reference,
+                &used,
+                use_.site,
+            )?;
+            let Some(dispatch) = dispatch else {
+                waiting.push(use_);
+                continue;
+            };
+            let resolution = state.rigid_where_written(use_.reference, |state| {
+                self.settle_dispatch(
                     state,
-                    name,
-                    *span,
-                    &resolved_params,
-                    *span,
-                ) {
-                    Ok(Some(dispatch)) => {
-                        let resolution = self.settle_dispatch(state, *span, dispatch);
-                        // S110 0583 leg 1 (value-position trait method): the carrier
-                        // rides the SAME Var span the resolved_call keys (this Var is
-                        // a value, not an Apply callee — the backend's fn-as-value
-                        // wrapper keys it here). FIXME 0616.
-                        state
-                            .method_resolutions
-                            .resolved_calls
-                            .insert(*span, resolution);
-                    }
-                    Ok(None) => {}
-                    Err(e) => return Err(e),
-                }
-            }
+                    crate::program::DispatchUse {
+                        site: use_.site,
+                        reference: use_.reference,
+                        callee_type: &used,
+                    },
+                    dispatch,
+                )
+            })?;
+            state
+                .method_resolutions
+                .resolved_calls
+                .insert(use_.site, resolution);
         }
+        Ok(waiting)
+    }
 
-        // Recurse. The `callee` child of an `Apply` is the call path's domain
-        // (resolve_deferred_trait_calls / infer_apply) — flag it so this pass
-        // does not also try to resolve it as a value.
-        match expr {
-            Expr::Apply { callee, args, .. } => {
-                self.resolve_value_position_trait_methods(state, callee, true)?;
-                for arg in args {
-                    self.resolve_value_position_trait_methods(state, arg, false)?;
-                }
-            }
-            other => {
-                // `for_each_child_expr` takes a `FnMut(&Expr)` (no `?`), so capture
-                // the first no-impl `Err` and surface it after the walk.
-                let mut first_err: Option<CranelispError> = None;
-                crate::program::for_each_child_expr(other, |child| {
-                    if first_err.is_none()
-                        && let Err(e) =
-                            self.resolve_value_position_trait_methods(state, child, false)
-                    {
-                        first_err = Some(e);
-                    }
-                });
-                if let Some(e) = first_err {
-                    return Err(e);
-                }
-            }
-        }
-        Ok(())
+    /// The type recorded for the reference at `span`: inference records one
+    /// for every reference it checks.
+    fn reference_type(&self, state: &CheckState, span: Span) -> Result<Type, CranelispError> {
+        state
+            .expr_types
+            .get(&span)
+            .cloned()
+            .ok_or_else(|| CranelispError::TypeError {
+                message: "internal: a dispatched reference has no recorded type".to_string(),
+                location: ErrorLocation::from_span(span),
+            })
     }
 
     /// Resolve a trait method from the already-recorded Var carrier.
@@ -1950,33 +1851,28 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
     /// identity, rather than repeat lookup by the raw AST name and potentially
     /// select a different declaration.  Absence is retained only for legacy
     /// unit seams that invoke these passes without first inferring the Var.
-    fn try_resolve_trait_method_from_carrier(
+    pub(crate) fn try_resolve_trait_method_from_carrier(
         &self,
         state: &mut CheckState,
         written_name: &Symbol,
         var_span: Span,
-        argument_types: &[Type],
+        callee_type: &Type,
         call_span: Span,
-    ) -> Result<Option<crate::checker::PendingDispatch>, CranelispError> {
+    ) -> Result<Option<crate::program::PendingDispatch>, CranelispError> {
         match state.method_resolutions.var_refs.get(&var_span).cloned() {
             Some(VarRef::Global(selected)) => {
                 let is_trait_method = self
                     .probe_module_entry_owned(&selected.module, selected.symbol.as_ref())
                     .is_some_and(|binding| matches!(binding.declaration, Decl::TraitMethod(_)));
                 if is_trait_method {
-                    self.try_resolve_selected_trait_method(
-                        state,
-                        &selected,
-                        argument_types,
-                        call_span,
-                    )
+                    self.try_resolve_selected_trait_method(state, &selected, callee_type, call_span)
                 } else {
                     Ok(None)
                 }
             }
             Some(VarRef::Local { .. }) => Ok(None),
             None if self.is_trait_method_with_state(state, written_name) => {
-                self.try_resolve_trait_method(state, written_name, argument_types, call_span)
+                self.try_resolve_trait_method(state, written_name, callee_type, call_span)
             }
             None => Ok(None),
         }
@@ -2024,6 +1920,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                     self.check_constructor_pattern(
                         state,
                         &ctor_sym,
+                        &name.scope,
                         bindings,
                         &scrutinee_ty,
                         *pat_span,
@@ -2101,6 +1998,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         &self,
         state: &mut CheckState,
         name: &Symbol,
+        scope: &cranelisp_types::ReferenceScope,
         bindings: &[Symbol],
         scrutinee_ty: &Type,
         span: Span,
@@ -2111,7 +2009,13 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // S109), **bare** (`SCons`, current-module + prelude fallback), or
         // **module-qualified** (`macros/SCons`, FQ, load-bearing for every
         // quasiquote macro). `resolve_constructor_entry` dispatches all three.
-        let (entry, qualified_gap) = self.resolve_constructor_entry(state, name.as_ref(), span)?;
+        //
+        // A refusal is located at the pattern, as value position locates one
+        // at its `Var` (typecheck §3.9). A pattern a macro template wrote is
+        // read at its module (§3.10).
+        let (entry, qualified_gap) = self
+            .pattern_constructor_entry(state, scope, name.as_ref(), span)
+            .map_err(|error| located(error, span))?;
         if let Some(entry) = entry
             && let Some(callable) = entry.callable()
             && let CallableOrigin::Ctor { type_name, tag, .. } = &callable.origin
@@ -2141,7 +2045,8 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         if !name.as_ref().contains('.') && !name.as_ref().contains('/') {
             let scrut = self.apply_subst(state, scrutinee_ty);
             if let Type::ADT(fqtn, _) = &scrut
-                && let Some(entry) = self.scrutinee_constructor(state, fqtn, name.as_ref(), span)
+                && let Some(entry) =
+                    self.scrutinee_constructor(state, scope, fqtn, name.as_ref(), span)
                 && let Some(callable) = entry.callable()
                 && let CallableOrigin::Ctor { type_name, tag, .. } = &callable.origin
             {
@@ -2158,7 +2063,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             }
 
             let constructor_candidates = self
-                .scope_resolve_candidates(state, name.as_ref(), span)
+                .scope_resolve_candidates_at(state, scope, name.as_ref(), span)
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|candidate| {
@@ -2189,7 +2094,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             // branch still reconstructs it from the table
             // (`design/typecheck/dotted-ctor-registration.md` §8).
             if self
-                .scope_resolve_candidates(state, name.as_ref(), span)
+                .scope_resolve_candidates_at(state, scope, name.as_ref(), span)
                 .is_ok_and(|candidates| candidates.len() > 1)
             {
                 let owners = self.reconstruct_accessor_alternatives(state, name.as_ref());
@@ -2213,6 +2118,30 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             }
         }
 
+        // In a default's reading a bare constructor reached only through the
+        // type of a held scrutinee settles to none: the implementing type
+        // would choose it, so its fields are unknown (traits §2, "A
+        // constructor reached only through the type of `self`").
+        if !name.as_ref().contains('/')
+            && let Type::Var(scrutinee) = self.apply_subst(state, scrutinee_ty)
+            && state
+                .reading
+                .as_ref()
+                .is_some_and(|reading| reading.holds(scrutinee))
+        {
+            for binding in bindings {
+                let (unknown, id) = self.fresh_var_id();
+                state.abstract_vars.insert(id);
+                if let Some(reading) = state.reading.as_mut() {
+                    reading
+                        .unknown
+                        .insert(id, crate::traits::Unknown::PartOfImplementingType);
+                }
+                self.bind_local(state, binding.clone(), mono(unknown));
+            }
+            return Ok(());
+        }
+
         // The name does not resolve to a constructor `Def`. A qualified miss
         // has no scrutinee-directed fallback, so it is the form's failure and
         // its walk's gap is recorded here, as `infer_var` records the value
@@ -2234,12 +2163,13 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
     fn scrutinee_constructor(
         &self,
         state: &CheckState,
+        scope: &cranelisp_types::ReferenceScope,
         fqtn: &cranelisp_types::FQTypeName,
         bare: &str,
         span: Span,
     ) -> Option<Binding<C>> {
         let in_scope = self
-            .scope_resolve(state, fqtn.name.as_ref(), span)
+            .scope_resolve_at(state, scope, fqtn.name.as_ref(), span)
             .ok()
             .and_then(|r| crate::checker::type_def_view_of(&r.entry).map(|td| &td.name == fqtn))
             .unwrap_or(false);
@@ -2254,16 +2184,82 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         is_its_constructor.then_some(entry)
     }
 
+    /// The entry a pattern's constructor reference resolves to alone, read
+    /// at its scope, and the load gap of a qualified miss (typecheck §3.10).
+    fn pattern_constructor_entry(
+        &self,
+        state: &CheckState,
+        scope: &cranelisp_types::ReferenceScope,
+        name: &str,
+        span: Span,
+    ) -> Result<
+        (Option<Binding<C>>, Option<cranelisp_types::ResolutionGap>),
+        cranelisp_types::ResolveError,
+    > {
+        let cranelisp_types::ReferenceScope::Module(referring) = scope else {
+            return self.resolve_constructor_entry(state, name, span);
+        };
+        let entry = self.scoped_constructor(state, referring, name, span)?;
+        let gap = match entry {
+            Some(_) => None,
+            None => self
+                .resolve_qualified_walk(state, scope, name, |_| None::<()>)
+                .ok()
+                .flatten()
+                .and_then(|(_, gap)| gap),
+        };
+        Ok((entry, gap))
+    }
+
+    /// The one constructor `name` names when read at `referring`'s top level,
+    /// each answer admitted from the module being checked (typecheck §3.10).
+    /// A dotted name goes through its parent, read at `referring`.
+    fn scoped_constructor(
+        &self,
+        state: &CheckState,
+        referring: &cranelisp_types::ModuleFullPath,
+        name: &str,
+        span: Span,
+    ) -> Result<Option<Binding<C>>, cranelisp_types::ResolveError> {
+        if let Some(dotted) = crate::checker::DottedMember::parse(name) {
+            let scope = cranelisp_types::ReferenceScope::Module(referring.clone());
+            return Ok(self
+                .dotted_member_identity(state, &scope, dotted, span)?
+                .map(|(_, entry)| entry));
+        }
+        let mut constructors =
+            match self.scope_resolve_candidates_from(state, referring, name, span) {
+                Ok(candidates) => candidates,
+                Err(
+                    error @ (cranelisp_types::ResolveError::PrivateInaccessible { .. }
+                    | cranelisp_types::ResolveError::PrivateSubmodule { .. }
+                    | cranelisp_types::ResolveError::NoParentModule { .. }
+                    | cranelisp_types::ResolveError::Ambiguous { .. }),
+                ) => return Err(error),
+                Err(_) => Vec::new(),
+            }
+            .into_iter()
+            .filter(|resolved| {
+                resolved
+                    .entry
+                    .callable()
+                    .is_some_and(|callable| matches!(callable.origin, CallableOrigin::Ctor { .. }))
+            })
+            .collect::<Vec<_>>();
+        Ok((constructors.len() == 1).then(|| constructors.remove(0).entry))
+    }
+
     /// Classify a pattern's constructor reference before its scrutinee is
-    /// typed, by `check_constructor_pattern`'s rules (spec §6.2.1): a dotted
-    /// or qualified name resolves alone, and a qualified miss may be a load
-    /// gap; a bare name is defined when it resolves to a constructor, has
-    /// constructor candidates, or names a constructor of some type in scope,
-    /// which a scrutinee of that type would select. A refusal is not undefined:
-    /// inference reports it where it meets it.
+    /// typed, by `check_constructor_pattern`'s rules (spec §6.2.1), read at
+    /// its scope: a dotted or qualified name resolves alone, and a qualified
+    /// miss may be a load gap; a bare name is defined when it resolves to a
+    /// constructor, has constructor candidates, or names a constructor of
+    /// some type in scope, which a scrutinee of that type would select. A
+    /// refusal is not undefined: inference reports it where it meets it.
     pub(crate) fn classify_pattern_constructor(
         &self,
         state: &CheckState,
+        scope: &cranelisp_types::ReferenceScope,
         name: &str,
         span: Span,
     ) -> PatternConstructor {
@@ -2272,7 +2268,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 .callable()
                 .is_some_and(|callable| matches!(callable.origin, CallableOrigin::Ctor { .. }))
         };
-        let gap = match self.resolve_constructor_entry(state, name, span) {
+        let gap = match self.pattern_constructor_entry(state, scope, name, span) {
             Err(_) => return PatternConstructor::Defined,
             Ok((Some(entry), _)) if is_constructor(&entry) => return PatternConstructor::Defined,
             Ok((_, gap)) => gap,
@@ -2284,23 +2280,27 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             };
         }
         let has_candidates = self
-            .scope_resolve_candidates(state, name, span)
+            .scope_resolve_candidates_at(state, scope, name, span)
             .unwrap_or_default()
             .iter()
             .any(|candidate| is_constructor(&candidate.entry));
-        let mut spellings = self.spellings_in_module(&state.current_module);
-        if let Some(prelude) = self.prelude_fallback_target(&state.current_module) {
+        let reading_module = match scope {
+            cranelisp_types::ReferenceScope::Module(referring) => referring,
+            cranelisp_types::ReferenceScope::Enclosing => &state.current_module,
+        };
+        let mut spellings = self.spellings_in_module(reading_module);
+        if let Some(prelude) = self.prelude_fallback_target(reading_module) {
             spellings.extend(self.spellings_in_module(&prelude));
         }
         let through_a_type_in_scope = || {
             spellings.iter().any(|spelling| {
-                self.scope_resolve(state, spelling.as_ref(), span)
+                self.scope_resolve_at(state, scope, spelling.as_ref(), span)
                     .ok()
                     .and_then(|r| {
                         crate::checker::type_def_view_of(&r.entry).map(|td| td.name.clone())
                     })
                     .is_some_and(|fqtn| {
-                        self.scrutinee_constructor(state, &fqtn, name, span)
+                        self.scrutinee_constructor(state, scope, &fqtn, name, span)
                             .is_some()
                     })
             })
@@ -2334,11 +2334,13 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                         location: ErrorLocation::from_span(span),
                     });
                 }
-                self.unify(
+                self.unify_owning(
                     state,
                     crate::checker::Expected(scrutinee_ty),
                     crate::checker::Actual(instantiated),
+                    instantiated,
                     span,
+                    crate::traits::Unknown::PartOfImplementingType,
                 )
             }
 
@@ -2354,7 +2356,10 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             ),
 
             _ => Err(CranelispError::TypeError {
-                message: format!("constructor {name} has unexpected type: {instantiated}"),
+                message: format!(
+                    "constructor {name} has unexpected type: {}",
+                    crate::message_types::message_types([instantiated])[0]
+                ),
                 location: ErrorLocation::from_span(span),
             }),
         }
@@ -2386,11 +2391,13 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // Unify the constructor's result type with the scrutinee: the
         // scrutinee is the requirement every arm's pattern conforms to
         // (`inference.md` §2.1).
-        self.unify(
+        self.unify_owning(
             state,
             crate::checker::Expected(scrutinee_ty),
             crate::checker::Actual(ret_type),
+            ret_type,
             span,
+            crate::traits::Unknown::PartOfImplementingType,
         )?;
 
         // Bind each pattern variable to the resolved field type
@@ -2482,10 +2489,16 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             .written_var_scope
             .take()
             .unwrap_or_default();
-        match self.resolve_annotation_type_expr_in_module(
+        // A bound type variable inside the annotation is checked (traits
+        // §3.3.4): it stands as its bare variable, and its bound is judged
+        // after unification without joining `ActiveConstraints`.
+        let written_bounds = std::cell::RefCell::new(Vec::new());
+        let module = state.current_module.clone();
+        match self.resolve_annotation_type_expr_with_bounds(
             annotation,
             &mut var_map,
-            &state.current_module,
+            &module,
+            crate::resolve::BoundPolicy::Admitted(&written_bounds),
             span,
         ) {
             // (1) The annotation is a bare type VARIABLE or a concrete TYPE. It
@@ -2497,14 +2510,38 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             // legitimately-polymorphic residual (`:(Vec a) []`) still flows into
             // the §3.11 ambiguity machinery.
             Ok(ann_type) => {
+                let checked = written_bounds
+                    .into_inner()
+                    .into_iter()
+                    .map(|written| {
+                        let bound =
+                            self.resolve_bound(state, &written.bound, &mut var_map, &module, span)?;
+                        let subject = var_map
+                            .iter()
+                            .find(|(_, id)| **id == written.subject_var)
+                            .map(|(name, _)| name.clone());
+                        Ok((written.subject_var, subject, bound))
+                    })
+                    .collect::<Result<Vec<_>, CranelispError>>();
                 state.body_frame.written_var_scope = Some(var_map);
+                let checked = checked?;
                 let expr_ty = self.infer_expr(state, expr)?;
-                self.unify(
+                self.unify_required(
                     state,
-                    crate::checker::Expected(&ann_type),
-                    crate::checker::Actual(&expr_ty),
+                    &ann_type,
+                    &expr_ty,
                     span,
+                    crate::traits::Unknown::Required,
                 )?;
+                for (subject_var, subject, bound) in &checked {
+                    self.judge_value_bound(
+                        state,
+                        bound,
+                        &Type::Var(*subject_var),
+                        subject.as_ref(),
+                        span,
+                    )?;
+                }
                 let resolved = self.apply_subst(state, &ann_type);
                 self.record_expr_type(state, span, resolved.clone());
                 Ok(resolved)
@@ -2518,60 +2555,22 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             // so a residual var is left for the §3.11 gate. Otherwise the type
             // failure is the form's failure (typecheck.md §7.3.2 step F).
             Err(type_err) => {
+                // The parameter route reads the trait through the same step
+                // and the same bound resolver, so the two entrances to this
+                // constraint shape resolve and judge a bound's arguments
+                // identically (traits §3.3.4).
+                let bound = self
+                    .resolve_annotation_trait(state, annotation, span)
+                    .map(|written| {
+                        self.resolve_bound(state, &written, &mut var_map, &module, span)
+                    });
                 state.body_frame.written_var_scope = Some(var_map);
-                // The parameter route reads the trait through the same step,
-                // so the two entrances to this constraint shape resolve
-                // identically.
-                if let Some(fq_trait) = self.resolve_annotation_trait(state, annotation, span) {
-                    let tn = &fq_trait.name;
+                if let Some(bound) = bound {
+                    let bound = bound?;
                     let expr_ty = self.infer_expr(state, expr)?;
-                    let resolved = self.apply_subst(state, &expr_ty);
-                    // Satisfaction check (§3.3.3 MUST (c), "accepted IFF the
-                    // expression's type implements the trait"). Three cases on
-                    // the resolved expr type:
-                    //
-                    //  - NOMINAL concrete (`receiver_identity` = Some): it
-                    //    MUST implement the trait (row 12 pos accepts
-                    //    `:Num2 5`; the neg rejects `:Num2 "s"`).
-                    //  - CONCRETE but NON-NOMINAL (`Fn`, …): impls are keyed
-                    //    by the receiver's nominal identity, so a function
-                    //    type implements NOTHING — it MUST be rejected, not
-                    //    silently accepted. `None` on a concrete type was the
-                    //    0596-sibling false accept (`(defn g1 [] :NumT
-                    //    (fn [:Int y] y))`), FIXME 0597.
-                    //  - still a `Type::Var` (unresolved return-type dispatch,
-                    //    `:Zeroable (zed)`): the constraint does NOT resolve it
-                    //    — leave the residual var for the §3.11 ambiguity gate
-                    //    (row 17).
-                    match crate::traits::receiver_identity(&resolved) {
-                        Some(receiver) => {
-                            if self.impl_shell(&fq_trait, &receiver).is_none() {
-                                return Err(CranelispError::TypeError {
-                                    message: format!(
-                                        "type {} does not implement trait {} \
-                                         — a value-position constraint is a \
-                                         satisfaction check (spec §3.3.3)",
-                                        receiver.name, tn
-                                    ),
-                                    location: ErrorLocation::from_span(span),
-                                });
-                            }
-                        }
-                        None if resolved.is_concrete() => {
-                            return Err(CranelispError::TypeError {
-                                message: format!(
-                                    "type {resolved} does not implement trait {} — a \
-                                     value-position constraint is a satisfaction \
-                                     check (spec §3.3.3); a function type implements \
-                                     no trait",
-                                    tn
-                                ),
-                                location: ErrorLocation::from_span(span),
-                            });
-                        }
-                        None => {}
-                    }
+                    self.judge_value_bound(state, &bound, &expr_ty, None, span)?;
                     // The type is UNCHANGED (satisfaction check only).
+                    let resolved = self.apply_subst(state, &expr_ty);
                     self.record_expr_type(state, span, resolved.clone());
                     return Ok(resolved);
                 }
@@ -2579,6 +2578,120 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             }
         }
     }
+}
+
+impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEnv<'_, C, L> {
+    /// A value-position bound judged on `ty` (inference §4.5; spec §3.3.3
+    /// MUST (c)), changing no type. The type must satisfy the trait, and an
+    /// impl-fixed bound's binding meets the impl's as in normalisation step 2.
+    /// What is not decided here, the type or an implementation of this cluster,
+    /// is recorded and judged again at the end (traits §3.11); a type never
+    /// decided is left for the ambiguity backstop. `subject` names a bound type
+    /// variable.
+    pub(crate) fn judge_value_bound(
+        &self,
+        state: &mut CheckState,
+        bound: &TraitBound,
+        ty: &Type,
+        subject: Option<&Symbol>,
+        span: Span,
+    ) -> Result<(), CranelispError> {
+        use crate::traits::TraitSatisfaction;
+        let resolved = self.apply_subst(state, ty);
+        let trait_name = &bound.trait_name;
+        let record = crate::program::RecordedBound::Value {
+            bound: bound.clone(),
+            ty: resolved.clone(),
+            subject: subject.cloned(),
+            span,
+        };
+        if matches!(resolved, Type::Fn(..)) && !resolved.is_concrete() {
+            state.recorded_bounds.push(record);
+            return Ok(());
+        }
+        let verdict = self.bound_satisfaction(state, trait_name, None, &resolved);
+        if let TraitSatisfaction::Unsatisfied(unsatisfied) = verdict {
+            let on_subject = subject
+                .map(|name| format!(" (the bound on type variable `{name}`)"))
+                .unwrap_or_default();
+            let reason = unsatisfied.text(|| {
+                let (ty, of_functions) = match crate::traits::receiver_identity(&resolved) {
+                    Some(receiver) => (receiver.name.to_string(), ""),
+                    None => {
+                        let [function] = crate::message_types::message_types([&resolved]);
+                        (function, "; a function type implements no trait")
+                    }
+                };
+                format!(
+                    "type {ty} does not implement trait {} \
+                     — a value-position constraint is a \
+                     satisfaction check (spec §3.3.3){of_functions}",
+                    trait_name.name
+                )
+            });
+            return Err(CranelispError::TypeError {
+                message: format!("{reason}{on_subject}"),
+                location: ErrorLocation::from_span(span),
+            });
+        }
+        if let Some(binding) = &bound.binding
+            && let Some(fixed) = self.impl_binding_at(state, trait_name, &resolved, span)
+        {
+            self.unify_bindings(state, trait_name, &resolved, &fixed, binding, span)?;
+        }
+        if verdict == TraitSatisfaction::Undetermined || !state.cluster_targets.is_empty() {
+            state.recorded_bounds.push(record);
+        }
+        Ok(())
+    }
+}
+
+/// Whether `expr` is a reference a macro template wrote, read at its module.
+/// The expression a callee names under any value annotations around it.
+fn under_value_annotations(callee: &Expr) -> &Expr {
+    match callee {
+        Expr::Annotate { expr, .. } => under_value_annotations(expr),
+        other => other,
+    }
+}
+
+fn is_scoped_var(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Module(_),
+            ..
+        }
+    )
+}
+
+/// Every value reference in `body`, with the site its resolution is recorded
+/// at: the `Apply` of a saturated call, or the reference itself.
+pub(crate) fn references_with_sites(body: &Expr) -> Vec<(Symbol, Span, Span)> {
+    fn walk(expr: &Expr, found: &mut Vec<(Symbol, Span, Span)>) {
+        match expr {
+            Expr::Var { name, span, .. } => found.push((name.clone(), *span, *span)),
+            Expr::Apply {
+                callee, args, span, ..
+            } => {
+                match callee.as_ref() {
+                    Expr::Var {
+                        name,
+                        span: reference,
+                        ..
+                    } => found.push((name.clone(), *span, *reference)),
+                    other => walk(other, found),
+                }
+                for arg in args {
+                    walk(arg, found);
+                }
+            }
+            other => crate::program::for_each_child_expr(other, |child| walk(child, found)),
+        }
+    }
+    let mut found = Vec::new();
+    walk(body, &mut found);
+    found
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@
 
 use cranelift::prelude::*;
 use cranelift_module::Module;
+use cranelisp_types::{CranelispError, Span};
 
 use crate::heap::{self, HeapCategory};
 
@@ -98,14 +99,16 @@ pub(crate) fn emit_capture_dec_into<M: Module>(
     release: CaptureRelease,
     val: Value,
     dealloc_id: cranelift_module::FuncId,
-) {
+    span: Span,
+) -> Result<(), CranelispError> {
     match release {
-        CaptureRelease::ClosureBox => {
-            crate::compiler::rc_emission::emit_closure_dec_into(builder, module, val, dealloc_id);
-        }
+        CaptureRelease::ClosureBox => crate::compiler::rc_emission::emit_closure_dec_into(
+            builder, module, val, dealloc_id, span,
+        ),
         CaptureRelease::Glue(glue_id) => {
             let glue_ref = module.declare_func_in_func(glue_id, builder.func);
             builder.ins().call(glue_ref, &[val]);
+            Ok(())
         }
     }
 }

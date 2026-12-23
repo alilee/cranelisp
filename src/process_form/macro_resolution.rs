@@ -11,12 +11,10 @@
 
 use std::collections::BTreeSet;
 
-use cranelisp_types::{
-    CranelispError, Decl, ErrorLocation, FQSymbol, MacroInvokeError, ModuleFullPath, Sexp, Span,
-};
+use cranelisp_types::{CranelispError, Decl, FQSymbol, ModuleFullPath, ReferenceScope, Sexp, Span};
 
 use crate::cache::dependency_record::{PreludeEdge, reference_edges};
-use crate::expander::{self, MacroResolver};
+use crate::expander::{self, MacroInvokeError, MacroResolver};
 use crate::scheduler::{CachedLoadAnswer, CompileScheduler, SchedulerError};
 use crate::worker::{ModuleCompiler, handle_cached_codegen};
 
@@ -73,6 +71,9 @@ pub(super) struct SymbolTableMacroResolver<'a> {
     /// `None` records the module in `blocked_on_fq_module` instead.
     pub(super) waiter:
         Option<&'a mut dyn FnMut(&ModuleFullPath, Span) -> Result<(), CranelispError>>,
+    /// The expansion ids of the walk's template symbols (§5.2): the entry's
+    /// when an emitted form is expanded, else the written form's own.
+    pub(super) expansion_ids: &'a mut expander::template_scope::ExpansionIds,
 }
 
 impl MacroResolver for SymbolTableMacroResolver<'_> {
@@ -80,11 +81,44 @@ impl MacroResolver for SymbolTableMacroResolver<'_> {
         self.symbol_tables
     }
 
-    fn current_module(&self) -> &ModuleFullPath {
-        &self.current_module
+    fn recognize(
+        &mut self,
+        name: &str,
+        scope: &ReferenceScope,
+        span: Span,
+    ) -> Result<Option<FQSymbol>, CranelispError> {
+        let found = self.recognize_scoped(name, scope, span);
+        // A head the group's declaration returned to `Enclosing` is the
+        // group's (§5.8 item 4), not a template reference the census counts.
+        if let Ok(Some(fq)) = &found
+            && matches!(scope, ReferenceScope::Module(_))
+            && crate::template_census::enabled()
+        {
+            let resolution = crate::template_census::Resolution {
+                symbol_tables: self.symbol_tables,
+                module_aliases: self.module_aliases,
+                prelude_fallback: self.prelude_fallback,
+            };
+            crate::template_census::observe_head(&resolution, &self.current_module, name, span, fq);
+        }
+        found
     }
 
-    fn recognize(&mut self, name: &str, span: Span) -> Result<Option<FQSymbol>, CranelispError> {
+    fn expansion_ids(&mut self) -> &mut expander::template_scope::ExpansionIds {
+        self.expansion_ids
+    }
+}
+
+impl SymbolTableMacroResolver<'_> {
+    /// Recognition of `name`, a head symbol of `scope`, as a macro head
+    /// (`design/int/expansion-qualification-scope.md` §5.3).
+    fn recognize_scoped(
+        &mut self,
+        name: &str,
+        scope: &ReferenceScope,
+        span: Span,
+    ) -> Result<Option<FQSymbol>, CranelispError> {
+        let referring = expander::reading_module(scope, &self.current_module).clone();
         // FQ auto-loading (FIXME 0268, spec §9.3.6): an FQ head `mod/macro`
         // whose `mod` is not yet loaded cannot be recognised as a macro yet —
         // `resolve_macro_head` would surface `QualifiedModuleUnknown`. Capture
@@ -99,7 +133,7 @@ impl MacroResolver for SymbolTableMacroResolver<'_> {
         // recogniser registers a bogus blocked FQ-module dep `:primitives`,
         // contaminating resolution (the field type then fails with
         // `unknown type 'primitives' (from module '')`). The sibling
-        // `qualify_expanded_sexp` already guards this exact case (FIXME 0322).
+        // (FIXME 0322).
         let mut qualifier = None;
         if !name.starts_with(':')
             && let Some((mod_part, _sym_part)) = name.split_once('/')
@@ -113,21 +147,26 @@ impl MacroResolver for SymbolTableMacroResolver<'_> {
             // contains-key check means a bare submodule qualified ref
             // (`util/helper`) loads/finds `<parent>.util` rather than hunting
             // a non-existent module literally named `util` (FIXME 0121).
-            let dep = cranelisp_types::substitute_module_alias(
+            //
+            // `None` is `super` in a top-level module: no module to load or
+            // wait on, and `resolve_macro_head` refuses it as
+            // `NoParentModule` (int §6.9.2).
+            qualifier = cranelisp_types::substitute_module_alias(
                 self.module_aliases,
-                &self.current_module,
+                &referring,
                 &ModuleFullPath::from(mod_part),
             );
-            if !self.symbol_tables.contains_key(&dep) {
+            if let Some(dep) = &qualifier
+                && !self.symbol_tables.contains_key(dep)
+            {
                 match self.waiter.as_mut() {
-                    Some(wait) => wait(&dep, span)?,
+                    Some(wait) => wait(dep, span)?,
                     None => {
-                        self.blocked_on_fq_module = Some(dep);
+                        self.blocked_on_fq_module = Some(dep.clone());
                         return Ok(None);
                     }
                 }
             }
-            qualifier = Some(dep);
         }
 
         // Step 1: RECOGNITION via the LOCKED types primitive
@@ -136,12 +175,12 @@ impl MacroResolver for SymbolTableMacroResolver<'_> {
         // handles imports/reexports/aliases/visibility uniformly. A non-macro
         // or forward reference yields `Ok(None)` (head flows on as an ordinary
         // call per the locked defmacro-before-use rule).
-        let fq = match expander::recognize_macro_head(
+        let fq = match expander::recognize_scoped_macro_head(
             self.symbol_tables,
             self.module_aliases,
             self.prelude_fallback,
             &self.current_module,
-            name,
+            (name, scope),
             span,
         )? {
             Some(fq) => fq,
@@ -228,15 +267,12 @@ impl SymbolTableMacroResolver<'_> {
 
 /// The aborted-expansion error for a clause whose reach could not load.
 fn aborted_expansion(fq: &FQSymbol, span: Span, refusal: &SchedulerError) -> CranelispError {
-    let aborted = MacroInvokeError::Aborted {
+    MacroInvokeError::Aborted {
         fq: fq.clone(),
         message: format!("its clause cannot run: {refusal}"),
         span,
-    };
-    CranelispError::MacroError {
-        message: aborted.to_string(),
-        location: ErrorLocation::from_span(span),
     }
+    .into()
 }
 
 /// Whether the **already-resolved** canonical entry `fq` is a macro. `fq`
@@ -280,6 +316,7 @@ pub(super) fn try_expand_sexp(
     // The resolver borrows only the symbol tables + resolution scope (macro
     // recognition/drive); it does not touch `CheckState` or the accumulator.
     let (result, blocked_on) = {
+        let mut ids = expander::template_scope::ExpansionIds::new(module, sexp);
         let mut resolver = SymbolTableMacroResolver {
             symbol_tables: ctx.symbol_tables,
             current_module: module.clone(),
@@ -291,9 +328,15 @@ pub(super) fn try_expand_sexp(
             macro_lookup_dependencies: BTreeSet::new(),
             recognised_macros: BTreeSet::new(),
             waiter: None,
+            expansion_ids: &mut ids,
         };
 
-        let r = expander::expand_sexp_recursive(sexp.clone(), &mut resolver, 0, None);
+        let r = expander::expand_sexp_recursive(sexp.clone(), &mut resolver, 0, None).map(
+            |mut expanded| {
+                expander::template_scope::pass_expansion(&mut expanded, resolver.expansion_ids);
+                expanded
+            },
+        );
         (r, resolver.blocked_on_fq_module.take())
         // resolver dropped here, releasing its borrows of `ctx`
     };
@@ -308,8 +351,8 @@ pub(super) fn try_expand_sexp(
 
     let expanded = result?;
 
-    // Each expansion was qualified at its own macro inside the walk
-    // (`expander::expand_recognized_macro`).
+    // Each expansion was stamped as it returned, and the pass ran above
+    // (`design/int/expansion-qualification-scope.md` §5.2, §5.4).
     let expanded = (expanded != *sexp).then_some(expanded);
     Ok(ExpandOutcome::Expanded { sexp: expanded })
 }
@@ -365,7 +408,15 @@ pub(super) fn compile_macro_if_needed(
         shared_state: ctx.shared_state,
         registration: ctx.registration,
     };
-    match compile_macro_checkpoint(&env, module, info, macro_sexp, written_origin, attempt)? {
+    match compile_macro_checkpoint(
+        &env,
+        module,
+        info,
+        macro_sexp,
+        written_origin,
+        attempt,
+        None,
+    )? {
         MacroCheckpoint::Published => Ok(None),
         MacroCheckpoint::Gap(gap) => {
             super::macro_checkpoint_gap_target(ctx, attempt, &gap, macro_sexp.span()).map(Some)

@@ -4,6 +4,7 @@
 //! call-site variant selection (`spec/05-definitions.md` §5.1.2).
 
 use super::*;
+use cranelisp_types::ReferenceScope;
 
 use crate::program::test_support::*;
 use cranelisp_types::ConcreteType;
@@ -108,6 +109,7 @@ fn test_multi_sig_same_arity_different_types() {
                     Some(TypeExpr::Named(cranelisp_types::TypeRef::new(
                         None,
                         TypeName::from("Int"),
+                        ReferenceScope::Enclosing,
                     ))),
                 )],
                 body: Expr::Apply {
@@ -132,6 +134,7 @@ fn test_multi_sig_same_arity_different_types() {
                     Some(TypeExpr::Named(cranelisp_types::TypeRef::new(
                         None,
                         TypeName::from("Bool"),
+                        ReferenceScope::Enclosing,
                     ))),
                 )],
                 body: Expr::If {
@@ -179,7 +182,7 @@ fn test_multi_sig_same_arity_different_types() {
     );
 }
 
-// spec: 05-definitions §5.1.2 — duplicate signatures produce an error
+// spec: 05-definitions §5.1.2 — duplicate signatures are an overlap
 #[test]
 fn test_multi_sig_duplicate_signatures_error() {
     let mut tc = tc_with_prims();
@@ -197,6 +200,7 @@ fn test_multi_sig_duplicate_signatures_error() {
                     Some(TypeExpr::Named(cranelisp_types::TypeRef::new(
                         None,
                         TypeName::from("Int"),
+                        ReferenceScope::Enclosing,
                     ))),
                 )],
                 body: Expr::Apply {
@@ -221,6 +225,7 @@ fn test_multi_sig_duplicate_signatures_error() {
                     Some(TypeExpr::Named(cranelisp_types::TypeRef::new(
                         None,
                         TypeName::from("Int"),
+                        ReferenceScope::Enclosing,
                     ))),
                 )],
                 body: Expr::Apply {
@@ -249,10 +254,12 @@ fn test_multi_sig_duplicate_signatures_error() {
         cranelisp_types::ModuleStrategy::Additive,
     );
     assert!(err.is_err(), "duplicate signatures should produce an error");
+    // Equal written signatures unify, so the one overlap refusal covers them
+    // (monomorphisation §11.3.3).
     let msg = format!("{}", err.unwrap_err());
     assert!(
-        msg.contains("duplicate signature"),
-        "error should mention 'duplicate signature', got: {msg}"
+        msg.contains("ambiguous dispatch") && msg.contains("#1 and #2"),
+        "error should be the overlap refusal, got: {msg}"
     );
 }
 
@@ -622,23 +629,19 @@ fn wrapper_indirected_multi_sig_return_monomorphises_from_settled_state() {
          (defn run-elim [idx] (vec-len (peers idx)))\n\
          (defn top [] (run-elim 3))",
     );
-    // The template clause's instance exists and carries a concrete-boundary view
-    // — a view cannot be built while any node retains a residual `Var`, so its
-    // presence IS the settled-state evidence.
-    let peers_instance = "(test/peers [primitives/Int] (primitives/Vec primitives/Int))";
-    let minted = symbol_names_containing(&tc, "(test/peers [");
-    assert!(
-        minted == [peers_instance],
-        "the wrapper-indirected multi-sig call MUST mint a concrete instance; \
-         got {minted:?}"
-    );
-    let _view = mono_instance_view_containing(&tc, peers_instance);
+    // The self-call fixes both clauses, so the wrapper calls the clause itself
+    // and no instance is made (traits §7.0.7, step 3). A view cannot be built
+    // while any node retains a residual `Var`, so a clause that is concrete is
+    // the settled-state evidence.
+    assert!(symbol_names_containing(&tc, "(test/peers [").is_empty());
     let table = tc.symbol_table();
-    let arm = table.get(peers_instance).unwrap().callable().unwrap();
-    assert!(arm.arm.scheme.ty.is_concrete());
-    assert!(
-        matches!(&arm.arm.life, Life::Concrete { minted_from: Some(link), .. } if link.type_args.is_empty())
-    );
+    let Decl::Overloaded(declaration) = &table.get("peers").expect("family").declaration else {
+        panic!("`peers` is a family");
+    };
+    for arm in &declaration.arms {
+        assert!(arm.callable.scheme.ty.is_concrete());
+        assert!(matches!(arm.callable.life, Life::Concrete { .. }));
+    }
 }
 
 // spec: spec/05-definitions.md §5.1.2 — a multi-sig defn type-checks identically
@@ -686,8 +689,8 @@ fn self_call_drain_retypes_the_callee_node_from_settled_state() {
 /// Collect the `ty` of every `Var` in CALLEE position whose name is `name`.
 fn collect_callee_types_named(e: &MonoExpr, name: &str, out: &mut Vec<ConcreteType>) {
     if let MonoExpr::Apply { callee, .. } = e
-        && let MonoExpr::Var { name: n, ty, .. } = callee.as_ref()
-        && n.as_ref() == name
+        && let MonoExpr::Var { resolution, ty, .. } = callee.as_ref()
+        && crate::program::test_support::var_label(resolution) == name
     {
         out.push(ty.clone());
     }
@@ -753,4 +756,132 @@ fn template_clause_external_call_retypes_the_callee_node_to_the_instance() {
          signature Fn([Int], Int), got {:?}",
         callees[0]
     );
+}
+
+// ============ §11.3.3 overlap judged on written signatures (O1, O2) ====
+
+fn check_written(src: &str) -> (TestFixture, Result<(), String>) {
+    let mut tc = tc_with_prims();
+    let forms = cranelisp_frontend::build_forms(&cranelisp_frontend::parse(src).unwrap()).unwrap();
+    let result = tc
+        .check_program_self(&forms)
+        .map(|_| ())
+        .map_err(|error| error.message().to_string());
+    (tc, result)
+}
+
+fn assert_written_overlap(src: &str) -> String {
+    let (tc, result) = check_written(src);
+    let message = result.expect_err(src);
+    assert!(
+        message.contains("ambiguous dispatch") && message.contains("#1 and #2"),
+        "{src}: {message}"
+    );
+    assert!(
+        !tc.state.overloads.keys().any(|name| name.as_ref() != "Nm"),
+        "{src}: a refused family records no overload entry"
+    );
+    message
+}
+
+// spec: spec/05-definitions.md §5.1.2 — monomorphisation §11.3.3: two
+// same-arity clauses whose written signatures unify are refused at the
+// definition, whatever inference would later settle; the message renders no
+// type nobody wrote.
+#[test]
+fn same_arity_clauses_whose_written_signatures_unify_are_refused() {
+    for src in [
+        "(defn t ([x] (primitives/add-i64 x 1)) ([:primitives/String y] y))",
+        "(defn t ([:a x] (primitives/add-i64 x 1)) ([:primitives/String y] y))",
+        "(defn choose ([x y] (primitives/add-i64 x y)) ([x y] (if y x 0)))",
+        "(deftrait Nm (nm [x] primitives/Int)) (defn f ([:Nm x] 1) ([:Nm y] 2))",
+        "(defn v ([:(Vec a) v] 1) ([:(Vec primitives/Int) v] 2))",
+    ] {
+        assert_written_overlap(src);
+    }
+    let message =
+        assert_written_overlap("(defn t ([x] (primitives/str-len x)) ([:primitives/String y] y))");
+    assert!(!message.contains("String"), "{message}");
+}
+
+// spec: spec/05-definitions.md §5.1.2 — §11.3.3: written signatures that do
+// not unify are admitted; a variable written twice in one clause is one type,
+// so `[:a x :a y]` is disjoint from `[Int String]`.
+#[test]
+fn clauses_whose_written_signatures_do_not_unify_are_admitted() {
+    for src in [
+        "(defn t ([:primitives/Int x] x) ([:primitives/String y] y))",
+        "(defn p ([:a x :a y] 1) ([:primitives/Int x :primitives/String y] 2))",
+        "(defn t ([x] (primitives/add-i64 x 1)) ([a b] a))",
+    ] {
+        check_written(src)
+            .1
+            .unwrap_or_else(|message| panic!("{src}: {message}"));
+    }
+}
+
+// spec: spec/05-definitions.md §5.1.2 — §11.3.3: the judgment runs at
+// registration, before any body is checked, so an ill-typed later clause does
+// not mask the overlap.
+#[test]
+fn the_overlap_refusal_precedes_every_body() {
+    assert_written_overlap(
+        "(defn t ([x] x) ([:primitives/String y] y) ([a b] (primitives/add-i64 \"s\" a)))",
+    );
+}
+
+// ============ §11.4 the call is typed by the selected clause first ====
+
+const PICK2: &str =
+    "(defn pick2 ([:primitives/Int x] (fn [y] y)) ([:primitives/Bool x] (fn [y] y)))\n";
+
+// spec: spec/05-definitions.md §5.1.2; spec/03-types.md §3.5.2 —
+// monomorphisation §11.4 "The call is typed by the selected clause first":
+// the drain unifies a fresh instance of the selected generic clause with the
+// call, so `r2` publishes `∀y. (Fn [] (Fn [y] y))`, and two uses at `Int` and
+// at `Bool` in the same cluster are accepted.
+#[test]
+fn a_generic_clause_types_the_call_before_its_demand() {
+    let (tc, result) = check_written(&format!(
+        "{PICK2}(defn r2 [] (pick2 1))\n(defn z1 [] ((r2) 5))\n(defn z2 [] ((r2) true))"
+    ));
+    result.unwrap_or_else(|message| panic!("{message}"));
+    let r2 = tc.lookup("r2").expect("r2");
+    assert_eq!(r2.type_vars.len(), 1, "{}", r2.ty);
+    assert!(
+        matches!(&r2.ty, Type::Fn(params, result) if params.is_empty()
+            && matches!(&**result, Type::Fn(inner, out)
+                if matches!((&inner[..], &**out), ([Type::Var(a)], Type::Var(b)) if a == b))),
+        "{}",
+        r2.ty
+    );
+}
+
+// spec: spec/05-definitions.md §5.1.2 — monomorphisation §11.4: a use that
+// contradicts the selected clause's result is refused at the call `(pick2 1)`;
+// its control, which uses the result at `Int`, is accepted.
+#[test]
+fn a_use_that_contradicts_the_selected_clause_is_refused_at_the_call() {
+    let source = format!("{PICK2}(defn z3 [] (primitives/str-len ((pick2 1) 5)))");
+    let forms =
+        cranelisp_frontend::build_forms(&cranelisp_frontend::parse(&source).unwrap()).unwrap();
+    let error = tc_with_prims()
+        .check_program_self(&forms)
+        .expect_err("the clause returns its argument");
+    assert!(
+        error.message().contains("type mismatch"),
+        "{}",
+        error.message()
+    );
+    assert_eq!(
+        error.span().start as usize,
+        source.find("(pick2 1)").expect("call"),
+        "{}",
+        error.message()
+    );
+    check_written(&format!(
+        "{PICK2}(defn z4 [] (primitives/add-i64 ((pick2 1) 5) 1))"
+    ))
+    .1
+    .unwrap_or_else(|message| panic!("{message}"));
 }

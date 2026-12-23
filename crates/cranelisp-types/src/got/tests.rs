@@ -39,7 +39,10 @@ fn test_with_static_backing_store_and_load() {
         })));
     let slab_addr = slab.as_ptr() as *const u8;
 
-    let got = GotTable::with_static_backing(slab);
+    let got = GotTable::with_static_backing(
+        slab,
+        crate::LinkerSymbol::from("__cranelisp_got_primitives"),
+    );
 
     // base_ptr() must point AT the static slab, not a fresh heap allocation.
     assert_eq!(

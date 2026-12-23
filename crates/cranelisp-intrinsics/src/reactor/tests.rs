@@ -12,6 +12,7 @@
 
 use super::*;
 use crate::strand::{StrandEvent, drain_strand_events, next_strand, start_strand_recording};
+use crate::test_child;
 use std::collections::HashSet;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -1133,19 +1134,12 @@ fn registrant_guard_clears_current_registrant_on_drop() {
 }
 
 // ===========================================================================
-// I1 — the no-progress cap is held off while a blocking branch is in flight.
-//
-// `MAX_TOTAL_BLOCK` is a no-progress backstop for a genuinely-stuck poll leaf,
-// NOT a cap on total drive time. A legitimately slow blocking I/O branch on
-// rayon (the wakeable bridge) must run UNCAPPED — matching feature-off — because
-// `pending_bridges > 0` holds the deadline off. The backstop is still preserved
-// for a never-completing poll leaf with no bridge pending.
+// The opt-in backstop (`reactor.md` §8.2): it ends an armed leaf that never
+// readies, and a running blocking branch holds it off.
 // ===========================================================================
 
 /// A poll-fn that NEVER completes but re-arms a short timer on every `Pending`,
-/// so the reactor turns quickly (a few ms per turn) and the no-progress cap is
-/// reached promptly. Used to prove the backstop still fires for a stuck leaf
-/// WITHOUT a 5s `MAX_TURN_BLOCK` wait.
+/// so the reactor turns every few milliseconds while the window runs out.
 #[repr(C)]
 struct NeverReadyState {
     /// FIRST field ⇒ the generic result slot (never written — this leaf never
@@ -1166,16 +1160,10 @@ unsafe extern "C" fn never_ready_short_timer_pollfn(
     CPoll::Pending
 }
 
-// spec: design/intrinsics/reactor.md §2.6 — blocking I/O is uncapped by design. A
-// blocking branch whose rayon work OUTLASTS the no-progress cap still completes
-// (no panic), because `pending_bridges > 0` resets the no-progress deadline on
-// every turn while the bridge is outstanding. This is the feature-on ≥
-// feature-off thesis: feature-off runs such a branch uncapped, so feature-on must
-// too.
+// spec: design/intrinsics/reactor.md §8.4 LV-6 — a blocking branch that outlasts
+// the backstop completes, because it restarts the window while it runs.
 #[test]
 fn cap_held_off_while_blocking_bridge_in_flight() {
-    // A cap far SHORTER than the branch's rayon work: with the old fixed-anchor
-    // cap this would panic at ~80ms; with the I1 fix it completes at ~240ms.
     let cap = Duration::from_millis(80);
     let work = Duration::from_millis(240); // ~3× the cap
 
@@ -1193,8 +1181,7 @@ fn cap_held_off_while_blocking_bridge_in_flight() {
             });
             rx.await.unwrap_or(-1)
         },
-        crate::reactor::DriveMode::OneShot,
-        cap,
+        Some(cap),
         crate::reactor::OnBackstop::Panic,
     )
     .expect("reactor");
@@ -1209,11 +1196,11 @@ fn cap_held_off_while_blocking_bridge_in_flight() {
     );
 }
 
-// spec: design/intrinsics/reactor.md §2.6 — the backstop is PRESERVED. A poll leaf that
-// never completes with NO blocking bridge pending still trips the no-progress cap
-// (panics), so a genuine hang surfaces as a panic rather than wedging forever.
+// spec: design/intrinsics/reactor.md §8.2 — a leaf that keeps the reactor turning
+// but never completes still reaches the backstop: turning does not restart the
+// window.
 #[test]
-#[should_panic(expected = "leaf never completed")]
+#[should_panic(expected = "block_on_reactor: backstop exceeded 80ms")]
 fn cap_still_trips_for_stuck_poll_leaf_no_bridge() {
     let cap = Duration::from_millis(80);
     let strand = next_strand();
@@ -1221,8 +1208,6 @@ fn cap_still_trips_for_stuck_poll_leaf_no_bridge() {
         async |env| {
             let host = env.host;
             let mut st = NeverReadyState { result: 0 };
-            // pending_bridges stays 0 throughout: this is the genuinely-stuck
-            // case the backstop exists for.
             let leaf = unsafe {
                 EffectPoll::new(
                     &mut st as *mut _ as *mut c_void,
@@ -1233,71 +1218,124 @@ fn cap_still_trips_for_stuck_poll_leaf_no_bridge() {
             };
             leaf.await
         },
-        crate::reactor::DriveMode::OneShot,
-        cap,
+        Some(cap),
         crate::reactor::OnBackstop::Panic,
     );
 }
 
-// spec: design/intrinsics/reactor.md §8.3 — the `OneShot` no-progress backstop decision.
-// The regression this pins: a merely non-empty supervisor must
-// NOT hold the backstop off — a one-shot armed-but-hung strand (a handler parked
-// reading a peer that never sends) must still hit the wall-clock guard. The rule is
-// modelled by `oneshot_backstop_action`, which by construction does NOT take the
-// supervisor as an input: ONLY a rayon bridge (`pending_bridges > 0`) holds it off
-// (uncapped blocking I/O, §2.6); `Server` mode has no cap. Contrast the pre-fix
-// `!supervisor.is_empty()` hold-off that suppressed the backstop for any lingering
-// strand (server wrongly still-alive at 3s ≪ backstop).
+// spec: design/intrinsics/reactor.md §8.4 LV-1 — only a positive whole number of
+// milliseconds sets a backstop; there is no default.
 #[test]
-fn oneshot_backstop_action_ignores_supervisor_holds_off_only_on_bridge() {
-    use crate::reactor::{BackstopAction, DriveMode, oneshot_backstop_action};
-    let backstop = Duration::from_millis(2000);
-    let over = Duration::from_millis(2500); // past the window
-    let under = Duration::from_millis(500); // within the window
+fn only_a_positive_number_sets_a_backstop() {
+    for absent in [None, Some(""), Some("0"), Some("-5"), Some("abc")] {
+        assert_eq!(parse_backstop(absent), None, "{absent:?}");
+    }
+    for set in ["1500", " 1500 "] {
+        assert_eq!(
+            parse_backstop(Some(set)),
+            Some(Duration::from_millis(1500)),
+            "{set:?}"
+        );
+    }
+}
 
-    // OneShot, NO bridge, window exceeded ⇒ FIRE — regardless of any supervised
-    // strand (the predicate does not consider the supervisor; the caller's real
-    // drive has a non-empty supervisor here and MUST still fire, §8.3).
+// spec: design/intrinsics/reactor.md §8.4 LV-2 — no backstop never fires; a set
+// one fires only past its window, and a live bridge holds it off.
+#[test]
+fn backstop_fires_only_when_set_past_its_window_and_without_a_bridge() {
+    let window = Duration::from_millis(2000);
+    let (under, over) = (Duration::from_millis(500), Duration::from_millis(2500));
+
+    for elapsed in [Duration::ZERO, over, Duration::from_secs(31), Duration::MAX] {
+        assert_eq!(
+            backstop_action(None, 0, elapsed),
+            BackstopAction::Wait,
+            "{elapsed:?}"
+        );
+    }
     assert_eq!(
-        oneshot_backstop_action(DriveMode::OneShot, 0, over, backstop),
-        BackstopAction::Fire,
-        "OneShot + no bridge + past the window must FIRE (a parked/hung supervised \
-         strand does not exempt it — §8.3)"
+        backstop_action(Some(window), 0, under),
+        BackstopAction::Wait
     );
-    // A rayon bridge in flight holds it off even past the window (blocking I/O is
-    // uncapped, matching feature-off, §2.6).
     assert_eq!(
-        oneshot_backstop_action(DriveMode::OneShot, 1, over, backstop),
-        BackstopAction::HoldOff,
-        "a pending rayon bridge holds the backstop off (uncapped blocking I/O)"
+        backstop_action(Some(window), 0, over),
+        BackstopAction::Fire(window)
     );
-    // Within the window ⇒ keep waiting.
     assert_eq!(
-        oneshot_backstop_action(DriveMode::OneShot, 0, under, backstop),
-        BackstopAction::Wait,
-        "within the no-progress window the drive keeps waiting"
-    );
-    // Server mode ⇒ no wall-clock cap ever, even past the window with no bridge
-    // (an idle-but-armed server runs forever; the armed-ness detector is its only
-    // liveness rule).
-    assert_eq!(
-        oneshot_backstop_action(DriveMode::Server, 0, over, backstop),
-        BackstopAction::Wait,
-        "Server mode disables the wall-clock backstop entirely"
+        backstop_action(Some(window), 1, over),
+        BackstopAction::HoldOff
     );
 }
 
-// ===========================================================================
-// `design/intrinsics/reactor.md` §8.3 — the structural armed-ness deadlock detector vs the backstop.
-//
-// The pre-existing liveness units above cover only the SECONDARY wall-clock backstop
-// (an armed-but-never-readies leaf). These two cover the PRIMARY structural predicate
-// (`reactor_is_armed`, §8.2): the §8.3-mandated pair — an unarmed `Pending` trips it
-// immediately; an armed fd does NOT (it falls through to the backstop instead).
-// ===========================================================================
+/// Printed by the LV-3 child once its leaf completes.
+const FED_MARKER: &str = "fed 3 bytes";
 
-/// A poll-fn that returns `Pending` and arms NOTHING (no fd, no timer) — the
-/// structural-deadlock shape the §8.2 armed-ness detector must catch immediately.
+#[test]
+fn child_waits_for_a_descriptor_fed_after_500_ms() {
+    if !test_child::selected("child_waits_for_a_descriptor_fed_after_500_ms") {
+        return;
+    }
+    let pair = SockPair::new();
+    let write_end = pair.write_end;
+    let feeder = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        // SAFETY: `write_end` stays open until `pair` drops, after the join.
+        unsafe { libc::send(write_end, b"abc".as_ptr() as *const c_void, 3, 0) };
+    });
+    let received = block_on_reactor(async |env| {
+        let mut st = AsyncReadState {
+            result: 0,
+            fd: pair.read_end,
+            registered: false,
+        };
+        unsafe { read_leaf(&mut st, env.host, next_strand()) }.await
+    })
+    .expect("reactor");
+    feeder.join().expect("feeder");
+    println!("fed {received} bytes");
+}
+
+// spec: design/intrinsics/reactor.md §8.4 LV-3 — through the production drive, a
+// set backstop ends the process with status 70 and one line; with the switch
+// unset the same wait completes.
+#[test]
+fn the_production_drive_is_limited_only_when_the_switch_is_set() {
+    let path = test_child::child_path(
+        module_path!(),
+        "child_waits_for_a_descriptor_fed_after_500_ms",
+    );
+
+    let limited = test_child::run(&path, &[("CRANELISP_REACTOR_BACKSTOP_MS", "50")]);
+    assert_eq!(limited.code, Some(70), "{}", limited.stderr);
+    let reports: Vec<&str> = limited
+        .stderr
+        .lines()
+        .filter(|l| l.contains("backstop exceeded"))
+        .collect();
+    assert_eq!(
+        reports,
+        [
+            "block_on_reactor: backstop exceeded 50ms — the program has not completed \
+          (CRANELISP_REACTOR_BACKSTOP_MS)"
+        ]
+    );
+    assert!(!limited.stdout.contains(FED_MARKER), "{}", limited.stdout);
+
+    let unlimited = test_child::run(&path, &[]);
+    assert_eq!(unlimited.code, Some(0), "{}", unlimited.stderr);
+    assert!(
+        unlimited.stdout.contains(FED_MARKER),
+        "{}",
+        unlimited.stdout
+    );
+    assert!(
+        !unlimited.stderr.contains("backstop"),
+        "{}",
+        unlimited.stderr
+    );
+}
+
+/// A poll-fn that returns `Pending` and arms nothing: a deadlock.
 unsafe extern "C" fn unarmed_pending_pollfn(
     _state: *mut c_void,
     _host: *const HostCtx,
@@ -1306,14 +1344,8 @@ unsafe extern "C" fn unarmed_pending_pollfn(
     CPoll::Pending
 }
 
-// spec: design/intrinsics/reactor.md §8.3 — the structural armed-ness deadlock detector
-// (`reactor_is_armed`, §8.2) trips IMMEDIATELY on a `Pending` top future that armed
-// NOTHING (no fd/timer waiter, no bridge, no supervised strand, no parked permit) — a
-// true deadlock nothing can ever wake. It fires WITHOUT waiting the wall-clock
-// backstop: the 30s backstop below would hang the test if the detector did not fire
-// first, so a fast panic proves the immediate structural trip. This is the PRIMARY
-// liveness rule, distinct from the secondary armed-but-never-readies backstop the
-// units above cover.
+// spec: design/intrinsics/reactor.md §8.4 LV-4 — the deadlock detector reports a
+// `Pending` future with nothing armed, with its own message, before the backstop.
 #[test]
 #[should_panic(expected = "no armed interest")]
 fn armed_ness_detector_trips_immediately_on_unarmed_pending() {
@@ -1332,22 +1364,15 @@ fn armed_ness_detector_trips_immediately_on_unarmed_pending() {
             };
             leaf.await
         },
-        crate::reactor::DriveMode::OneShot,
-        Duration::from_secs(30),
+        Some(Duration::from_secs(5)),
         crate::reactor::OnBackstop::Panic,
     );
 }
 
-// spec: design/intrinsics/reactor.md §8.3 — an ARMED leaf (an fd waiter) must NOT trip the
-// structural armed-ness detector: `reactor_is_armed` is true (`has_waiters`), so the
-// drive keeps turning and the leaf falls through to the SECONDARY wall-clock backstop
-// (a short one here) instead. This proves the detector distinguishes "armed but not
-// ready" (a legitimate park) from "armed nothing" (immediate deadlock) — the pairing
-// §8.3 mandates. Contrast the unarmed leaf above (panics `no armed interest`); this
-// armed one reaches the `OneShot backstop`. RED contrast: were the armed-ness
-// predicate wrong (always-false), this would flip to the `no armed interest` panic.
+// spec: design/intrinsics/reactor.md §8.4 LV-5 — an armed, never-fed descriptor
+// does not trip the deadlock detector and reaches the backstop.
 #[test]
-#[should_panic(expected = "OneShot backstop exceeded")]
+#[should_panic(expected = "block_on_reactor: backstop exceeded 60ms")]
 fn armed_fd_leaf_does_not_trip_detector_reaches_backstop() {
     let strand = next_strand();
     // A non-blocking read end that is never fed: the leaf arms `register_readable`
@@ -1373,8 +1398,7 @@ fn armed_fd_leaf_does_not_trip_detector_reaches_backstop() {
             };
             leaf.await
         },
-        crate::reactor::DriveMode::OneShot,
-        Duration::from_millis(60),
+        Some(Duration::from_millis(60)),
         crate::reactor::OnBackstop::Panic,
     );
 }

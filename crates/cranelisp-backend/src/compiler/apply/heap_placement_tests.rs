@@ -19,6 +19,7 @@ fn mk_some() -> Defn {
             params: vec![],
             body: Expr::Apply {
                 callee: Box::new(Expr::Var {
+                    scope: cranelisp_types::ReferenceScope::Enclosing,
                     name: Symbol::from("Some"),
                     span: Span::new(1, 5),
                     resolved_call: None,

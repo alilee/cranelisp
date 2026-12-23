@@ -17,14 +17,14 @@ use std::path::{Path, PathBuf};
 
 use cranelisp_types::{
     CranelispError, ErrorLocation, ExportSpec, ImportSpec, ModuleFullPath, Sexp, Span, Symbol,
-    Visibility,
 };
 
-use crate::imports::{DeclaredChildren, ModuleRoutes, names_load};
+use crate::imports::{ModuleRoutes, SpecResolver, names_load};
+use crate::source_text::{ReadSource, SourceText};
 use crate::worker::{ModuleCompiler, ensure_typecheck_product};
 
 use super::cache_restore::{CacheRestore, try_cache_hit_load};
-use crate::scheduler::{LoadClaimAnswer, LoadRoute, ModuleLoadClaim};
+use crate::scheduler::{LoadClaimAnswer, LoadRoute, MissingRequest, ModuleLoadClaim, RequestKind};
 
 // ---------------------------------------------------------------------------
 // BlockAction — import/mod handler result
@@ -54,12 +54,14 @@ pub(super) enum BlockAction {
 /// the asker records and the noun the drive's diagnostics use (load drive
 /// §1.2). The asker is a parameter of the one drive, never an early branch
 /// whose arms repeat the load (Principle 11).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Asker {
     /// An `import`: ready for declaration; waits on the whole module.
     Import,
-    /// An `export`: as `import`.
-    Export,
+    /// An `export`: as `import`. A mount with names carries its alias, from
+    /// the form's own spec, for the words of a missing file (§32, *The
+    /// mount's words*).
+    Export(Option<cranelisp_types::ModuleName>),
     /// A qualified reference's gap, `/mod` or a platform declaration: ready
     /// once loaded; waits on the module.
     Reference,
@@ -75,7 +77,7 @@ impl Asker {
     fn noun(self) -> &'static str {
         match self {
             Asker::Import => "imported by",
-            Asker::Export => "re-exported by",
+            Asker::Export(_) => "re-exported by",
             Asker::Reference => "referenced by",
             Asker::DeclaredChild | Asker::RestoredChild => "declared by",
         }
@@ -93,10 +95,10 @@ pub(crate) enum Drive {
 }
 
 /// Drive `dep` for `asker`, on behalf of `module` (load drive §1.1): refuse a
-/// module standing failed with a table, answer a module already there, route
-/// a path that names no file through its mount owner, establish the ancestors
-/// of a dotted source module, then restore or load it and record the asker's
-/// wait. Every route that needs a module loaded calls this one sequence.
+/// module standing failed with a table, answer a module already there, refuse
+/// a file whose name no source module may have (spec §8.1.2), route a path that
+/// names no file through its mount owner, establish the ancestors of a dotted
+/// source module, then restore or load it and record the asker's wait. Every route that needs a module loaded calls this one sequence.
 pub(crate) fn drive_load(
     ctx: &mut ModuleCompiler,
     module: &ModuleFullPath,
@@ -108,12 +110,21 @@ pub(crate) fn drive_load(
     if ctx.symbol_tables.contains_key(dep) {
         return asker_wait(ctx, module, dep, asker, span, LoadStart::Present);
     }
+    if let Some(file) = crate::pipeline::refused_module_file(dep, ctx.project_root, ctx.lib_dirs) {
+        return Err(CranelispError::ModuleError {
+            message: crate::pipeline::refused_module_message(dep, &file),
+            location: ErrorLocation::from_span_file(span, None),
+        });
+    }
     let Some(dep_file) = crate::pipeline::resolve_module_file(dep, ctx.project_root, ctx.lib_dirs)
     else {
         return drive_through_mount(ctx, module, dep, asker, span);
     };
-    establish_ancestors(ctx, module, dep, asker, span)?;
-    let start = load_without_wait(ctx, Some(module), dep, &dep_file, asker, span)?;
+    if let Some(ancestor) = ancestors_or_building(ctx, module, dep, asker.clone(), span)? {
+        block_dep(ctx, module, &ancestor, span)?;
+        return Ok(Drive::Wait(ancestor));
+    }
+    let start = load_without_wait(ctx, Some(module), dep, &dep_file, asker.clone(), span)?;
     asker_wait(ctx, module, dep, asker, span, start)
 }
 
@@ -215,6 +226,44 @@ pub(crate) fn admit_declared_child(
     .map(|_| ())
 }
 
+/// The eval path's drive of `dep` for a qualified reference in `module`, as
+/// the prompt makes it, for module tests of the drive's answer.
+#[cfg(test)]
+pub(crate) fn drive_reference_for_eval(
+    shared: &crate::session_v4::SharedState,
+    module: &ModuleFullPath,
+    dep: &ModuleFullPath,
+) -> Result<Drive, CranelispError> {
+    let lib_dirs: Vec<PathBuf> = shared
+        .lib_dirs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let platform_dirs: Vec<PathBuf> = shared
+        .platform_dirs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let mut ctx = ModuleCompiler {
+        symbol_tables: &shared.symbol_tables,
+        next_type_id: &shared.next_type_id,
+        module_aliases: &shared.module_aliases,
+        prelude_fallback: &shared.prelude_fallback,
+        check_state: cranelisp_typecheck::CheckState::new(module.clone()),
+        current_module: module.clone(),
+        scheduler: &shared.scheduler,
+        typecheck_products: &shared.typecheck_products,
+        introspection: shared.introspection.as_ref(),
+        lib_dirs: &lib_dirs,
+        platform_dirs: &platform_dirs,
+        project_root: &shared.project_root,
+        shared_state: Some(shared),
+        eval_driven: true,
+        registration: None,
+    };
+    drive_load(&mut ctx, module, dep, Asker::Reference, Span::SYNTHETIC)
+}
+
 /// Step 8 of the drive: the wait `asker` records on `dep`.
 fn asker_wait(
     ctx: &mut ModuleCompiler,
@@ -233,7 +282,7 @@ fn asker_wait(
                 BlockAction::Block { dep_module } => Ok(Drive::Wait(dep_module)),
             }
         }
-        Asker::Import | Asker::Export if present && dependency_table_is_ready(ctx, dep) => {
+        Asker::Import | Asker::Export(_) if present && fq_module_is_loaded(ctx, dep) => {
             Ok(Drive::Ready(dep.clone()))
         }
         Asker::Reference if present && fq_module_is_loaded(ctx, dep) => {
@@ -271,11 +320,18 @@ fn drive_through_mount(
     asker: Asker,
     span: Span,
 ) -> Result<Drive, CranelispError> {
-    let not_found = |ctx: &ModuleCompiler| module_not_found(ctx, module, dep, asker, span);
+    let not_found = |ctx: &ModuleCompiler| module_not_found(ctx, module, dep, asker.clone(), span);
     if matches!(asker, Asker::DeclaredChild | Asker::RestoredChild) {
         return Err(not_found(ctx));
     }
-    let substituted = cranelisp_types::substitute_module_alias(ctx.module_aliases, module, dep);
+    let substituted = match follow_mounts(ctx, dep) {
+        MountWalk::Settled(Some(substituted)) => substituted,
+        MountWalk::Settled(None) => return Err(not_found(ctx)),
+        MountWalk::Cycle(cycle) => return Err(mount_cycle(module, dep, &cycle, span)),
+        MountWalk::Unsettled(hops) => {
+            return Err(mount_unsettled(module, dep, asker, &hops, span));
+        }
+    };
     if substituted != *dep {
         return drive_load(ctx, module, &substituted, asker, span);
     }
@@ -291,17 +347,156 @@ fn drive_through_mount(
     else {
         return Err(not_found(ctx));
     };
-    match drive_load(ctx, module, &owner, asker, span)? {
+    match drive_load(ctx, module, &owner, asker.clone(), span)? {
         Drive::Wait(waiting) => Ok(Drive::Wait(waiting)),
-        Drive::Ready(_) => {
-            let through = cranelisp_types::substitute_module_alias(ctx.module_aliases, module, dep);
-            if through == *dep {
-                Err(not_found(ctx))
-            } else {
+        Drive::Ready(_) => match follow_mounts(ctx, dep) {
+            MountWalk::Settled(Some(through)) if through != *dep => {
                 drive_load(ctx, module, &through, asker, span)
             }
+            MountWalk::Settled(_) => Err(not_found(ctx)),
+            MountWalk::Cycle(cycle) => Err(mount_cycle(module, dep, &cycle, span)),
+            MountWalk::Unsettled(hops) => Err(mount_unsettled(module, dep, asker, &hops, span)),
+        },
+    }
+}
+
+/// Where a walk of a path through export mounts ends (spec §8.6.6).
+#[derive(Debug, PartialEq, Eq)]
+enum MountWalk {
+    /// The path the drive takes: one present, or one no further mount
+    /// changes. `None` when the path names no module (`super` in a top-level
+    /// module).
+    Settled(Option<ModuleFullPath>),
+    /// A path recurred: the hops, ending at the repeat.
+    Cycle(Vec<ModuleFullPath>),
+    /// The walk took more hops than the chain-follow depth limit allows
+    /// without settling or repeating: the hops walked.
+    Unsettled(Vec<ModuleFullPath>),
+}
+
+/// Follow `dep` through export mounts, hop by hop, to the first path the
+/// drive can take without coming back here: one present, or one no further
+/// mount changes. The hops of the whole walk count against `limit`, as the
+/// substitutions of one hop do (`design/int/s130-src-defects.md` §4.2): a
+/// mount whose target extends its own path grows the path at every hop and
+/// never repeats one.
+fn walk_mounts(
+    aliases: &cranelisp_types::ModuleAliases,
+    dep: &ModuleFullPath,
+    present: impl Fn(&ModuleFullPath) -> bool,
+    limit: usize,
+) -> MountWalk {
+    let mut visited = vec![dep.clone()];
+    loop {
+        let current = visited.last().expect("the walk starts at `dep`");
+        let Some(next) = through_mounts(aliases, current) else {
+            return MountWalk::Settled(None);
+        };
+        if next == *current {
+            return MountWalk::Settled(Some(next));
+        }
+        let recurs = visited.contains(&next);
+        visited.push(next);
+        if recurs {
+            return MountWalk::Cycle(visited);
+        }
+        let next = visited.last().expect("just pushed");
+        if present(next) {
+            return MountWalk::Settled(Some(next.clone()));
+        }
+        if visited.len() > limit {
+            return MountWalk::Unsettled(visited);
         }
     }
+}
+
+/// [`walk_mounts`] for the drive: present means a table or a file, and the
+/// limit is the language's chain-follow depth limit.
+fn follow_mounts(ctx: &ModuleCompiler, dep: &ModuleFullPath) -> MountWalk {
+    walk_mounts(
+        ctx.module_aliases,
+        dep,
+        |path| {
+            ctx.symbol_tables.contains_key(path)
+                || crate::pipeline::resolve_module_file(path, ctx.project_root, ctx.lib_dirs)
+                    .is_some()
+        },
+        cranelisp_types::CHAIN_FOLLOW_DEPTH_LIMIT,
+    )
+}
+
+/// The refusal of a path whose export mounts do not settle within the
+/// chain-follow depth limit, located at the asking span.
+fn mount_unsettled(
+    module: &ModuleFullPath,
+    dep: &ModuleFullPath,
+    asker: Asker,
+    hops: &[ModuleFullPath],
+    span: Span,
+) -> CranelispError {
+    const SHOWN: usize = 3;
+    let mut chain: Vec<&str> = hops.iter().take(SHOWN).map(|hop| hop.as_ref()).collect();
+    if hops.len() > SHOWN {
+        chain.push("…");
+    }
+    let noun = asker.noun();
+    CranelispError::ModuleError {
+        message: format!(
+            "module '{dep}' not found ({noun} '{module}'): its export mounts do not settle \
+             within {} steps: {} (spec §8.6.6)",
+            cranelisp_types::CHAIN_FOLLOW_DEPTH_LIMIT,
+            chain.join(" -> ")
+        ),
+        location: ErrorLocation::from_span_file(span, None),
+    }
+}
+
+/// The refusal of a path whose export mounts lead back to a path already
+/// followed, located at the asking span.
+fn mount_cycle(
+    module: &ModuleFullPath,
+    dep: &ModuleFullPath,
+    hops: &[ModuleFullPath],
+    span: Span,
+) -> CranelispError {
+    let chain: Vec<&str> = hops.iter().map(|hop| hop.as_ref()).collect();
+    CranelispError::ModuleError {
+        message: format!(
+            "module '{dep}' not found (referenced by '{module}'): its export mounts form a \
+             cycle {} (spec §8.4.4)",
+            chain.join(" -> ")
+        ),
+        location: ErrorLocation::from_span_file(span, None),
+    }
+}
+
+/// The module `dep` names through other modules' export mounts alone. Every
+/// asker passes a module already read through the referring module's own
+/// aliases — a spec by [`SpecResolver`], a reference by typecheck's walk — so
+/// the drive never reads it through them again: doing so would give one spec
+/// two modules (int §6.9.7). The walk runs from the top level, where no
+/// module's private alias is visible.
+fn through_mounts(
+    aliases: &cranelisp_types::ModuleAliases,
+    dep: &ModuleFullPath,
+) -> Option<ModuleFullPath> {
+    cranelisp_types::substitute_module_alias(aliases, &ModuleFullPath::from(""), dep)
+}
+
+/// The path a reference at `span` of `module`'s text was written with, when
+/// it leads through export mounts to `dep`: the user's words, not the
+/// substitution's (§32 D on X1).
+fn written_path(
+    ctx: &ModuleCompiler,
+    module: &ModuleFullPath,
+    dep: &ModuleFullPath,
+    span: Span,
+) -> Option<ModuleFullPath> {
+    let text = ctx.scheduler.source_text(module)?;
+    let written = text.as_str().get(span.start as usize..span.end as usize)?;
+    let written = ModuleFullPath::from(written.rsplit_once('/')?.0);
+    let leads = matches!(follow_mounts(ctx, &written), MountWalk::Settled(Some(to)) if to == *dep);
+    (leads && written != *dep).then_some(written)
 }
 
 /// The refusal of a path the module search finds no file for, worded with the
@@ -313,15 +508,36 @@ fn module_not_found(
     asker: Asker,
     span: Span,
 ) -> CranelispError {
+    // The search's answer is the asker's request (§32, *One source for
+    // requests*).
+    let kind = match &asker {
+        Asker::Import => RequestKind::Import,
+        Asker::Export(None) => RequestKind::Export,
+        Asker::Export(Some(alias)) => RequestKind::Mount(alias.clone()),
+        Asker::Reference => RequestKind::Reference,
+        Asker::DeclaredChild | Asker::RestoredChild => {
+            let name = dep.as_ref().rsplit('.').next().unwrap_or_default();
+            RequestKind::Child(cranelisp_types::ModuleName::from(name))
+        }
+    };
+    let request = MissingRequest {
+        module: dep.clone(),
+        kind,
+    };
+    ctx.scheduler
+        .record_missing(ctx.registration, module, request);
     let message = match asker {
         Asker::DeclaredChild | Asker::RestoredChild => format!(
             "submodule '{dep}' not found (declared by '{module}'): expected at '{}'",
             crate::pipeline::expected_module_file(dep, ctx.project_root, ctx.lib_dirs).display()
         ),
         Asker::Reference => {
-            format!("module '{dep}' referenced by '{dep}/...' not found (referenced by '{module}')")
+            let written = written_path(ctx, module, dep, span).unwrap_or_else(|| dep.clone());
+            format!(
+                "module '{dep}' referenced by '{written}/...' not found (referenced by '{module}')"
+            )
         }
-        Asker::Import | Asker::Export => {
+        Asker::Import | Asker::Export(_) => {
             format!("module '{dep}' not found ({} '{module}')", asker.noun())
         }
     };
@@ -346,6 +562,31 @@ pub(crate) fn establish_ancestors(
     asker: Asker,
     span: Span,
 ) -> Result<(), CranelispError> {
+    match ancestors_or_building(ctx, module, dep, asker.clone(), span)? {
+        None => Ok(()),
+        Some(prefix) => {
+            let segment = ancestor_steps(dep)
+                .into_iter()
+                .find(|(step, _)| *step == prefix)
+                .map_or("", |(_, segment)| segment);
+            Err(undeclared(module, dep, asker, span, &prefix, segment))
+        }
+    }
+}
+
+/// [`establish_ancestors`], answering instead the first ancestor whose table
+/// does not declare the next segment and has not yet recorded its `mod` forms:
+/// a rebuild installs a fresh table before it reads the source, so the drive's
+/// asker waits for it and then decides (§35 row 6f). An ancestor that declares
+/// the segment, or has recorded its forms, decides at once. `module` and its
+/// own ancestors are never waited on, as they may be driving `dep`.
+fn ancestors_or_building(
+    ctx: &mut ModuleCompiler,
+    module: &ModuleFullPath,
+    dep: &ModuleFullPath,
+    asker: Asker,
+    span: Span,
+) -> Result<Option<ModuleFullPath>, CranelispError> {
     for (prefix, segment) in ancestor_steps(dep) {
         if !ctx.symbol_tables.contains_key(&prefix) {
             let Some(prefix_file) =
@@ -385,17 +626,27 @@ pub(crate) fn establish_ancestors(
                 .iter()
                 .any(|decl| decl.name.as_ref() == segment)
         });
-        if !declares {
-            return Err(not_a_module(
-                module,
-                dep,
-                asker,
-                span,
-                format!("'{prefix}' does not declare `(mod {segment})` (spec §8.1.1)"),
-            ));
+        let asking = module == &prefix || module.as_ref().starts_with(&format!("{prefix}."));
+        let unrecorded = !declares && ctx.scheduler.awaits_rebuild_source(&prefix);
+        match (declares, unrecorded && !asking) {
+            (true, _) => {}
+            (false, true) => return Ok(Some(prefix)),
+            (false, false) => return Err(undeclared(module, dep, asker, span, &prefix, segment)),
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+fn undeclared(
+    module: &ModuleFullPath,
+    dep: &ModuleFullPath,
+    asker: Asker,
+    span: Span,
+    prefix: &ModuleFullPath,
+    segment: &str,
+) -> CranelispError {
+    let reason = format!("'{prefix}' does not declare `(mod {segment})` (spec §8.1.1)");
+    not_a_module(module, dep, asker, span, reason)
 }
 
 /// Each proper prefix of `path`, shortest first, with the segment of `path`
@@ -426,9 +677,10 @@ fn not_a_module(
     }
 }
 
-/// Handle import forms: each spec's module is driven for an `import`; a ready
-/// module installs the spec's names, and any other answer is the wait the
-/// cluster retries after.
+/// Handle an import form: each spec's module is driven for an `import`, and
+/// once every one is ready the form's aliases and names install together
+/// ([`crate::imports::install_imports`]). Any other answer is the wait the
+/// cluster retries after, with nothing written (repl §15.4).
 ///
 /// Each spec is resolved once against the cluster's `declared` children
 /// (`design/int/int.md` §6.9). The drive may answer a different module, the
@@ -438,9 +690,9 @@ pub(super) fn handle_import(
     ctx: &mut ModuleCompiler,
     module: &ModuleFullPath,
     specs: Vec<ImportSpec>,
-    declared: &DeclaredChildren,
+    declared: &SpecResolver,
 ) -> Result<BlockAction, CranelispError> {
-    let mut routes = ModuleRoutes::recorded(ctx.symbol_tables, &ctx.current_module, declared);
+    let mut ready = Vec::new();
     for spec in &specs {
         let resolved = declared.resolve_import(spec);
 
@@ -448,40 +700,33 @@ pub(super) fn handle_import(
         // registers its alias (§8.3.6), and a qualified reference through it
         // auto-loads the target (§8.5.4).
         if !names_load(&spec.names) {
-            routes.install_import_alias(&ctx.current_module, ctx.module_aliases, &resolved)?;
+            ready.push(resolved);
             continue;
         }
         match drive_load(ctx, module, resolved.module(), Asker::Import, spec.span)? {
             Drive::Wait(dep_module) => return Ok(BlockAction::Block { dep_module }),
             Drive::Ready(source) => {
                 // The reader-side trace tag: the publication of `source` must
-                // precede this lookup on any successful eval
+                // precede its lookup on any successful eval
                 // (`design/int/heisenbug-race-closure.md` §8.2).
                 crate::observability::record_module_event(
                     crate::observability::SchedulerTraceTag::RegisterImportsLookup,
                     source.as_ref(),
                 );
-                crate::imports::install_imports(
-                    ctx.symbol_tables,
-                    &ctx.current_module,
-                    ctx.module_aliases,
-                    &mut routes,
-                    ctx.prelude_fallback,
-                    std::slice::from_ref(&resolved.reached_as(source)),
-                )?;
+                ready.push(resolved.reached_as(source));
             }
         }
     }
+    let mut routes = ModuleRoutes::recorded(ctx.symbol_tables, &ctx.current_module, declared);
+    crate::imports::install_imports(
+        ctx.symbol_tables,
+        &ctx.current_module,
+        ctx.module_aliases,
+        &mut routes,
+        ctx.prelude_fallback,
+        &ready,
+    )?;
     Ok(BlockAction::Continue)
-}
-
-/// Whether a Pass-0 `import` or `export` may install from `dep`'s table: the
-/// table exists and `dep` is ready for declaration — terminal, or its
-/// generation has published (`design/int/int.md` §6.11). A module still in
-/// flight holds a seeded table without its definitions (the Sprint 60 Round 4
-/// shape), so a declaration of it takes the dependency path and waits.
-pub(super) fn dependency_table_is_ready(ctx: &ModuleCompiler, dep: &ModuleFullPath) -> bool {
-    ctx.symbol_tables.contains_key(dep) && ctx.scheduler.is_ready_for_declaration(dep)
 }
 
 /// Pass 0's fail-fast on a declared module that has a table and stands
@@ -502,40 +747,36 @@ fn refuse_failed_table(
     Ok(())
 }
 
-/// Whether `dep` is fully loaded (typechecked) and therefore ready to satisfy
-/// an FQ reference without a load.
+/// Whether `dep` is loaded and its table ready to read without a load: the one
+/// readiness predicate, for a reference, a Pass-0 `import` or `export`, and a
+/// cache restore (`design/int/s130-src-defects.md` §20.6).
 ///
-/// Mirrors the Pass-0 declaration gate ([`dependency_table_is_ready`]): a
-/// seeded-but-empty `SymbolTable` may exist in `symbol_tables` before a
-/// module's Defs are populated, so a `contains_key` check alone is not
-/// sufficient. A tracked module must be ready for declaration — terminal, or
-/// its generation published (`design/int/int.md` §6.11).
+/// A module still in flight holds a seeded table without its definitions, so a
+/// `contains_key` check alone is not sufficient. A tracked module must be ready
+/// for declaration — terminal, or its generation published
+/// (`design/int/int.md` §6.11).
 ///
-/// **"Loaded/terminal" requires EVER-terminal, not merely present-with-symbols
-/// (I1, 0571.2 + 0571.3).** `is_typechecked` answers `true` for EVERY module the
-/// scheduler does not track (its doc: "not in the scheduler — synthetic OR
-/// removed via Failed reset"), so it cannot tell a genuinely-loaded module from
-/// one that FAILED to load. A failed dep is left with an import-seeded table —
-/// `(import [primitives [Int]])` writes the `Int` alias into the LIVE table
-/// *before* the body-check failure — so a "present-with-symbols" test also reads
-/// it "loaded" and reports the §8.5.4 edge-4/5 false "module X has no member Y"
-/// on an autoload RETRY (0571.2 fixed the empty-table case, 0571.3 the
-/// import-seeded case). We therefore split on scheduler registration: a tracked
-/// module trusts its terminal-pool verdict (covers a genuinely-loaded EMPTY
-/// `.cl` file); an UNTRACKED module is loaded only if it EVER reached terminal
-/// (`was_ever_terminal` — a was-good module the scheduler later forgot, monotone
-/// across reset) OR is a compiler-seeded synthetic module (`primitives`/`macros`
-/// — mounted at bootstrap, fully populated, never scheduler-tracked). A
-/// never-terminal failed/import-seeded dep is neither → not loaded → re-drives.
+/// A table's presence is not enough, because a module that failed to load may
+/// leave one holding only its imports: reading it as loaded would report a
+/// false "has no member" on a retry. `is_typechecked` is no test either: it
+/// answers `true` for every module the scheduler does not track. So an
+/// untracked module is loaded only if the scheduler recorded it: it once
+/// reached a terminal typecheck, or its table was installed ready, as a
+/// platform's and a seeded module's are ([`is_loaded`], under one lock).
+///
+/// The scheduler is asked first and the map second. A table goes before its
+/// registration and its record, so the opposite order could find the table and
+/// then a record that outlived it (`design/int/s130-src-defects.md` §20.7).
+///
+/// [`is_loaded`]: crate::scheduler::CompileScheduler::is_loaded
 pub(super) fn fq_module_is_loaded(ctx: &ModuleCompiler, dep: &ModuleFullPath) -> bool {
-    if !ctx.symbol_tables.contains_key(dep) {
-        return false;
-    }
-    if ctx.scheduler.is_registered(dep) {
-        return ctx.scheduler.is_ready_for_declaration(dep);
-    }
-    ctx.scheduler.was_ever_terminal(dep)
-        || crate::bootstrap::seeded_importable_modules().contains(dep)
+    let loaded = ctx.scheduler.is_loaded(dep);
+    #[cfg(test)]
+    crate::session_v4::nice_worker::hooks::reach(
+        &crate::session_v4::nice_worker::hooks::READINESS_READ,
+        dep,
+    );
+    loaded && ctx.symbol_tables.contains_key(dep)
 }
 
 /// What a gap's module answers ([`gap_verdict`]).
@@ -561,9 +802,7 @@ pub(super) fn gap_verdict(
 ) -> GapVerdict {
     #[cfg(test)]
     super::gap_hooks::gap_decided(dep);
-    let was_loaded =
-        observed.was_ready(dep) || crate::bootstrap::seeded_importable_modules().contains(dep);
-    if was_loaded && fq_module_is_loaded(ctx, dep) {
+    if observed.was_ready(dep) && fq_module_is_loaded(ctx, dep) {
         GapVerdict::Absent
     } else {
         GapVerdict::Load
@@ -683,8 +922,9 @@ pub(super) fn register_dep(
     loader: Option<&ModuleFullPath>,
     dep: &ModuleFullPath,
     dep_file: &Path,
+    claim: &mut ModuleLoadClaim<'_>,
     prologue_err: impl FnOnce(std::io::Error) -> CranelispError,
-) -> Result<std::sync::Arc<[Sexp]>, CranelispError> {
+) -> Result<ReadSource, CranelispError> {
     // file_to_module mapping for the file watcher (Step 14).
     if let Some(shared) = ctx.shared_state
         && let Ok(canonical) = dep_file.canonicalize()
@@ -696,7 +936,8 @@ pub(super) fn register_dep(
             .insert(canonical, dep.clone());
     }
 
-    // 1. read source, 2. parse. A failure is the dependency's own, located in
+    // 1. read source, each inline `mod` in it moved to its child's own file
+    //    (`design/int/s130-src-defects.md` §35), 2. parse. A failure is the dependency's own, located in
     //    its file: it is recorded `Failed`, and the loader is refused by it
     //    (`design/int/repl-lifecycle.md` §1.3.1, A dependency that fails
     //    before it registers).
@@ -706,13 +947,20 @@ pub(super) fn register_dep(
     {
         shared.record_source(dep_file, state);
     }
-    let read = text.map_err(prologue_err).and_then(|source| {
-        let parsed = cranelisp_frontend::parse(&source)?;
-        Ok((source, parsed))
-    });
-    let (source, dep_sexps): (String, std::sync::Arc<[Sexp]>) = match read {
-        Ok((source, parsed)) => (source, std::sync::Arc::from(parsed)),
-        Err(error) => return Err(fail_before_registration(ctx, loader, dep, dep_file, error)),
+    let read = text
+        .map_err(prologue_err)
+        .and_then(|text| match ctx.shared_state {
+            Some(shared) => Ok(shared.settle_inline_mods(dep, dep_file, text)?.text),
+            None => Ok(text),
+        })
+        .and_then(|text| SourceText::of_file(dep_file, text).read());
+    let source = match read {
+        Ok(source) => source,
+        Err(error) => {
+            return Err(fail_before_registration(
+                ctx, loader, dep, dep_file, claim, error,
+            ));
+        }
     };
 
     // 2b. Module-preamble wiring (§8.16.5; design/frontend/module-preamble.md §5):
@@ -721,21 +969,20 @@ pub(super) fn register_dep(
     //     Orthogonal to the structural-decl peel; one call + one field write.
     //     (Cache-hit deps skip this path entirely — they restore the preamble via
     //     serde, so no re-capture occurs on a cache hit.)
-    publish_module_head(ctx.symbol_tables, dep, &source, &dep_sexps);
+    let text = source.text().as_str();
+    publish_module_head(
+        ctx.symbol_tables,
+        dep,
+        claim.registration(),
+        text,
+        source.forms(),
+    );
     #[cfg(test)]
     super::cache_restore::hooks::table_visible(ctx, dep);
 
-    // 3. record source hash for manifest generation. Sprint 67 Cluster B
-    //    sub-fire 3: ObjectCache facade.
+    // 3. record source hash for manifest generation.
     if let Some(shared) = ctx.shared_state {
-        let hash = cranelisp_backend::cache::manifest::hash_source(&source);
-        // Opened before the hash changes (`design/int/int.md` §7.7).
-        let open = shared.scheduler.open_object_generation(dep);
-        debug_assert!(
-            shared.scheduler.holds(&open),
-            "a hash recorded under a closed generation"
-        );
-        shared.cache.record_source_hash(&open, hash);
+        shared.record_read_source(dep, text);
     }
 
     // 4. record the module's backing file in every mode, as cache restore does
@@ -746,7 +993,7 @@ pub(super) fn register_dep(
     if let Some(mut tp) = ctx.typecheck_products.get_mut(dep) {
         tp.file_path = Some(dep_file.to_path_buf());
         if ctx.introspection.is_some() {
-            tp.source_text = Some(source);
+            tp.source_text = Some(text.to_string());
         }
     }
 
@@ -755,7 +1002,7 @@ pub(super) fn register_dep(
         dep.as_ref(),
     );
 
-    Ok(dep_sexps)
+    Ok(source)
 }
 
 /// Load `dep` from source under `claim`, or under a claim taken now
@@ -778,11 +1025,12 @@ pub(super) fn load_fresh<'a>(
             LoadClaimAnswer::Lost => return Ok(()),
         },
     };
-    // A read or parse failure fails `dep` in `register_dep`, ending the claim.
-    let sexps = register_dep(ctx, loader, dep, dep_file, prologue_err)?;
+    // A read or parse failure ends the claim as failed in `register_dep`.
+    let mut claim = claim;
+    let source = register_dep(ctx, loader, dep, dep_file, &mut claim, prologue_err)?;
     // Every dependency site passes `delays_other = true`
     // (`design/int/int.md` §6.1, queue-priority rule).
-    claim.register_fresh(sexps, true);
+    claim.register_fresh(&source, true);
     Ok(())
 }
 
@@ -797,17 +1045,17 @@ fn fail_before_registration(
     loader: Option<&ModuleFullPath>,
     dep: &ModuleFullPath,
     dep_file: &Path,
+    claim: &mut ModuleLoadClaim<'_>,
     error: CranelispError,
 ) -> CranelispError {
-    let located = |span: Span| ErrorLocation::from_span_file(span, Some(dep_file.to_path_buf()));
     let recorded = match error {
-        CranelispError::ParseError { message, location } => CranelispError::ParseError {
-            message,
-            location: located(location.span),
-        },
+        // The reader door already located it in `dep_file`.
+        CranelispError::ParseError { .. } => error,
+        // As a second inline body is, at its form.
+        fixed if fixed.location().line_col().is_some() => fixed,
         read => CranelispError::ModuleError {
             message: read.message().to_string(),
-            location: located(Span::new(0, 0)),
+            location: ErrorLocation::from_span_file(Span::new(0, 0), Some(dep_file.to_path_buf())),
         },
     };
     let unrefused = match &recorded {
@@ -820,7 +1068,10 @@ fn fail_before_registration(
             location: other.location().clone(),
         },
     };
-    ctx.scheduler.fail_generation(dep, recorded);
+    // The claimant's prologue failure ends its claim; starting a failed
+    // generation is the plan owner's, under its hold
+    // (`design/int/s130-src-defects.md` §1.2).
+    claim.fail_in_place(recorded);
     match loader {
         Some(loader) => ctx
             .scheduler
@@ -868,19 +1119,22 @@ pub(crate) fn mod_declarations(
         .collect()
 }
 
-/// Write `module`'s whole `mod` and `mod-` list, read from `sexps`, onto its
-/// table before any form of the module can block (row SM-1 item 1; load drive
-/// §2.1). Spec §8.2.6 places `mod` forms at the top level, before macro
-/// expansion, so the list is exact. Every write that makes a table visible
-/// from a source calls it: a dependency's load, the entry's registration and
-/// a whole-file rebuild.
 /// Make `module`'s table visible with its preamble and its whole declaration
 /// list already written (row SM-1, *complete on sight*; load drive §2.1). A
 /// reader that finds the table, which skips the claim wait, therefore reads
 /// every `mod` the source declares, never an empty list a later write fills.
+/// Spec §8.2.6 places `mod` forms at the top level, before macro expansion, so
+/// the list is exact. Every write that makes a table visible from a source
+/// calls this: a dependency's load, the entry's load and a whole-file rebuild.
+///
+/// A table exists only for a registered module, so the caller passes the
+/// registration its claim or hold drew (`design/int/s130-src-defects.md`
+/// §20.6). A restored module takes no part: its preamble and list come from
+/// the cache.
 pub(crate) fn publish_module_head(
     symbol_tables: &dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
     module: &ModuleFullPath,
+    _registered: crate::scheduler::Registration,
     source: &str,
     sexps: &[Sexp],
 ) {
@@ -899,17 +1153,6 @@ pub(crate) fn publish_module_head(
             table.submodules = declarations;
             slot.insert(table);
         }
-    }
-}
-
-pub(crate) fn record_declared_children(
-    symbol_tables: &dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
-    module: &ModuleFullPath,
-    sexps: &[Sexp],
-) {
-    let declarations = mod_declarations(sexps, module);
-    if let Some(mut table) = symbol_tables.get_mut(module) {
-        table.submodules = declarations;
     }
 }
 
@@ -943,21 +1186,41 @@ fn export_declarations(sexps: &[Sexp], module: &ModuleFullPath) -> Vec<ExportSpe
         .collect()
 }
 
-/// The children a cluster of `module` may name in its `import` and `export`
-/// specs: the cluster's own `mod` forms together with the declarations earlier
-/// turns recorded on the module's table (`design/int/int.md` §6.9). Computed
-/// once per pass, before the static closure and Pass 0, so an `import` written
-/// before its `(mod …)` resolves as it does after it.
-pub(super) fn cluster_declared_children(
+/// The resolver of a cluster of `module`'s `import` and `export` specs: the
+/// declarations earlier turns recorded on the module's table together with
+/// the cluster's own `mod`, `import` and `export` forms (`design/int/int.md`
+/// §6.9, §6.9.7). Computed once per pass, before the static closure and
+/// Pass 0, so a spec written before the `mod` or the alias it reads resolves
+/// as it does after it.
+pub(super) fn cluster_spec_resolver(
     ctx: &ModuleCompiler,
     module: &ModuleFullPath,
     sexps: &[Sexp],
-) -> DeclaredChildren {
-    let mut declarations = mod_declarations(sexps, module);
-    if let Some(table) = ctx.symbol_tables.get(module) {
-        declarations.extend(table.submodules.iter().cloned());
-    }
-    DeclaredChildren::of(module, &declarations)
+) -> SpecResolver {
+    let (mut declarations, mut imports, mut exports) = match ctx.symbol_tables.get(module) {
+        Some(table) => (
+            table.submodules.clone(),
+            table.imports.clone(),
+            table.exports.clone(),
+        ),
+        None => Default::default(),
+    };
+    declarations.extend(mod_declarations(sexps, module));
+    imports.extend(import_declarations(sexps, module));
+    exports.extend(export_declarations(sexps, module));
+    SpecResolver::of(&declarations, &imports, &exports)
+}
+
+/// The resolver of a file read from disk: its `mod`, `import` and `export`
+/// declarations, the three lists the loader gives the same constructor, so a
+/// walk resolves an alias as the loader does (`design/int/s130-src-defects.md`
+/// §38 point 6).
+fn file_spec_resolver(sexps: &[Sexp], module: &ModuleFullPath) -> SpecResolver {
+    SpecResolver::of(
+        &mod_declarations(sexps, module),
+        &import_declarations(sexps, module),
+        &export_declarations(sexps, module),
+    )
 }
 
 /// Which declarations of a module's forms a walk reads as dependencies.
@@ -979,7 +1242,7 @@ enum DeclaredEdges {
 fn declared_dependencies(
     sexps: &[Sexp],
     module: &ModuleFullPath,
-    declared: &DeclaredChildren,
+    declared: &SpecResolver,
     edges: DeclaredEdges,
 ) -> (Vec<ModuleFullPath>, Option<Span>) {
     let mut deps = Vec::new();
@@ -989,7 +1252,7 @@ fn declared_dependencies(
             Ok(super::form_dispatch::FormKind::Import(specs)) => {
                 for spec in specs.iter().filter(|spec| names_load(&spec.names)) {
                     first_span.get_or_insert(spec.span);
-                    deps.push(declared.resolve(&spec.module_path));
+                    deps.push(declared.resolve_import(spec).module().clone());
                 }
             }
             Ok(super::form_dispatch::FormKind::Export(specs))
@@ -997,7 +1260,7 @@ fn declared_dependencies(
             {
                 for spec in specs.iter().filter(|spec| names_load(&spec.names)) {
                     first_span.get_or_insert(spec.span);
-                    deps.push(declared.resolve(&spec.module_path));
+                    deps.push(declared.resolve_export(spec).module().clone());
                 }
             }
             _ => {}
@@ -1042,9 +1305,18 @@ fn parse_module_file(ctx: &ModuleCompiler, module: &ModuleFullPath) -> Option<Ve
 /// the fallback bit this attempt set, and each walked file's follows the spec
 /// §8.8.1 predicate over that file. The returned [`ClosureOrder`], which the
 /// body-boundary signature barrier (S93 Invariant PP) waits on, is the closure
-/// over written imports alone: a declared child of a module the prelude
-/// depends on keeps the implicit import, so a barrier wait on the prelude could
-/// deadlock the parent that waits for that child.
+/// over written imports alone: a module that receives the prelude has waited
+/// for it before this barrier ([`inject_prelude_if_needed`]).
+///
+/// A cycle through the prelude found in a compile from a file is not this
+/// gate's: the gate would name the module it starts from, the entry for one,
+/// which is innocent. The closure is then taken again without the edges to
+/// the prelude, and only a cycle that is left is refused; the module at fault
+/// is refused as [`prelude_offence`] says. A typed turn (`strategy` is
+/// `Additive`) is in no file that walk reads, so a cycle that holds the
+/// turn's own module is refused here, prelude or not, and the root's edges
+/// are its exports as well as its imports (`design/int/s130-src-defects.md`
+/// §38 point 5).
 ///
 /// Returns `None` when the cluster has no dependency to walk (fast exit).
 ///
@@ -1059,17 +1331,33 @@ fn parse_module_file(ctx: &ModuleCompiler, module: &ModuleFullPath) -> Option<Ve
 pub(super) fn static_import_closure(
     ctx: &ModuleCompiler,
     module: &ModuleFullPath,
-    sexps: &[Sexp],
-    declared: &DeclaredChildren,
+    (sexps, origins): (&[Sexp], Option<&crate::scheduler::SourceContinuation>),
+    declared: &SpecResolver,
+    strategy: cranelisp_types::ModuleStrategy,
 ) -> Result<Option<crate::scheduler::ClosureOrder>, CranelispError> {
-    let (root_imports, first_span) =
+    let typed = strategy == cranelisp_types::ModuleStrategy::Additive;
+    let (root_imports, imports_span) =
         declared_dependencies(sexps, module, declared, DeclaredEdges::Imports);
+    let (root_declared, first_span) = if typed {
+        declared_dependencies(sexps, module, declared, DeclaredEdges::ImportsAndExports)
+    } else {
+        (root_imports.clone(), imports_span)
+    };
     let prelude_file_exists =
         crate::session_setup::resolve_prelude(ctx.project_root, ctx.lib_dirs).is_some();
     let root_prelude = (prelude_file_exists
         && ctx.prelude_fallback.get(module).is_some_and(|bit| *bit))
     .then(prelude_module);
-    if root_imports.is_empty() && root_prelude.is_none() {
+    let mut qualifiers = WalkedQualifiers::new(ctx);
+    let root_submodules = mod_declarations(sexps, module);
+    let root = WalkedFile {
+        module,
+        parsed: sexps,
+        declared,
+        submodules: &root_submodules,
+    };
+    let root_waits = wait_edges(ctx, &mut qualifiers, &root, root_prelude.clone());
+    if root_waits.is_empty() {
         return Ok(None); // nothing to walk → no closure → no cycle (fast exit).
     }
 
@@ -1081,23 +1369,30 @@ pub(super) fn static_import_closure(
     // cluster's retry sequence, and `re_register_module` resets the memo when
     // a module's source changes. A cycle (Err below) is NOT memoised — it
     // aborts the cluster, so there is no retry to serve.
-    let fingerprint = closure_fingerprint(&root_imports, root_prelude.is_some());
+    let fingerprint = closure_fingerprint(&root_waits, typed);
     if let Some(cached) = ctx.scheduler.cached_static_closure(module, fingerprint) {
         return Ok(Some(cached));
     }
 
-    let mut imports: Vec<(ModuleFullPath, Vec<ModuleFullPath>)> =
-        vec![(module.clone(), root_imports.clone())];
-    let mut dependencies: Vec<(ModuleFullPath, Vec<ModuleFullPath>)> = vec![(
+    // Three graphs over the walked modules: each one's wait edges, the root's
+    // included; its written imports and implicit prelude edge; and its
+    // written imports alone, whose closure is the barrier's order.
+    let mut imports: Vec<ModuleEdgeList> = vec![(module.clone(), root_imports.clone())];
+    let mut declared_graph: Vec<ModuleEdgeList> = vec![(
         module.clone(),
-        root_imports.iter().cloned().chain(root_prelude).collect(),
+        root_imports
+            .iter()
+            .cloned()
+            .chain(root_prelude.clone())
+            .collect(),
     )];
+    let mut dependencies: Vec<ModuleEdgeList> = vec![(module.clone(), root_waits)];
     let mut completion = CompletionGraph::default();
-    let mut qualifiers = WalkedQualifiers::new(ctx);
     let mut visited: std::collections::HashSet<ModuleFullPath> =
         std::collections::HashSet::from([module.clone()]);
     let mut queue: std::collections::VecDeque<ModuleFullPath> =
         dependencies[0].1.iter().cloned().collect();
+    let mut resolved = Vec::new();
     while let Some(dep) = queue.pop_front() {
         if !visited.insert(dep.clone()) {
             continue; // already walked
@@ -1106,28 +1401,22 @@ pub(super) fn static_import_closure(
             continue;
         };
         let submodules = mod_declarations(&parsed, &dep);
-        let dep_declared = DeclaredChildren::of(&dep, &submodules);
+        let dep_declared = file_spec_resolver(&parsed, &dep);
         let (dep_imports, _) =
             declared_dependencies(&parsed, &dep, &dep_declared, DeclaredEdges::Imports);
         let prelude_edge = source_prelude_edge(&dep, &parsed, prelude_file_exists);
-        let dep_dependencies: Vec<ModuleFullPath> = dep_imports
-            .iter()
-            .cloned()
-            .chain(prelude_edge.clone())
-            .collect();
         let walked = WalkedFile {
             module: &dep,
             parsed: &parsed,
             declared: &dep_declared,
             submodules: &submodules,
         };
-        let mut edges = vec![(
-            dep.clone(),
-            completion_edges(ctx, &mut qualifiers, &walked, prelude_edge),
-        )];
+        let waits = wait_edges(ctx, &mut qualifiers, &walked, prelude_edge.clone());
+        let mut edges = vec![(dep.clone(), completion_edges(&walked, waits.clone()))];
+        let pending = qualifiers.resolve_pending();
+        resolved.extend(pending.iter().cloned());
         edges.extend(
-            qualifiers
-                .resolve_pending()
+            pending
                 .into_iter()
                 .map(|(writer, named)| (writer, vec![named])),
         );
@@ -1135,12 +1424,59 @@ pub(super) fn static_import_closure(
             queue.extend(targets.iter().filter(|d| !visited.contains(*d)).cloned());
             completion.add(&writer, targets);
         }
+        declared_graph.push((
+            dep.clone(),
+            dep_imports.iter().cloned().chain(prelude_edge).collect(),
+        ));
         imports.push((dep.clone(), dep_imports));
-        dependencies.push((dep, dep_dependencies));
+        dependencies.push((dep, waits));
+    }
+    // A qualifier a later visit resolved is a wait edge of its writer.
+    for (writer, named) in resolved {
+        if let Some((_, waits)) = dependencies.iter_mut().find(|(m, _)| *m == writer)
+            && writer != named
+            && !waits.contains(&named)
+        {
+            waits.push(named);
+        }
     }
 
-    let closure = crate::scheduler::dependency_closure(module, &dependencies)
-        .and_then(|_| crate::scheduler::dependency_closure(module, &imports));
+    // A typed turn is in no file the loader reads, so a cycle of wait edges
+    // that holds the turn's module is refused here, prelude or not. Any other
+    // cycle is the gate's only when written imports and implicit prelude
+    // edges make it, taken again without the edges to the prelude when it
+    // passes through it; a cycle of other wait edges is the loader's, which
+    // refuses the module that closes it.
+    let prelude = prelude_module();
+    let without_prelude = |graph: &[ModuleEdgeList]| -> Vec<ModuleEdgeList> {
+        let kept = |(from, targets): &ModuleEdgeList| {
+            let targets = targets.iter().filter(|t| **t != prelude).cloned();
+            (from.clone(), targets.collect())
+        };
+        graph.iter().map(kept).collect()
+    };
+    let cycle_in = |graph: &[ModuleEdgeList]| {
+        let cycle = crate::scheduler::dependency_closure(module, graph).err()?;
+        if !cycle.cycle.contains(&prelude) || (typed && cycle.cycle.contains(module)) {
+            return Some(cycle);
+        }
+        crate::scheduler::dependency_closure(module, &without_prelude(graph)).err()
+    };
+    let refused = typed
+        .then(|| cycle_through(module, &dependencies))
+        .flatten()
+        .or_else(|| cycle_in(&declared_graph));
+    let closure = match refused {
+        // A module that only reaches a cycle is not on it: it loads, and the
+        // cycle's member it drives is refused at its own import
+        // (`design/int/s130-src-defects.md` §25.2, item 1; As built (h4)).
+        Some(cycle) if !cycle.cycle.contains(module) => {
+            return Ok(None);
+        }
+        Some(cycle) => Err(cycle),
+        None => crate::scheduler::dependency_closure(module, &imports)
+            .or_else(|_| crate::scheduler::dependency_closure(module, &without_prelude(&imports))),
+    };
     match closure {
         Ok(mut closure) => {
             let reaches_root = completion.reaching(module);
@@ -1158,41 +1494,98 @@ pub(super) fn static_import_closure(
         Err(cycle) => {
             // The next module on the cycle, or the cycle's first module when
             // `module` only reaches it (`design/int/repl-lifecycle.md` §1.2.1).
-            let reached = cycle
+            let next = cycle
                 .cycle
                 .iter()
                 .position(|member| member == module)
-                .and_then(|at| cycle.cycle.get(at + 1))
-                .or_else(|| cycle.cycle.first());
-            ctx.scheduler
-                .record_attempt_failure(ctx.registration, module, reached.cloned(), true);
-            Err(CranelispError::ModuleError {
+                .and_then(|at| cycle.cycle.get(at + 1));
+            let reached = next.or_else(|| cycle.cycle.first());
+            ctx.scheduler.record_attempt_failure(
+                ctx.registration,
+                module,
+                reached.cloned(),
+                Some(cycle.cycle.clone()),
+            );
+            // The place is the root's edge into the cycle: a written qualified
+            // symbol stands at itself (repl/spec.md §5.5); a declaration, or
+            // an edge the walk has no place for, at the first declaration.
+            let written = next
+                .filter(|next| !root_declared.contains(next))
+                .and_then(|next| qualifiers.place(module, next));
+            let error = CranelispError::ModuleError {
                 message: format!("circular dependency detected: {}", cycle.render()),
                 location: ErrorLocation::from_span_file(
-                    first_span.unwrap_or(Span::SYNTHETIC),
+                    written.or(first_span).unwrap_or(Span::SYNTHETIC),
                     None,
                 ),
+            };
+            // A symbol an expansion wrote stands at its written form.
+            Err(match (written, origins) {
+                (Some(place), Some(origins)) => {
+                    super::reanchor_expansion_place(error, place, origins)
+                }
+                _ => error,
             })
         }
     }
+}
+
+/// A module and the modules it depends on.
+type ModuleEdgeList = (ModuleFullPath, Vec<ModuleFullPath>);
+
+/// The shortest cycle of `graph` that passes through `root`, whatever other
+/// cycles the graph holds (`design/int/s130-src-defects.md` §38 point 7), as
+/// `[root, …, root]`.
+fn cycle_through(
+    root: &ModuleFullPath,
+    graph: &[ModuleEdgeList],
+) -> Option<crate::scheduler::CycleError> {
+    let mut edges: std::collections::HashMap<&ModuleFullPath, Vec<&ModuleFullPath>> =
+        std::collections::HashMap::new();
+    for (module, targets) in graph {
+        edges.entry(module).or_default().extend(targets);
+    }
+    let mut reached_from: std::collections::HashMap<&ModuleFullPath, &ModuleFullPath> =
+        std::collections::HashMap::new();
+    let mut queue = std::collections::VecDeque::from([root]);
+    while let Some(from) = queue.pop_front() {
+        for &to in edges.get(from).into_iter().flatten() {
+            if to == root {
+                let mut cycle = vec![from.clone()];
+                let mut at = from;
+                while at != root {
+                    at = reached_from[at];
+                    cycle.push(at.clone());
+                }
+                cycle.reverse();
+                cycle.push(root.clone());
+                return Some(crate::scheduler::CycleError { cycle });
+            }
+            if !reached_from.contains_key(to) {
+                reached_from.insert(to, from);
+                queue.push_back(to);
+            }
+        }
+    }
+    None
 }
 
 /// One file the static walk visits, with the `mod` declarations it peeled.
 struct WalkedFile<'w> {
     module: &'w ModuleFullPath,
     parsed: &'w [Sexp],
-    declared: &'w DeclaredChildren,
+    declared: &'w SpecResolver,
     submodules: &'w [cranelisp_types::ModDecl],
 }
 
-/// The edges of a walked module in the completion graph (`design/int/int.md`
-/// §6.11, Route independence): its `import` declarations that load and its
-/// `export` targets, its implicit prelude edge, the modules its written
-/// qualified symbols name through the walked files' aliases
-/// ([`WalkedQualifiers`]), the edges its live table records, and one edge to
-/// each child it declares. A qualifier that a later visit resolves is added
-/// by the walk.
-fn completion_edges(
+/// The modules a walked module's load waits on (`design/int/s130-src-defects.md`
+/// §38 point 7), resolved through its file's resolver: its `import` and
+/// `export` declarations that load, its implicit prelude edge, the modules its
+/// written qualified symbols name through the walked files' aliases
+/// ([`WalkedQualifiers`]), and the edges its live table records. A qualifier
+/// that a later visit resolves is added by the walk. Its declared children are
+/// no wait: a child may import its parent.
+fn wait_edges(
     ctx: &ModuleCompiler,
     qualifiers: &mut WalkedQualifiers,
     walked: &WalkedFile,
@@ -1210,13 +1603,24 @@ fn completion_edges(
     if let Some(table) = ctx.symbol_tables.get(dep) {
         edges.extend(crate::cache::dependency_record::recorded_edges(dep, &table));
     }
+    edges.retain(|edge| edge != dep && !crate::cache::dependency_record::is_compiler_owned(edge));
+    let mut seen = std::collections::HashSet::new();
+    edges.retain(|edge| seen.insert(edge.clone()));
+    edges
+}
+
+/// The edges of a walked module in the completion graph (`design/int/int.md`
+/// §6.11, Route independence): its [`wait_edges`] and one edge to each child
+/// it declares.
+fn completion_edges(walked: &WalkedFile, waits: Vec<ModuleFullPath>) -> Vec<ModuleFullPath> {
+    let dep = walked.module;
+    let mut edges = waits;
     edges.extend(
         walked
             .submodules
             .iter()
             .map(|decl| crate::imports::declared_child_path(dep, decl.name.as_ref())),
     );
-    edges.retain(|edge| edge != dep && !crate::cache::dependency_record::is_compiler_owned(edge));
     edges
 }
 
@@ -1259,11 +1663,11 @@ impl CompletionGraph {
 /// and the prelude edge is orders of magnitude cheaper than the transitive
 /// file walk it gates. The import order is significant, which is fine — the
 /// same cluster re-peels its imports in the same order every retry.
-fn closure_fingerprint(root_imports: &[ModuleFullPath], prelude_edge: bool) -> u64 {
+fn closure_fingerprint(root_waits: &[ModuleFullPath], typed: bool) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    root_imports.hash(&mut hasher);
-    prelude_edge.hash(&mut hasher);
+    root_waits.hash(&mut hasher);
+    typed.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -1273,38 +1677,44 @@ fn closure_fingerprint(root_imports: &[ModuleFullPath], prelude_edge: bool) -> u
 // ---------------------------------------------------------------------------
 
 /// The module qualifier of every qualified symbol written in `forms` outside
-/// reader-quoted data, before alias substitution. A type annotation's
+/// reader-quoted data, before alias substitution, each once in source order
+/// with the span of the first symbol written with it. A type annotation's
 /// qualifier counts. Quoted data is shielded as the expander shields it,
 /// through the one quote classifier `cranelisp_types::quote_head`: a `quote`
 /// subject is data, and inside a `quasiquote` only an `unquote` at the
 /// template's own depth is live.
-fn written_qualifiers<'a>(forms: impl IntoIterator<Item = &'a Sexp>) -> BTreeSet<ModuleFullPath> {
-    let mut out = BTreeSet::new();
+fn written_qualifiers<'a>(
+    forms: impl IntoIterator<Item = &'a Sexp>,
+) -> Vec<(ModuleFullPath, Span)> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
     for form in forms {
-        walk_qualified_symbols(form, 0, &mut |qualifier, _| {
-            out.insert(qualifier);
+        walk_qualified_symbols(form, 0, &mut |qualifier, span, _| {
+            if seen.insert(qualifier.clone()) {
+                out.push((qualifier, span));
+            }
         });
     }
     out
 }
 
 /// Visit every qualified symbol of `node` outside quoted data, with its
-/// written qualifier and span: the enumeration `written_qualifiers` and load
-/// discovery share (`design/int/repl-lifecycle.md` §1.2.1, *Qualified
+/// written qualifier, span and scope: the enumeration `written_qualifiers` and
+/// load discovery share (`design/int/repl-lifecycle.md` §1.2.1, *Qualified
 /// symbols*).
 fn walk_qualified_symbols(
     node: &Sexp,
     quasiquote_depth: usize,
-    visit: &mut impl FnMut(ModuleFullPath, Span),
+    visit: &mut impl FnMut(ModuleFullPath, Span, &cranelisp_types::ReferenceScope),
 ) {
     match node {
-        Sexp::Symbol(name, span) if quasiquote_depth == 0 => {
+        Sexp::Symbol(name, span, scope) if quasiquote_depth == 0 => {
             let written = name.strip_prefix(':').unwrap_or(name);
             if let Some((qualifier, member)) = written.split_once('/')
                 && !qualifier.is_empty()
                 && !member.is_empty()
             {
-                visit(ModuleFullPath::from(qualifier), *span);
+                visit(ModuleFullPath::from(qualifier), *span, scope);
             }
         }
         Sexp::List(children, _) => match cranelisp_types::quote_head(children) {
@@ -1334,33 +1744,41 @@ fn walk_qualified_symbols(
     }
 }
 
-/// Every module `form`'s qualified symbols name, read from `module` through
-/// the alias carrier, with the span of each reference, in source order.
+/// Every module `form`'s qualified symbols name, each read through the alias
+/// carrier from the module its scope reads it at (`module`, or a template's
+/// defining module; `design/int/expansion-qualification-scope.md` §5.3), with
+/// the span of each reference, in source order.
 pub(crate) fn qualified_references(
     aliases: &cranelisp_types::ModuleAliases,
     module: &ModuleFullPath,
     form: &Sexp,
 ) -> Vec<(ModuleFullPath, Span)> {
     let mut out = Vec::new();
-    walk_qualified_symbols(form, 0, &mut |qualifier, span| {
-        out.push((
-            cranelisp_types::substitute_module_alias(aliases, module, &qualifier),
-            span,
-        ));
+    walk_qualified_symbols(form, 0, &mut |qualifier, span, scope| {
+        let referring = crate::expander::reading_module(scope, module);
+        // A qualifier that names no module (`super` at the top level) is
+        // dropped: nothing to drive or wait on.
+        if let Some(named) =
+            cranelisp_types::substitute_module_alias(aliases, referring, &qualifier)
+        {
+            out.push((named, span));
+        }
     });
     out
 }
 
-/// The modules `module`'s written qualified symbols in `forms` name, each
-/// substituted through `aliases` as qualified auto-loading substitutes it.
+/// The modules the qualified symbols in `forms` name, each substituted
+/// through `aliases` from the module its scope reads it at, as qualified
+/// auto-loading substitutes it.
 fn qualified_modules<'a>(
     aliases: &cranelisp_types::ModuleAliases,
     module: &ModuleFullPath,
     forms: impl IntoIterator<Item = &'a Sexp>,
 ) -> BTreeSet<ModuleFullPath> {
-    written_qualifiers(forms)
-        .iter()
-        .map(|qualifier| cranelisp_types::substitute_module_alias(aliases, module, qualifier))
+    forms
+        .into_iter()
+        .flat_map(|form| qualified_references(aliases, module, form))
+        .map(|(named, _)| named)
         .collect()
 }
 
@@ -1378,7 +1796,7 @@ pub(super) fn attempt_dependencies(
     macro_heads: &BTreeSet<ModuleFullPath>,
 ) -> BTreeSet<ModuleFullPath> {
     let fallback = ctx.prelude_fallback.get(module).is_some_and(|bit| *bit);
-    let declared = cluster_declared_children(ctx, module, forms);
+    let declared = cluster_spec_resolver(ctx, module, forms);
     let (declarations, _) =
         declared_dependencies(forms, module, &declared, DeclaredEdges::ImportsAndExports);
     let mut dependencies: BTreeSet<ModuleFullPath> = declarations.into_iter().collect();
@@ -1402,57 +1820,64 @@ pub(super) fn attempt_dependencies(
     dependencies
 }
 
-/// The cycle `module -> prelude -> … -> module` when the prelude's source
-/// reaches `module` (`design/int/int.md` §6.12, cycle precedence). The walk
-/// starts at the prelude's file and follows each walked file's `import`
-/// declarations that load, its `export` targets and its written qualified
-/// symbols; it follows no prelude edge and no declared child. `None` when the
-/// prelude does not reach `module`.
+/// The cycle of the first offender, `x -> prelude -> … -> x`, or `None` when
+/// nothing the prelude reaches receives it (`design/int/s130-src-defects.md`
+/// §38).
 ///
-/// A walked file's qualifiers are substituted through the aliases the walked
-/// files declare, not the session carrier, which the walked module's Pass 0 may
-/// not yet have written. A qualifier through another module's export mount
-/// (`p.s/y`) can name a module only once `p` has been walked, so a qualifier
-/// that names no module file stays pending and is substituted again after
-/// every visit; meanwhile the walk follows it to its owner `p`. The result is
-/// the least fixpoint, independent of visit order.
-pub(super) fn prelude_reach_cycle(
+/// The first offender is the first module, in the order in which the prelude
+/// loads what it reaches, that receives the prelude. The walk starts at the
+/// prelude's file and goes depth first: each file's `import` declarations that
+/// load and `export` targets in source order, then its written qualified
+/// symbols. It follows no declared child, and it reads files alone, so its
+/// answer is one for every order of a program's imports.
+///
+/// Every module before the offender on that path does not receive the prelude,
+/// so none of them waits for it and the prelude always meets the offender.
+///
+/// The place is the offender's form that brings the prelude in, or its first
+/// form when the import is implicit: `(import [prelude []])` belongs there.
+fn first_prelude_offender(ctx: &ModuleCompiler) -> Option<crate::scheduler::PreludeOffence> {
+    let prelude = prelude_module();
+    let parsed = parse_module_file(ctx, &prelude)?;
+    let mut walk = OffenderWalk {
+        ctx,
+        qualifiers: WalkedQualifiers::new(ctx),
+        reached_from: std::collections::HashMap::new(),
+        prelude: prelude.clone(),
+    };
+    walk.visit(&prelude, &parsed)
+}
+
+/// The offence that refuses `module`, when it is the first module the prelude
+/// reaches that receives the prelude ([`first_prelude_offender`]). The
+/// scheduler keeps the walk's answer for every module that asks.
+pub(super) fn prelude_offence(
     ctx: &ModuleCompiler,
     module: &ModuleFullPath,
-) -> Option<crate::scheduler::CycleError> {
+) -> Option<crate::scheduler::PreludeOffence> {
+    ctx.scheduler
+        .prelude_offence(|| first_prelude_offender(ctx))
+        .filter(|offence| offence.cycle.cycle.first() == Some(module))
+}
+
+/// Whether `module`, whose source is `sexps`, receives the prelude: by the
+/// implicit import (spec §8.8.1), or by an `import` or `export` of it that
+/// loads.
+fn receives_prelude(module: &ModuleFullPath, sexps: &[Sexp]) -> bool {
+    *module != prelude_module()
+        && (!sexps_reference_prelude(sexps) || written_prelude_form(module, sexps).is_some())
+}
+
+/// The first of `sexps` that imports or exports the prelude and loads it.
+fn written_prelude_form<'s>(module: &ModuleFullPath, sexps: &'s [Sexp]) -> Option<&'s Sexp> {
     let prelude = prelude_module();
-    let mut qualifiers = WalkedQualifiers::new(ctx);
-    let mut walk = ReachWalk {
-        target: module,
-        prelude: &prelude,
-        reached_from: std::collections::HashMap::new(),
-        queue: std::collections::VecDeque::from([prelude.clone()]),
-    };
-    while let Some(visiting) = walk.queue.pop_front() {
-        let Some(parsed) = parse_module_file(ctx, &visiting) else {
-            continue;
-        };
-        let submodules = mod_declarations(&parsed, &visiting);
-        let declared = DeclaredChildren::of(&visiting, &submodules);
-        let (mut edges, _) = declared_dependencies(
-            &parsed,
-            &visiting,
-            &declared,
-            DeclaredEdges::ImportsAndExports,
-        );
-        edges.extend(qualifiers.visit(&visiting, &parsed, &submodules));
-        for next in edges {
-            if let Some(cycle) = walk.follow(next, &visiting) {
-                return Some(cycle);
-            }
-        }
-        for (writer, next) in qualifiers.resolve_pending() {
-            if let Some(cycle) = walk.follow(next, &writer) {
-                return Some(cycle);
-            }
-        }
-    }
-    None
+    let declared = file_spec_resolver(sexps, module);
+    sexps.iter().find(|form| {
+        let form = std::slice::from_ref(*form);
+        declared_dependencies(form, module, &declared, DeclaredEdges::ImportsAndExports)
+            .0
+            .contains(&prelude)
+    })
 }
 
 /// The modules the written qualified symbols of walked files name, substituted
@@ -1468,8 +1893,12 @@ struct WalkedQualifiers<'c> {
     project_root: &'c Path,
     lib_dirs: &'c [PathBuf],
     aliases: cranelisp_types::ModuleAliases,
-    /// `(writer, qualifier)` pairs whose qualifier names no module file yet.
-    pending: Vec<(ModuleFullPath, ModuleFullPath)>,
+    /// `(writer, qualifier)` pairs whose qualifier names no module file yet,
+    /// with the span of the first symbol written with it.
+    pending: Vec<(ModuleFullPath, ModuleFullPath, Span)>,
+    /// The span of the first qualified symbol by which each writer names each
+    /// module it waits on.
+    places: std::collections::HashMap<(ModuleFullPath, ModuleFullPath), Span>,
 }
 
 impl<'c> WalkedQualifiers<'c> {
@@ -1479,7 +1908,20 @@ impl<'c> WalkedQualifiers<'c> {
             lib_dirs: ctx.lib_dirs,
             aliases: cranelisp_types::ModuleAliases::default(),
             pending: Vec::new(),
+            places: std::collections::HashMap::new(),
         }
+    }
+
+    /// Where `writer` first names `named` by a qualified symbol.
+    fn place(&self, writer: &ModuleFullPath, named: &ModuleFullPath) -> Option<Span> {
+        self.places.get(&(writer.clone(), named.clone())).copied()
+    }
+
+    /// Record `writer`'s edge to `named`, written at `span`.
+    fn named_at(&mut self, writer: &ModuleFullPath, named: &ModuleFullPath, span: Span) {
+        self.places
+            .entry((writer.clone(), named.clone()))
+            .or_insert(span);
     }
 
     fn is_module_file(&self, path: &ModuleFullPath) -> bool {
@@ -1506,17 +1948,25 @@ impl<'c> WalkedQualifiers<'c> {
         )
         .ok();
         let mut edges = Vec::new();
-        for qualifier in written_qualifiers(parsed) {
-            let named =
-                cranelisp_types::substitute_module_alias(&self.aliases, visiting, &qualifier);
+        for (qualifier, span) in written_qualifiers(parsed) {
+            // A qualifier naming no module gives no edge and does not pend.
+            let Some(named) =
+                cranelisp_types::substitute_module_alias(&self.aliases, visiting, &qualifier)
+            else {
+                continue;
+            };
             if self.is_module_file(&named) {
+                self.named_at(visiting, &named, span);
                 edges.push(named);
                 continue;
             }
-            edges.extend(owning_module_file(&named, &|path: &ModuleFullPath| {
-                self.is_module_file(path)
-            }));
-            self.pending.push((visiting.clone(), qualifier));
+            let owner =
+                owning_module_file(&named, &|path: &ModuleFullPath| self.is_module_file(path));
+            if let Some(owner) = &owner {
+                self.named_at(visiting, owner, span);
+            }
+            edges.extend(owner);
+            self.pending.push((visiting.clone(), qualifier, span));
         }
         edges
     }
@@ -1528,19 +1978,29 @@ impl<'c> WalkedQualifiers<'c> {
     fn resolve_pending(&mut self) -> Vec<(ModuleFullPath, ModuleFullPath)> {
         let mut resolved = Vec::new();
         let mut pending = std::mem::take(&mut self.pending);
-        pending.retain(|(writer, qualifier)| {
-            let named = cranelisp_types::substitute_module_alias(&self.aliases, writer, qualifier);
+        let mut places = Vec::new();
+        pending.retain(|(writer, qualifier, span)| {
+            let Some(named) =
+                cranelisp_types::substitute_module_alias(&self.aliases, writer, qualifier)
+            else {
+                return false;
+            };
             let names_module = self.is_module_file(&named);
-            if names_module {
-                resolved.push((writer.clone(), named));
-            } else if let Some(owner) =
+            let target = if names_module {
+                Some(named)
+            } else {
                 owning_module_file(&named, &|path: &ModuleFullPath| self.is_module_file(path))
-            {
-                resolved.push((writer.clone(), owner));
+            };
+            if let Some(target) = target {
+                places.push((writer.clone(), target.clone(), *span));
+                resolved.push((writer.clone(), target));
             }
             !names_module
         });
         self.pending = pending;
+        for (writer, target, span) in places {
+            self.named_at(&writer, &target, span);
+        }
         resolved
     }
 }
@@ -1562,23 +2022,58 @@ fn owning_module_file(
     None
 }
 
-/// The breadth-first reach of [`prelude_reach_cycle`] from the prelude.
-struct ReachWalk<'a> {
-    target: &'a ModuleFullPath,
-    prelude: &'a ModuleFullPath,
+/// The depth-first walk of [`first_prelude_offender`].
+struct OffenderWalk<'w, 'c> {
+    ctx: &'w ModuleCompiler<'c>,
+    qualifiers: WalkedQualifiers<'c>,
     reached_from: std::collections::HashMap<ModuleFullPath, ModuleFullPath>,
-    queue: std::collections::VecDeque<ModuleFullPath>,
+    prelude: ModuleFullPath,
 }
 
-impl ReachWalk<'_> {
-    /// Follow the edge `from -> next`: the cycle when `next` is the target,
-    /// otherwise enqueue `next` the first time it is reached.
+impl OffenderWalk<'_, '_> {
+    /// Walk what `visiting`, whose source is `parsed`, reaches. Its qualifiers
+    /// are read after its declarations are walked, as it compiles, so a mount
+    /// one of them installs is known.
+    fn visit(
+        &mut self,
+        visiting: &ModuleFullPath,
+        parsed: &[Sexp],
+    ) -> Option<crate::scheduler::PreludeOffence> {
+        let submodules = mod_declarations(parsed, visiting);
+        let declared = file_spec_resolver(parsed, visiting);
+        let (declarations, _) = declared_dependencies(
+            parsed,
+            visiting,
+            &declared,
+            DeclaredEdges::ImportsAndExports,
+        );
+        for next in declarations {
+            if let Some(cycle) = self.follow(next, visiting) {
+                return Some(cycle);
+            }
+        }
+        for next in self.qualifiers.visit(visiting, parsed, &submodules) {
+            if let Some(cycle) = self.follow(next, visiting) {
+                return Some(cycle);
+            }
+        }
+        for (writer, next) in self.qualifiers.resolve_pending() {
+            if let Some(cycle) = self.follow(next, &writer) {
+                return Some(cycle);
+            }
+        }
+        None
+    }
+
+    /// Follow the edge `from -> next` the first time `next` is reached: the
+    /// cycle when `next` receives the prelude, otherwise what `next` reaches.
+    /// A module with no readable source is a leaf.
     fn follow(
         &mut self,
         next: ModuleFullPath,
         from: &ModuleFullPath,
-    ) -> Option<crate::scheduler::CycleError> {
-        if next == *self.prelude
+    ) -> Option<crate::scheduler::PreludeOffence> {
+        if next == self.prelude
             || next == *from
             || self.reached_from.contains_key(&next)
             || crate::cache::dependency_record::is_compiler_owned(&next)
@@ -1586,17 +2081,23 @@ impl ReachWalk<'_> {
             return None;
         }
         self.reached_from.insert(next.clone(), from.clone());
-        if next == *self.target {
-            let mut path = vec![self.target.clone()];
-            while let Some(previous) = self.reached_from.get(path.last()?) {
-                path.push(previous.clone());
-            }
-            path.push(self.target.clone());
-            path.reverse();
-            return Some(crate::scheduler::CycleError { cycle: path });
+        let parsed = parse_module_file(self.ctx, &next)?;
+        if !receives_prelude(&next, &parsed) {
+            return self.visit(&next, &parsed);
         }
-        self.queue.push_back(next);
-        None
+        let mut path = vec![next.clone()];
+        while let Some(previous) = self.reached_from.get(path.last()?) {
+            path.push(previous.clone());
+        }
+        let place = written_prelude_form(&next, &parsed)
+            .or(parsed.first())
+            .map_or(Span::SYNTHETIC, Sexp::span);
+        path.push(next);
+        path.reverse();
+        Some(crate::scheduler::PreludeOffence {
+            cycle: crate::scheduler::CycleError { cycle: path },
+            place,
+        })
     }
 }
 
@@ -1669,9 +2170,8 @@ pub(super) fn gate_body_on_signature_barrier(
         .block_on_first_unready_closure_member_as(ctx.registration, module, &deps)
 }
 
-/// Handle export forms: each spec's mount is registered, then its module is
-/// driven for an `export`. Once every spec's module is ready, the re-exports
-/// install as one batch.
+/// Handle an export form: each spec's module is driven for an `export`. Once
+/// every one is ready, the form's mounts and re-exports install as one batch.
 ///
 /// Each spec is resolved once against the cluster's `declared` children
 /// (`design/int/int.md` §6.9); the drive may answer the target a path through
@@ -1680,19 +2180,19 @@ pub(super) fn handle_export(
     ctx: &mut ModuleCompiler,
     module: &ModuleFullPath,
     specs: &[ExportSpec],
-    declared: &DeclaredChildren,
+    declared: &SpecResolver,
 ) -> Result<BlockAction, CranelispError> {
-    let mut routes = ModuleRoutes::recorded(ctx.symbol_tables, &ctx.current_module, declared);
     let mut ready = Vec::new();
     for spec in specs {
         let resolved = declared.resolve_export(spec);
-        // The mount is registered before any load decision, and a name-less
-        // export loads nothing (§8.4.0, §8.4.4): `(export [m []])` is a no-op.
-        routes.install_export_mount(&ctx.current_module, ctx.module_aliases, &resolved)?;
+        // A name-less export loads nothing and installs only its mount
+        // (§8.4.0, §8.4.4): `(export [m []])` is a no-op.
         if !names_load(&spec.names) {
+            ready.push(resolved);
             continue;
         }
-        match drive_load(ctx, module, resolved.module(), Asker::Export, spec.span)? {
+        let asker = Asker::Export(spec.alias.clone());
+        match drive_load(ctx, module, resolved.module(), asker, spec.span)? {
             Drive::Wait(dep_module) => return Ok(BlockAction::Block { dep_module }),
             Drive::Ready(source) => ready.push(resolved.reached_as(source)),
         }
@@ -1700,112 +2200,15 @@ pub(super) fn handle_export(
     // Record `D(M)` from these specs into the session-side map (FIXME 0604
     // §2.2) for the live commit gate; the background index path uses its own
     // isolated call with `None`.
+    let mut routes = ModuleRoutes::recorded(ctx.symbol_tables, &ctx.current_module, declared);
     crate::imports::install_exports(
         ctx.symbol_tables,
         &ctx.current_module,
+        Some((&mut routes, ctx.module_aliases)),
         ctx.prelude_fallback,
         ctx.shared_state.map(|s| &s.declared_exports),
         &ready,
     )?;
-    Ok(BlockAction::Continue)
-}
-
-/// Register the module-scoped short-name → full-submodule-path alias for a
-/// `(mod name)` declaration, so qualified references using the short name
-/// (spec §8.2.6 / §8.5.1, e.g. `util/helper`) resolve to the loaded submodule
-/// `<parent>.name`. The key includes the declaring module, preventing another
-/// module's same-spelled submodule alias from replacing it; alias substitution
-/// supplies that scope while matching the qualified reference's module part.
-/// `Visibility::Private` — the alias serves the
-/// declaring module's own qualified lookups (peers reference a submodule by
-/// its full path or import it). Idempotent: re-declaration overwrites with the
-/// same target (DashMap insert).
-fn register_submodule_alias(
-    ctx: &ModuleCompiler,
-    name: &cranelisp_types::ModuleName,
-    sub_path: &ModuleFullPath,
-    span: Span,
-) {
-    ctx.module_aliases.insert(
-        cranelisp_types::module_alias_key(&ctx.current_module, name.as_ref()),
-        cranelisp_types::ModuleAliasEntry::new(sub_path.clone(), Visibility::Private, span),
-    );
-}
-
-/// Handle mod forms: write inline body to disk, then load the submodule.
-///
-/// `(mod util)` declares a submodule whose symbols are accessible via qualified
-/// references like `util/helper`. The submodule must be loaded (typechecked)
-/// before the parent can resolve these references, so we block for it — same
-/// as `handle_import` does for explicit imports.
-pub(super) fn handle_mod(
-    ctx: &mut ModuleCompiler,
-    module: &ModuleFullPath,
-    decl: &cranelisp_types::ModDecl,
-) -> Result<BlockAction, CranelispError> {
-    if let Some(body_sexps) = &decl.inline_body {
-        // Step 1 (§8.2.2): write the inline body to the submodule backing file.
-        // Always required — the submodule loads from this child `.cl` regardless
-        // of whether the parent keeps the inline body (REPL) or is rewritten to
-        // a bare reference (batch). The backing file is resolved LIB-DIR-relative
-        // (next to the PARENT module's own on-disk file), NEVER CWD-relative —
-        // FIXME 0423.
-        write_inline_mod_to_disk(
-            module,
-            &decl.name,
-            body_sexps,
-            ctx.project_root,
-            ctx.lib_dirs,
-        )?;
-        // Step 2 (§8.2.2, FIXME 0217): rewrite the PARENT source file, replacing
-        // the inline `(mod name form…)` form with a bare `(mod name)` reference,
-        // then drop `inline_body` from the in-memory ModDecl so the persistent
-        // symbol-table shape matches a manually-created submodule (the §8.2.2
-        // "indistinguishable" + "one-time creation syntax" invariants).
-        //
-        // REPL-mode preservation (FIXME 0343): in REPL mode the parent file is
-        // the user's editable, regenerated-from-state backing file. Extracting
-        // its inline `(mod …)` body to a bare reference (then having
-        // `regenerate_backing_file` rewrite the parent from the table, which
-        // cannot reproduce the CHILD's defns) silently DROPS the submodule body
-        // from the parent on disk — a data-corruption defect. So the extraction
-        // rewrite fires ONLY in batch mode (`--run`/`--link`, introspection
-        // None); in REPL mode the parent keeps the inline body verbatim (the
-        // child `.cl` from step 1 makes the submodule loadable; regeneration is
-        // role-gated off for submodule-bearing parents, see `save::should_*`).
-        // Failures to locate/rewrite the parent file are non-fatal — step 1
-        // already created the backing file, so loading proceeds; the rewrite is
-        // durable-shape cleanup, not a correctness gate for this run.
-        if ctx.introspection.is_none() {
-            rewrite_parent_inline_mod(ctx, module, decl);
-        }
-    }
-
-    // Compute submodule path: "main" + "util" → "main.util"
-    let sub_path = crate::imports::declared_child_path(module, decl.name.as_ref());
-
-    // Register a module-path alias so the short submodule name is usable as a
-    // qualified reference (spec §8.2.6 / §8.5.1 — `(mod util)` makes
-    // `util/helper` resolve to the loaded submodule `<parent>.util`). The
-    // loaded module's identity is its full path (§8.1); without this alias a
-    // bare `util/...` qualified ref hits `QualifiedModuleUnknown` because no
-    // module literally named `util` exists. The alias is scoped to this parent
-    // module; `substitute_module_alias` supplies that scope before applying its
-    // §8.6.6 longest-prefix match. Idempotent across re-entry (e.g. cache-hit /
-    // already-loaded paths below).
-    register_submodule_alias(ctx, &decl.name, &sub_path, decl.span);
-
-    // FIXME 0342 — DEFER the submodule register+typecheck-block. During Pass 0
-    // the PARENT's own definitions are not yet registered/committed to live, so
-    // a submodule that imports a parent symbol via `(import [super [helper]])`
-    // would typecheck BEFORE `helper` exists and fail "'helper' not found in
-    // module '<parent>'" (a non-cyclic child→parent `super` import, conforming
-    // per spec §8.3.8). Pass 0 therefore does ONLY the lightweight,
-    // ordering-independent work (inline-body write above + alias) and returns
-    // `Continue`; the submodule is driven (resolved + registered + blocked on)
-    // AFTER `finalize_cluster` commits the parent's symbols — see
-    // `drive_submodules`. Idempotent on the cluster's retry-from-top: already
-    // loaded submodules are skipped by `drive_submodule`'s contains-key gate.
     Ok(BlockAction::Continue)
 }
 
@@ -1877,10 +2280,12 @@ fn await_in_flight_child(
 /// submodule that needed loading (so the caller surfaces a `Gap` and retries the
 /// cluster from the top); `None` when every submodule is already live. The
 /// cluster's retry-from-top makes this drain one submodule per pass — idempotent
-/// (`drive_submodule` skips already-loaded ones).
+/// (`drive_submodule` skips already-loaded ones). Each child that answers ready
+/// is recorded in `turn`, a REPL unit's record.
 pub(super) fn drive_submodules(
     ctx: &mut ModuleCompiler,
     module: &ModuleFullPath,
+    mut turn: Option<&mut crate::session_v4::TurnDefinitions>,
 ) -> Result<Option<ModuleFullPath>, CranelispError> {
     // Snapshot the decls — `drive_submodule` borrows `ctx` mutably (registers
     // modules), so we cannot hold a `submodules` borrow across the call.
@@ -1889,219 +2294,19 @@ pub(super) fn drive_submodules(
         None => return Ok(None),
     };
     for decl in &decls {
-        if let BlockAction::Block { dep_module } = drive_submodule(ctx, module, decl)? {
+        let child = crate::imports::declared_child_path(module, decl.name.as_ref());
+        let accepted = turn
+            .as_deref()
+            .is_some_and(|turn| turn.accepts_failed_child(&child));
+        if !accepted && let BlockAction::Block { dep_module } = drive_submodule(ctx, module, decl)?
+        {
             return Ok(Some(dep_module));
+        }
+        if let Some(turn) = turn.as_deref_mut() {
+            turn.child_completed(&decl.name);
         }
     }
     Ok(None)
-}
-
-/// Write an inline mod body to disk as `{parent_dir}/{stem}/{name}.cl`
-/// (§8.2.2 extraction step / §8.2.5 nested-child path).
-///
-/// FIXME 0423 — the backing file is resolved against the **parent module's own
-/// on-disk directory** (the lib-dir for a lib-dir module), never the process
-/// CWD. The path is `pipeline::module_file_target` of the child, the same
-/// anchored path the loader reads it from. If the parent has no file (it should
-/// always exist — it declared this `(mod …)`), we fall back to the
-/// `project_root`-relative path so the run is not blocked.
-///
-/// If an extraction-stable backing file already exists at the target path, we
-/// PREFER recognizing it (no re-emit) — the hand-authored / previously-extracted
-/// copy is canonical (FIXME 0423 resolution point 2).
-pub(crate) fn write_inline_mod_to_disk(
-    parent_module: &ModuleFullPath,
-    name: &cranelisp_types::ModuleName,
-    body_sexps: &[Sexp],
-    project_root: &Path,
-    lib_dirs: &[PathBuf],
-) -> Result<(), CranelispError> {
-    // The backing file is the path the resolver reads the child from, beside
-    // the parent's own file (lib-dir-relative, FIXME 0423), not the CWD.
-    let child = ModuleFullPath::from(format!("{parent_module}.{name}"));
-    // The parent declared this inline `(mod …)`, so it has a file; with none
-    // on disk, the path is the project-root one.
-    let file_path = crate::pipeline::expected_module_file(&child, project_root, lib_dirs);
-    let mod_dir = file_path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| project_root.to_path_buf());
-
-    // Prefer recognizing an existing extraction-stable backing file over
-    // re-emitting it (FIXME 0423 point 2): the canonical copy already on disk
-    // is read, not rewritten.
-    if file_path.is_file() {
-        return Ok(());
-    }
-
-    // Create directory if needed.
-    std::fs::create_dir_all(&mod_dir).map_err(|e| CranelispError::ModuleError {
-        message: format!(
-            "cannot create directory for inline mod '{}': {}",
-            file_path.display(),
-            e
-        ),
-        location: ErrorLocation::from_span_file(Span::SYNTHETIC, Some(file_path.clone())),
-    })?;
-
-    // Write body sexps as source text.
-    let source: String = body_sexps
-        .iter()
-        .map(|s| format!("{}", s))
-        .collect::<Vec<_>>()
-        .join("\n");
-    std::fs::write(&file_path, &source).map_err(|e| CranelispError::ModuleError {
-        message: format!("cannot write inline mod '{}': {}", file_path.display(), e),
-        location: ErrorLocation::from_span_file(Span::SYNTHETIC, Some(file_path)),
-    })?;
-
-    Ok(())
-}
-
-/// Spec §8.2.2 step 2 (FIXME 0217): rewrite the parent source file, replacing
-/// the inline `(mod name form…)` form with a bare `(mod name)` reference, and
-/// drop `inline_body` from the in-memory `ModDecl` so the persistent
-/// symbol-table shape is indistinguishable from a manually-created submodule
-/// (the "one-time creation syntax" semantic).
-///
-/// Best-effort: the parent backing file is located with the same rules as
-/// module loading; if it cannot be resolved/read/parsed-back, the rewrite is
-/// skipped (step 1 already produced the backing file, so loading is unaffected).
-/// `decl.span` is the full `(mod …)` `Sexp::List` span (byte offsets into the
-/// parent source), so the replacement is a single byte-range splice that
-/// preserves all surrounding whitespace and comments.
-fn rewrite_parent_inline_mod(
-    ctx: &ModuleCompiler,
-    parent_module: &ModuleFullPath,
-    decl: &cranelisp_types::ModDecl,
-) {
-    // Drop `inline_body` from the in-memory ModDecl regardless of whether the
-    // file rewrite succeeds — the data-shape symptom (a persistent inline_body)
-    // is the load-bearing half; a manually-created submodule's ModDecl carries
-    // no body.
-    if let Some(mut st) = ctx.symbol_tables.get_mut(parent_module) {
-        for sm in st.submodules.iter_mut() {
-            if sm.name == decl.name {
-                sm.inline_body = None;
-            }
-        }
-    }
-
-    let Some(parent_file) =
-        crate::pipeline::resolve_module_file(parent_module, ctx.project_root, ctx.lib_dirs)
-    else {
-        return;
-    };
-    let Ok(source) = std::fs::read_to_string(&parent_file) else {
-        return;
-    };
-
-    // The pure splice decides whether (and how) to rewrite; `None` means
-    // "leave the file untouched" (no inline `(mod name …)` form present —
-    // the idempotence / already-extracted case). Only write when the content
-    // actually changes. The splice is SELF-LOCATING: it re-parses the CURRENT
-    // on-disk content and finds the live inline form by name, so it cannot be
-    // mis-targeted by a stale `decl.span` carried over from the original parse
-    // (FIXME 0336 — the cluster retry-from-top re-runs Pass-0 against the
-    // original `sexps`, whose span no longer addresses the already-rewritten
-    // file).
-    if let Some(rewritten) = splice_inline_mod_to_bare(&source, decl.name.as_ref()) {
-        // Atomic-ish write (best-effort; a failure leaves step 1's backing file
-        // in place and the in-memory body already dropped, so the run is
-        // unaffected).
-        let _ = std::fs::write(&parent_file, rewritten);
-    }
-}
-
-/// Pure parent-file rewrite (spec §8.2.2 step 2): splice the inline
-/// `(mod name form…)` form down to a bare `(mod name)` reference, preserving
-/// all surrounding whitespace and comments.
-///
-/// **Self-locating (FIXME 0336):** the form to splice is located by re-parsing
-/// the CURRENT `source` and finding the live top-level inline `(mod <name> …)`
-/// form (head symbol `mod`/`mod-`, the named submodule, and at least one body
-/// form). The byte range comes from THAT parse — never from a caller-supplied
-/// span. This is correct-by-construction against the double-invocation defect:
-/// the S78 cluster retry-from-top re-runs Pass-0 against the *original* `sexps`
-/// (whose `decl.span` addresses the pre-rewrite 96-byte file), but by the second
-/// call the on-disk file is already the rewritten 77-byte bare form — a splice
-/// keyed on the stale span would slice the wrong range and truncate `main`.
-/// Re-locating in the current content makes the second call a natural no-op: an
-/// already-extracted `(mod name)` (no inline body) is not matched, so `None` is
-/// returned and the file is left untouched.
-///
-/// Returns `Some(new_source)` when a live inline form is found and rewritten,
-/// `None` when the file MUST be left untouched:
-/// - no top-level inline `(mod <name> …)` form is present (already extracted /
-///   bare reference — the idempotence case, including the stale-span retry);
-/// - the source does not parse (best-effort — the rewrite is durable-shape
-///   cleanup, not a correctness gate).
-///
-/// Extracted as the pure owner of the transformation so the parent-rewrite
-/// logic is unit-testable without an FS harness or a `ModuleCompiler` (mirrors
-/// the `layout_hash_gate` extraction; `src/AGENTS.md` testability discipline).
-pub(crate) fn splice_inline_mod_to_bare(source: &str, name: &str) -> Option<String> {
-    // Re-parse the CURRENT content and locate the live inline `(mod <name> …)`
-    // form. A parse failure (corrupt / mid-edit file) is a no-op — best-effort.
-    let sexps = cranelisp_frontend::parse(source).ok()?;
-    let span = find_inline_mod_span(&sexps, name)?;
-
-    let start = span.start as usize;
-    let end = span.end as usize;
-    // The span comes from the current parse, so it is in-range and on char
-    // boundaries by construction; guard defensively regardless.
-    if start >= end
-        || end > source.len()
-        || !source.is_char_boundary(start)
-        || !source.is_char_boundary(end)
-    {
-        return None;
-    }
-    let replacement = format!("(mod {name})");
-    // An inline form (matched by `find_inline_mod_span`, body present) is never
-    // already-bare, but keep the guard so a no-op stays a no-op.
-    if &source[start..end] == replacement {
-        return None;
-    }
-    let mut rewritten = String::with_capacity(source.len());
-    rewritten.push_str(&source[..start]);
-    rewritten.push_str(&replacement);
-    rewritten.push_str(&source[end..]);
-    Some(rewritten)
-}
-
-/// Locate a top-level inline `(mod <name> body…)` / `(mod- <name> body…)` form
-/// in a parsed sexp stream, returning its full byte span.
-///
-/// A form qualifies only when it has the `mod`/`mod-` head, the named submodule
-/// as the first argument, AND at least one body form (≥ 3 children) — a bare
-/// `(mod name)` (exactly 2 children) is NOT an inline form and is skipped, which
-/// is what makes the rewrite idempotent on an already-extracted file. Returns
-/// the span of the FIRST matching form (multiple inline mods of the same name in
-/// one file would be a duplicate-submodule error caught elsewhere; the first is
-/// the one whose body was just written to disk).
-fn find_inline_mod_span(sexps: &[Sexp], name: &str) -> Option<Span> {
-    for sexp in sexps {
-        let Sexp::List(children, span) = sexp else {
-            continue;
-        };
-        if children.len() < 3 {
-            continue;
-        }
-        let Sexp::Symbol(head, _) = &children[0] else {
-            continue;
-        };
-        if head != "mod" && head != "mod-" {
-            continue;
-        }
-        let Sexp::Symbol(sub_name, _) = &children[1] else {
-            continue;
-        };
-        if sub_name == name {
-            return Some(*span);
-        }
-    }
-    None
 }
 
 /// Single-source the per-module implicit-prelude fallback bit (S78 §2.7;
@@ -2137,98 +2342,84 @@ pub(super) fn ensure_prelude_bit(
     }
 }
 
-/// Inject prelude import for non-prelude modules, blocking if prelude needs loading.
+/// Make the prelude ready for a module that receives it, before any of the
+/// module's own imports is read (spec §8.8.1; `design/int/s130-src-defects.md`
+/// §38). A prelude that is usable needs nothing. Otherwise a module that is
+/// the cycle's first offender is refused ([`prelude_offence`]), and any other
+/// with the implicit import loads the prelude and waits for it, as a written
+/// import does; a written import makes its own wait.
 ///
-/// Per spec §8.8.1: the implicit `(import [prelude [*]])` is suppressed when the
-/// module's source contains an explicit `(import [prelude ...])` or
-/// `(export [prelude ...])`. This allows modules to control their prelude
-/// relationship — specific imports, null import (§8.3.6), or re-export.
+/// The prelude is *usable* when its generation has published and the reload
+/// under way, if there is one, will not rebuild it after this module
+/// (`later_members`). A module rebuilt before the prelude does not wait for
+/// it: the reload starts that rebuild only once this one ends.
 ///
-/// Returns `Some(dep_module)` (the prelude path) if the prelude was registered
-/// + blocked on and the cluster must retry once it is live; `None` if prelude
-/// is already loaded, not found, or suppressed (S78 in-call-stack shape).
+/// `Some(prelude)` is the dependency the cluster retries after. The module
+/// fallback bit is [`ensure_prelude_bit`]'s; nothing here installs a name.
 pub(super) fn inject_prelude_if_needed(
     ctx: &mut ModuleCompiler,
     module: &ModuleFullPath,
     sexps: &[Sexp],
+    later_members: Option<&BTreeSet<ModuleFullPath>>,
 ) -> Result<Option<ModuleFullPath>, CranelispError> {
-    let prelude_path = prelude_module();
-    if *module == prelude_path {
+    if !receives_prelude(module, sexps) {
         return Ok(None);
     }
-
-    // §8.8.1: explicit import/export of prelude suppresses the implicit glob.
+    let prelude_path = prelude_module();
+    let rebuilt_later = later_members.is_some_and(|later| later.contains(&prelude_path));
+    if !rebuilt_later && fq_module_is_loaded(ctx, &prelude_path) {
+        return Ok(None);
+    }
+    if let Some(offence) = prelude_offence(ctx, module) {
+        return Err(offence.refusal());
+    }
     if sexps_reference_prelude(sexps) {
         return Ok(None);
     }
-
-    // S78 §2.7 — prelude is an OUTER SCOPE, not flattened into this module's
-    // table. The per-module fallback bit is now written by the single-source
-    // `ensure_prelude_bit` (called by BOTH the Replace and Additive arms of
-    // `process_cluster_once` — FIXME 0516 fold-in), NOT here. This function
-    // keeps only the prelude-LOADING responsibility on the ON path: every code
-    // path below ensures prelude is LOADED (so the fallback has a table to
-    // consult); none flatten prelude's symbols into this module.
-    if !ctx.symbol_tables.contains_key(&prelude_path) {
-        // Discover prelude through the same lazy path as any user import.
-        let prelude_file = crate::session_setup::resolve_prelude(ctx.project_root, ctx.lib_dirs);
-        if let Some(prelude_file) = prelude_file {
-            // Cache check: load prelude from disk cache (so the fallback has a
-            // table to consult). No flatten — the bit was set above.
-            match try_cache_hit_load(ctx, &prelude_path, &prelude_file)? {
-                CacheRestore::Satisfied => return Ok(None),
-                CacheRestore::InFlight => {}
-                CacheRestore::Miss(claim) => {
-                    let prelude_file_for_err = prelude_file.clone();
-                    load_fresh(
-                        ctx,
-                        Some(module),
-                        &prelude_path,
-                        &prelude_file,
-                        claim,
-                        |e| CranelispError::ModuleError {
-                            message: format!(
-                                "cannot read prelude '{}': {}",
-                                prelude_file_for_err.display(),
-                                e
-                            ),
-                            location: ErrorLocation::from_span_file(
-                                Span::SYNTHETIC,
-                                Some(prelude_file_for_err.clone()),
-                            ),
-                        },
-                    )?;
-                }
-            }
-            block_dep(ctx, module, &prelude_path, Span::SYNTHETIC)?;
-
-            return Ok(Some(prelude_path));
-        }
-        // No prelude file found. Per spec §8.9.1: primitives are NOT
-        // available as bare names without explicit import or prelude. The
-        // fallback bit set above is harmless — with no `prelude` table to
-        // consult, a bare-name fallback probe simply misses (modules that
-        // need primitives must have a prelude that re-exports them or import
-        // explicitly).
-    } else {
-        // Prelude already loaded — nothing to flatten; the bit set above
-        // makes the fallback consult prelude's own table on a bare-name miss.
+    if ctx.symbol_tables.contains_key(&prelude_path) {
         // A table does not mean the prelude compiled: a failed rebuild leaves
-        // a fresh one. The implicit import then refuses as an explicit one
-        // does, unless the prelude reaches `module`, which puts `module` on a
-        // cycle with it rather than below it (`design/int/int.md` §6.12,
-        // Refusal by a failed prelude).
-        if ctx.scheduler.is_failed(&prelude_path) && prelude_reach_cycle(ctx, module).is_none() {
-            ctx.scheduler.refuse_failed_dependency_as(
-                ctx.registration,
-                module,
-                &prelude_path,
-                Span::SYNTHETIC,
-            )?;
+        // a fresh one.
+        ctx.scheduler.refuse_failed_dependency_as(
+            ctx.registration,
+            module,
+            &prelude_path,
+            Span::SYNTHETIC,
+        )?;
+        if rebuilt_later {
+            return Ok(None);
+        }
+    } else {
+        // Without a prelude file there is nothing to receive: every bare-name
+        // probe of the prelude misses (spec §8.8.3).
+        let Some(prelude_file) =
+            crate::session_setup::resolve_prelude(ctx.project_root, ctx.lib_dirs)
+        else {
+            return Ok(None);
+        };
+        match try_cache_hit_load(ctx, &prelude_path, &prelude_file)? {
+            CacheRestore::Satisfied => return Ok(None),
+            CacheRestore::InFlight => {}
+            CacheRestore::Miss(claim) => {
+                let read_error = |e: std::io::Error| CranelispError::ModuleError {
+                    message: format!("cannot read prelude '{}': {e}", prelude_file.display()),
+                    location: ErrorLocation::from_span_file(
+                        Span::SYNTHETIC,
+                        Some(prelude_file.clone()),
+                    ),
+                };
+                load_fresh(
+                    ctx,
+                    Some(module),
+                    &prelude_path,
+                    &prelude_file,
+                    claim,
+                    read_error,
+                )?;
+            }
         }
     }
-
-    Ok(None)
+    block_dep(ctx, module, &prelude_path, Span::SYNTHETIC)?;
+    Ok(Some(prelude_path))
 }
 
 /// Check whether a module's source sexps contain an explicit reference to
@@ -2239,7 +2430,7 @@ pub(super) fn sexps_reference_prelude(sexps: &[Sexp]) -> bool {
         if items.len() < 2 {
             continue;
         }
-        let Sexp::Symbol(head, _) = &items[0] else {
+        let Sexp::Symbol(head, _, _) = &items[0] else {
             continue;
         };
         if head.as_str() != "import" && head.as_str() != "export" {
@@ -2258,13 +2449,13 @@ pub(super) fn sexps_reference_prelude(sexps: &[Sexp]) -> bool {
                 continue;
             }
             let module_name = match &spec_items[0] {
-                Sexp::Symbol(name, _) => Some(name.as_str()),
+                Sexp::Symbol(name, _, _) => Some(name.as_str()),
                 // Aliased form: [(module alias) [...]] or ((module alias) [...])
                 Sexp::Bracket(alias_items, _) | Sexp::List(alias_items, _)
                     if !alias_items.is_empty() =>
                 {
                     match &alias_items[0] {
-                        Sexp::Symbol(name, _) => Some(name.as_str()),
+                        Sexp::Symbol(name, _, _) => Some(name.as_str()),
                         _ => None,
                     }
                 }
@@ -2287,7 +2478,7 @@ mod bare_module_name_tests {
     use super::*;
     use crate::code::SessionSymbolTable;
     use crate::scheduler::CompileScheduler;
-    use cranelisp_types::{ModDecl, ModuleName, ModuleStrategy};
+    use cranelisp_types::{ModDecl, ModuleName, ModuleStrategy, Visibility};
 
     /// A project directory holding `files`, and the session state one cluster
     /// prologue for module `a` runs against.
@@ -2370,7 +2561,13 @@ mod bare_module_name_tests {
             cranelisp_types::ensure_module_exists(&self.tables, &a);
             let mut ctx = self.ctx(&a);
             let sexps = cranelisp_frontend::parse(source).unwrap();
-            super::super::run_cluster_prologue(&mut ctx, &a, &sexps, ModuleStrategy::Additive)
+            super::super::run_cluster_prologue(
+                &mut ctx,
+                &a,
+                (&sexps, None),
+                (ModuleStrategy::Additive, None),
+                None,
+            )
         }
 
         /// The static import closure of `root`'s own file, with `root`'s
@@ -2386,8 +2583,14 @@ mod bare_module_name_tests {
                 self.fallback.insert(root.clone(), true);
             }
             let ctx = self.ctx(&root);
-            let declared = cluster_declared_children(&ctx, &root, &sexps);
-            static_import_closure(&ctx, &root, &sexps, &declared)
+            let declared = cluster_spec_resolver(&ctx, &root, &sexps);
+            static_import_closure(
+                &ctx,
+                &root,
+                (&sexps, None),
+                &declared,
+                ModuleStrategy::Replace,
+            )
         }
 
         /// The error a failed whole-source attempt of `root`'s own file
@@ -2421,16 +2624,6 @@ mod bare_module_name_tests {
         ModuleFullPath::from(path)
     }
 
-    fn expect_missing_child(outcome: Result<Option<ModuleFullPath>, CranelispError>) {
-        match outcome {
-            Err(CranelispError::ModuleError { message, .. }) => assert!(
-                message.contains("'a.q' not found"),
-                "the error names the declared child: {message}"
-            ),
-            other => panic!("expected the declared child `a.q` to be missing, got {other:?}"),
-        }
-    }
-
     // spec: spec/08-modules.md §8.2.5 — the refusal of a missing declared
     // child names the file it was expected in, beside the declaring file.
     #[test]
@@ -2438,7 +2631,7 @@ mod bare_module_name_tests {
         let project = Project::new(&[("a.cl", "(mod q)\n"), ("lib/a/q.cl", "(defn g [] 1)\n")]);
         let parent = module("a");
         project.record_declaration(&parent, "q");
-        match drive_submodules(&mut project.ctx(&parent), &parent) {
+        match drive_submodules(&mut project.ctx(&parent), &parent, None) {
             Err(CranelispError::ModuleError { message, .. }) => {
                 let expected = project.dir.path().join("a").join("q.cl");
                 assert!(
@@ -2450,29 +2643,377 @@ mod bare_module_name_tests {
         }
     }
 
+    // spec: spec/08-modules.md §8.11.2.1 — a `mod` declaration installs no
+    // short name: inside `a`, `(import [q [g]])` names the top-level `q`
+    // whether the declaration comes after it in the cluster or was recorded
+    // by an earlier turn (int §6.9.8 row 1).
     #[test]
-    fn import_before_mod_in_one_cluster_names_the_child() {
-        let source = "(import [q [g]])\n(mod q)\n";
-        let with_file =
-            Project::new(&[("a/q.cl", "(defn g [] 11)\n"), ("q.cl", "(defn g [] 99)\n")]);
-        assert_eq!(with_file.prologue(source).unwrap(), Some(module("a.q")));
-        let without_file = Project::new(&[("q.cl", "(defn g [] 99)\n")]);
-        expect_missing_child(without_file.prologue(source));
-    }
-
-    #[test]
-    fn declaration_recorded_by_an_earlier_turn_names_the_child() {
-        let project = Project::new(&[("q.cl", "(defn g [] 99)\n")]);
-        project.record_earlier_declaration("q");
-        expect_missing_child(project.prologue("(import [q [g]])\n"));
-    }
-
-    #[test]
-    fn undeclared_name_is_the_root_module_even_with_a_child_file() {
-        let project = Project::new(&[("a/q.cl", "(defn g [] 11)\n"), ("q.cl", "(defn g [] 99)\n")]);
+    fn import_of_a_declared_childs_name_names_the_top_level_module() {
+        let files = [("a/q.cl", "(defn g [] 11)\n"), ("q.cl", "(defn g [] 99)\n")];
+        let later_in_cluster = Project::new(&files);
         assert_eq!(
-            project.prologue("(import [q [g]])\n").unwrap(),
+            later_in_cluster
+                .prologue("(import [q [g]])\n(mod q)\n")
+                .unwrap(),
             Some(module("q"))
+        );
+        let earlier_turn = Project::new(&files);
+        earlier_turn.record_earlier_declaration("q");
+        assert_eq!(
+            earlier_turn.prologue("(import [q [g]])\n").unwrap(),
+            Some(module("q"))
+        );
+        let full_path = Project::new(&files);
+        assert_eq!(
+            full_path.prologue("(mod q)\n(import [a.q [g]])\n").unwrap(),
+            Some(module("a.q")),
+            "control: the child by its full path"
+        );
+    }
+
+    // spec: spec/08-modules.md §8.11.2.1 — with only the child's file, a
+    // declared child's bare name is refused at once as a missing top-level
+    // module (cell C6's shape).
+    #[test]
+    fn declared_childs_name_with_no_top_level_module_is_refused() {
+        let project = Project::new(&[("a/q.cl", "(defn g [] 11)\n")]);
+        match project.prologue("(mod q)\n(import [q [g]])\n") {
+            Err(CranelispError::ModuleError { message, .. }) => assert!(
+                message.contains("'q' not found") && !message.contains("a.q"),
+                "the refusal names the top-level module: {message}"
+            ),
+            other => panic!("expected the top-level `q` to be missing, got {other:?}"),
+        }
+    }
+
+    /// `a` declares `(mod q)`, with `a.q.r` on disk.
+    fn alias_led_project() -> Project {
+        Project::new(&[("a/q.cl", "(mod r)\n"), ("a/q/r.cl", "(defn h [] 11)\n")])
+    }
+
+    /// The edges the static closure and a failed attempt read from `a`'s
+    /// `source`.
+    fn declared_edges_of(project: &Project, source: &str) -> Vec<ModuleFullPath> {
+        let a = module("a");
+        cranelisp_types::ensure_module_exists(&project.tables, &a);
+        let sexps = cranelisp_frontend::parse(source).unwrap();
+        let ctx = project.ctx(&a);
+        let resolver = cluster_spec_resolver(&ctx, &a, &sexps);
+        declared_dependencies(&sexps, &a, &resolver, DeclaredEdges::ImportsAndExports).0
+    }
+
+    // spec: spec/08-modules.md §8.11.2.1, §8.3.4 — inside `a`, after
+    // `(import [(a.q p) []])`, `(import [p.r [h]])` addresses `a.q.r`: the
+    // drive is asked for `a.q.r` and the static closure's edge is `a.q.r`,
+    // with the alias before or after the import in the cluster; the full
+    // spelling is the control (int §6.9.7, §6.9.8 row 6).
+    #[test]
+    fn alias_led_import_is_one_module_at_the_drive_and_the_edges() {
+        for source in [
+            "(mod q)\n(import [(a.q p) []])\n(import [p.r [h]])\n",
+            "(mod q)\n(import [p.r [h]])\n(import [(a.q p) []])\n",
+            "(mod q)\n(import [a.q.r [h]])\n",
+        ] {
+            assert_eq!(
+                alias_led_project().prologue(source).unwrap(),
+                Some(module("a.q.r")),
+                "the drive: {source}"
+            );
+            assert_eq!(
+                declared_edges_of(&alias_led_project(), source),
+                vec![module("a.q.r")],
+                "the edges: {source}"
+            );
+        }
+    }
+
+    // spec: spec/08-modules.md §8.11.2.1, §8.5.4 edge 2 — the drive takes the
+    // module the spec resolver answers and reads it through no alias again:
+    // with no files, `(import [p.r [h]])` after the self-led alias
+    // `(import [(p.x p) []])` names `p.x.r` and is refused as that missing
+    // module, located at the import (int §6.9.7).
+    #[test]
+    fn drive_refuses_a_resolved_path_without_rereading_a_self_led_alias() {
+        let project = Project::new(&[]);
+        match project.prologue("(import [(p.x p) []])\n(import [p.r [h]])\n") {
+            Err(CranelispError::ModuleError { message, location }) => {
+                assert!(message.contains("'p.x.r' not found"), "{message}");
+                assert_ne!(location.span, Span::SYNTHETIC, "located: {message}");
+            }
+            other => panic!("expected `p.x.r` to be missing, got {other:?}"),
+        }
+    }
+
+    // spec: spec/08-modules.md §8.11.2.1 — with aliases `p` → `b` and
+    // `b` → `c` and only `c/r.cl` on disk, `(import [p.r [h]])` names `b.r`:
+    // the drive refuses `b.r` rather than loading `c.r`, so the module it
+    // asks for and the spec's edge agree (int §6.9.7).
+    #[test]
+    fn drive_and_edge_agree_on_an_alias_led_path() {
+        let source = "(import [(b p) []])\n(import [(c b) []])\n(import [p.r [h]])\n";
+        let project = Project::new(&[("c/r.cl", "(defn h [] 13)\n")]);
+        match project.prologue(source) {
+            Err(CranelispError::ModuleError { message, .. }) => {
+                assert!(message.contains("'b.r' not found"), "{message}")
+            }
+            other => panic!("expected `b.r` to be missing, got {other:?}"),
+        }
+        assert!(
+            !project.tables.contains_key(&module("c.r")),
+            "`c.r` is not loaded"
+        );
+        let project = Project::new(&[("c/r.cl", "(defn h [] 13)\n")]);
+        assert_eq!(declared_edges_of(&project, source), vec![module("b.r")]);
+    }
+
+    /// Each `(owner, mount, target)` as a loaded owner's export mount: its
+    /// table exists and its `Public` alias entry is written, as Pass 0 leaves
+    /// them.
+    fn install_loaded_mounts(project: &Project, mounts: &[(&str, &str, &str)]) {
+        for (owner, mount, target) in mounts {
+            cranelisp_types::ensure_module_exists(&project.tables, &module(owner));
+            project.aliases.insert(
+                cranelisp_types::module_alias_key(&module(owner), mount),
+                cranelisp_types::ModuleAliasEntry::new(
+                    module(target),
+                    Visibility::Public,
+                    Span::SYNTHETIC,
+                ),
+            );
+        }
+    }
+
+    // spec: spec/08-modules.md §8.4.4, §8.5.4 edge 2 — with `p` mounting
+    // `q.t` as `s` and `q` mounting `p.s` as `t`, both loaded and no file or
+    // table for either path, `(import [p.s [h]])` terminates with a located
+    // refusal naming the cycle rather than exhausting the stack.
+    #[test]
+    fn drive_refuses_a_mount_cycle_with_a_located_error() {
+        let project = Project::new(&[
+            ("p.cl", "(export [(q.t s) []])\n(defn f [] 1)\n"),
+            ("q.cl", "(export [(p.s t) []])\n(defn g [] 2)\n"),
+        ]);
+        install_loaded_mounts(&project, &[("p", "s", "q.t"), ("q", "t", "p.s")]);
+        match project.prologue("(import [p.s [h]])\n") {
+            Err(CranelispError::ModuleError { message, location }) => {
+                assert!(
+                    message.contains("'p.s'") && message.contains("cycle"),
+                    "{message}"
+                );
+                assert_ne!(location.span, Span::SYNTHETIC, "located: {message}");
+            }
+            other => panic!("expected a mount-cycle refusal, got {other:?}"),
+        }
+    }
+
+    fn mounts(entries: &[(String, String, String)]) -> cranelisp_types::ModuleAliases {
+        let aliases = cranelisp_types::ModuleAliases::default();
+        for (owner, mount, target) in entries {
+            aliases.insert(
+                cranelisp_types::module_alias_key(&module(owner), mount),
+                cranelisp_types::ModuleAliasEntry::new(
+                    module(target),
+                    Visibility::Public,
+                    Span::SYNTHETIC,
+                ),
+            );
+        }
+        aliases
+    }
+
+    fn owned(entries: &[(&str, &str, &str)]) -> Vec<(String, String, String)> {
+        entries
+            .iter()
+            .map(|(o, m, t)| (o.to_string(), m.to_string(), t.to_string()))
+            .collect()
+    }
+
+    /// The walk of `dep` under `entries`, with `present` the paths a table or
+    /// file holds. Run on its own thread, so a walk without a bound fails the
+    /// row rather than hanging the suite.
+    fn walk(entries: Vec<(String, String, String)>, dep: &str, present: Vec<String>) -> MountWalk {
+        let dep = module(dep);
+        let (answer, answered) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let aliases = mounts(&entries);
+            let found = walk_mounts(
+                &aliases,
+                &dep,
+                |path| present.iter().any(|p| p == path.as_ref()),
+                cranelisp_types::CHAIN_FOLLOW_DEPTH_LIMIT,
+            );
+            let _ = answer.send(found);
+        });
+        answered
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the walk answered within five seconds")
+    }
+
+    // spec: spec/08-modules.md §8.6.6 — row 1 of
+    // `design/int/s130-src-defects.md` §4.2: a mount whose target extends its
+    // own path grows the path at every hop; the walk is unsettled.
+    #[test]
+    fn a_self_extending_mount_walk_is_unsettled() {
+        let MountWalk::Unsettled(hops) = walk(owned(&[("p", "s", "p.s.a")]), "p.s", vec![]) else {
+            panic!("expected an unsettled walk");
+        };
+        let first: Vec<&str> = hops.iter().take(3).map(|hop| hop.as_ref()).collect();
+        assert_eq!(first, ["p.s", "p.s.a", "p.s.a.a"]);
+        assert_eq!(hops.len(), cranelisp_types::CHAIN_FOLLOW_DEPTH_LIMIT + 1);
+    }
+
+    // spec: spec/08-modules.md §8.6.6 — row 2, the boundary pair: a chain of
+    // distinct mounts `mN.x` -> `mN+1.x` settles in exactly the limit's hops;
+    // one hop more is unsettled.
+    #[test]
+    fn a_mount_walk_settles_within_the_limit_and_not_one_hop_past_it() {
+        let limit = cranelisp_types::CHAIN_FOLLOW_DEPTH_LIMIT;
+        let chain: Vec<(String, String, String)> = (0..=limit)
+            .map(|n| (format!("m{n}"), "x".to_string(), format!("m{}.x", n + 1)))
+            .collect();
+        assert_eq!(
+            walk(chain.clone(), "m0.x", vec![format!("m{limit}.x")]),
+            MountWalk::Settled(Some(module(&format!("m{limit}.x"))))
+        );
+        assert!(matches!(
+            walk(chain, "m0.x", vec![format!("m{}.x", limit + 1)]),
+            MountWalk::Unsettled(_)
+        ));
+    }
+
+    // spec: spec/08-modules.md §8.6.6 — row 3: growth across two modules'
+    // mounts, which no one declaration sees, is unsettled.
+    #[test]
+    fn cross_module_mount_growth_is_unsettled() {
+        let entries = owned(&[("p", "s", "q.t.x"), ("q", "t", "p.s.y")]);
+        assert!(matches!(
+            walk(entries, "p.s.z", vec![]),
+            MountWalk::Unsettled(_)
+        ));
+    }
+
+    // spec: spec/08-modules.md §8.6.6 — row 4, negative legs: a mount down
+    // `p`'s subtree or to an unrelated path stops at once; an exact cycle
+    // keeps the cycle answer; a self-led mount whose first hop is present
+    // settles there.
+    #[test]
+    fn bounded_mount_walks_keep_their_own_answers() {
+        assert_eq!(
+            walk(owned(&[("p", "s", "p.k")]), "p.s", vec![]),
+            MountWalk::Settled(Some(module("p.k")))
+        );
+        assert_eq!(
+            walk(owned(&[("p", "s", "zz.a")]), "p.s", vec![]),
+            MountWalk::Settled(Some(module("zz.a")))
+        );
+        assert!(matches!(
+            walk(
+                owned(&[("p", "s", "q.t"), ("q", "t", "p.s")]),
+                "p.s",
+                vec![]
+            ),
+            MountWalk::Cycle(_)
+        ));
+        assert_eq!(
+            walk(
+                owned(&[("p", "s", "p.s.a")]),
+                "p.s",
+                vec!["p.s.a".to_string()]
+            ),
+            MountWalk::Settled(Some(module("p.s.a")))
+        );
+    }
+
+    // spec: spec/08-modules.md §8.6.6 — row 5: the drive refuses an import of
+    // a self-extending mount at the import's span, and loads nothing.
+    #[test]
+    fn drive_refuses_a_self_extending_mount_at_the_import() {
+        let project = Project::new(&[("p.cl", "(export [(p.s.a s) []])\n(defn f [] 1)\n")]);
+        install_loaded_mounts(&project, &[("p", "s", "p.s.a")]);
+        match project.prologue("(import [p.s [h]])\n") {
+            Err(CranelispError::ModuleError { message, location }) => {
+                assert!(
+                    message.contains("module 'p.s' not found (imported by")
+                        && message.contains("do not settle within 10 steps")
+                        && message.contains("p.s -> p.s.a -> p.s.a.a -> …"),
+                    "{message}"
+                );
+                assert_ne!(location.span, Span::SYNTHETIC, "located: {message}");
+            }
+            other => panic!("expected the unsettled-mount refusal, got {other:?}"),
+        }
+        assert!(
+            !project
+                .tables
+                .iter()
+                .any(|table| table.key().as_ref().starts_with("p.s")),
+            "the walk loaded nothing"
+        );
+    }
+
+    // spec: spec/08-modules.md §8.4.4 — control: a two-hop acyclic chain of
+    // mounts, `p.s` → `q.t` → `z`, is driven to `z`.
+    #[test]
+    fn drive_follows_a_two_hop_mount_chain() {
+        let project = Project::new(&[
+            ("p.cl", "(export [(q.t s) []])\n"),
+            ("q.cl", "(export [(z t) []])\n"),
+            ("z.cl", "(defn h [] 3)\n"),
+        ]);
+        install_loaded_mounts(&project, &[("p", "s", "q.t"), ("q", "t", "z")]);
+        assert_eq!(
+            project.prologue("(import [p.s [h]])\n").unwrap(),
+            Some(module("z"))
+        );
+    }
+
+    // spec: spec/08-modules.md §8.3.8 — in a top-level module `u` beside a
+    // top-level `super.cl`, `super/f` names no module: the begin-split
+    // discovery, a failed attempt's dependencies and the static walk give no
+    // module, edge or pending entry, and the drive refuses `super` and loads
+    // nothing. In `a.b` each names `a` (int §6.9.8 row 9).
+    #[test]
+    fn super_in_a_top_level_module_names_no_module_to_the_walk_callers() {
+        let project = Project::new(&[
+            ("super.cl", "(defn f [] 42)\n"),
+            ("a.cl", "(defn f [] 7)\n"),
+        ]);
+        let forms = cranelisp_frontend::parse("(super/f)").unwrap();
+        let named = |referrer: &str| {
+            let referrer = module(referrer);
+            let references: Vec<ModuleFullPath> =
+                qualified_references(&project.aliases, &referrer, &forms[0])
+                    .into_iter()
+                    .map(|(named, _)| named)
+                    .collect();
+            let modules: Vec<ModuleFullPath> =
+                qualified_modules(&project.aliases, &referrer, &forms)
+                    .into_iter()
+                    .collect();
+            let ctx = project.ctx(&referrer);
+            let mut walk = WalkedQualifiers::new(&ctx);
+            let mut edges = walk.visit(&referrer, &forms, &[]);
+            edges.extend(walk.resolve_pending().into_iter().map(|(_, next)| next));
+            (references, modules, edges)
+        };
+        let none: Vec<ModuleFullPath> = Vec::new();
+        assert_eq!(named("u"), (none.clone(), none.clone(), none));
+        let a = vec![module("a")];
+        assert_eq!(named("a.b"), (a.clone(), a.clone(), a), "the negative leg");
+
+        let u = module("u");
+        cranelisp_types::ensure_module_exists(&project.tables, &u);
+        let outcome = drive_through_mount(
+            &mut project.ctx(&u),
+            &u,
+            &module("super"),
+            Asker::Reference,
+            Span::SYNTHETIC,
+        );
+        assert!(outcome.is_err(), "the drive refuses `super`");
+        assert!(
+            !project.tables.contains_key(&module("super")),
+            "`super.cl` is not loaded"
         );
     }
 
@@ -2484,9 +3025,20 @@ mod bare_module_name_tests {
         ])
     }
 
+    // spec: spec/08-modules.md §8.11.2.1 — beside `(mod q)`, the static
+    // closure follows `q` to the top-level module, so the cycle through it
+    // is found; the child's full path is the control with no cycle.
     #[test]
-    fn static_closure_follows_the_declared_child_and_finds_no_cycle() {
-        let outcome = root_q_importing_a().prologue("(mod q)\n(import [q [g]])\n(defn h [] (g))\n");
+    fn static_closure_of_a_declared_childs_name_reaches_the_root_cycle() {
+        match root_q_importing_a().prologue("(mod q)\n(import [q [g]])\n(defn h [] (g))\n") {
+            Err(CranelispError::ModuleError { message, .. }) => assert!(
+                message.contains("circular dependency detected: a -> q -> a"),
+                "{message}"
+            ),
+            other => panic!("expected the root `q` cycle, got {other:?}"),
+        }
+        let outcome =
+            root_q_importing_a().prologue("(mod q)\n(import [a.q [g]])\n(defn h [] (g))\n");
         assert_eq!(outcome.unwrap(), Some(module("a.q")));
     }
 
@@ -2544,25 +3096,29 @@ mod bare_module_name_tests {
         ])
     }
 
-    // spec: spec/08-modules.md §8.8.1, §8.10.2; design/int/int.md §6.12 — the
-    // static gate walks the implicit prelude edge: from the prelude, from `x`
-    // and from a third module with the bit on, the prelude importing `x`,
-    // whose bit is on, is a cycle; with `x` null-importing the prelude, none.
+    // spec: spec/08-modules.md §8.8.1, §8.10.2; design/int/s130-src-defects.md
+    // §38, PR1i — a cycle of imports through the prelude is not the static
+    // gate's, whichever module it starts from, so the module at fault is
+    // refused and not the one that asks; a cycle without the prelude is
+    // refused as ever, beside one through it too.
     #[test]
-    fn static_closure_walks_the_implicit_prelude_edge() {
-        for (root, cycle) in [
-            ("prelude", "prelude -> x -> prelude"),
-            ("x", "x -> prelude -> x"),
-            ("c", "prelude -> x -> prelude"),
-        ] {
-            let message = cycle_message(prelude_importing_x(false).static_closure_of(root));
+    fn static_closure_leaves_a_cycle_through_the_prelude() {
+        for root in ["prelude", "x", "c"] {
+            for opted_out in [false, true] {
+                let closure = prelude_importing_x(opted_out).static_closure_of(root);
+                assert!(closure.is_ok(), "{root} {opted_out}: {closure:?}");
+            }
+        }
+        for prelude in ["(defn two [] 2)\n", "(import [a [one]])\n"] {
+            let project = Project::new(&[
+                ("prelude.cl", prelude),
+                ("a.cl", "(import [b [two]])\n(defn one [] 1)\n"),
+                ("b.cl", "(import [a [one]])\n(defn two [] 2)\n"),
+            ]);
+            let message = cycle_message(project.static_closure_of("a"));
             assert!(
-                message.contains(&format!("circular dependency detected: {cycle}")),
-                "{root}: {message}"
-            );
-            assert!(
-                prelude_importing_x(true).static_closure_of(root).is_ok(),
-                "{root}"
+                message.contains("circular dependency detected: a -> b -> a"),
+                "{prelude}: {message}"
             );
         }
     }
@@ -2599,7 +3155,10 @@ mod bare_module_name_tests {
             ),
             (
                 "(export [a [f]])\n(deftype P [:Int n])\n",
-                Some(("a.cl", "(import [x [one]])\n(defn f [] (one))\n")),
+                Some((
+                    "a.cl",
+                    "(import [prelude []])\n(import [x [one]])\n(defn f [] (one))\n",
+                )),
                 "x -> prelude -> a -> x",
             ),
         ] {
@@ -2732,9 +3291,231 @@ mod bare_module_name_tests {
             cranelisp_frontend::parse("(f a/x (quote b/y) `(c/z ~(d/w)) :e/T (/ 1 2))").unwrap();
         let qualifiers: Vec<String> = written_qualifiers(&forms)
             .iter()
-            .map(ToString::to_string)
+            .map(|(qualifier, _)| qualifier.to_string())
             .collect();
         assert_eq!(qualifiers, ["a", "d", "e"]);
+    }
+
+    /// What module `root` of `project`, rebuilt before `later`, waits for at
+    /// the start of its pass, or its refusal.
+    fn prelude_wait(
+        project: &Project,
+        root: &str,
+        later: &[&str],
+    ) -> Result<Option<String>, String> {
+        let root = module(root);
+        let sexps = parse_module_file(&project.ctx(&root), &root).unwrap();
+        if !project.scheduler.is_registered(&root) {
+            let empty = || std::sync::Arc::from(Vec::new());
+            project
+                .scheduler
+                .register_module(root.clone(), empty(), false);
+        }
+        let later: BTreeSet<ModuleFullPath> = later.iter().map(|name| module(name)).collect();
+        inject_prelude_if_needed(&mut project.ctx(&root), &root, &sexps, Some(&later))
+            .map(|waited| waited.map(|dep| dep.to_string()))
+            .map_err(|error| error.to_string())
+    }
+
+    /// Put the prelude in flight: its table is there and nothing has published.
+    fn prelude_in_flight(files: &[(&str, &str)]) -> Project {
+        let project = Project::new(files);
+        let prelude = module("prelude");
+        cranelisp_types::ensure_module_exists(&project.tables, &prelude);
+        let empty = std::sync::Arc::from(Vec::new());
+        project.scheduler.register_module(prelude, empty, false);
+        project
+    }
+
+    // spec: spec/08-modules.md §8.8.1; design/int/s130-src-defects.md §38, PR1a
+    // — a declared child of a module the prelude imports waits for a prelude in
+    // flight, and no longer once its generation has published. One the prelude
+    // is rebuilt after does not wait. A module that opts out never waits, and a
+    // written import leaves the wait to the import.
+    #[test]
+    fn a_module_waits_for_a_prelude_in_flight() {
+        let project = prelude_in_flight(&[
+            ("prelude.cl", "(import [m [one]])\n(defn pp [] 6)\n"),
+            ("m.cl", "(import [prelude []])\n(mod c)\n(defn one [] 1)\n"),
+            ("m/c.cl", "(defn k [] (pp))\n"),
+            ("w.cl", "(import [prelude [pp]])\n(defn k [] (pp))\n"),
+        ]);
+        assert_eq!(
+            prelude_wait(&project, "m.c", &[]),
+            Ok(Some("prelude".into()))
+        );
+        assert_eq!(prelude_wait(&project, "m.c", &["prelude"]), Ok(None));
+        assert_eq!(prelude_wait(&project, "m", &[]), Ok(None));
+        assert_eq!(prelude_wait(&project, "w", &[]), Ok(None));
+        project
+            .scheduler
+            .mark_generation_published(&module("prelude"));
+        assert_eq!(prelude_wait(&project, "m.c", &[]), Ok(None));
+    }
+
+    // spec: spec/08-modules.md §8.8.1, §8.10.2; design/int/s130-src-defects.md
+    // §38, PR1b to PR1d — the one refused is the first module, in the order the
+    // prelude loads what it reaches, that receives the prelude, by the implicit
+    // import or a written one; every other waits. The text is one for both.
+    #[test]
+    fn the_first_module_the_prelude_reaches_that_receives_it_is_refused() {
+        const OUT: &str = "(import [prelude []])\n";
+        const ONE: &str = "(defn one [] 1)\n";
+        /// The files, the module refused, its cycle and the modules that wait.
+        type Case<'a> = (&'a [(&'a str, String)], &'a str, &'a str, &'a [&'a str]);
+        let cases: [Case; 8] = [
+            (
+                &[
+                    ("prelude.cl", "(export [x [one]])\n".into()),
+                    ("x.cl", ONE.into()),
+                    ("c.cl", ONE.into()),
+                ],
+                "x",
+                "x -> prelude -> x",
+                &["c"],
+            ),
+            (
+                &[
+                    ("prelude.cl", "(defn two [] (x/one))\n".into()),
+                    ("x.cl", format!("(import [prelude [*]])\n{ONE}")),
+                ],
+                "x",
+                "x -> prelude -> x",
+                &[],
+            ),
+            // `y` before `x`, which `y` reaches.
+            (
+                &[
+                    ("prelude.cl", "(export [y [one]])\n".into()),
+                    ("y.cl", "(export [x [one]])\n".into()),
+                    ("x.cl", ONE.into()),
+                ],
+                "y",
+                "y -> prelude -> y",
+                &["x"],
+            ),
+            // Depth first: `z`, below `a`, before `y`.
+            (
+                &[
+                    (
+                        "prelude.cl",
+                        "(export [a [one]])\n(export [y [two]])\n".into(),
+                    ),
+                    ("a.cl", format!("{OUT}(export [z [one]])\n")),
+                    ("y.cl", "(defn two [] 2)\n".into()),
+                    ("z.cl", ONE.into()),
+                ],
+                "z",
+                "z -> prelude -> a -> z",
+                &["y"],
+            ),
+            // Qualified references after declarations, each in source order.
+            (
+                &[
+                    (
+                        "prelude.cl",
+                        "(defn f [] (y/two))\n(export [z [one]])\n".into(),
+                    ),
+                    ("y.cl", "(defn two [] 2)\n".into()),
+                    ("z.cl", ONE.into()),
+                ],
+                "z",
+                "z -> prelude -> z",
+                &["y"],
+            ),
+            (
+                &[
+                    (
+                        "prelude.cl",
+                        "(defn f [] (y/two))\n(defn g [] (b/two))\n".into(),
+                    ),
+                    ("y.cl", "(defn two [] 2)\n".into()),
+                    ("b.cl", "(defn two [] 2)\n".into()),
+                ],
+                "y",
+                "y -> prelude -> y",
+                &["b"],
+            ),
+            // A written null import receives nothing; an export of it does.
+            (
+                &[
+                    (
+                        "prelude.cl",
+                        "(export [x [one]])\n(export [y [pp]])\n".into(),
+                    ),
+                    ("x.cl", format!("{OUT}{ONE}")),
+                    ("y.cl", "(export [prelude [pp]])\n".into()),
+                ],
+                "y",
+                "y -> prelude -> y",
+                &[],
+            ),
+            // A declared child is not reached by its parent's declaration.
+            (
+                &[
+                    (
+                        "prelude.cl",
+                        "(export [m [one]])\n(export [y [two]])\n".into(),
+                    ),
+                    ("m.cl", format!("{OUT}(mod c)\n{ONE}")),
+                    ("m/c.cl", ONE.into()),
+                    ("y.cl", "(defn two [] 2)\n".into()),
+                ],
+                "y",
+                "y -> prelude -> y",
+                &["m.c"],
+            ),
+        ];
+        for (files, offender, cycle, waiting) in cases {
+            let files: Vec<(&str, &str)> = files.iter().map(|(p, s)| (*p, s.as_str())).collect();
+            let project = prelude_in_flight(&files);
+            let refusal = prelude_wait(&project, offender, &[]).unwrap_err();
+            assert!(
+                refusal.ends_with(&format!(": circular dependency detected: {cycle}")),
+                "{files:?}: {refusal}"
+            );
+            // Refused also in a reload that rebuilds the prelude later.
+            let later = prelude_wait(&project, offender, &["prelude"]);
+            assert!(later.is_err(), "{files:?}");
+            for module in waiting {
+                assert_eq!(
+                    prelude_wait(&project, module, &[]),
+                    Ok(Some("prelude".into())),
+                    "{module} in {files:?}"
+                );
+            }
+        }
+    }
+
+    // spec: spec/08-modules.md §8.8.1, §8.8.3, §8.5.4 item 5;
+    // design/int/s130-src-defects.md §38, PR1f — a prelude failed by its own
+    // error refuses a module that receives it with that error, and the offender
+    // with the cycle; with no prelude file nothing waits.
+    #[test]
+    fn a_failed_prelude_refuses_and_a_missing_one_asks_for_nothing() {
+        let project = prelude_in_flight(&[
+            ("prelude.cl", "(export [x [one]])\n(defn two [] (nope))\n"),
+            ("x.cl", "(defn one [] 1)\n"),
+            ("c.cl", "(defn k [] 1)\n"),
+        ]);
+        project.scheduler.notify_module_failed(
+            &module("prelude"),
+            CranelispError::ModuleError {
+                message: "undefined variable: nope".to_string(),
+                location: ErrorLocation::from_span(Span::SYNTHETIC),
+            },
+        );
+        for (root, text) in [
+            ("c", "undefined variable: nope"),
+            ("x", "circular dependency detected: x -> prelude -> x"),
+        ] {
+            for later in [&[][..], &["prelude"]] {
+                let refusal = prelude_wait(&project, root, later).unwrap_err();
+                assert!(refusal.contains(text), "{root} {later:?}: {refusal}");
+            }
+        }
+        let without = Project::new(&[("c.cl", "(defn k [] 1)\n")]);
+        assert_eq!(prelude_wait(&without, "c", &[]), Ok(None));
     }
 
     const W_REFUSAL: &str = "circular dependency detected: w -> prelude -> w";
@@ -2789,8 +3570,8 @@ mod bare_module_name_tests {
             let a = module("a");
             let mut ctx = self.ctx(&a);
             let sexps = cranelisp_frontend::parse(source).unwrap();
-            let declared = cluster_declared_children(&ctx, &a, &sexps);
-            super::super::pass0_peel_structural(&mut ctx, &a, &sexps, &declared)
+            let declared = cluster_spec_resolver(&ctx, &a, &sexps);
+            super::super::pass0_peel_structural(&mut ctx, &a, &sexps, &declared, None)
         }
 
         fn a_names(&self, name: &str) -> bool {
@@ -2850,6 +3631,113 @@ mod bare_module_name_tests {
         }
     }
 
+    // spec: design/int/s130-src-defects.md §16 row 3 — a cluster whose second
+    // of two imports blocks, then resumes from the top, holds each import once.
+    #[test]
+    fn pass0_resumed_after_a_blocking_import_records_each_import_once() {
+        let project = project_with_w(WStanding::InFlight);
+        let v = module("v");
+        let mut table = SessionSymbolTable::new_with_params(v.clone());
+        let _ =
+            crate::repl::test_support::install_userfn(&mut table, "two", None, Visibility::Public);
+        project.tables.insert(v.clone(), table);
+        project
+            .scheduler
+            .register_module(v.clone(), std::sync::Arc::from(Vec::new()), false);
+        project.scheduler.notify_typecheck_done(&v);
+        let source = "(import [v [two]])\n(import [w [one]])\n";
+        assert_eq!(project.pass0(source).unwrap(), Some(module("w")));
+        project.scheduler.notify_typecheck_done(&module("w"));
+        assert_eq!(project.pass0(source).unwrap(), None);
+        let imports: Vec<String> = project
+            .tables
+            .get(&module("a"))
+            .unwrap()
+            .imports
+            .iter()
+            .map(|spec| format!("{:?}", spec.module))
+            .collect();
+        assert_eq!(imports.len(), 2, "{imports:?}");
+    }
+
+    /// `a`'s recorded import and export modules, in order.
+    fn a_declarations(project: &Project) -> (Vec<String>, Vec<String>) {
+        let table = project.tables.get(&module("a")).unwrap();
+        (
+            table
+                .imports
+                .iter()
+                .map(|spec| format!("{:?}", spec.module))
+                .collect(),
+            table
+                .exports
+                .iter()
+                .map(|spec| format!("{:?}", spec.module))
+                .collect(),
+        )
+    }
+
+    /// A [`project_with_w`] whose `v`, defining `two`, has compiled.
+    fn project_with_v_and_w(standing: WStanding) -> Project {
+        let project = project_with_w(standing);
+        let v = module("v");
+        let mut table = SessionSymbolTable::new_with_params(v.clone());
+        let _ =
+            crate::repl::test_support::install_userfn(&mut table, "two", None, Visibility::Public);
+        project.tables.insert(v.clone(), table);
+        project
+            .scheduler
+            .register_module(v.clone(), std::sync::Arc::from(Vec::new()), false);
+        project.scheduler.notify_typecheck_done(&v);
+        project
+    }
+
+    // spec: design/int/s130-src-defects.md §16 row 4 — Pass 0 records the
+    // declarations it resolved when it returns without a block: a pass that
+    // blocks records nothing, a pass refused at a later form records the
+    // resolved prefix, and under the additive strategy a turn that blocks and
+    // retries records each import once beside an earlier turn's equal import.
+    #[test]
+    fn pass0_records_its_declarations_only_when_it_returns_without_a_block() {
+        let source = "(import [v [two]])\n(export [v [two]])\n(import [w [one]])\n";
+        let blocked = project_with_v_and_w(WStanding::InFlight);
+        assert_eq!(blocked.pass0(source).unwrap(), Some(module("w")));
+        let (imports, exports) = a_declarations(&blocked);
+        assert!(
+            imports.is_empty() && exports.is_empty(),
+            "{imports:?} {exports:?}"
+        );
+
+        let refused = project_with_v_and_w(WStanding::Failed);
+        assert!(refused.pass0(source).is_err());
+        let (imports, exports) = a_declarations(&refused);
+        assert_eq!(
+            (imports.len(), exports.len()),
+            (1, 1),
+            "{imports:?} {exports:?}"
+        );
+
+        let additive = project_with_v_and_w(WStanding::InFlight);
+        let earlier = cranelisp_frontend::parse("(import [v [two]])").unwrap();
+        let crate::process_form::FormKind::Import(specs) =
+            crate::process_form::classify_form(&earlier[0], &module("a")).unwrap()
+        else {
+            panic!("an import form");
+        };
+        additive
+            .tables
+            .get_mut(&module("a"))
+            .unwrap()
+            .imports
+            .extend(specs);
+        let turn = "(import [v [two]])\n(import [w [one]])\n";
+        assert_eq!(additive.pass0(turn).unwrap(), Some(module("w")));
+        additive.scheduler.notify_typecheck_done(&module("w"));
+        assert_eq!(additive.pass0(turn).unwrap(), None);
+        let (imports, _) = a_declarations(&additive);
+        assert_eq!(imports.len(), 3, "{imports:?}");
+    }
+
     // spec: spec/08-modules.md §8.3.8, §8.5.4 item 7; design/int/int.md §6.11
     // (Declaration readiness) — a published, non-terminal module is ready: both
     // declarations install its names without waiting, and the qualified-reference
@@ -2871,6 +3759,66 @@ mod bare_module_name_tests {
             &in_flight.ctx(&module("a")),
             &module("w")
         ));
+    }
+
+    /// Fail `w`, unless it already stands failed, and reset it as a failed
+    /// load's end does: its table goes, then its registration.
+    fn fail_and_reset_w(project: &Project) {
+        let w = module("w");
+        if !project.scheduler.is_failed(&w) {
+            project.scheduler.notify_module_failed(
+                &w,
+                CranelispError::ModuleError {
+                    message: W_REFUSAL.to_string(),
+                    location: ErrorLocation::from_span(Span::SYNTHETIC),
+                },
+            );
+        }
+        project.tables.remove(&w);
+        project
+            .scheduler
+            .reset_failed_modules(&std::collections::BTreeSet::new());
+    }
+
+    // spec: spec/08-modules.md §8.5.4 — design/int/s130-src-defects.md §20.7
+    // row 17: a module that fails and is reset between the readiness
+    // predicate's two reads is not loaded, and a declaration that asks is
+    // refused because the module is not, never by a name missing from it.
+    #[test]
+    fn a_module_reset_inside_the_readiness_read_is_not_loaded() {
+        use crate::session_v4::nice_worker::hooks;
+        let reset_between_reads = |standing| {
+            let project: &'static Project = Box::leak(Box::new(project_with_w(standing)));
+            hooks::arm(&hooks::READINESS_READ, move |_| fail_and_reset_w(project));
+            project
+        };
+
+        let failed = reset_between_reads(WStanding::Failed);
+        assert!(!fq_module_is_loaded(
+            &failed.ctx(&module("a")),
+            &module("w")
+        ));
+        assert!(
+            !failed.scheduler.is_registered(&module("w")),
+            "precondition: the reset fell inside the read"
+        );
+
+        // The eval thread's pass waits on `w` rather than reading its names,
+        // and the wait ends in the standing of `w`.
+        for source in ["(import [w [one]])\n", "(export [w [one]])\n"] {
+            let in_flight = reset_between_reads(WStanding::InFlight);
+            assert_eq!(
+                in_flight.pass0(source).unwrap(),
+                Some(module("w")),
+                "{source}"
+            );
+            let refusal = in_flight
+                .scheduler
+                .wait_module_declaration_ready_blocking(&module("w"))
+                .expect_err(source)
+                .to_string();
+            assert!(refusal.contains("module 'w' is not loaded"), "{refusal}");
+        }
     }
 
     // spec: design/int/int.md §6.11 (Pass-0 fail-fast) negative — with `w`
@@ -3033,7 +3981,7 @@ mod bare_module_name_tests {
         let child = in_flight(&project, "P.c");
         cranelisp_types::ensure_module_exists(&project.tables, &child);
 
-        let drive = || drive_submodules(&mut pool_ctx(&project, &parent), &parent).unwrap();
+        let drive = || drive_submodules(&mut pool_ctx(&project, &parent), &parent, None).unwrap();
         assert_eq!(drive(), Some(child.clone()), "in flight");
         project.scheduler.mark_generation_published(&child);
         assert_eq!(drive(), Some(child.clone()), "published, not complete");
@@ -3059,7 +4007,7 @@ mod bare_module_name_tests {
                 project.scheduler.notify_typecheck_done(&child);
             });
             assert_eq!(
-                drive_submodules(&mut project.ctx(&parent), &parent).unwrap(),
+                drive_submodules(&mut project.ctx(&parent), &parent, None).unwrap(),
                 None
             );
             assert!(
@@ -3275,7 +4223,7 @@ mod bare_module_name_tests {
                     fail_child();
                 });
             }
-            let outcome = drive_submodules(&mut ctx(), &parent);
+            let outcome = drive_submodules(&mut ctx(), &parent, None);
             if !before && !eval {
                 assert_eq!(outcome.unwrap(), Some(child.clone()), "the drive waits");
                 fail_child();
@@ -3304,108 +4252,32 @@ mod bare_module_name_tests {
     }
 }
 
-// ---------------------------------------------------------------------------
-// FIXME 0423 — `(mod …)` extraction write path is lib-dir-relative, not CWD.
-// The source fix landed S88 (commit 5833bd1); this is the owed `/dev`
-// acceptance unit test (design/int/session-persistence.md §10.3).
-// spec: 08-modules.md §8.2.2
-// ---------------------------------------------------------------------------
-#[cfg(test)]
-mod inline_mod_write_tests {
-    use super::*;
-    use cranelisp_types::ModuleName;
-
-    fn body() -> Vec<Sexp> {
-        // A trivial body sexp: `(defn helper [] 1)` is not needed — any sexp
-        // round-trips through Display; use a single symbol for simplicity.
-        vec![Sexp::Symbol("placeholder".to_string(), Span::SYNTHETIC)]
-    }
-
-    // The backing file lands beside the PARENT module's on-disk file (under the
-    // lib dir), and NO stray file is created under project_root (the CWD-relative
-    // regression guard).
-    #[test]
-    fn writes_relative_to_lib_dir_parent_not_cwd() {
-        // lib dir holds the parent module `accum` → lib/accum.cl.
-        let lib_td = tempfile::tempdir().unwrap();
-        let lib_dir = lib_td.path().to_path_buf();
-        std::fs::write(lib_dir.join("accum.cl"), "(defn seed [] 0)\n").unwrap();
-
-        // project_root is a DIFFERENT tmpdir (the CWD analogue).
-        let proj_td = tempfile::tempdir().unwrap();
-        let project_root = proj_td.path();
-
-        let parent = ModuleFullPath::from("accum");
-        let name = ModuleName::from("test");
-        write_inline_mod_to_disk(
-            &parent,
-            &name,
-            &body(),
-            project_root,
-            std::slice::from_ref(&lib_dir),
-        )
-        .expect("write_inline_mod_to_disk");
-
-        // (a) backing file beside the parent, under the lib dir.
-        let expected = lib_dir.join("accum").join("test.cl");
-        assert!(
-            expected.is_file(),
-            "backing file must land at {{lib_dir}}/accum/test.cl; not found at {}",
-            expected.display()
-        );
-
-        // (b) NO stray file under project_root (the CWD-relative bug guard).
-        let stray = project_root.join("accum").join("test.cl");
-        assert!(
-            !stray.exists(),
-            "no stray file may be created under project_root; found {}",
-            stray.display()
-        );
-        assert!(
-            !project_root.join("accum").exists(),
-            "no stray accum/ tree may be created under project_root"
-        );
-    }
-
-    // Recognize-existing: an extraction-stable backing file already on disk is a
-    // no-op (Ok(())) and is left byte-identical (not rewritten). FIXME 0423 pt 2.
-    #[test]
-    fn recognizes_existing_backing_file_no_op() {
-        let lib_td = tempfile::tempdir().unwrap();
-        let lib_dir = lib_td.path().to_path_buf();
-        std::fs::write(lib_dir.join("accum.cl"), "(defn seed [] 0)\n").unwrap();
-
-        // Pre-create an extraction-stable backing file with canonical content.
-        let mod_dir = lib_dir.join("accum");
-        std::fs::create_dir_all(&mod_dir).unwrap();
-        let backing = mod_dir.join("test.cl");
-        let canonical = "(defn canonical [] 42)\n";
-        std::fs::write(&backing, canonical).unwrap();
-
-        let proj_td = tempfile::tempdir().unwrap();
-        let parent = ModuleFullPath::from("accum");
-        let name = ModuleName::from("test");
-        write_inline_mod_to_disk(
-            &parent,
-            &name,
-            &body(),
-            proj_td.path(),
-            std::slice::from_ref(&lib_dir),
-        )
-        .expect("no-op write");
-
-        let after = std::fs::read_to_string(&backing).unwrap();
-        assert_eq!(
-            after, canonical,
-            "an existing extraction-stable backing file must be left byte-identical"
-        );
-    }
-}
-
 #[cfg(test)]
 mod module_head_tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    // Publishing a module's head writes its leading comment block, stripped of
+    // its markers and newline-joined, onto its table, and `None` when the
+    // source has none.
+    // spec: spec/08-modules.md §8.16.2 — stored representation
+    #[test]
+    fn a_published_module_head_holds_the_leading_comment_block() {
+        for (source, preamble) in [
+            (
+                ";; Module docs line 1\n;; line 2\n(defn f [] 0)\n",
+                Some("Module docs line 1\nline 2"),
+            ),
+            ("(defn f [] 0)\n", None),
+        ] {
+            let tables = dashmap::DashMap::new();
+            let module = ModuleFullPath::from("user");
+            let registered = crate::scheduler::CompileScheduler::new().hold_for_rebuild(&module);
+            publish_module_head(&tables, &module, registered, source, &[]);
+            let table = tables.get(&module).expect("table created");
+            assert_eq!(table.module_preamble.as_deref(), preamble, "{source}");
+        }
+    }
 
     // design/int/s127-module-load-drive.md §2.1 (row SM-1, *complete on
     // sight*) — a reader that finds a loading module's table finds its whole
@@ -3417,6 +4289,7 @@ mod module_head_tests {
             dashmap::DashMap::new();
         let module = ModuleFullPath::from("p");
         let sexps = cranelisp_frontend::parse("(mod c)\n").unwrap();
+        let registered = crate::scheduler::CompileScheduler::new().hold_for_rebuild(&module);
         let done = AtomicBool::new(false);
         let incomplete = AtomicUsize::new(0);
         std::thread::scope(|scope| {
@@ -3432,7 +4305,7 @@ mod module_head_tests {
             });
             for _ in 0..20_000 {
                 tables.remove(&module);
-                publish_module_head(&tables, &module, "(mod c)\n", &sexps);
+                publish_module_head(&tables, &module, registered, "(mod c)\n", &sexps);
             }
             done.store(true, Ordering::Relaxed);
         });

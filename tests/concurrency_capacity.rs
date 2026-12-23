@@ -137,6 +137,12 @@ fn produced_execution_duration(linked: &CrOutput, expected_exit: i32) -> Duratio
         .current_dir(&linked.tmpdir)
         .env("CRANELISP_PLATFORM_PATH", platform_path)
         .output()
+        .inspect(|out| {
+            helpers::e2e::assert_no_concrete_instance_demand(
+                &String::from_utf8_lossy(&out.stdout),
+                &String::from_utf8_lossy(&out.stderr),
+            )
+        })
         .expect("exec produced --link binary");
     let duration = started.elapsed();
     assert_eq!(

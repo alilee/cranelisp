@@ -109,22 +109,16 @@ fn self_qualified_multi_sig_self_call_normalizes_at_overload_gate_mc_x5() {
         other => panic!("expected owned msig overload, got {other:?}"),
     };
     assert_eq!(declaration.arms.len(), 2);
-    // The typed arm identity contributes its canonical home exactly once. The
-    // old string-mangling defect produced `test/test/msig...`; the canonical
-    // instance key is expected to contain the single `test/msig` owner.
-    let expected = cranelisp_types::concrete_callable_key(
-        &fq_sym("test", "msig"),
-        &ConcreteType::Fn(vec![ConcreteType::Int], Box::new(ConcreteType::Int)),
-    )
-    .unwrap();
-    assert_eq!(
-        expected.as_ref(),
-        "(test/msig [primitives/Int] primitives/Int)"
-    );
+    // The self-call fixes both clauses, so the outer call names the clause
+    // itself and no instance of it is made (traits §7.0.7, step 3).
     assert!(
-        table.get(expected.as_ref()).is_some(),
-        "the normalized self-call must mint the canonical typed arm instance `{expected}`",
+        declaration
+            .arms
+            .iter()
+            .all(|arm| matches!(arm.callable.life, Life::Concrete { .. })),
+        "the normalized self-call fixes the clause: {declaration:?}"
     );
+    assert!(symbol_names_containing(&tc, "(test/msig [").is_empty());
     assert!(
         symbol_names_containing(&tc, "test/test/msig").is_empty(),
         "no `test/test/msig` doubled-qualifier mangle may leak from the normalized \
@@ -241,7 +235,7 @@ fn multi_sig_base_dispatch_in_mono_body_carrier_r2() {
     );
     let view = mono_instance_view_containing(&tc, "(test/ga [");
     let mut targets = Vec::new();
-    collect_resolved_targets(&view.body, &mut targets);
+    collect_resolved_targets(&view, &mut targets);
     // The `(h 1)` dispatch carries the authored family owner in `ApplyRef`;
     // `ResolvedCall::SigDispatch` carries the exact arm identity.
     let has_h_dispatch = targets
@@ -350,7 +344,7 @@ fn method_only_import_constrained_fn_verify_constraints_home_rooted_d2() {
     );
 }
 
-// §11.8.3 leg R1 — a CROSS-ARITY sibling self-call from a genuinely-poly
+// monomorphisation §11.3.4 — a CROSS-ARITY sibling self-call from a genuinely-poly
 // multi-sig clause, monomorphised at a call site, MUST resolve (dispatch to
 // the concrete sibling clause) rather than wrong-reject with an internal-name
 // leak. `(g2 5)` monomorphises the 1-arg poly clause at Int; its body's
@@ -387,7 +381,7 @@ fn overload_gate_skips_let_shadowed_multi_sig_base() {
     // t1 defined (not wrong-rejected) and concrete → has a codegen_view.
     let view = main_codegen_view_of(&tc, "t1");
     let mut targets = Vec::new();
-    collect_resolved_targets(&view.body, &mut targets);
+    collect_resolved_targets(&view, &mut targets);
     // The `(m1 x)` callee `Var m1` must resolve to the LOCAL let binding —
     // no dispatch carrier (the shadowed base is not the overload dispatch).
     let m1_carrier = targets
@@ -420,7 +414,7 @@ fn mono_recheck_shadowed_self_call_records_no_dispatch() {
     );
     let view = mono_instance_view_containing(&tc, "(test/s1 [");
     let mut targets = Vec::new();
-    collect_resolved_targets(&view.body, &mut targets);
+    collect_resolved_targets(&view, &mut targets);
     // No node in s1$Int's body may dispatch to a `s1$…` mono instance (the
     // shadowed `(s1 x)` is the LOCAL identity, an indirect call).
     let leaks_self_dispatch = targets
@@ -451,7 +445,7 @@ fn mono_recheck_shadowed_self_call_non_tail_records_no_dispatch() {
     );
     let view = mono_instance_view_containing(&tc, "(test/s1 [");
     let mut targets = Vec::new();
-    collect_resolved_targets(&view.body, &mut targets);
+    collect_resolved_targets(&view, &mut targets);
     assert!(
         !targets
             .iter()
@@ -492,7 +486,7 @@ fn imported_multi_sig_base_carrier_keyed_by_home_mc_x2() {
     check_src(&mut tc, "(defn use-h [] (add-i64 (h 1) 0))");
     let view = main_codegen_view_of(&tc, "use-h");
     let mut targets = Vec::new();
-    collect_resolved_targets(&view.body, &mut targets);
+    collect_resolved_targets(&view, &mut targets);
     let home_keyed = targets.iter().any(|(l, fq)| {
         l == "@apply"
             && matches!(fq, Some(fq)
@@ -533,7 +527,7 @@ fn imported_multi_sig_base_qualified_call_stored_identity_fix_a() {
     check_src(&mut tc, "(defn use-h [] (add-i64 (mlib/h 1) 0))");
     let view = main_codegen_view_of(&tc, "use-h");
     let mut targets = Vec::new();
-    collect_resolved_targets(&view.body, &mut targets);
+    collect_resolved_targets(&view, &mut targets);
     let good = targets.iter().any(|(l, fq)| {
         l == "@apply"
             && matches!(fq, Some(fq)
@@ -708,7 +702,7 @@ fn ruling5_composition_let_shadowed_multi_sig_base_in_mono_recheck() {
     );
     let view = mono_instance_view_containing(&tc, "(test/poly [");
     let mut targets = Vec::new();
-    collect_resolved_targets(&view.body, &mut targets);
+    collect_resolved_targets(&view, &mut targets);
     assert!(
         !targets
             .iter()
@@ -736,7 +730,7 @@ fn mono_recheck_genuine_self_recursion_still_records() {
     );
     let view = mono_instance_view_containing(&tc, "(test/cnt [");
     let mut targets = Vec::new();
-    collect_resolved_targets(&view.body, &mut targets);
+    collect_resolved_targets(&view, &mut targets);
     assert!(
         targets
             .iter()
@@ -797,7 +791,7 @@ fn shadowed_parametric_in_mono_body_no_record_fix_b() {
     );
     let view = mono_instance_view_containing(&tc, "(test/poly [");
     let mut targets = Vec::new();
-    collect_resolved_targets(&view.body, &mut targets);
+    collect_resolved_targets(&view, &mut targets);
     assert!(
         !targets
             .iter()
@@ -821,7 +815,7 @@ fn shadowed_constrained_in_mono_body_no_record_fix_b() {
     );
     let view = mono_instance_view_containing(&tc, "(test/poly [");
     let mut targets = Vec::new();
-    collect_resolved_targets(&view.body, &mut targets);
+    collect_resolved_targets(&view, &mut targets);
     assert!(
         !targets.iter().any(
             |(_, fq)| matches!(fq, Some(fq) if fq.symbol.as_ref().starts_with("(test/cadd ["))

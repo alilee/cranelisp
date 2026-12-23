@@ -5,6 +5,7 @@
 //! `program/tests.rs` (FIXME 0722).
 
 use super::*;
+use cranelisp_types::ReferenceScope;
 
 use crate::program::test_support::*;
 
@@ -376,8 +377,16 @@ fn callees_records_impl_method_body_reference() {
     // span-keyed, so synthetic-span collisions would mask the reference.
     let impl_ = TraitImpl {
         head_con_var: None,
-        trait_name: cranelisp_types::TraitRef::new(None, TraitName::from("Sizey")),
-        target: TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from("Int"))),
+        trait_name: cranelisp_types::TraitRef::new(
+            None,
+            TraitName::from("Sizey"),
+            ReferenceScope::Enclosing,
+        ),
+        target: TypeExpr::Named(cranelisp_types::TypeRef::new(
+            None,
+            TypeName::from("Int"),
+            ReferenceScope::Enclosing,
+        )),
         type_constraints: vec![],
         methods: vec![Defn {
             name: Symbol::from("bump"),
@@ -401,7 +410,7 @@ fn callees_records_impl_method_body_reference() {
     tc.register_trait_impl_self(&impl_).unwrap();
 
     assert_eq!(
-        callees_of(&tc, "test", "Sizey.bump$primitives/Int"),
+        callees_of(&tc, "test", "Sizey.bump$primitives/Int$test"),
         vec![fq_sym("test", "helper")],
         "the impl body and its exact canonical callees publish atomically",
     );
@@ -432,8 +441,16 @@ fn callees_records_default_method_body_reference() {
     // synthesis + body check through the same writeback seam.
     let impl_ = TraitImpl {
         head_con_var: None,
-        trait_name: cranelisp_types::TraitRef::new(None, TraitName::from("Doubly")),
-        target: TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from("Int"))),
+        trait_name: cranelisp_types::TraitRef::new(
+            None,
+            TraitName::from("Doubly"),
+            ReferenceScope::Enclosing,
+        ),
+        target: TypeExpr::Named(cranelisp_types::TypeRef::new(
+            None,
+            TypeName::from("Int"),
+            ReferenceScope::Enclosing,
+        )),
         type_constraints: vec![],
         methods: vec![Defn {
             name: Symbol::from("req"),
@@ -451,7 +468,7 @@ fn callees_records_default_method_body_reference() {
     tc.register_trait_impl_self(&impl_).unwrap();
 
     assert_eq!(
-        callees_of(&tc, "test", "Doubly.dbl$primitives/Int"),
+        callees_of(&tc, "test", "Doubly.dbl$primitives/Int$test"),
         vec![fq_sym("test", "dhelper")],
         "the default body and its exact canonical callees publish atomically",
     );
@@ -483,12 +500,17 @@ fn callees_records_hkt_impl_method_body_reference() {
     tc.register_trait_decl_self(&decl).unwrap();
     let impl_ = TraitImpl {
         head_con_var: Some(Symbol::from("f")),
-        trait_name: cranelisp_types::TraitRef::new(None, TraitName::from("HCall")),
+        trait_name: cranelisp_types::TraitRef::new(
+            None,
+            TraitName::from("HCall"),
+            ReferenceScope::Enclosing,
+        ),
         target: TypeExpr::Applied(
-            cranelisp_types::TypeRef::new(None, TypeName::from("HCall")),
+            cranelisp_types::TypeRef::new(None, TypeName::from("HCall"), ReferenceScope::Enclosing),
             vec![TypeExpr::Named(cranelisp_types::TypeRef::new(
                 None,
                 TypeName::from("HOption"),
+                ReferenceScope::Enclosing,
             ))],
         ),
         type_constraints: vec![],
@@ -517,7 +539,7 @@ fn callees_records_hkt_impl_method_body_reference() {
     };
     tc.register_trait_impl_self(&impl_).unwrap();
     assert_eq!(
-        callees_of(&tc, "test", "HCall.hcall$test/HOption"),
+        callees_of(&tc, "test", "HCall.hcall$test/HOption$test"),
         vec![fq_sym("test", "hhelper")],
         "the HKT body and its exact canonical callees publish atomically",
     );
@@ -543,8 +565,13 @@ fn default_sig_dispatch_callee_keeps_trait_home_module() {
         trait_name: cranelisp_types::TraitRef::new(
             Some(trait_home.clone()),
             TraitName::from("HomeDefault"),
+            ReferenceScope::Enclosing,
         ),
-        target: TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from("Int"))),
+        target: TypeExpr::Named(cranelisp_types::TypeRef::new(
+            None,
+            TypeName::from("Int"),
+            ReferenceScope::Enclosing,
+        )),
         type_constraints: vec![],
         methods: vec![Defn {
             name: Symbol::from("req"),
@@ -565,7 +592,7 @@ fn default_sig_dispatch_callee_keeps_trait_home_module() {
     tc.check_program_self(&[TopLevel::TraitImpl(impl_)])
         .unwrap();
     assert_eq!(
-        callees_of(&tc, "test", "HomeDefault.choose$primitives/Int"),
+        callees_of(&tc, "test", "HomeDefault.choose$primitives/Int$traits-home"),
         vec![FQSymbol {
             module: trait_home,
             symbol: Symbol::from("pick"),
@@ -633,3 +660,389 @@ fn callees_skips_recursive_self_edge() {
 // FIXME 0488 — generic-fn missing monomorphisation (typecheck-side)
 // Unit shapes per `tests/plan/0488-isolation.md` §"Unit-test shapes".
 // =====================================================================
+
+// ---- FD1: a call of a family is an edge to the family ----
+// (`design/typecheck/typecheck.md` §12, rows FD-a to FD-i.)
+
+/// Every callee a binding holds: a callable's, or each clause's of a family,
+/// as `src/callee_edges.rs::binding_callees` reads them.
+fn fd_callees(tc: &TestFixture, module: &str, name: &str) -> Vec<String> {
+    let guard = tc
+        .modules
+        .get(&ModuleFullPath::from(module))
+        .expect("module exists");
+    let binding = guard
+        .get(name)
+        .unwrap_or_else(|| panic!("`{name}` not found in module `{module}`"));
+    let lives: Vec<&cranelisp_types::Life<_>> = match &binding.declaration {
+        cranelisp_types::Decl::Callable(callable) => vec![&callable.arm.life],
+        cranelisp_types::Decl::Overloaded(family) => {
+            family.arms.iter().map(|arm| &arm.callable.life).collect()
+        }
+        _ => Vec::new(),
+    };
+    lives
+        .into_iter()
+        .flat_map(|life| match life {
+            cranelisp_types::Life::Template { callees, .. }
+            | cranelisp_types::Life::Concrete { callees, .. } => callees.to_vec(),
+            _ => Vec::new(),
+        })
+        .map(|fq| fq.to_string())
+        .collect()
+}
+
+const FD_PICK: &str = "(defn pick ([x] x) ([x y] y))\n";
+
+/// `pick` checked in module `m`.
+fn fd_pick_in_m(tc: &mut TestFixture) {
+    tc.set_current_module(ModuleFullPath::from("m"));
+    check_src(tc, FD_PICK);
+    tc.set_current_module(ModuleFullPath::from("test"));
+}
+
+// spec: design/typecheck/typecheck.md §12 (FD1), row FD-a — a generic caller
+// of a generic family holds the family; its instance holds nothing.
+#[test]
+fn fd_a_a_generic_caller_holds_the_family() {
+    let mut tc = tc_with_prims();
+    check_src(
+        &mut tc,
+        &format!("{FD_PICK}(defn wrap [x] (pick x x))\n(defn u [] (wrap 1))"),
+    );
+    assert_eq!(fd_callees(&tc, "test", "wrap"), ["test/pick"]);
+    assert_eq!(
+        fd_callees(&tc, "test", "(test/wrap [primitives/Int] primitives/Int)"),
+        Vec::<String>::new()
+    );
+}
+
+// spec: design/typecheck/typecheck.md §12 (FD1), row FD-b — an imported
+// family: the edge names its home.
+#[test]
+fn fd_b_an_imported_family() {
+    let mut tc = tc_with_prims();
+    fd_pick_in_m(&mut tc);
+    seed_specific_import(&mut tc, &ModuleFullPath::from("m"), &["pick"]);
+    // Checked as a session checks a cluster: `check_forms` loads the
+    // imported family on demand, which the fixture's direct check does not.
+    let entries = cranelisp_frontend::parse("(defn wrap [x] (pick x x))")
+        .expect("parse")
+        .iter()
+        .flat_map(|sexp| cranelisp_frontend::build_form(sexp).expect("build"))
+        .collect();
+    crate::check_forms(
+        entries,
+        &mut crate::SymbolTableAccess::live(&tc.modules, ModuleFullPath::from("test")),
+        &tc.modules,
+        &tc.module_aliases,
+        &tc.prelude_fallback,
+    )
+    .unwrap_or_else(|error| panic!("refused: {error:?}"));
+    assert_eq!(fd_callees(&tc, "test", "wrap"), ["m/pick"]);
+}
+
+// spec: design/typecheck/typecheck.md §12 (FD1), row FD-c — the family
+// written in full, not imported.
+#[test]
+fn fd_c_a_family_written_in_full() {
+    let mut tc = tc_with_prims();
+    fd_pick_in_m(&mut tc);
+    check_src(&mut tc, "(defn wrap [x] (m/pick x x))");
+    assert_eq!(fd_callees(&tc, "test", "wrap"), ["m/pick"]);
+}
+
+// spec: design/typecheck/typecheck.md §12 (FD1), row FD-d — the family as a
+// value: the language refuses it, and the row asserts that outcome only.
+#[test]
+fn fd_d_the_family_as_a_value() {
+    let mut tc = tc_with_prims();
+    let source = format!("{FD_PICK}(defn wrap [x] (let [f pick] (f x x)))");
+    let forms =
+        cranelisp_frontend::build_forms(&cranelisp_frontend::parse(&source).expect("parse"))
+            .expect("build");
+    // The language refuses a family as a value: that is the outcome.
+    let message = tc
+        .check_program_self(&forms)
+        .map(|_| ())
+        .expect_err("a family as a value is refused")
+        .message()
+        .to_string();
+    assert!(
+        message.contains("multi-sig function 'pick' cannot be used as a value"),
+        "{message}"
+    );
+}
+
+// spec: design/typecheck/typecheck.md §12 (FD1), row FD-e — a closure's body.
+#[test]
+fn fd_e_inside_a_closure() {
+    let mut tc = tc_with_prims();
+    check_src(
+        &mut tc,
+        &format!("{FD_PICK}(defn wrap [x] ((fn [y] (pick y y)) x))"),
+    );
+    assert_eq!(fd_callees(&tc, "test", "wrap"), ["test/pick"]);
+}
+
+// spec: design/typecheck/typecheck.md §12 (FD1), row FD-f — a default
+// method's body: the inherited copy holds the family.
+#[test]
+fn fd_f_an_inherited_default() {
+    let mut tc = tc_with_prims();
+    check_src(
+        &mut tc,
+        &format!("{FD_PICK}(deftrait T (tm [self] (pick self self)))\n(impl T primitives/Int)"),
+    );
+    // The copy for `Int` is concrete: it also holds the clause's instance.
+    let copy = fd_callees(&tc, "test", "T.tm$primitives/Int$test");
+    assert!(copy.contains(&"test/pick".to_string()), "{copy:?}");
+}
+
+// spec: design/typecheck/typecheck.md §12 (FD1), row FD-g — negatives: a
+// parameter or a local of the family's name holds no edge to it.
+#[test]
+fn fd_g_a_shadowing_name_holds_no_edge() {
+    let mut tc = tc_with_prims();
+    check_src(
+        &mut tc,
+        &format!(
+            "{FD_PICK}(defn wrap [pick x] (pick x))\n\
+             (defn wrap2 [x] (let [pick (fn [a] a)] (pick x)))"
+        ),
+    );
+    assert_eq!(fd_callees(&tc, "test", "wrap"), Vec::<String>::new());
+    assert_eq!(fd_callees(&tc, "test", "wrap2"), Vec::<String>::new());
+}
+
+// spec: design/typecheck/typecheck.md §12 (FD1), row FD-h — negative: a
+// family's clause calling the family holds no edge to it.
+#[test]
+fn fd_h_a_clause_calling_its_family_holds_no_edge() {
+    let mut tc = tc_with_prims();
+    check_src(&mut tc, "(defn pick ([x] (pick x x)) ([x y] y))");
+    assert!(
+        !fd_callees(&tc, "test", "pick").contains(&"test/pick".to_string()),
+        "{:?}",
+        fd_callees(&tc, "test", "pick")
+    );
+}
+
+// spec: design/typecheck/typecheck.md §12 (FD1), row FD-i — controls: a
+// concrete caller of the generic family holds the clause's instance; a
+// generic caller of a concrete family holds the family once.
+#[test]
+fn fd_i_controls() {
+    let mut tc = tc_with_prims();
+    check_src(
+        &mut tc,
+        &format!(
+            "{FD_PICK}(defn u [] (pick 1 2))\n\
+             (defn pk ([:primitives/Int x] x) ([:primitives/Int x :primitives/Int y] y))\n\
+             (defn g [x] (pk 1 2))"
+        ),
+    );
+    // The chosen clause's instance, as before; the family edge is FD1's.
+    let u = fd_callees(&tc, "test", "u");
+    assert!(
+        u.contains(&"test/(test/pick [primitives/Int primitives/Int] primitives/Int)".to_string()),
+        "{u:?}"
+    );
+    assert_eq!(fd_callees(&tc, "test", "g"), ["test/pk"]);
+}
+
+// ---- FD1 by every route to the family (S130 evidence delta §13.202) ----
+
+/// Check `source` in `module` as a session checks one cluster.
+fn fd_cluster(tc: &TestFixture, module: &str, source: &str) -> Result<(), String> {
+    let entries = cranelisp_frontend::parse(source)
+        .expect("parse")
+        .iter()
+        .flat_map(|sexp| cranelisp_frontend::build_form(sexp).expect("build"))
+        .collect();
+    tc.env().ensure_module_exists(&ModuleFullPath::from(module));
+    crate::check_forms(
+        entries,
+        &mut crate::SymbolTableAccess::live(&tc.modules, ModuleFullPath::from(module)),
+        &tc.modules,
+        &tc.module_aliases,
+        &tc.prelude_fallback,
+    )
+    .map(|_| ())
+    .map_err(|error| format!("{error:?}"))
+}
+
+/// Expose `name` in the fixture's current module as `target`.
+fn fd_expose(tc: &mut TestFixture, name: &str, target: (&str, &str), visibility: Visibility) {
+    tc.symbol_table_mut()
+        .expose_candidate(Symbol::from(name), fq_sym(target.0, target.1), visibility)
+        .expect("exposure installs");
+}
+
+/// How the caller in `test` reaches the family `pick`.
+#[derive(Clone, Copy, Debug)]
+enum FdRoute {
+    OwnModule,
+    ByName,
+    Renamed,
+    Glob,
+    WrittenInFull,
+    Reexport,
+    ContestedWithPlain,
+    ContestedWithFamily,
+    Prelude,
+    /// The negative's world: `n`'s plain `pick` takes three arguments.
+    ContestedWithPlainOfThree,
+    /// The other negative's world: `n`'s family takes three or four.
+    ContestedWithFamilyOfThree,
+}
+
+const FD_ROUTES: [FdRoute; 9] = [
+    FdRoute::OwnModule,
+    FdRoute::ByName,
+    FdRoute::Renamed,
+    FdRoute::Glob,
+    FdRoute::WrittenInFull,
+    FdRoute::Reexport,
+    FdRoute::ContestedWithPlain,
+    FdRoute::ContestedWithFamily,
+    FdRoute::Prelude,
+];
+
+/// The world of `route`: the caller's spelling of the family and the
+/// family's identity.
+fn fd_route_world(route: FdRoute) -> (TestFixture, &'static str, String) {
+    let mut tc = tc_with_prims();
+    let home = match route {
+        FdRoute::OwnModule => "test",
+        FdRoute::Prelude => "prelude",
+        _ => "m",
+    };
+    if home != "test" {
+        fd_cluster(&tc, home, FD_PICK).expect("the family");
+    }
+    if matches!(route, FdRoute::ContestedWithPlain) {
+        fd_cluster(&tc, "n", "(defn pick [] true)\n").expect("n's plain pick");
+    }
+    if matches!(route, FdRoute::ContestedWithFamily) {
+        // No clause of `n` takes two arguments, whole or in part.
+        fd_cluster(&tc, "n", "(defn pick ([] 1) ([:primitives/Bool a] a))\n").expect("n's family");
+    }
+    if matches!(route, FdRoute::ContestedWithFamilyOfThree) {
+        fd_cluster(&tc, "n", "(defn pick ([a b c] c) ([a b c d] d))\n").expect("n's family");
+    }
+    if matches!(route, FdRoute::ContestedWithPlainOfThree) {
+        fd_cluster(&tc, "n", "(defn pick [a b c] c)\n").expect("n's plain pick");
+    }
+    if matches!(route, FdRoute::Reexport) {
+        tc.set_current_module(ModuleFullPath::from("r"));
+        fd_expose(&mut tc, "pick", ("m", "pick"), Visibility::Public);
+    }
+    tc.set_current_module(ModuleFullPath::from("test"));
+    let spelling = match route {
+        FdRoute::OwnModule => {
+            fd_cluster(&tc, "test", FD_PICK).expect("the family");
+            "pick"
+        }
+        FdRoute::ByName => {
+            seed_specific_import(&mut tc, &ModuleFullPath::from("m"), &["pick"]);
+            "pick"
+        }
+        FdRoute::Renamed => {
+            fd_expose(&mut tc, "pk", ("m", "pick"), Visibility::Private);
+            "pk"
+        }
+        FdRoute::Glob => {
+            seed_glob_import(&mut tc, &ModuleFullPath::from("m"));
+            "pick"
+        }
+        FdRoute::WrittenInFull => "m/pick",
+        FdRoute::Reexport => {
+            seed_specific_import(&mut tc, &ModuleFullPath::from("r"), &["pick"]);
+            "pick"
+        }
+        FdRoute::ContestedWithPlain
+        | FdRoute::ContestedWithFamily
+        | FdRoute::ContestedWithPlainOfThree
+        | FdRoute::ContestedWithFamilyOfThree => {
+            seed_specific_import(&mut tc, &ModuleFullPath::from("m"), &["pick"]);
+            seed_specific_import(&mut tc, &ModuleFullPath::from("n"), &["pick"]);
+            "pick"
+        }
+        FdRoute::Prelude => {
+            tc.prelude_fallback
+                .insert(ModuleFullPath::from("test"), true);
+            "pick"
+        }
+    };
+    (tc, spelling, format!("{home}/pick"))
+}
+
+/// The callees `wrap` stores for the call `form` (with `S` the spelling),
+/// or the refusal.
+fn fd_route_callees(route: FdRoute, form: &str) -> (Result<Vec<String>, String>, String) {
+    let (tc, spelling, family) = fd_route_world(route);
+    let source = form.replace('S', spelling);
+    let outcome = fd_cluster(&tc, "test", &source).map(|()| fd_callees(&tc, "test", "wrap"));
+    (outcome, family)
+}
+
+// spec: design/typecheck/typecheck.md §12 (FD1); tests/plan/s130-evidence-delta.md
+// §13.202 — every route, the clause left open: `wrap` stores the family under
+// its home and own symbol, and nothing else for that call.
+#[test]
+fn fd_routes_clause_open() {
+    let mut legs = crate::program::dispatch_test_support::Legs::default();
+    for route in FD_ROUTES {
+        legs.run(format!("{route:?}"), || {
+            let (outcome, family) = fd_route_callees(route, "(defn wrap [x] (S x x))");
+            assert_eq!(outcome.expect("accepted"), [family]);
+        });
+    }
+    legs.finish();
+}
+
+// spec: design/typecheck/typecheck.md §12 (FD1); tests/plan/s130-evidence-delta.md
+// §13.202 — every route, the clause chosen at the call: `wrap` stores the
+// family, and beside it only the chosen clause's instance.
+#[test]
+fn fd_routes_clause_chosen() {
+    let mut legs = crate::program::dispatch_test_support::Legs::default();
+    for route in FD_ROUTES {
+        legs.run(format!("{route:?}"), || {
+            let (outcome, family) = fd_route_callees(route, "(defn wrap [] (S 1 2))");
+            let callees = outcome.expect("accepted");
+            assert!(callees.contains(&family), "{callees:?}");
+            let instance = format!("({family} [");
+            assert!(
+                callees
+                    .iter()
+                    .all(|callee| *callee == family || callee.contains(&instance)),
+                "{callees:?}"
+            );
+        });
+    }
+    legs.finish();
+}
+
+// spec: tests/plan/s130-evidence-delta.md §13.202 — negative: contested, the
+// use picks `n`'s plain `pick`: the edge is to `n` only.
+#[test]
+fn fd_route_negative_the_plain_function_picked() {
+    let (outcome, _) = fd_route_callees(
+        FdRoute::ContestedWithPlainOfThree,
+        "(defn wrap [x] (S x x x))",
+    );
+    assert_eq!(outcome.expect("accepted"), ["n/pick"]);
+}
+
+// spec: tests/plan/s130-evidence-delta.md §13.202 — negative: between two
+// families, the edge is only to the one picked.
+#[test]
+fn fd_route_negative_the_other_family_picked() {
+    let (outcome, _) = fd_route_callees(
+        FdRoute::ContestedWithFamilyOfThree,
+        "(defn wrap [x] (S x x x))",
+    );
+    assert_eq!(outcome.expect("accepted"), ["n/pick"]);
+}

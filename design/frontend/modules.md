@@ -5,8 +5,8 @@ frontend's slice of the module system. Spec: `spec/08-modules.md`.
 
 The frontend's whole module responsibility is **syntactic**: recognise the
 structural declarations in a parsed form vector, classify each import and export
-entry, derive the name each entry binds, normalise module identity, and hand the
-result to the integration layer. It does not discover files, load modules,
+entry, derive the name each entry binds, read each specifier's module
+(`super` included), and hand the result to the integration layer. It does not discover files, load modules,
 resolve names, register imports, or own a symbol table. Those are the binary's
 and typecheck's, and this document does not describe their interiors.
 
@@ -137,8 +137,8 @@ REPL turns. A frontend copy would be a second seam with a partial view.
   §8.3.3).
 - Deduplication and candidate sets. Two entries with the same `local` are
   carried as written; §8.6.4 decides whether they deduplicate or coexist.
-- Mount collisions. A duplicate mount alias and a mount colliding with a
-  submodule short name (§8.4.4) span forms and turns; they are raised at the
+- Mount collisions. A duplicate mount alias and a mount colliding with an
+  actual submodule of the current module (§8.4.4) span forms and turns; they are raised at the
   binary's declaration seam ([alias contract](../arch/module-alias-scoped-lookup.md)
   §5.1). The frontend does not check them even within one form. The same holds
   for an import alias and an export mount sharing a spelling, which §8.4.4
@@ -163,19 +163,73 @@ REPL turns. A frontend copy would be a second seam with a partial view.
 | ACT-1055 | Derive `local` = member for `Type.member` | Binary binds `local` instead of the written spelling (`src/imports.rs`) |
 | ACT-1056 | Classify every element; parse an export's `(path alias)` and set `ExportSpec::alias` | Binary installs the mount through one writer, fresh and restore, and raises the collision errors |
 
-## 3. `super` is resolved here
+## 3. A specifier's module, and `super`
 
-The frontend is the boundary at which `super` is resolved. The shared
-module-specifier parser takes `containing_module: &ModuleFullPath` so it can
-rewrite `super` to the parent path (spec §8.3.8). **Past the frontend, neither an
-`ImportSpec` nor an `ExportSpec` module path contains the literal `"super"`**
-(BC §1 invariant 3, which names `ImportSpec`), and downstream code may rely on
-that. `super` in a root module is a located error at the specifier, for either
-form.
+The frontend reads each specifier's module at parse, and it does so through
+the one reader of a written module path, `cranelisp_types::ModuleReference::read`
+([interfaces rows MP-1b and MP-1c](../arch/interfaces.md#super-in-a-module-name-command-row-mp-1b)
+own the function, the type and their rules;
+[Principle 07](../arch/principles/07-single-source-of-truth.md),
+[Principle 24](../arch/principles/24-resolve-once.md)). The parent rule for
+`super`, the whole-spelling rule and the top-level-path rule are that
+function's, not this module's, and this document does not restate them. The
+frontend publishes nothing for them: its facade is unchanged, and consumers
+name `ModuleReference` from `cranelisp_types`.
 
-The parameter is therefore not incidental: it is what makes the invariant
-enforceable at one place instead of at every consumer. Sharing the specifier
-parser extends it to exports.
+### 3.1 The specifier parser stores the reading
+
+The shared specifier parser takes `containing_module: &ModuleFullPath` and
+passes it, with the written path, to the reader. This holds whether
+the path is written bare or as the first half of `(path alias)`; a `super`
+written as `(super p)` reads as a bare `super` does, which is the parser's
+behaviour today. The parser stores the answer in the spec's module field
+unflattened, so a spec records which of the grammar's forms was written:
+
+| Answer | Specifier outcome |
+|---|---|
+| `Parent(path)` | The spec's module is `Parent(path)` |
+| `Path(path)` | The spec's module is `Path(path)` |
+| no reference | The located `'super' <noun> used in top-level module` error at the specifier, naming the form and the containing module |
+
+Inside `a.b`, `(import [super [f]])` and `(import [a [f]])` are therefore
+different specs, `Parent(a)` and `Path(a)`, and the same holds under
+`export` because the parser is shared. The parser's diagnostics that name a
+module, such as a missing names list, name it as written: `ModuleReference`
+deliberately has no accessor that answers a path for either arm, and the
+parser does not build one.
+
+The parser keeps no comparison with `"super"` of its own. **Past the
+frontend, no `ImportSpec` or `ExportSpec` holds the spelling `super`, and a
+`Parent` holds the resolved parent path** (BC §1 invariant 3). The
+invariant holds by representation: the type's `Path` never carries the
+spelling `super`, and `super` with no parent is not a value a spec can hold.
+No accepted or refused program changes meaning through the frontend's step.
+
+### 3.2 What the frontend does not read
+
+- **A qualified reference's module.** `super/f` is read by the binary's and
+  typecheck's alias walk (row MP-1d). The AST builder keeps the written
+  qualifier, as it keeps every other, and reads no `super` in it.
+- **A specifier symbol's reference scope.** A macro cannot emit `import`
+  or `export` (spec §8.12.1), and the binary refuses such output, so a
+  specifier is always read against the containing module
+  ([reference-scope.md](reference-scope.md) §3).
+- **A module-name command's argument.** `/mod`, `/exports` and
+  `/doc <module>` read the typed name through the same walk; the frontend
+  takes no part.
+
+### 3.3 Assurance
+
+- *Structural.* A reader of a spec's module cannot reach a parent path
+  without naming the `Parent` arm, and a spec cannot hold an unexpanded or
+  parentless `super`.
+- *Measured.* The parser rows in §5, including the row that tells
+  `(import [super [f]])` from `(import [a [f]])` in `a.b`. The reading's own
+  rows are the types crate's.
+- *Asserted, with a named falsifier.* The frontend holds no comparison of a
+  written path with `"super"`. *Falsifier:* a search of the frontend's
+  non-test source for the literal `"super"` used as a module path finds a
+  site. `arch`'s search of `src/` and every crate covers the rest.
 
 ## 4. `ExtractedDeclarations` and how it reaches the symbol table
 
@@ -183,7 +237,8 @@ parser extends it to exports.
 containing module's `path` plus `mod_decls`, `import_specs`, `export_specs` and
 `platform_specs`, each in source order. It is `#[non_exhaustive]`, so a new
 declaration category is a non-breaking addition. Its shape does not change
-under D3: the entry carrier lives inside the types-owned specs.
+under D3 or row MP-1c: the entry carrier and the typed module reference live
+inside the types-owned specs.
 
 **The append contract is the `pub` structural `Vec` fields on `SymbolTable`.**
 There is no bulk-load method and no append helper: the binary's form handlers
@@ -199,8 +254,8 @@ an orthogonal concern. `module-preamble.md` §4 records that judgment.
 
 ## 5. Unit scenarios
 
-Module tests in `module_extract/tests.rs` assert the extracted carrier directly.
-`qa` allocates the solution cells; these rows are the parser mechanisms each
+Module tests in `module_extract/tests.rs` assert the extracted carrier
+directly. `qa` allocates the solution cells; these rows are the parser mechanisms each
 change-set must pin.
 
 | Mechanism | Positive | Negative |
@@ -209,13 +264,15 @@ change-set must pin.
 | List shape | `[]` → `None`; `[*]` → `Glob`; `[Display.*]` → one `MemberGlob` entry | no `Specific` is empty |
 | Export specifier | `(export [(m a) [x]])` and `(export [(m a) []])` carry `alias`; `(export [m [x]])` carries none | qualified or dotted export alias |
 | Shared parser | the same element list yields equal entries under `import` and `export` | — |
-| `super` | `super` rewrites to the parent under `import` and `export` | `super` in a root module, both forms |
+| `super` through the parser | the two existing rows: `super` reads as the parent under `import` and `export`, now asserted as `Parent` of that path | `super` in a root module, both forms, located at the specifier |
+| Written form kept | in `a.b`, `(import [super [f]])` is `Parent(a)` and `(import [a [f]])` is `Path(a)`; a bare path in any specifier is `Path` as written | — |
 
 ## Cross-references
 
-- `spec/08-modules.md` §8.3 (grammar and §8.3.11 classification), §8.3.8 (`super`), §8.4 and §8.4.4 (exports and mounts), §8.12.1 (extraction before expansion), §8.16 (the preamble).
+- `spec/08-modules.md` §8.3 (grammar and §8.3.11 classification), §8.3.8 (`super`), §8.11.2.1 (paths start at the top level), §8.4 and §8.4.4 (exports and mounts), §8.12.1 (extraction before expansion), §8.16 (the preamble).
 - `design/arch/bounded-contexts.md` §1 — invariants 3 and 11.
 - `design/arch/interfaces.md` — import and export entries (the D3 carrier).
+- `design/arch/interfaces.md` rows MP-1b, MP-1c and MP-1d — `ModuleReference::read`, the spec's typed module and `super` in a qualified reference; row MH-1 — a template symbol's scope, which no specifier reads ([reference-scope.md](reference-scope.md)).
 - `design/int/int.md` §6.1 — `register_module` Phase 0, where the append happens.
 - `design/frontend/binder-head-reject.md` — the alias and rename-local binder reject.
 - `design/frontend/module-preamble.md` — the sibling capture the load seam calls alongside extraction.

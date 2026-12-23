@@ -35,9 +35,9 @@
   (defn < [a b] (if a false b)))
 
 ;; ── The seeded data types ─────────────────────────────────────────────
-;; `Option`, `Result` and `Pair` are seeded by `primitives`, so their impls
-;; live with the trait. As with `derive-Ord`, constructor declaration order is
-;; the order (`None` < `Some`, `Ok` < `Err`), payloads of one constructor
+;; `Option` and `Pair` are seeded by `primitives`, so their impls live with
+;; the trait. As with `derive-Ord`, constructor declaration order is
+;; the order (`None` < `Some`), payloads of one constructor
 ;; compare by their own `<`, and a `Pair` compares lexicographically. Each
 ;; defines `<` only and inherits the other three.
 
@@ -46,12 +46,6 @@
     (match x
       [None (match y [None false _ true])
        (Some u) (match y [(Some v) (< u v) _ false])])))
-
-(impl Ord (Result :Ord a :Ord e)
-  (defn < [x y]
-    (match x
-      [(Ok u) (match y [(Ok v) (< u v) _ true])
-       (Err u) (match y [(Err v) (< u v) _ false])])))
 
 (impl Ord (Pair :Ord a :Ord b)
   (defn < [x y]

@@ -426,8 +426,10 @@ impl ObjectCache {
     ///
     /// The module's existing `.o` is removed first, so the new `.meta` never
     /// stands beside an object built from another table (`design/int/int.md`
-    /// §7.7). If the object cannot be removed, nothing is written and the
-    /// earlier pair stands; the caller must then record no manifest entry.
+    /// §7.7), and the module's manifest entry before both, on disk and in
+    /// memory (§7.6.5; [`CacheState::retire_entry`]). If the entry or the object
+    /// cannot be removed, nothing is written and the earlier pair stands; the
+    /// caller must then record no manifest entry.
     ///
     /// While the module's table is ahead of its file nothing is written
     /// (`design/int/s125-binary-clean.md` §4.3). The agreement is read under
@@ -459,6 +461,7 @@ impl ObjectCache {
             if !cs.admits(module, generation) {
                 return Ok(MetaWrite::Superseded);
             }
+            cs.retire_entry(module)?;
             cs.commit(module, generation);
         }
         let (meta_path, object_path) = cranelisp_backend::cache::module_cache_path(dir, module);
@@ -549,7 +552,7 @@ impl ObjectCache {
 
     /// Whether `module`'s table agrees with its file; it agrees when caching
     /// is disabled.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "agent"))]
     pub(crate) fn agreement(&self, module: &ModuleFullPath) -> FileAgreement {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
@@ -709,8 +712,8 @@ impl ObjectCache {
 
     /// Flush the cache manifest to disk. No-op when caching is disabled.
     pub fn flush_manifest(&self) {
-        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cs) = guard.as_ref() {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cs) = guard.as_mut() {
             cs.flush_manifest();
         }
     }
@@ -955,7 +958,13 @@ mod tests {
             cache.validate(
                 &m,
                 "anyhash",
-                &ModuleSources::new(tmp.path(), &[], &dashmap::DashMap::new(), &cache)
+                &ModuleSources::new(
+                    tmp.path(),
+                    &[],
+                    &dashmap::DashMap::new(),
+                    &cache,
+                    &Default::default(),
+                )
             ),
             CacheValidity::Stale,
             "disabled cache must always miss"
@@ -1062,7 +1071,8 @@ mod tests {
         cache.record_compiled(&m, 0, key.clone(), DependencyRecord::default());
 
         let tables = dashmap::DashMap::new();
-        let sources = ModuleSources::new(tmp.path(), &[], &tables, &cache);
+        let platforms = crate::platform::PlatformInterfaces::default();
+        let sources = ModuleSources::new(tmp.path(), &[], &tables, &cache, &platforms);
         assert_eq!(cache.validate(&m, &plain, &sources), CacheValidity::Stale);
         assert!(matches!(
             cache.validate(&m, &key, &sources),
@@ -1172,7 +1182,13 @@ mod tests {
                 cache.validate(
                     &ModuleFullPath::from("user"),
                     &manifest::hash_source(USER_SOURCE),
-                    &ModuleSources::new(self.project.path(), &lib_dirs, &self.tables, &cache),
+                    &ModuleSources::new(
+                        self.project.path(),
+                        &lib_dirs,
+                        &self.tables,
+                        &cache,
+                        &Default::default(),
+                    ),
                 )
             }
         }

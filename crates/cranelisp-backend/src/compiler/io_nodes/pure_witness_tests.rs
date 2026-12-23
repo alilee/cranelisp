@@ -25,6 +25,7 @@ fn io_of(payload: Type) -> Type {
 fn pure_node(payload_is_block: bool) -> (i64, i64) {
     let ctor_span = Span::new(21, 25);
     let ctor = Expr::Var {
+        scope: cranelisp_types::ReferenceScope::Enclosing,
         name: Symbol::from(if payload_is_block { "Some" } else { "None" }),
         span: ctor_span,
         resolved_call: None,
@@ -48,6 +49,7 @@ fn pure_node(payload_is_block: bool) -> (i64, i64) {
     let pure_span = Span::new(0, 30);
     let expr = Expr::Apply {
         callee: Box::new(Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("pure"),
             span: Span::new(1, 5),
             resolved_call: None,

@@ -245,7 +245,7 @@ fn primitive_function_exports_exist_only_in_the_declaration_macro() {
     );
     assert!(
         hits.iter().any(|(path, line)| {
-            path.ends_with("lib.rs") && line.contains("__cranelisp_got_primitives")
+            path.ends_with("lib.rs") && line.contains("primitives_got_symbol!()")
         }),
         "the static GOT slab must be the sole direct non-macro export"
     );

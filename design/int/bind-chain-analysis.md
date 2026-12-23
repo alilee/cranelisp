@@ -221,7 +221,7 @@ launched step and for a launched sub-tree (an inlined handler chain):
    as a member of a launched sub-tree, never as the launched root. The leaf
    is the callee whose §3.1 resolution is the identity bootstrap installs
    for `sleep`. It is not identified by its
-   lifecycle state: `bind`, `race`, `select` and `sleep` are installed as
+   lifecycle state: `bind`, `select` and `sleep` are installed as
    host-promised with no host symbol behind them (see
    [int §16.0](int.md#160-open-binaryint-obligations-verified-against-source-2026-09-21),
    ACT-1063). The sub-tree's steps are found with §3.1's test, so a user's

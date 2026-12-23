@@ -158,7 +158,7 @@ fn division(mode: &str) {
         r#"(let [t (trace (quotient 7 2))]
  (match t [(TraceCall n p r c ns)
   (match c [SNil 91 (SCons f tail)
-   (match f [(TraceCall fn fp fr fc ft)
+   (match f [(TraceCall fname fp fr fc ft)
     (match fc [SNil 92 (SCons d dt)
      (match d [(TraceCall dn dp dr dc dns)
       (if (str-eq dn "primitives/div-i64") (if (str-eq dr "(Option.Some 3)")

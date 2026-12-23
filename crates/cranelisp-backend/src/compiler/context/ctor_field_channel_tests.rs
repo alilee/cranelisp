@@ -428,7 +428,11 @@ fn a_short_constructor_is_not_matched_as_nullary_neg() {
         scrutinee: Box::new(Expr::var(Symbol::from("b"), Span::new(10, 11))),
         arms: vec![cranelisp_types::MatchArm {
             pattern: cranelisp_types::Pattern::Constructor {
-                name: cranelisp_types::SymbolRef::new(None, Symbol::from("MkSh")),
+                name: cranelisp_types::SymbolRef::new(
+                    None,
+                    Symbol::from("MkSh"),
+                    cranelisp_types::ReferenceScope::Enclosing,
+                ),
                 bindings: vec![],
                 span: pattern_span,
             },

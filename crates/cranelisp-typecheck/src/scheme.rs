@@ -1,11 +1,14 @@
-//! Scheme operations: instantiation, generalization, monomorphic scheme.
+//! Scheme operations: instantiation and the monomorphic scheme. Generalising
+//! is [`crate::unify::ClusterSubst::quantify`].
 
 use std::collections::HashMap;
 
-use cranelisp_types::{Scheme, Subst, Type, TypeId, apply, free_vars};
+use cranelisp_types::{Scheme, Subst, TraitBound, Type, apply};
 
 #[cfg(test)]
 use crate::unify::fresh_var;
+#[cfg(test)]
+use cranelisp_types::TypeId;
 
 /// Create a monomorphic scheme (no quantified variables).
 pub fn mono(ty: Type) -> Scheme {
@@ -13,6 +16,16 @@ pub fn mono(ty: Type) -> Scheme {
         type_vars: vec![],
         constraints: HashMap::new(),
         ty,
+    }
+}
+
+/// A bound with `subst` applied to its binding: instantiation freshens a
+/// binding with the type, and generalisation reads it through the
+/// substitution (spec §3.5.1; traits §3.3.4).
+pub fn instantiate_bound(subst: &Subst, bound: &TraitBound) -> TraitBound {
+    TraitBound {
+        trait_name: bound.trait_name.clone(),
+        binding: bound.binding.as_ref().map(|binding| apply(subst, binding)),
     }
 }
 
@@ -32,35 +45,6 @@ pub fn instantiate(scheme: &Scheme, next_id: &mut TypeId) -> Type {
     }
 
     apply(&inst_subst, &scheme.ty)
-}
-
-/// Generalize a type into a scheme by quantifying over free variables
-/// that are NOT free in the environment (scope stack + symbol table free vars).
-///
-/// `subst` is applied to `ty` before collecting free vars.
-/// `env_free_vars` should contain all free vars from the scope stack and symbol table.
-pub fn generalize(
-    subst: &Subst,
-    ty: &Type,
-    env_free_vars: &std::collections::HashSet<TypeId>,
-) -> Scheme {
-    let resolved = apply(subst, ty);
-    let ty_fv = free_vars(&resolved);
-
-    // Quantify variables that are free in the type but NOT in the environment
-    let mut type_vars: Vec<TypeId> = ty_fv
-        .into_iter()
-        .filter(|v| !env_free_vars.contains(v))
-        .collect();
-
-    // Sort for deterministic output
-    type_vars.sort();
-
-    Scheme {
-        type_vars,
-        constraints: HashMap::new(),
-        ty: resolved,
-    }
 }
 
 #[cfg(test)]

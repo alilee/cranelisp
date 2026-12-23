@@ -28,34 +28,41 @@
 /// embed arm can export it as `__cranelisp_layout_hash_<name>`
 /// (platform-interface.md §5.5.4).
 ///
+/// The header is the first line that begins with the `;; layout-hash:` marker
+/// at its first byte; the marker anywhere else in a line is the author's text
+/// (row LH-1). Returns the trimmed remainder of that line, or `""` if no line
+/// begins with the marker (a first-build artifact may carry no header — the
+/// absence is tolerated, the layout-hash gate simply compares against an empty
+/// hash and the REPL warns).
+///
 /// `const fn` so the macro can build the NUL-terminated data symbol from the
-/// result with no runtime work. Scans for the `;; layout-hash:` marker and
-/// returns the trimmed remainder of that line; returns `""` if absent (a
-/// first-build artifact may carry no header — the absence is tolerated, the
-/// layout-hash gate simply compares against an empty hash and the REPL warns).
+/// result with no runtime work.
 pub const fn extract_layout_hash(artifact: &str) -> &str {
     const MARKER: &[u8] = b";; layout-hash:";
     let bytes = artifact.as_bytes();
     let n = bytes.len();
     let m = MARKER.len();
+    // `i` is always the first byte of a line.
     let mut i = 0;
     while i + m <= n {
-        // Match MARKER at position i.
         let mut k = 0;
         while k < m && bytes[i + k] == MARKER[k] {
             k += 1;
         }
+        // Find end of line: after a match it bounds the hash, otherwise it
+        // finds the next line's first byte.
+        let mut start = i + k;
         if k == m {
             // Skip leading spaces after the marker.
-            let mut start = i + m;
             while start < n && (bytes[start] == b' ' || bytes[start] == b'\t') {
                 start += 1;
             }
-            // Find end of line.
-            let mut end = start;
-            while end < n && bytes[end] != b'\n' && bytes[end] != b'\r' {
-                end += 1;
-            }
+        }
+        let mut end = start;
+        while end < n && bytes[end] != b'\n' && bytes[end] != b'\r' {
+            end += 1;
+        }
+        if k == m {
             // Trim trailing spaces.
             while end > start && (bytes[end - 1] == b' ' || bytes[end - 1] == b'\t') {
                 end -= 1;
@@ -70,7 +77,11 @@ pub const fn extract_layout_hash(artifact: &str) -> &str {
             };
             return slice;
         }
-        i += 1;
+        // Step past the terminator (`\n`, `\r` or `\r\n`) to the next line.
+        i = end;
+        while i < n && (bytes[i] == b'\n' || bytes[i] == b'\r') {
+            i += 1;
+        }
     }
     ""
 }
@@ -678,17 +689,17 @@ mod tests {
     // -- condition 67, C-HEADER-NOT-PREAMBLE (S129 L-3): author text above
     //    the header does not change the extracted hash. The comment preamble
     //    above the generated region is the author's text
-    //    (design/int/sum-type-words.md §7 step 4). Which line counts as the
-    //    header is open in design (arch, §5.5.4), so these cells pin only a
-    //    marker quoted mid-line, never a line that begins with it.
+    //    (design/int/sum-type-words.md §7 step 4). The header is the first
+    //    line that begins with the marker at its first byte (row LH-1, S130
+    //    architecture review §3.3); the marker anywhere else is author text.
 
     /// The generated region both cells put under a preamble.
     const GENERATED_REGION: &str = ";; layout-hash: a441b1316f0c2660\n(schema)\n";
 
     // spec: design/arch/platform-interface.md §5.5.4 — the hash is extracted from the artifact's header; a preamble quoting the marker mid-line does not change it
     // defect: class=unanchored-marker-match locus=crates/cranelisp-platform/src/declare.rs::extract_layout_hash found=S129 owner=/dev
-    // DEFECT (open, carried by user ruling 2026-12-12): the scanner matches the
-    // marker anywhere, so it returns the rest of the preamble's comment line.
+    // The scanner matched the marker anywhere, so it returned the rest of the
+    // preamble's comment line. Fixed in S130 by anchoring the marker (row LH-1).
     #[test]
     fn extract_layout_hash_ignores_marker_quoted_mid_line_in_preamble() {
         let artifact = format!(
@@ -699,6 +710,23 @@ mod tests {
             "a441b1316f0c2660",
             "C-HEADER-NOT-PREAMBLE: a preamble quoting the marker mid-line changed the extracted hash",
         );
+    }
+
+    // spec: design/arch/platform-interface.md §5.5.4 — a preamble line that begins with the marker is the header (row LH-1)
+    #[test]
+    fn extract_layout_hash_preamble_line_beginning_with_marker_is_the_header() {
+        let artifact = format!(";; layout-hash: authored\n{GENERATED_REGION}");
+        assert_eq!(elh(&artifact), "authored");
+    }
+
+    // spec: design/arch/platform-interface.md §5.5.4 — a marker not at its line's first byte is not the header (row LH-1)
+    #[test]
+    fn extract_layout_hash_indented_marker_is_not_the_header() {
+        assert_eq!(elh("  ;; layout-hash: indented\n(schema)\n"), "");
+        assert_eq!(elh("\t;; layout-hash: tabbed\n(schema)\n"), "");
+        assert_eq!(elh("(schema) ;; layout-hash: trailing\n"), "");
+        let artifact = format!("  ;; layout-hash: indented\n{GENERATED_REGION}");
+        assert_eq!(elh(&artifact), "a441b1316f0c2660");
     }
 
     // spec: design/arch/platform-interface.md §5.5.4 — control: a preamble that does not spell the marker leaves the header's hash

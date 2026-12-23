@@ -15,6 +15,10 @@
 ;; branches unify at `(Option a)` for ANY body type.
 (import [primitives [Some None]])
 
+;; `case` compares with `=`. A template's names are read in this module
+;; (spec §9.8), so it imports the `=` its expansion calls.
+(import [compare.eq [=]])
+
 ;; `when`/`unless` return an `Option`: the body's value wrapped in `Some` when
 ;; the branch is taken, `None` otherwise.
 ;;

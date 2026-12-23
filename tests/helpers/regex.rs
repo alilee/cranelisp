@@ -40,6 +40,12 @@ pub mod compiler {
         &RE
     }
 
+    /// Internal inference-variable spellings forbidden in user diagnostics.
+    pub fn internal_type_variable() -> &'static Regex {
+        static RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\bt[0-9]|\bVar\([0-9]").unwrap());
+        &RE
+    }
+
     /// Hex pointer (any width). For golden masking out alloc addresses.
     /// Captures: (1) the hex literal.
     pub fn alloc_addr() -> &'static Regex {
@@ -78,4 +84,24 @@ pub fn mask_alloc_addrs(s: &str) -> String {
 /// Replace every `/time`-style line in `s` with `<TIME>`.
 pub fn mask_timing(s: &str) -> String {
     compiler::time_line().replace_all(s, "<TIME>").into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    // spec: repl/spec/01-display-format.md §1.4 — readable type variables.
+    #[test]
+    fn internal_type_variable_distinguishes_debug_ids_from_readable_types() {
+        for text in ["on t14", "(Fn [t8] t9)", "Var(12)"] {
+            assert!(
+                super::compiler::internal_type_variable().is_match(text),
+                "{text}"
+            );
+        }
+        for text in ["(Fn [a] b)", "primitives/Int", "String", "user/contains?"] {
+            assert!(
+                !super::compiler::internal_type_variable().is_match(text),
+                "{text}"
+            );
+        }
+    }
 }

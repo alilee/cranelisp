@@ -43,10 +43,10 @@ function %build-grid(i64, i64, i64) -> i64 system_v {
     sig5 = (i64) -> i64 system_v
     sig6 = (i64, i64) system_v
     fn0 = u0:0 sig1
-    fn1 = u0:24 sig2
-    fn2 = colocated u0:61 sig3
-    fn3 = u0:23 sig4
-    fn4 = colocated u0:60 sig5
+    fn1 = u0:25 sig2
+    fn2 = colocated u0:62 sig3
+    fn3 = u0:24 sig4
+    fn4 = colocated u0:61 sig5
     fn5 = u0:11 sig6
 
 block0(v0: i64, v1: i64, v2: i64):
@@ -213,24 +213,24 @@ function %copy-work(i64, i64, i64, i64) -> i64 system_v {
     sig16 = (i64) system_v
     sig17 = (i64) system_v
     sig18 = (i64) -> i64 system_v
-    fn0 = colocated u0:58 sig0
+    fn0 = colocated u0:60 sig0
     fn1 = u0:0 sig1
-    fn2 = colocated u0:60 sig2
-    fn3 = colocated u0:61 sig3
-    fn4 = u0:21 sig4
-    fn5 = colocated u0:60 sig5
+    fn2 = colocated u0:61 sig2
+    fn3 = colocated u0:62 sig3
+    fn4 = u0:22 sig4
+    fn5 = colocated u0:61 sig5
     fn6 = u0:11 sig6
     fn7 = u0:0 sig7
-    fn8 = colocated u0:60 sig8
+    fn8 = colocated u0:61 sig8
     fn9 = u0:11 sig9
-    fn10 = colocated u0:60 sig10
-    fn11 = colocated u0:58 sig11
-    fn12 = colocated u0:62 sig12
+    fn10 = colocated u0:61 sig10
+    fn11 = colocated u0:60 sig11
+    fn12 = colocated u0:63 sig12
     fn13 = u0:0 sig13
-    fn14 = colocated u0:60 sig14
+    fn14 = colocated u0:61 sig14
     fn15 = u0:11 sig15
-    fn16 = colocated u0:58 sig16
-    fn17 = colocated u0:63 sig17
+    fn16 = colocated u0:60 sig16
+    fn17 = colocated u0:65 sig17
 
 block0(v0: i64, v1: i64, v2: i64, v3: i64):
     jump block1(v0, v1, v2, v3)
@@ -502,7 +502,7 @@ function %leaf-work(i64, i64) -> i64 system_v {
     sig2 = (i64, i64) -> i64 system_v
     sig3 = () -> i64 system_v
     sig4 = (i64, i64, i64, i64) -> i64 system_v
-    fn0 = colocated u0:60 sig0
+    fn0 = colocated u0:61 sig0
     fn1 = u0:11 sig1
 
 block0(v0: i64, v1: i64):
@@ -611,7 +611,7 @@ function %mid-of(i64, i64) -> i64 system_v {
     gv0 = symbol userextname0
     sig0 = (i64, i64) -> i64 system_v
     sig1 = (i64) system_v
-    fn0 = colocated u0:64 sig1
+    fn0 = colocated u0:67 sig1
 
 block0(v0: i64, v1: i64):
     jump block1(v0, v1)
@@ -692,22 +692,22 @@ function %reduce-tree(i64, i64, i64) -> i64 system_v {
     sig18 = (i64, i64, i64) -> i64 system_v
     sig19 = (i64, i64) -> i64 system_v
     sig20 = (i64, i64, i64) -> i64 system_v
-    fn0 = u0:19 sig1
+    fn0 = u0:20 sig1
     fn1 = u0:0 sig2
-    fn2 = colocated u0:65 sig3
-    fn3 = colocated u0:66 sig4
-    fn4 = u0:15 sig5
-    fn5 = u0:16 sig6
+    fn2 = colocated u0:68 sig3
+    fn3 = colocated u0:69 sig4
+    fn4 = u0:16 sig5
+    fn5 = u0:17 sig6
     fn6 = u0:0 sig7
-    fn7 = colocated u0:67 sig8
-    fn8 = colocated u0:68 sig9
-    fn9 = u0:15 sig10
-    fn10 = u0:16 sig11
-    fn11 = u0:17 sig12
-    fn12 = u0:18 sig13
-    fn13 = u0:17 sig14
-    fn14 = u0:18 sig15
-    fn15 = colocated u0:58 sig16
+    fn7 = colocated u0:70 sig8
+    fn8 = colocated u0:71 sig9
+    fn9 = u0:16 sig10
+    fn10 = u0:17 sig11
+    fn11 = u0:18 sig12
+    fn12 = u0:19 sig13
+    fn13 = u0:18 sig14
+    fn14 = u0:19 sig15
+    fn15 = colocated u0:60 sig16
 
 block0(v0: i64, v1: i64, v2: i64):
     jump block1(v0, v1, v2)
@@ -835,7 +835,7 @@ function %rem-i64(i64, i64) -> i64 system_v {
     gv0 = symbol userextname0
     sig0 = (i64, i64) -> i64 system_v
     sig1 = (i64) system_v
-    fn0 = colocated u0:64 sig1
+    fn0 = colocated u0:67 sig1
 
 block0(v0: i64, v1: i64):
     jump block1(v0, v1)

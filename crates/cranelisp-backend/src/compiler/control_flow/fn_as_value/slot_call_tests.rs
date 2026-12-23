@@ -26,6 +26,7 @@ fn unary_defn(name: &str, result: Option<i64>, base: u32) -> Defn {
             inferred_type: Some(Box::new(Type::Int)),
         },
         None => Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("n"),
             span: Span::new(base + 5, base + 6),
             resolved_call: None,
@@ -53,6 +54,7 @@ fn value_consumer(target_fq: &FQSymbol) -> (Defn, HashMap<Span, FQSymbol>) {
         bindings: vec![(
             Symbol::from("f"),
             Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: target_fq.symbol.clone(),
                 span: value_span,
                 resolved_call: None,
@@ -61,6 +63,7 @@ fn value_consumer(target_fq: &FQSymbol) -> (Defn, HashMap<Span, FQSymbol>) {
         )],
         body: Box::new(Expr::Apply {
             callee: Box::new(Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("f"),
                 span: Span::new(120, 121),
                 resolved_call: None,
@@ -215,6 +218,7 @@ fn int_lit(value: i64, at: u32) -> Expr {
 
 fn var(name: &str, at: u32, ty: Type) -> Expr {
     Expr::Var {
+        scope: cranelisp_types::ReferenceScope::Enclosing,
         name: Symbol::from(name),
         span: Span::new(at, at + 1),
         resolved_call: None,

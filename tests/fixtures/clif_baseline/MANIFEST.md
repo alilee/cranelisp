@@ -83,3 +83,53 @@ tests/fixtures/clif_baseline/golden/{entry}.clif   — sorted, byte-verbatim
 - `tests/ownership_fences.rs::clif_golden_single_module_smoke` compares entry
   06 in Rust, independently of the script.
 - `clif_golden.sh capture` (re)writes goldens for a scoped re-baseline only.
+
+## S130 DG-1 re-baseline attribution
+
+Checkpoint: `cacc2f7a` plus the reviewed DG-1 intrinsics/backend working tree.
+Re-captured entries: 01–04, 07–10 and f1–f4; 05 and 06 remain byte-identical.
+
+Every changed frame has JIT function-reference renumbering from the new
+`runtime/drain_discharge` catalog entry and discharge helper registration.
+Only `user::(user/call1 [(Fn [primitives/Int] primitives/Int) primitives/Int] primitives/Int)`
+and `user::main` in entry 02, and `user::main` in entry 03, also change
+instructions: the inline closure release passes the closure discharge address
+to the drain and jumps to the continuation, replacing the indirect glue call
+and jump to the free block. Added signatures/function references and subsequent
+SSA renumbering follow that replacement.
+
+Verification: masking only `u0:<id>` makes every other changed entry identical;
+the complete 02/03 hunks were inspected, and all twelve entry diffs match the
+developer's reviewed diff. Scoped capture uses `clif_golden.sh capture` with
+its double-capture determinism check; checked-in CLIF remains byte-verbatim.
+Carry this attribution into the committing change-set's body.
+
+## S130 Wave 2 migration re-baseline attribution
+
+Checkpoint: `cacc2f7a` plus the Wave 2 types/frontend/typecheck/backend/binary
+working tree, on top of the Wave 1 DG-1 re-baseline above. Re-captured only
+08_adt_in_vec_projection, f1_machinery, f2_contention and f3_inverted_search.
+The other ten entries remain byte-identical.
+
+All 31 changed lines are `fnN = colocated u0:<id> sigN` declarations:
+
+| Entry | Changed frames (`user::` prefix) | Changed lines |
+|---|---|---|
+| 08_adt_in_vec_projection | cell-value, total | 3 |
+| f1_machinery | cell-value, read-work, reduce-tree | 4 |
+| f2_contention | cell-value, copy-work, reduce-tree | 6 |
+| f3_inverted_search | build-grid, cell-value, copy-work, first-success, main, search-leaf, search-tree | 18 |
+
+Attribution: the cross-crate migration changes declaration order and function
+index/slot assignment. The binary/backend developers' control reports identical
+diffs with and without the fn-as-value wrapper-name correction, excluding that
+correction as the cause of this drift.
+
+Verification: captured all entries with the lane's existing `dump()`; replacing
+only `u0:[0-9]+` IDs makes every entry byte-identical to the pre-rebaseline
+working-tree goldens. A separate changed-line check restricts every difference
+to a colocated callee declaration; no instructions, signatures, frame names,
+GOT operands or other content change. Reused `clif_golden.sh`'s `capture` branch
+with its entry list restricted to these four entries and its double-capture
+determinism check intact. Checked-in CLIF remains byte-verbatim. Carry this
+attribution into the committing change-set's body.

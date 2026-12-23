@@ -1,7 +1,12 @@
 use super::*;
 
 fn build_name_type(name: &str) -> TypeExpr {
-    build_type_expr(&Sexp::Symbol(name.into(), Span::SYNTHETIC)).unwrap()
+    build_type_expr(&Sexp::Symbol(
+        name.into(),
+        Span::SYNTHETIC,
+        ReferenceScope::Enclosing,
+    ))
+    .unwrap()
 }
 
 use cranelisp_types::TopLevel;
@@ -444,23 +449,17 @@ fn build_forms_annotation_binds_following_desugared_quote() {
 
 // spec: 09-macros.md §9.4.4 / quasiquote-fold.md §2 — the fold is an
 // idempotent fixpoint: a second `expand_quasiquotes` pass is a structural
-// no-op, so a caller that already desugared (macro_clause.rs) re-desugars
+// no-op, so a form that was already desugared is desugared again
 // harmlessly. Pin the fixpoint at the boundary the fold relies on.
 #[test]
 fn expand_quasiquotes_is_idempotent_fixpoint() {
-    for src in [
-        "'quote",
-        "`(m ~x)",
-        "`(a `(b ~(m 1)))",
-        "`(let [x# 1] x#)",
-        "'(1 2)",
-    ] {
+    for src in ["'quote", "`(m ~x)", "`(a `(b ~(m 1)))", "'(1 2)"] {
         let sexps = crate::reader::parse(src).unwrap();
         let once = crate::quasiquote::expand_quasiquotes(&sexps[0]).unwrap();
         let twice = crate::quasiquote::expand_quasiquotes(&once).unwrap();
         assert_eq!(
             once, twice,
-            "one pass must preserve the exact tree, spans, and gensyms for `{src}`"
+            "one pass must preserve the exact tree and spans for `{src}`"
         );
         assert_eq!(
             once.format_flat(),
@@ -807,14 +806,15 @@ fn stacked_trait_bound_annotations_attach_to_single_param() {
             // the shape typecheck's `resolve_bound_param` consumes.
             match &defn.params()[0].1 {
                 Some(TypeExpr::Bounds(bounds)) => {
-                    let names: Vec<&str> = bounds.iter().map(|t| t.name.as_ref()).collect();
+                    let names: Vec<&str> =
+                        bounds.iter().map(|t| t.trait_ref.name.as_ref()).collect();
                     assert_eq!(
                         names,
                         vec!["Eq", "Display"],
                         "the stacked bounds must be Bounds([Eq, Display])"
                     );
                     assert!(
-                        bounds.iter().all(|t| t.module.is_none()),
+                        bounds.iter().all(|t| t.trait_ref.module.is_none()),
                         "unqualified bounds carry no module"
                     );
                 }
@@ -850,7 +850,8 @@ fn stacked_trait_bounds_two_params_no_duplicate_error() {
             for (i, name) in [(0usize, "a"), (1usize, "b")] {
                 match &params[i].1 {
                     Some(TypeExpr::Bounds(bounds)) => {
-                        let ns: Vec<&str> = bounds.iter().map(|t| t.name.as_ref()).collect();
+                        let ns: Vec<&str> =
+                            bounds.iter().map(|t| t.trait_ref.name.as_ref()).collect();
                         assert_eq!(
                             ns,
                             vec!["Eq", "Display"],
@@ -1401,12 +1402,134 @@ fn test_defn_discover_tests_allowed() {
     assert!(!prog.is_empty(), "expected the defn to build");
 }
 
+// -- Reserved words (spec/02-grammar.md §2.9) --
+
+/// Every reserved word of spec §2.9, written out here so the rows below check
+/// the production set against the specification's list.
+const SPEC_2_9_RESERVED_WORDS: &[&str] = &[
+    "defn",
+    "defn-",
+    "deftype",
+    "deftype-",
+    "deftrait",
+    "deftrait-",
+    "impl",
+    "defmacro",
+    "defmacro-",
+    "mod",
+    "mod-",
+    "import",
+    "export",
+    "platform",
+    "let",
+    "if",
+    "fn",
+    "match",
+    "trace",
+];
+
+/// Each binder or definition position, with `W` standing for the name.
+const BINDER_POSITIONS: &[&str] = &[
+    "(defn W [x] x)",
+    "(defn- W [x] x)",
+    "(defn f [W] 1)",
+    "(defn f [:Int W] 1)",
+    "(defn f ([W] 1) ([a b] 2))",
+    "(defn g [] (let [W 1] 1))",
+    "(defn g [] (fn [W] 1))",
+    "(defn g [v] (match v [W 1]))",
+    "(defn g [v] (match v [(Some W) 1 _ 0]))",
+    "(deftype P [:Int W])",
+    "(deftype (Box W) Empty)",
+    "(deftrait Foo (W [self] Int))",
+    "(deftrait (Foo W) (m [self] Int))",
+    "(deftrait (Foo [W]) (m [self] Int))",
+    "(impl Show (Box :Eq W) (defn show [s] s))",
+    "(impl Show Int (defn W [s] s))",
+    "(defmacro W [x] x)",
+    "(defmacro m [W] W)",
+    "(defmacro m [&W] 1)",
+];
+
+fn assert_reserved_word_error(word: &str, src: &str, err: &CranelispError) {
+    assert!(
+        err.message()
+            .contains(&format!("'{word}' is a reserved word"))
+            && err.message().contains("cannot be defined or bound"),
+        "`{src}`: expected the reserved-word refusal, got: {}",
+        err.message()
+    );
+}
+
+// spec: 02-grammar §2.9 — every reserved word is refused at every binder and
+// definition position, located at the binder, with one message shape.
+#[test]
+fn every_reserved_word_refused_at_every_binder_position() {
+    for word in SPEC_2_9_RESERVED_WORDS {
+        for position in BINDER_POSITIONS {
+            let src = position.replace('W', word);
+            let err = parse_and_build_program(&src)
+                .expect_err(&format!("`{src}` binds the reserved word `{word}`"));
+            assert_reserved_word_error(word, &src, &err);
+            let at = &src[err.location().span.start as usize..err.location().span.end as usize];
+            assert!(at.ends_with(*word), "`{src}`: located at `{at}`");
+        }
+    }
+}
+
+// spec: 02-grammar §2.9, 05-definitions §5.2.2 — a sum payload label is not a
+// binder and mints no name, so a reserved word is accepted there; a product
+// field mints `Type.field` and is refused at the field.
+#[test]
+fn sum_payload_label_accepts_a_reserved_word_and_product_field_refuses_it() {
+    for word in RESERVED_BINDER_NAMES {
+        let sum = format!("(deftype S (C [:primitives/Int {word}]))");
+        let built = parse_and_build_program(&sum).unwrap_or_else(|e| panic!("`{sum}`: {e}"));
+        match &built[0] {
+            TopLevel::TypeDef { constructors, .. } => {
+                assert_eq!(constructors[0].fields[0].name.as_ref(), *word)
+            }
+            other => panic!("expected TypeDef, got {other:?}"),
+        }
+        let product = format!("(deftype P [:primitives/Int {word}])");
+        let err = parse_and_build_program(&product).expect_err(&product);
+        assert_reserved_word_error(word, &product, &err);
+        let at = product.rfind(*word).expect("the field names the word") as u32;
+        assert_eq!(
+            err.location().span,
+            Span::new(at, at + word.len() as u32),
+            "`{product}`"
+        );
+    }
+}
+
+// spec: 02-grammar §2.9 — the production set is exactly the specification's
+// list: a name beside it, `begin` and `lambda` included, stays bindable at
+// every position.
+#[test]
+fn reserved_set_is_exactly_spec_2_9() {
+    assert_eq!(RESERVED_BINDER_NAMES, SPEC_2_9_RESERVED_WORDS);
+    for name in ["begin", "lambda", "vec", "quote", "imports", "matcher", "x"] {
+        for position in BINDER_POSITIONS {
+            let src = position.replace('W', name);
+            if let Err(err) = parse_and_build_program(&src) {
+                assert!(
+                    !err.message().contains("reserved word"),
+                    "`{src}`: `{name}` is not reserved, got: {}",
+                    err.message()
+                );
+            }
+        }
+    }
+    assert!(parse_and_build_program("(defn begin [lambda] lambda)").is_ok());
+}
+
 // -- Reserved binder name: `trace` (spec/02-grammar.md §2.9) --
 
 fn assert_reserved_trace_error(err: CranelispError) {
     let msg = format!("{err}");
     assert!(
-        msg.contains("'trace' is a reserved special-form name"),
+        msg.contains("'trace' is a reserved word"),
         "expected reserved-name error, got: {msg}"
     );
 }
@@ -1490,12 +1613,12 @@ fn test_build_deftrait_simple() {
     match &prog[0] {
         TopLevel::TraitDecl(decl) => {
             assert_eq!(decl.name, "Display");
-            assert!(decl.type_params.is_empty());
+            assert!(matches!(decl.head, TraitHead::Plain));
             assert_eq!(decl.methods.len(), 1);
             assert_eq!(decl.methods[0].name, "show");
             assert_eq!(decl.methods[0].params.len(), 1);
             assert!(matches!(&decl.methods[0].params[0].1, TypeExpr::SelfType));
-            assert!(matches!(&decl.methods[0].tail, Sexp::Symbol(n, _) if n == "String"));
+            assert!(matches!(&decl.methods[0].tail, Sexp::Symbol(n, _, _) if n == "String"));
         }
         other => panic!("expected TraitDecl, got {other:?}"),
     }
@@ -1548,8 +1671,7 @@ fn test_build_deftrait_hkt() {
     match &prog[0] {
         TopLevel::TraitDecl(decl) => {
             assert_eq!(decl.name, "Functor");
-            assert_eq!(decl.type_params.len(), 1);
-            assert_eq!(decl.type_params[0], "f");
+            assert!(matches!(&decl.head, TraitHead::Constructor(f) if f == "f"));
             assert_eq!(decl.methods[0].hkt_param_index, Some(1));
         }
         other => panic!("expected TraitDecl, got {other:?}"),
@@ -1591,7 +1713,7 @@ fn trait_method_preserves_exactly_one_unclassified_tail() {
     let TopLevel::TraitDecl(decl) = &prog[0] else {
         panic!()
     };
-    assert!(matches!(decl.methods[0].tail, Sexp::Symbol(ref s, _) if s == "Int"));
+    assert!(matches!(decl.methods[0].tail, Sexp::Symbol(ref s, _, _) if s == "Int"));
     assert!(matches!(decl.methods[1].tail, Sexp::List(..)));
     assert!(matches!(decl.methods[2].tail, Sexp::Annotated { .. }));
     let err = parse_and_build_program("(deftrait T (old [x] Int x))").unwrap_err();
@@ -1667,7 +1789,11 @@ fn deftype_duplicate_diagnostics_locate_the_second_binder() {
 #[test]
 fn annotated_nodes_build_in_nested_and_operand_positions() {
     let direct = Sexp::Annotated {
-        annotation: Box::new(Sexp::Symbol("Int".into(), Span::new(1, 4))),
+        annotation: Box::new(Sexp::Symbol(
+            "Int".into(),
+            Span::new(1, 4),
+            ReferenceScope::Enclosing,
+        )),
         subject: Box::new(Sexp::Int(7, Span::new(5, 6))),
         span: Span::new(0, 6),
     };
@@ -1801,7 +1927,7 @@ fn test_build_impl_polymorphic_with_constraint() {
             }
             assert_eq!(imp.type_constraints.len(), 1);
             assert_eq!(imp.type_constraints[0].0, "a");
-            assert_eq!(imp.type_constraints[0].1.name.as_ref(), "Display");
+            assert_eq!(imp.type_constraints[0].1.trait_ref.name.as_ref(), "Display");
         }
         other => panic!("expected TraitImpl, got {other:?}"),
     }
@@ -1970,7 +2096,7 @@ fn build_impl_qualified_constraint_splits_traitref() {
         TopLevel::TraitImpl(imp) => {
             assert_eq!(imp.type_constraints.len(), 1);
             assert_eq!(imp.type_constraints[0].0, "a");
-            let tr = &imp.type_constraints[0].1;
+            let tr = &imp.type_constraints[0].1.trait_ref;
             assert_eq!(tr.module.as_deref(), Some("fmt"));
             assert_eq!(tr.name.as_ref(), "Eq");
         }
@@ -1987,7 +2113,7 @@ fn build_impl_bare_constraint_keeps_no_module() {
     match &prog[0] {
         TopLevel::TraitImpl(imp) => {
             assert_eq!(imp.type_constraints.len(), 1);
-            let tr = &imp.type_constraints[0].1;
+            let tr = &imp.type_constraints[0].1.trait_ref;
             assert_eq!(tr.module, None);
             assert_eq!(tr.name.as_ref(), "Eq");
         }
@@ -2072,9 +2198,9 @@ fn build_impl_hk_head_records_con_var_and_keeps_slot2_applied() {
     }
 }
 
-// spec: spec/07-traits.md §7.3 — the con_var is recorded VERBATIM (the exact
-// spelling written), NOT normalised: `(Functor g)` records "g". Typecheck's
-// Case-3 echo check needs the written spelling, so the datum must survive.
+// spec: spec/07-traits.md §7.3 — the con_var is recorded as written, not
+// normalised to the trait's own variable: `(Functor g)` records "g". The
+// variable may be spelled differently from the trait's head.
 #[test]
 fn build_impl_hk_head_records_con_var_verbatim() {
     let prog =
@@ -2254,15 +2380,20 @@ fn trait_head_grammar_parity_deftrait_and_impl_agree() {
     // divergence is pinned by
     // `qualified_trait_head_binder_reject_diverges_deftrait_from_impl` below.
     let heads: &[&str] = &[
-        "Foo",       // bare uppercase        — accepted
-        "(Foo f)",   // HK head               — accepted
-        "(Foo)",     // missing con_var       — rejected
-        "(Foo f g)", // too many elements     — rejected
-        "()",        // empty head            — rejected
-        "((Foo f))", // non-symbol head       — rejected
-        "(foo f)",   // lowercase head        — rejected
-        "(Foo 3)",   // non-symbol con_var    — rejected
-        "(Foo F)",   // uppercase con_var     — rejected
+        "Foo",          // bare uppercase        — accepted
+        "(Foo f)",      // HK head               — accepted
+        "(Foo)",        // missing con_var       — rejected
+        "(Foo f g)",    // too many elements     — rejected
+        "()",           // empty head            — rejected
+        "((Foo f))",    // non-symbol head       — rejected
+        "(foo f)",      // lowercase head        — rejected
+        "(Foo 3)",      // non-symbol con_var    — rejected
+        "(Foo F)",      // uppercase con_var     — rejected
+        "(Foo self)",   // `self` con_var       — rejected (§3.1)
+        "(Foo [])",     // empty bracket        — rejected
+        "(Foo [a b])",  // two bracketed vars  — rejected
+        "(Foo [A])",    // uppercase bracketed  — rejected
+        "(Foo [self])", // `self` bracketed   — rejected
     ];
     for head in heads {
         let deftrait_ok =
@@ -2275,6 +2406,354 @@ fn trait_head_grammar_parity_deftrait_and_impl_agree() {
                  — the shared head grammar drifted"
         );
     }
+    // The one deliberate divergence: the impl-fixed head `(Foo [a])` declares
+    // a trait, and an impl names that trait bare (spec §7.3.6).
+    assert!(parse_and_build_program("(deftrait (Foo [a]) (m [self] self))").is_ok());
+    assert!(parse_and_build_program("(impl (Foo [a]) Int (defn m [self] self))").is_err());
+}
+
+/// The `TraitDecl` of a `deftrait` source.
+fn trait_decl(src: &str) -> TraitDecl {
+    match parse_and_build_repl(src).unwrap() {
+        TopLevel::TraitDecl(decl) => decl,
+        other => panic!("expected TraitDecl, got {other:?}"),
+    }
+}
+
+// spec: spec/07-traits.md §7.1 — the impl-fixed head `(Lookup [a])` builds
+// `TraitHead::ImplFixed(a)`, and no method has a higher-kinded receiver
+// (design/frontend/trait-impl-head-parse.md §1, §5, §8).
+#[test]
+fn impl_fixed_head_builds_impl_fixed_with_no_hkt_receiver() {
+    let decl = trait_decl("(deftrait (Lookup [a]) (contains? [:a n s] Bool))");
+    assert!(matches!(&decl.head, TraitHead::ImplFixed(a) if a == "a"));
+    assert_eq!(decl.methods[0].hkt_param_index, None);
+}
+
+// spec: spec/07-traits.md §7.1, §5.3.2 — only a constructor head has a
+// higher-kinded receiver: under `ImplFixed(a)` a parameter annotated `:(a Int)`
+// is not the receiver, under `Constructor(f)` `:(f a)` still is.
+#[test]
+fn hkt_receiver_is_searched_under_a_constructor_head_only() {
+    let fixed = trait_decl("(deftrait (Lookup [a]) (get [:(a Int) n] Int))");
+    assert!(matches!(&fixed.head, TraitHead::ImplFixed(_)));
+    assert_eq!(fixed.methods[0].hkt_param_index, None);
+    let ctor = trait_decl("(deftrait (Functor a) (get [:(a Int) n] Int))");
+    assert!(matches!(&ctor.head, TraitHead::Constructor(_)));
+    assert_eq!(ctor.methods[0].hkt_param_index, Some(0));
+}
+
+// spec: spec/07-traits.md §7.1 — a malformed bracketed head is a located
+// refusal at the stated element (design/frontend/trait-impl-head-parse.md §4).
+#[test]
+fn malformed_impl_fixed_heads_refused_at_the_offending_element() {
+    let cases: &[(&str, &str, usize, &str)] = &[
+        (
+            "(deftrait (Lookup []) (m [self] self))",
+            "[]",
+            0,
+            "empty bracket",
+        ),
+        (
+            "(deftrait (Lookup [a b]) (m [self] self))",
+            "b",
+            0,
+            "one impl-fixed variable",
+        ),
+        (
+            "(deftrait (Lookup [A]) (m [self] self))",
+            "A",
+            0,
+            "lowercase",
+        ),
+        (
+            "(deftrait (Lookup [m/a]) (m [self] self))",
+            "m/a",
+            0,
+            "qualified name",
+        ),
+        (
+            "(deftrait (Lookup [a.b]) (m [self] self))",
+            "a.b",
+            0,
+            "dotted name",
+        ),
+        (
+            "(deftrait (Lookup [3]) (m [self] self))",
+            "3",
+            0,
+            "must be a symbol",
+        ),
+        (
+            "(deftrait (Lookup f [a]) (m [self] self))",
+            "(Lookup f [a])",
+            0,
+            "too many",
+        ),
+        (
+            "(deftrait (Lookup [a] f) (m [self] self))",
+            "(Lookup [a] f)",
+            0,
+            "too many",
+        ),
+        (
+            "(deftrait (Lookup [a] [b]) (m [self] self))",
+            "(Lookup [a] [b])",
+            0,
+            "too many",
+        ),
+        (
+            "(deftrait (Lookup) (m [self] self))",
+            "(Lookup)",
+            0,
+            "missing",
+        ),
+    ];
+    for (src, at, nth, says) in cases {
+        let err = parse_and_build_program(src).expect_err(src);
+        assert!(
+            err.message().contains(says),
+            "`{src}`: got {}",
+            err.message()
+        );
+        assert_err_span_at(src, &err, at, *nth);
+    }
+}
+
+// spec: spec/07-traits.md §7.3.6, grammar §2.2.4 — an impl names an
+// impl-fixed trait bare: the bracketed slot 1 is refused at the bracket, and
+// the bare head parses with no constructor variable.
+#[test]
+fn impl_slot_one_refuses_the_bracketed_head_at_the_bracket() {
+    let src = "(impl (Lookup [a]) IntBox (defn contains? [n s] true))";
+    let err = parse_and_build_program(src).expect_err("bracketed impl head refused");
+    assert!(
+        err.message().contains("(impl Lookup"),
+        "got {}",
+        err.message()
+    );
+    assert_err_span_at(src, &err, "[a]", 0);
+    match parse_and_build_repl("(impl Lookup IntBox (defn contains? [n s] true))").unwrap() {
+        TopLevel::TraitImpl(imp) => {
+            assert_eq!(imp.head_con_var, None);
+            assert_eq!(imp.trait_name.name.as_ref(), "Lookup");
+        }
+        other => panic!("expected TraitImpl, got {other:?}"),
+    }
+}
+
+// spec: spec/02-grammar.md §2.4.2, §2.4.3 — `self` is not a type variable, so
+// every type-variable binder refuses it at the binder; the same declaration
+// with another lowercase name builds
+// (design/frontend/trait-impl-head-parse.md §3.1, §8).
+#[test]
+fn self_refused_at_every_type_variable_binder() {
+    let refused: &[(&str, &str, usize)] = &[
+        ("(deftrait (Y self) (ym [:(self a) v] Int))", "self", 0),
+        ("(deftrait (X [self]) (m [v] Int))", "self", 0),
+        ("(impl (Y self) T (defn ym [v] 1))", "self", 0),
+        ("(deftype (Box self) Empty)", "self", 0),
+    ];
+    for (src, at, nth) in refused {
+        let err = parse_and_build_program(src).expect_err(src);
+        assert!(
+            err.message().contains("implementing type") && err.message().contains("type variable"),
+            "`{src}`: got {}",
+            err.message()
+        );
+        assert_err_span_at(src, &err, at, *nth);
+    }
+    assert!(matches!(
+        trait_decl("(deftrait (Y f) (ym [:(f a) v] Int))").head,
+        TraitHead::Constructor(_)
+    ));
+    assert!(matches!(
+        trait_decl("(deftrait (X [a]) (m [v] Int))").head,
+        TraitHead::ImplFixed(_)
+    ));
+    assert!(parse_and_build_program("(deftype (Box a) Empty)").is_ok());
+}
+
+// spec: spec/02-grammar.md §2.4.2 — the `self` exclusion is exact spelling and
+// binds type-variable binders only: `selfish` and `self2` are type variables,
+// value binders keep `self`, and a written `self` type stays `SelfType`.
+#[test]
+fn self_exclusion_fences() {
+    assert!(matches!(
+        trait_decl("(deftrait (Foo selfish) (m [v] Int))").head,
+        TraitHead::Constructor(_)
+    ));
+    assert!(parse_and_build_program("(deftype (Box self2) Empty)").is_ok());
+    assert!(parse_and_build_program("(deftrait Show (show [self] String))").is_ok());
+    assert!(parse_and_build_program("(defn show [self] self)").is_ok());
+    let num = trait_decl("(deftrait Num (+ [a b] self))");
+    assert!(
+        num.methods[0]
+            .params
+            .iter()
+            .all(|(_, ty)| matches!(ty, TypeExpr::SelfType))
+    );
+}
+
+/// The parameter annotation of the first parameter of `(defn f <params> x)`.
+fn first_param_annotation(params: &str) -> TypeExpr {
+    match parse_and_build_repl(&format!("(defn f {params} x)")).unwrap() {
+        TopLevel::Defn(d) => d.variants[0].params[0].1.clone().expect("annotated"),
+        other => panic!("expected Defn, got {other:?}"),
+    }
+}
+
+/// The name of a bound's trait and its arguments' shapes.
+fn bound_name(bound: &BoundRef) -> &str {
+    bound.trait_ref.name.as_ref()
+}
+
+// spec: spec/03-types.md §3.9.2, §3.9.3 — a parameter's run of two or more is
+// `Bounds` of `BoundRef`s, an applied bound keeping its argument as written; a
+// run of one stays the type expression it builds to
+// (design/frontend/ast-builder.md §4.1, §4.2, §4.4).
+#[test]
+fn parameter_run_keeps_an_applied_bounds_arguments() {
+    match first_param_annotation("[:Eq :(Lookup Int) x]") {
+        TypeExpr::Bounds(bounds) => {
+            assert_eq!(bounds.len(), 2);
+            assert_eq!(bound_name(&bounds[0]), "Eq");
+            assert!(bounds[0].args.is_empty());
+            assert_eq!(bound_name(&bounds[1]), "Lookup");
+            assert!(
+                matches!(&bounds[1].args[..], [TypeExpr::Named(r)] if r.name.as_ref() == "Int")
+            );
+        }
+        other => panic!("expected Bounds, got {other:?}"),
+    }
+    assert!(matches!(
+        first_param_annotation("[:(Lookup Int) s]"),
+        TypeExpr::Applied(head, args) if head.name.as_ref() == "Lookup" && args.len() == 1
+    ));
+}
+
+// spec: spec/03-types.md §3.9.2 — an annotation that cannot name a trait is
+// refused at that annotation in a bound's place: `self` and an `Fn` type.
+#[test]
+fn non_trait_annotation_in_a_bounds_place_refused_at_the_annotation() {
+    for (src, at) in [
+        ("(defn f [:self :Eq x] x)", "self"),
+        ("(defn f [:(Fn [] Int) :Eq x] x)", "(Fn [] Int)"),
+        ("(defn f [:Eq :[a] x] x)", "[a]"),
+        (
+            "(impl Show (Box :(Fn [] Int) t) (defn show [s] s))",
+            "(Fn [] Int)",
+        ),
+    ] {
+        let err = parse_and_build_program(src).expect_err(src);
+        assert!(
+            err.message().contains("trait bound"),
+            "`{src}`: got {}",
+            err.message()
+        );
+        assert_err_span_at(src, &err, at, 0);
+    }
+}
+
+// spec: spec/07-traits.md §7.3.6 — an impl target's constraint keeps an
+// applied bound's argument (today's reshape dropped it).
+#[test]
+fn impl_target_constraint_keeps_an_applied_bounds_argument() {
+    match parse_and_build_repl("(impl X (Box :(Lookup Int) t) (defn m [s] s))").unwrap() {
+        TopLevel::TraitImpl(imp) => {
+            let (var, bound) = &imp.type_constraints[0];
+            assert_eq!(var.as_ref(), "t");
+            assert_eq!(bound_name(bound), "Lookup");
+            assert!(matches!(&bound.args[..], [TypeExpr::Named(r)] if r.name.as_ref() == "Int"));
+        }
+        other => panic!("expected TraitImpl, got {other:?}"),
+    }
+}
+
+/// The parameter types of an `Fn` type.
+fn fn_params(te: TypeExpr) -> Vec<TypeExpr> {
+    match te {
+        TypeExpr::FnType(params, _) => params,
+        other => panic!("expected FnType, got {other:?}"),
+    }
+}
+
+// spec: spec/02-grammar.md §2.4, spec/03-types.md §3.9.4 — a bound type
+// variable in a type position builds `BoundedVar` from its whole run, through
+// `parse_type_expr` and inside an annotated expression
+// (design/frontend/ast-builder.md §4.3, §4.4).
+#[test]
+fn bound_type_variable_builds_bounded_var_in_a_type_position() {
+    let params = fn_params(parse_type_expr("(Fn [a :(Lookup a) b] Bool)").unwrap());
+    assert!(matches!(&params[0], TypeExpr::TypeVar(a) if a == "a"));
+    match &params[1] {
+        TypeExpr::BoundedVar(bounds, b) => {
+            assert_eq!(b, "b");
+            assert_eq!(bounds.len(), 1);
+            assert_eq!(bound_name(&bounds[0]), "Lookup");
+            assert!(matches!(&bounds[0].args[..], [TypeExpr::TypeVar(a)] if a == "a"));
+        }
+        other => panic!("expected BoundedVar, got {other:?}"),
+    }
+    let params = fn_params(parse_type_expr("(Fn [:Eq :Show a] a)").unwrap());
+    assert!(matches!(
+        &params[0],
+        TypeExpr::BoundedVar(bounds, a) if a == "a"
+            && bounds.iter().map(bound_name).collect::<Vec<_>>() == ["Eq", "Show"]
+    ));
+    match parse_and_build_expr("(the :(Fn [:Eq :Show a] a) f)").unwrap() {
+        Expr::Apply { args, .. } => match &args[0] {
+            Expr::Annotate { annotation, .. } => {
+                assert!(matches!(
+                    &fn_params(annotation.clone())[0],
+                    TypeExpr::BoundedVar(_, a) if a == "a"
+                ));
+            }
+            other => panic!("expected Annotate, got {other:?}"),
+        },
+        other => panic!("expected Apply, got {other:?}"),
+    }
+}
+
+// spec: spec/03-types.md §3.9.4 — a bound in a type applies to a type variable
+// only: a named, `self`, qualified or applied subject is refused at the
+// subject.
+#[test]
+fn bound_type_variable_subject_must_be_a_type_variable() {
+    for (src, at) in [
+        ("(Fn [:Eq Int] Int)", "Int"),
+        ("(Fn [:Eq self] Int)", "self"),
+        ("(Fn [:Eq m/a] Int)", "m/a"),
+        ("(Fn [:Eq (Box a)] Int)", "(Box a)"),
+    ] {
+        let err = parse_type_expr(src).expect_err(src);
+        assert!(
+            err.message().contains("type variable"),
+            "`{src}`: got {}",
+            err.message()
+        );
+        assert_err_span_at(src, &err, at, 0);
+    }
+}
+
+// spec: spec/05-definitions.md §5.2.4 — a field's bound type variable is an
+// occurrence of that variable for the declared-parameter check, and so is a
+// variable in the bound's arguments; typecheck refuses the bound itself
+// (design/frontend/ast-builder.md §4.3).
+#[test]
+fn field_bound_type_variable_counts_as_an_occurrence() {
+    for src in [
+        "(deftype (B a) (B [:(Fn [:Eq b] Int) f]))",
+        "(deftype (B a) (B [:(Fn [:(Lookup b) a] Int) f]))",
+    ] {
+        let err = parse_and_build_program(src).expect_err(src);
+        assert!(
+            err.message().contains("type variable `b` is not declared"),
+            "`{src}`: got {}",
+            err.message()
+        );
+    }
+    assert!(parse_and_build_program("(deftype (B a) (B [:(Fn [:(Lookup a) a] Int) f]))").is_ok());
 }
 
 // spec: spec/08-modules.md §8.5 — a qualified type reference in a `deftrait`
@@ -2305,7 +2784,7 @@ fn build_deftrait_method_qualified_type_refs_split() {
         other => panic!("expected Named param type, got {other:?}"),
     }
     // Return type ref split.
-    assert!(matches!(&sig.tail, Sexp::Symbol(n, _) if n == "primitives/Int"));
+    assert!(matches!(&sig.tail, Sexp::Symbol(n, _, _) if n == "primitives/Int"));
 }
 
 // -- S113 qualified binder-head rejection (reject_qualified_binder_head) --
@@ -2766,34 +3245,22 @@ fn deftype_parenthesized_head_lowercase_rejected_uppercase_twin_accepts() {
     );
 }
 
-// spec: spec/08-modules.md §8.5 — `type_expr_to_trait_ref` no longer
-// re-splits (P7 / FIXME 0589): every name reaching it is already
-// module-split upstream. This guards the RETIREMENT of its third
-// `rsplit_once('/')` copy — a stacked qualified bound must still land the
-// module on the `TraitRef`. `:fmt/Eq :Display a` folds a run of two into
-// `Bounds`, and the qualified bound keeps `module = Some("fmt")`.
+// spec: spec/08-modules.md §8.5 — the bound conversion names a trait through
+// the reference splitter directly (design/frontend/ast-builder.md §4.1, §4.4):
+// in a stacked run `[:fmt/Eq :Show x]` the qualified bound's module is split
+// off and the bare bound keeps none.
 #[test]
-fn type_expr_to_trait_ref_trusts_upstream_split_no_resplit() {
-    // Direct: a qualified-uppercase annotation is split upstream by
-    // `build_type_expr` (`Named`), and the reshape preserves the module.
-    let tr = type_expr_to_trait_ref(build_name_type("fmt/Eq"));
-    assert_eq!(tr.module.as_deref(), Some("fmt"));
-    assert_eq!(tr.name.as_ref(), "Eq");
-    // A bare bound stays module-less.
-    let bare = type_expr_to_trait_ref(build_name_type("Display"));
-    assert_eq!(bare.module, None);
-    assert_eq!(bare.name.as_ref(), "Display");
-    // Integration: a stacked run `:fmt/Eq :Display a` on a param folds into
-    // `Bounds` with the qualified module preserved on the first bound.
-    let prog = parse_and_build_program("(defn f [:fmt/Eq :Display a x] x)").unwrap();
+fn stacked_bound_splits_a_qualified_trait_once() {
+    let prog = parse_and_build_program("(defn f [:fmt/Eq :Show x] x)").unwrap();
     match &prog[0] {
         TopLevel::Defn(d) => match &d.variants[0].params[0].1 {
             Some(TypeExpr::Bounds(bounds)) => {
                 assert_eq!(bounds.len(), 2, "two stacked bounds");
-                assert_eq!(bounds[0].module.as_deref(), Some("fmt"));
-                assert_eq!(bounds[0].name.as_ref(), "Eq");
-                assert_eq!(bounds[1].module, None);
-                assert_eq!(bounds[1].name.as_ref(), "Display");
+                assert_eq!(bounds[0].trait_ref.module.as_deref(), Some("fmt"));
+                assert_eq!(bounds[0].trait_ref.name.as_ref(), "Eq");
+                assert_eq!(bounds[1].trait_ref.module, None);
+                assert_eq!(bounds[1].trait_ref.name.as_ref(), "Show");
+                assert!(bounds.iter().all(|b| b.args.is_empty()));
             }
             other => panic!("expected Bounds carrier, got {other:?}"),
         },
@@ -2860,7 +3327,7 @@ fn impl_target_qualified_constrained_var_rejected_bare_twin_accepts() {
         TopLevel::TraitImpl(imp) => {
             assert_eq!(imp.type_constraints.len(), 1);
             assert_eq!(imp.type_constraints[0].0.as_ref(), "a");
-            assert_eq!(imp.type_constraints[0].1.name.as_ref(), "Eq");
+            assert_eq!(imp.type_constraints[0].1.trait_ref.name.as_ref(), "Eq");
         }
         other => panic!("expected TraitImpl, got {other:?}"),
     }
@@ -2879,7 +3346,7 @@ fn build_dotted_field_accessor_transports_verbatim() {
     let sexps = crate::reader::parse("(Box.v b)").unwrap();
     match &sexps[0] {
         Sexp::List(children, _) => match &children[0] {
-            Sexp::Symbol(s, _) => assert_eq!(s, "Box.v"),
+            Sexp::Symbol(s, _, _) => assert_eq!(s, "Box.v"),
             other => panic!("expected Symbol head, got {other:?}"),
         },
         other => panic!("expected List, got {other:?}"),
@@ -3099,12 +3566,16 @@ fn test_reject_ampersand() {
     assert!(!err.message().contains("Ring"));
 }
 
-// spec: 01-lexical §1.4.6 — gensym shorthand rejected in AST; no ring number.
+// spec: 01-lexical §1.4.6 — an auto-gensym symbol outside a template is
+// refused, and the message says where one belongs.
 #[test]
 fn test_reject_gensym_shorthand() {
     let err = parse_and_build_expr("foo#").unwrap_err();
-    assert!(err.message().contains("gensym"));
-    assert!(!err.message().contains("Ring"));
+    assert_eq!(
+        err.message(),
+        "`foo#` stands for a generated name, and is written only in a template directly \
+         in the body of a `defmacro`; use an ordinary name here"
+    );
 }
 
 // -- Ring 1: String literal --
@@ -4204,14 +4675,13 @@ mod track_d_wd1 {
 
     // spec: 03-types §3.3 — a slash-bearing lowercase annotation routes to
     // `Named` (via the splitter), NEVER a slash-carrying `TypeVar` (0589 /
-    // 0677 structural fence: such a `TypeVar` cannot reach
-    // `type_expr_to_trait_ref`).
+    // 0677 structural fence).
     #[test]
     fn qualified_lowercase_annotation_is_named_not_typevar() {
         assert!(matches!(build_name_type("user/int"), TypeExpr::Named(_)));
         assert!(matches!(build_name_type("int"), TypeExpr::TypeVar(_)));
-        // A stacked-bounds run of qualified names reshapes without tripping
-        // the `type_expr_to_trait_ref` splitter-dual debug_assert.
+        // A stacked-bounds run of qualified names builds through the bound
+        // conversion.
         assert!(parse_and_build_program("(defn f [:m/Foo :Bar a] a)").is_ok());
     }
 }

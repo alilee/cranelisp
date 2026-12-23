@@ -40,6 +40,7 @@
 //! define traits inline (see `register_num_trait_inline` in the program tests).
 
 #[cfg(test)]
+use cranelisp_types::ReferenceScope;
 use std::collections::HashMap;
 
 #[cfg(test)]
@@ -507,7 +508,11 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                     FieldDef {
                         name: Symbol::from("stail"),
                         type_expr: TypeExpr::Applied(
-                            cranelisp_types::TypeRef::new(None, TypeName::from("SList")),
+                            cranelisp_types::TypeRef::new(
+                                None,
+                                TypeName::from("SList"),
+                                ReferenceScope::Enclosing,
+                            ),
                             vec![TypeExpr::TypeVar(Symbol::from("a"))],
                         ),
                         span: Span::SYNTHETIC,
@@ -558,10 +563,11 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         }
 
         let slist_sexp = TypeExpr::Applied(
-            cranelisp_types::TypeRef::new(None, TypeName::from("SList")),
+            cranelisp_types::TypeRef::new(None, TypeName::from("SList"), ReferenceScope::Enclosing),
             vec![TypeExpr::Named(cranelisp_types::TypeRef::new(
                 None,
                 TypeName::from("Sexp"),
+                ReferenceScope::Enclosing,
             ))],
         );
 
@@ -569,17 +575,29 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             Self::sexp_ctor(
                 "SexpInt",
                 "sval",
-                TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from("Int"))),
+                TypeExpr::Named(cranelisp_types::TypeRef::new(
+                    None,
+                    TypeName::from("Int"),
+                    ReferenceScope::Enclosing,
+                )),
             ),
             Self::sexp_ctor(
                 "SexpFloat",
                 "sval",
-                TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from("Float"))),
+                TypeExpr::Named(cranelisp_types::TypeRef::new(
+                    None,
+                    TypeName::from("Float"),
+                    ReferenceScope::Enclosing,
+                )),
             ),
             Self::sexp_ctor(
                 "SexpBool",
                 "sval",
-                TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from("Bool"))),
+                TypeExpr::Named(cranelisp_types::TypeRef::new(
+                    None,
+                    TypeName::from("Bool"),
+                    ReferenceScope::Enclosing,
+                )),
             ),
             Self::sexp_ctor(
                 "SexpStr",
@@ -587,6 +605,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 TypeExpr::Named(cranelisp_types::TypeRef::new(
                     None,
                     TypeName::from("String"),
+                    ReferenceScope::Enclosing,
                 )),
             ),
             Self::sexp_ctor(
@@ -595,6 +614,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                 TypeExpr::Named(cranelisp_types::TypeRef::new(
                     None,
                     TypeName::from("String"),
+                    ReferenceScope::Enclosing,
                 )),
             ),
             Self::sexp_ctor("SexpList", "sitems", slist_sexp.clone()),
@@ -608,6 +628,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                         type_expr: TypeExpr::Named(cranelisp_types::TypeRef::new(
                             None,
                             TypeName::from("Sexp"),
+                            ReferenceScope::Enclosing,
                         )),
                         span: Span::SYNTHETIC,
                     },
@@ -616,6 +637,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                         type_expr: TypeExpr::Named(cranelisp_types::TypeRef::new(
                             None,
                             TypeName::from("Sexp"),
+                            ReferenceScope::Enclosing,
                         )),
                         span: Span::SYNTHETIC,
                     },

@@ -10,8 +10,14 @@
 ;; nested: main/math.cl is module "main.math", main/shapes.cl is module
 ;; "main.shapes". Functions, types, and constructors from another module
 ;; are accessed using the fully-qualified module path: module-path/name.
+;; Declaring (mod math) does not create a short alias: math/double would
+;; address a separate top-level math module. Use main.math/double here.
+;; An explicit alias, `(import [(main.math arithmetic) []])`, would permit
+;; arithmetic/double and arithmetic.bridge/offset (spec §8.11.2.1).
+;; Module names and aliases are binders; reserved words such as trace are
+;; refused there just as they are for the local names in lesson 03.
 ;;
-;;   ;; Declaring a child establishes its place in the module tree. Importing
+;; Declaring a child establishes its place in the module tree. Importing
 ;; names establishes a dependency and brings those names into scope; it is
 ;; not a child declaration. An empty import, such as (import [unused []]),
 ;; loads and resolves nothing (spec/08-modules.md §8.3.7).

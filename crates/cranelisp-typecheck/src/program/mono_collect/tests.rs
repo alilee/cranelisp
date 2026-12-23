@@ -5,6 +5,7 @@
 //! carriers and the multi-sig dispatch legs are sub-topics in sibling files.
 
 use super::*;
+use cranelisp_types::ReferenceScope;
 
 use crate::program::test_support::*;
 
@@ -575,7 +576,7 @@ fn fn_value_in_concrete_multi_sig_clause_minted_and_carried_sugg7() {
     //    codegen_view resolves the `mk` fn-value `Var` to `mk$Int` (benign).
     let view = overload_arm_codegen_view(&tc, "ms", 0);
     let mut targets = Vec::new();
-    collect_resolved_targets(&view.body, &mut targets);
+    collect_resolved_targets(&view, &mut targets);
     let mk_carrier = targets.iter().any(|(l, fq)| {
         l == "mk"
             && matches!(fq, Some(fq) if fq.symbol.as_ref()
@@ -612,10 +613,14 @@ fn cross_module_imported_constrained_fn_monomorphises_in_defining_scope() {
         variants: vec![DefnVariant {
             params: vec![(
                 Symbol::from("a"),
-                Some(TypeExpr::Bounds(vec![cranelisp_types::TraitRef::new(
-                    None,
-                    TraitName::from("Display"),
-                )])),
+                Some(TypeExpr::Bounds(vec![cranelisp_types::BoundRef {
+                    trait_ref: cranelisp_types::TraitRef::new(
+                        None,
+                        TraitName::from("Display"),
+                        ReferenceScope::Enclosing,
+                    ),
+                    args: vec![],
+                }])),
             )],
             body: Expr::Apply {
                 callee: Box::new(Expr::var(Symbol::from("show"), Span::new(20, 24))),
@@ -644,7 +649,7 @@ fn cross_module_imported_constrained_fn_monomorphises_in_defining_scope() {
             matches!(
                 callable.arm.life,
                 Life::Template {
-                    kind: TemplateKind::Constrained(_),
+                    kind: TemplateKind::Constrained,
                     ..
                 }
             ),
@@ -1240,7 +1245,7 @@ fn autocurry_over_trait_operator_never_carries_the_decl_fq() {
                 fq,
                 FQSymbol {
                     module: ModuleFullPath::from("test"),
-                    symbol: Symbol::from("Num.+$primitives/Int"),
+                    symbol: Symbol::from("Num.+$primitives/Int$test"),
                 },
                 "the settled operator curry must retain its implementation's storage \
                  identity, never the trait declaration or a reconstructed name"
@@ -1321,7 +1326,8 @@ fn auto_curry_drain_polarities_handle_unresolved_trait_decl_carrier() {
             &tc.module_aliases,
             &tc.prelude_fallback,
         );
-        env.resolve_auto_curry(&mut tc.state, drain);
+        env.resolve_auto_curry(&mut tc.state, drain)
+            .expect("nothing selects, so nothing is refused");
 
         assert!(tc.state.pending_auto_curry.is_empty());
         assert!(
@@ -1563,5 +1569,88 @@ fn imported_recursive_overload_case(shape: &str, recursion: &str) {
         owners.contains(&instance_fq) && owners.iter().all(|owner| owner.module == user),
         "{shape}: {instance}'s recursive calls dispatch to instances where they are \
          stored, in `user`: {owners:?}"
+    );
+}
+
+// spec: spec/09-macros.md §9.8; design typecheck §3.10 row S10 — inside c's
+// parametric `seven`, a `seven` a template wrote at `m` is m's `seven`: the
+// monomorphiser's self-call split tells it by identity, not spelling, so it
+// is not a self-call and demands an instance of `m/seven`.
+#[test]
+fn s10_scoped_same_spelling_call_is_not_a_self_call_and_demands_its_module() {
+    use cranelisp_types::{MonoExpr, ParsedEntry, ResolvedCall, SymbolTable};
+    let m = ModuleFullPath::from("m");
+    let c = ModuleFullPath::from("c");
+    let modules: dashmap::DashMap<ModuleFullPath, SymbolTable<(), ()>> = dashmap::DashMap::new();
+    for module in [&m, &c] {
+        modules.insert(module.clone(), SymbolTable::new(module.clone()));
+    }
+    let entries = |source: &str| -> Vec<ParsedEntry> {
+        cranelisp_frontend::parse(source)
+            .expect("parses")
+            .iter()
+            .flat_map(|sexp| cranelisp_frontend::build_form(sexp).expect("builds"))
+            .collect()
+    };
+    fn mark(expr: &mut Expr, m: &ModuleFullPath) {
+        if let Expr::Var { name, scope, .. } = expr
+            && let Some(written) = name.as_ref().strip_prefix("SCOPED__")
+        {
+            *name = Symbol::from(written);
+            *scope = ReferenceScope::Module(m.clone());
+        }
+        crate::program::for_each_child_expr_mut(expr, |child| mark(child, m));
+    }
+    let check = |module: &ModuleFullPath, source: &str| {
+        let mut parsed = entries(source);
+        for entry in &mut parsed {
+            if let ParsedEntry::Def { variants, .. } = entry {
+                for variant in variants.iter_mut() {
+                    mark(&mut variant.body, &m);
+                }
+            }
+        }
+        let mut ctx = crate::SymbolTableAccess::live(&modules, module.clone());
+        crate::check_forms::<(), ()>(
+            parsed,
+            &mut ctx,
+            &modules,
+            &cranelisp_types::ModuleAliases::new(),
+            &crate::PreludeFallback::default(),
+        )
+    };
+    check(&m, "(defn seven [x] x)").expect("m checks");
+    check(
+        &c,
+        "(defn seven [x] (SCOPED__seven x)) (defn run [] (seven 1))",
+    )
+    .expect("c checks");
+
+    let table = modules.get(&c).expect("c");
+    let names: Vec<String> = table
+        .all_symbols()
+        .map(|(name, _)| name.as_ref().to_string())
+        .collect();
+    let m_instance = "(m/seven [primitives/Int] primitives/Int)";
+    assert!(
+        names.iter().any(|name| name == m_instance),
+        "m/seven is demanded at Int: {names:?}"
+    );
+    let own_instance = "(c/seven [primitives/Int] primitives/Int)";
+    let view = table
+        .get(own_instance)
+        .and_then(Binding::codegen_view)
+        .unwrap_or_else(|| panic!("c/seven is minted at Int: {names:?}"));
+    let MonoExpr::Apply {
+        resolved_call: Some(call),
+        ..
+    } = &view.body
+    else {
+        panic!("the instance body is the inner call: {:?}", view.body)
+    };
+    assert!(
+        matches!(call.as_ref(), ResolvedCall::SigDispatch { target: CallableTarget::Binding(fq) }
+            if fq.symbol.as_ref() == m_instance),
+        "the inner call dispatches to m's instance, not to itself: {call:?}"
     );
 }

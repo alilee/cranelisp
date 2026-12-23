@@ -4,17 +4,7 @@
 //! (FIXME 0722).
 
 use super::*;
-
-#[test]
-fn macro_clause_defn_name_is_recognised() {
-    assert!(is_macro_clause_defn_name("__macro_m_clause_0"));
-    assert!(is_macro_clause_defn_name("__macro_make-def-name_clause_3"));
-    // Not a macro-clause shape: ordinary user defns, REPL exprs, trait impls.
-    assert!(!is_macro_clause_defn_name("helper"));
-    assert!(!is_macro_clause_defn_name("__expr"));
-    assert!(!is_macro_clause_defn_name("Double.double$Int"));
-    assert!(!is_macro_clause_defn_name("clause_only"));
-}
+use cranelisp_types::macro_clause_name;
 
 #[test]
 fn undefined_var_in_macro_clause_gets_dependency_diagnostic() {
@@ -25,7 +15,7 @@ fn undefined_var_in_macro_clause_gets_dependency_diagnostic() {
         message: "undefined variable: helper".to_string(),
         location: ErrorLocation::from_span(Span::SYNTHETIC),
     };
-    let enriched = enrich_macro_clause_resolution_error("__macro_m_clause_0", err);
+    let enriched = enrich_macro_clause_resolution_error(macro_clause_name("m", 0).as_ref(), err);
     let CranelispError::TypeError { message, .. } = enriched else {
         panic!("expected TypeError");
     };
@@ -63,7 +53,7 @@ fn non_undefined_var_error_in_macro_clause_is_unchanged() {
         message: original.clone(),
         location: ErrorLocation::from_span(Span::SYNTHETIC),
     };
-    let passed = enrich_macro_clause_resolution_error("__macro_m_clause_0", err);
+    let passed = enrich_macro_clause_resolution_error(macro_clause_name("m", 0).as_ref(), err);
     let CranelispError::TypeError { message, .. } = passed else {
         panic!("expected TypeError");
     };
@@ -90,3 +80,33 @@ fn non_undefined_var_error_in_macro_clause_is_unchanged() {
 //    `{ warnings, display }` after Wave 2's slim-down — the legacy
 //    `g6_check_result_slim_shape` structural guard.
 // =========================================================================
+
+// spec: spec/05-definitions.md §5.1.2 — monomorphisation §11.4: selection
+// unifies the whole parameter tuple with the call's arguments, so a variable
+// written twice in a clause keeps its co-reference.
+#[test]
+fn selection_unifies_the_whole_parameter_tuple() {
+    let generic = 9_000;
+    let variants = vec![
+        (
+            vec![Type::Var(generic), Type::Var(generic)],
+            Type::Int,
+            Symbol::from("p$1"),
+        ),
+        (
+            vec![Type::Int, Type::String],
+            Type::Int,
+            Symbol::from("p$2"),
+        ),
+    ];
+    let selected = |args: &[Type]| match select_unique_overload_variant(&variants, args) {
+        OverloadSelection::Unique((_, _, name)) => name.to_string(),
+        OverloadSelection::NoMatch => "none".to_string(),
+        OverloadSelection::Ambiguous(n) => format!("{n} match"),
+    };
+    assert_eq!(selected(&[Type::Int, Type::String]), "p$2");
+    assert_eq!(selected(&[Type::Int, Type::Int]), "p$1");
+    assert_eq!(selected(&[Type::String, Type::String]), "p$1");
+    assert_eq!(selected(&[Type::Int, Type::Bool]), "none");
+    assert_eq!(selected(&[Type::Var(1), Type::Var(2)]), "2 match");
+}

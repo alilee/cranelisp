@@ -25,7 +25,7 @@ mod helpers;
 use std::fs;
 use std::time::{Duration, SystemTime};
 
-use helpers::e2e::Cranelisp;
+use helpers::e2e::{CrOutput, Cranelisp, Stage};
 
 // spec: design/int/int.md §7.6.5; §7.6.3 — C-IMPORTER-BEFORE-REGEN (condition 33)
 // defect: class=artifact-underkey locus=src/cache/dependency_record.rs::ModuleSources::current_key found=S126 owner=/dev fixed=S126/fe06faba
@@ -45,6 +45,9 @@ fn s126_importer_cached_before_byte_identical_regeneration_keeps_call_valid() {
             .stdin("(defn f [] \"s\")\n(defn f [] 20)\n/quit\n")
             .output()
             .assert_ok();
+        // The first start after a prompt write rebuilds slots from the file.
+        // This case observes importer relocation after that start, not slot stability across it.
+        let first = first.run_again().run("p.cl").output().assert_exit(20);
         let before = first.read_tmp("m.cl");
         let second = first
             .run_again()
@@ -59,8 +62,8 @@ fn s126_importer_cached_before_byte_identical_regeneration_keeps_call_valid() {
             .assert_ok()
             .assert_stdout_contains(":primitives/Int 20");
         assert!(
-            second.stderr.contains("entry metadata preloaded for m"),
-            "{leg}: entry layout must be preloaded: {}",
+            trace_hit(&second, "q"),
+            "{leg}: importer must be a named cache hit: {}",
             second.stderr
         );
         assert_eq!(second.read_tmp("m.cl"), before, "{leg}: identical bytes");
@@ -618,7 +621,7 @@ fn schema28_identity_cache_refused_rebuilt_and_reused_warm() {
         .output()
         .assert_exit(42);
     assert!(
-        !rebuilt.stderr.contains("cache hit") && !rebuilt.stderr.contains("metadata preloaded"),
+        !rebuilt.stderr.contains("cache hit") && !trace_hit(&rebuilt, "main"),
         "schema 28 must be refused before its table/object can be installed:\n{}",
         rebuilt.stderr
     );
@@ -674,32 +677,26 @@ fn cache_restored_sum_field_projection_keeps_ownership_abi() {
         .env("CRANELISP_MODULE_TRACE", "1")
         .output()
         .assert_exit(40);
-    assert!(
-        !uncached.stderr.contains("entry metadata preloaded"),
-        "{}",
-        uncached.stderr
-    );
+    assert!(!trace_hit(&uncached, "main"), "{}", uncached.stderr);
     let cold = Cranelisp::new()
         .run("main.cl")
         .file("main.cl", source)
         .env("CRANELISP_MODULE_TRACE", "1")
         .output()
         .assert_exit(40);
-    assert!(
-        !cold.stderr.contains("entry metadata preloaded"),
-        "{}",
-        cold.stderr
-    );
+    assert!(!trace_hit(&cold, "main"), "{}", cold.stderr);
     let warm = cold
         .run_again()
-        .run("main.cl")
+        .file(
+            "driver.cl",
+            "(import [main []])\n(defn main [] (main/main))\n",
+        )
+        .run("driver.cl")
         .env("CRANELISP_MODULE_TRACE", "1")
         .output()
         .assert_exit(40);
     assert!(
-        warm.stderr
-            .lines()
-            .any(|line| line == "module-trace: entry metadata preloaded for main"),
+        trace_hit(&warm, "main"),
         "warm execution must restore the sum projection's module from cache:\n{}",
         warm.stderr
     );
@@ -2934,13 +2931,11 @@ fn cache_qualified_reexport_first_hop_change_matches_uncached_run() {
         ("r.cl", REEXPORT_R_AFTER),
         &[],
         |leg, legs| {
-            // Lookup dependencies are validity edges, not load edges
-            // (design/arch/interfaces.md §Qualified lookup dependencies): the
-            // warm restore of `a` loads `r` only through the sibling's import.
-            assert_eq!(
+            // A warm restore loads what the recorded lookups name, including
+            // `r` without the sibling import (int §7.6.1 and §7.6.2).
+            assert!(
                 legs.warm.hit("r"),
-                leg == EDGE_SUPPLIED_SIBLING,
-                "{leg}: the warm run restores `r` only when an import of `r` loads it:\n{}",
+                "{leg}: the warm run restores the recorded lookup of `r`:\n{}",
                 legs.warm.stderr
             );
             edited_sources_agree(leg, legs);
@@ -3592,7 +3587,7 @@ fn cache_compiler_self_and_child_qualified_references_restore_warm() {
                 "a.cl",
                 "(mod util)\n\
                  (defn k [] 3)\n\
-                 (defn g [] (primitives/add-i64 (util/two) (a/k)))\n",
+                 (defn g [] (primitives/add-i64 (a.util/two) (a/k)))\n",
             ),
             ("a/util.cl", "(defn two [] 2)\n"),
         ],
@@ -3699,8 +3694,12 @@ fn s124_restored_parent_child(mode: &str, remove_metadata: bool) {
         };
         let parent_hit = trace_hit(&out, "P");
         assert!(
-            !parent_hit,
-            "fixture attempt {attempt}: a missing child object must make its parent miss (remove_metadata={remove_metadata}): {}",
+            parent_hit
+                || out
+                    .stderr
+                    .lines()
+                    .any(|line| line.ends_with("ModuleStateTypecheckedmodule=P")),
+            "fixture attempt {attempt}: parent must restore or complete compilation (remove_metadata={remove_metadata}): {}",
             out.stderr
         );
         let correct = if mode == "repl" {
@@ -3732,7 +3731,7 @@ fn s124_restored_parent_child(mode: &str, remove_metadata: bool) {
 
 // spec: spec/08-modules.md §8.3.8; spec/07-traits.md §7.11.1; design/int/int.md §6.11 — restored parent completion includes declared children.
 // defect: class=shared-state-write-race locus=src/process_form/cache_restore.rs::restored-parent-completion found=S124 owner=/dev fixed=S124/a205a29f
-// A missing child object now makes the parent miss (design/int/int.md §7.6.5).
+// A parent may restore without its child object (design/int/s130-src-defects.md §29 D1–D4).
 // The completion race is guarded by src/scheduler/tests.rs's restored-parent rows
 // and src/session_v4/index_worker.rs's burn-down pair (design/int/int.md §6.11).
 #[test]
@@ -3748,7 +3747,7 @@ fn s124_restored_parent_child_both_files_removed_control_run() {
 
 // spec: spec/08-modules.md §8.3.8; spec/07-traits.md §7.11.1; design/int/int.md §6.11 — restored parent completion includes declared children.
 // defect: class=shared-state-write-race locus=src/process_form/cache_restore.rs::restored-parent-completion found=S124 owner=/dev fixed=S124/a205a29f
-// A missing child object now makes the parent miss (design/int/int.md §7.6.5).
+// A parent may restore without its child object (design/int/s130-src-defects.md §29 D1–D4).
 // The completion race is guarded by src/scheduler/tests.rs's restored-parent rows
 // and src/session_v4/index_worker.rs's burn-down pair (design/int/int.md §6.11).
 #[test]
@@ -3764,7 +3763,7 @@ fn s124_restored_parent_child_both_files_removed_control_link() {
 
 // spec: spec/08-modules.md §8.3.8; spec/07-traits.md §7.11.1; design/int/int.md §6.11 — restored parent completion includes declared children.
 // defect: class=shared-state-write-race locus=src/process_form/cache_restore.rs::restored-parent-completion found=S124 owner=/dev fixed=S124/a205a29f
-// A missing child object now makes the parent miss (design/int/int.md §7.6.5).
+// A parent may restore without its child object (design/int/s130-src-defects.md §29 D1–D4).
 // The completion race is guarded by src/scheduler/tests.rs's restored-parent rows
 // and src/session_v4/index_worker.rs's burn-down pair (design/int/int.md §6.11).
 #[test]
@@ -3922,4 +3921,717 @@ fn s126_macro_warm_import_without_expansion_control() {
 #[test]
 fn s126_macro_warm_expansion_inside_clause_module_control() {
     s126_macro_warm(s126_macro_warm_fixture("(c/value)", true), &["c", "p"]);
+}
+
+fn s130_swap_fixture() -> Cranelisp {
+    let cr = Cranelisp::new()
+        .env("CRANELISP_NO_LENIENT", "1")
+        .env("CRANELISP_MODULE_TRACE", "1")
+        .file(
+            "m.cl",
+            "(import [platform.swap [one]])\n(defn go [] (one))\n",
+        )
+        .user("(platform swap)\n(import [m [go]])\n(defn main [] (go))\n");
+    let dir = cr.tmpdir_path().join("platforms");
+    fs::create_dir(&dir).unwrap();
+    s130_copy_platform(&dir, "first");
+    cr.env("CRANELISP_PLATFORM_PATH", dir.to_str().unwrap())
+        .run("user.cl")
+}
+fn s130_copy_platform(dir: &std::path::Path, variant: &str) {
+    // read-only on project_root: libraries are built once by nextest setup.
+    let source = helpers::e2e::workspace_root().join(format!(
+        "target/s130-swap-{variant}/debug/{}cranelisp_s130_swap{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    ));
+    let dest = dir.join(format!(
+        "{}cranelisp_swap{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    ));
+    fs::copy(source, dest).unwrap();
+}
+
+// spec: design/arch/platform-interface.md §2.1 — warm and cold runs agree after platform interface changes
+// defect: class=artifact-underkey locus=src/cache found=S128 owner=/dev
+#[test]
+fn rebuilt_platform_with_reordered_effects_rebuilds_its_importer_run() {
+    let cold = s130_swap_fixture().output().assert_exit(1);
+    let warm = s130_swap_again(cold).run("user.cl").output().assert_exit(1);
+    s130_copy_platform(&warm.tmpdir.join("platforms"), "second");
+    let changed = s130_swap_again(warm).run("user.cl").output();
+    let changed_exit = changed.status.code();
+    let trace = changed.stderr.clone();
+    let uncached = s130_swap_again(changed)
+        .cli_flag("--no-cache")
+        .run("user.cl")
+        .output()
+        .assert_exit(1);
+    assert_eq!(
+        changed_exit,
+        uncached.status.code(),
+        "warm platform swap: {trace}"
+    );
+    assert!(!trace.contains("cache hit (.meta valid) for m"), "{trace}");
+}
+
+// spec: design/arch/platform-interface.md §2.1 — an identical platform interface preserves a cache hit
+#[test]
+fn rebuilt_platform_with_identical_interface_keeps_its_importer_cached() {
+    let cold = s130_swap_fixture().output().assert_exit(1);
+    let mut last = s130_swap_again(cold).run("user.cl").output().assert_exit(1);
+    for _ in 0..2 {
+        s130_copy_platform(&last.tmpdir.join("platforms"), "first");
+        last = s130_swap_again(last).run("user.cl").output().assert_exit(1);
+        assert!(
+            last.stderr.contains("cache hit (.meta valid) for m"),
+            "{}",
+            last.stderr
+        );
+    }
+}
+
+// spec: design/int/int.md §7.6 — maintenance: restoring and writing metadata preserves the import record count
+// defect: class=record-regrowth locus=src/session_v4 found=S130 owner=/dev
+#[test]
+fn entry_metadata_import_records_do_not_grow_across_warm_runs() {
+    let mut last = Cranelisp::new()
+        .env("CRANELISP_NO_LENIENT", "1")
+        .file("m.cl", "(defn f [] 42)\n")
+        .user("(import [m [f]])\n(defn main [] (primitives/pure (f)))\n")
+        .run("user.cl")
+        .output()
+        .assert_exit(42);
+    let count = |o: &helpers::e2e::CrOutput, module: &str| {
+        let v: serde_json::Value =
+            serde_json::from_str(&o.read_tmp(&format!(".cranelisp-cache/{module}.meta.json")))
+                .unwrap();
+        v["imports"]
+            .as_array()
+            .expect("metadata import records")
+            .len()
+    };
+    let entry = count(&last, "user");
+    let imported = count(&last, "m");
+    let mut observed = vec![entry];
+    let mut controls = vec![imported];
+    for _ in 0..2 {
+        last = last
+            .run_again()
+            .env("CRANELISP_NO_LENIENT", "1")
+            .env("CRANELISP_NO_LENIENT", "1")
+            .env("CRANELISP_MODULE_TRACE", "1")
+            .run("user.cl")
+            .output()
+            .assert_exit(42);
+        observed.push(count(&last, "user"));
+        controls.push(count(&last, "m"));
+    }
+    assert_eq!(controls, vec![imported; 3], "imported module control");
+    assert_eq!(observed, vec![entry; 3], "entry import records");
+}
+
+// spec: spec/08-modules.md §8.11.2.1
+// defect: class=wrong-scope-lookup locus=src/ found=S130 owner=/dev
+#[test]
+fn s130_restored_module_reads_paths_from_the_top_level() {
+    let mut failures = Vec::new();
+    for control in [false, true] {
+        let path = if control { "a.q.r" } else { "q.r" };
+        let cr = Cranelisp::new()
+            .env("CRANELISP_NO_LENIENT", "1")
+            .env("CRANELISP_MODULE_TRACE", "1")
+            .file("a.cl", &format!("(mod q)\n(defn value [] ({path}/h))\n"))
+            .file("a/q.cl", "(mod r)\n")
+            .file("a/q/r.cl", "(defn h [] 11)\n")
+            .file("b.cl", "(import [a [value]])\n(defn f [] (value))\n")
+            .user("(import [b [f]])\n(defn main [] (primitives/pure (f)))\n");
+        let cr = if control {
+            cr
+        } else {
+            cr.file("q.cl", "(mod r)\n")
+                .file("q/r.cl", "(defn h [] 99)\n")
+        };
+        let mut last = cr.run("user.cl").output();
+        for run in 0..3 {
+            let expected = if control { 11 } else { 99 };
+            if last.status.code() != Some(expected) {
+                failures.push(format!(
+                    "{path}, run {run}: {:?} {}{}",
+                    last.status, last.stdout, last.stderr
+                ));
+            }
+            if run > 0 {
+                for m in ["a", "b"] {
+                    if !last
+                        .stderr
+                        .contains(&format!("cache hit (.meta valid) for {m}"))
+                    {
+                        failures.push(format!("no {m} hit: {}", last.stderr));
+                    }
+                }
+            }
+            if run < 2 {
+                if control && run == 1 {
+                    fs::write(last.tmpdir.join("q.cl"), "(mod r)\n(defn fresh [] 99)\n").unwrap();
+                }
+                last = last
+                    .run_again()
+                    .env("CRANELISP_NO_LENIENT", "1")
+                    .env("CRANELISP_NO_LENIENT", "1")
+                    .env("CRANELISP_MODULE_TRACE", "1")
+                    .run("user.cl")
+                    .output();
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+fn s130_swap_again(out: helpers::e2e::CrOutput) -> Cranelisp {
+    let dir = out.tmpdir.join("platforms");
+    out.run_again()
+        .env("CRANELISP_NO_LENIENT", "1")
+        .env("CRANELISP_MODULE_TRACE", "1")
+        .env("CRANELISP_PLATFORM_PATH", dir.to_str().unwrap())
+}
+
+// spec: spec/09-macros.md §9.8; spec/08-modules.md §8.12.3
+// defect: class=wrong-scope-lookup locus=src/ found=S130 owner=/dev
+#[test]
+fn s130_template_reference_keeps_its_module_in_a_cached_and_a_generic_caller() {
+    let mut failures = Vec::new();
+    for generic in [false, true] {
+        let forms = if generic {
+            "(defn call [x] (mk))\n(defn value [] (primitives/add-i64 (call 1) (call \"s\")))"
+        } else {
+            "(defn value [] (mk))"
+        };
+        let mut last = Cranelisp::new()
+            .env("CRANELISP_NO_LENIENT", "1")
+            .env("CRANELISP_MODULE_TRACE", "1")
+            .file("h.cl", "(defn seven [] 7)\n")
+            .file("o.cl", "(defn seven [] 3)\n")
+            .file("m.cl", "(defmacro mk [] `(h/seven))\n")
+            .file(
+                "a.cl",
+                &format!("(import [m [mk]])\n(import [(o h) []])\n{forms}\n"),
+            )
+            .file("b.cl", "(import [a [value]])\n(defn f [] (value))\n")
+            .user("(import [b [f]])\n(defn main [] (primitives/pure (f)))\n")
+            .run("user.cl")
+            .output();
+        for warm in [false, true] {
+            if last.status.code() != Some(if generic { 14 } else { 7 })
+                || (warm && !last.stderr.contains("cache hit (.meta valid) for a"))
+            {
+                failures.push(format!(
+                    "generic={generic}, warm={warm}: {:?} {}{}",
+                    last.status, last.stdout, last.stderr
+                ));
+            }
+            if !warm {
+                last = last
+                    .run_again()
+                    .env("CRANELISP_NO_LENIENT", "1")
+                    .env("CRANELISP_NO_LENIENT", "1")
+                    .env("CRANELISP_MODULE_TRACE", "1")
+                    .run("user.cl")
+                    .output();
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// spec: spec/08-modules.md §8.3.7
+// defect: class=enumeration-miss locus=src/cache::manifest-settlement found=S130 owner=/dev
+// Grade C, S130 evidence delta §11: a null import leaves the manifest waiting
+// for a target that must never load. The importer chain is compiled cold forever.
+#[test]
+fn s130_null_import_chain_hits_cache_on_second_run() {
+    let mut failures = Vec::new();
+    for null_import in [false, true] {
+        let cold = Cranelisp::new()
+            .with_prelude(helpers::e2e::PreludeVariant::None)
+            .env("CRANELISP_NO_LENIENT", "1")
+            .env("CRANELISP_MODULE_TRACE", "1")
+            .file("o.cl", "(defn unused [] 99)\n")
+            .file(
+                "a.cl",
+                &format!(
+                    "{}(defn value [] 7)\n",
+                    if null_import { "(import [o []]) " } else { "" }
+                ),
+            )
+            .file("b.cl", "(import [a [value]]) (defn f [] (value))\n")
+            .user("(import [b [f]]) (defn main [] (primitives/pure (f)))\n")
+            .run("user.cl")
+            .output()
+            .assert_exit(7);
+        let warm = cold
+            .run_again()
+            .env("CRANELISP_NO_LENIENT", "1")
+            .env("CRANELISP_MODULE_TRACE", "1")
+            .run("user.cl")
+            .output()
+            .assert_exit(7);
+        eprintln!("null_import={null_import}: {}", warm.stderr);
+        for module in ["a", "b"] {
+            if !trace_hit(&warm, module) {
+                failures.push(format!(
+                    "null_import={null_import}, no cache hit for {module}: {}",
+                    warm.stderr
+                ));
+            }
+        }
+        assert!(
+            !warm.tmp_exists(".cranelisp-cache/o.meta.json"),
+            "null import loaded o: {}",
+            warm.stderr
+        );
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// spec: repl/spec/00-cli-invocation.md §0.2.1.1; design/backend/per-module-got.md §5 — GS2, the entry object and main alias agree after symbol escaping.
+#[test]
+fn s130_gs2_underscored_entry_links_and_starts() {
+    for entry in ["platform_x.cl", "plat_x.cl"] {
+        Cranelisp::new()
+            .file(entry, "(defn main [] (primitives/pure 19))\n")
+            .link_then_run(entry)
+            .output()
+            .assert_exit(19);
+    }
+}
+
+#[path = "helpers/s130.rs"]
+mod s130_overlap_evidence;
+
+fn s130_co1_start(cr: Cranelisp, mode: &str) -> helpers::e2e::CrOutput {
+    match mode {
+        "run" => cr.run("user.cl").output(),
+        "link" => cr.link_then_run("user.cl").output(),
+        _ => cr.stdin("(main)\n/quit\n").output(),
+    }
+}
+
+// spec: spec/08-modules.md §8.5; spec/05-definitions.md §5.4 — CO1, every cached start repeats ordinary overload selection and overlap checks.
+// defect: class=wrong-reject locus=src/session_v4/lifecycle.rs::release_declarations_the_recompile_records found=S130 owner=/dev
+#[test]
+fn s130_co1_imported_overloads_agree_at_every_cached_start() {
+    use s130_overlap_evidence as e;
+    let mut evidence = e::Evidence::default();
+    for wildcard in [false, true] {
+        for case in ["valid", "no-signature", "overlap", "single"] {
+            for mode in ["repl", "run", "link"] {
+                let imports = if wildcard {
+                    "(import [a [*]])\n(import [b [*]])"
+                } else {
+                    "(import [a [x]])\n(import [b [x]])"
+                };
+                let imports = if case == "single" {
+                    "(import [a [x]])"
+                } else {
+                    imports
+                };
+                let expr = match case {
+                    "valid" => "(primitives/add-i64 (x 1) (x \"s\"))",
+                    "no-signature" => "(x true)",
+                    _ => "(x 1)",
+                };
+                let b = if case == "overlap" {
+                    "(defn x [:primitives/Int p] 2)"
+                } else {
+                    "(defn x [:primitives/String p] 2)"
+                };
+                let cr = e::bare()
+                    .file("a.cl", "(defn x [:primitives/Int p] 1)")
+                    .file("b.cl", b)
+                    .user(&format!(
+                        "{imports}\n(defn main [] (primitives/pure {expr}))"
+                    ));
+                let mut o = s130_co1_start(cr, mode);
+                for start in 0..4 {
+                    if start > 0 {
+                        o = s130_co1_start(o.run_again(), mode);
+                    }
+                    let ok = s130_co1_ok(&o, mode, case);
+                    evidence.leg(
+                        &format!("CO1 wildcard={wildcard} {case} {mode} start={start}"),
+                        ok,
+                        &o,
+                    );
+                }
+            }
+        }
+    }
+    evidence.finish();
+}
+
+// spec: spec/07-traits.md §7.3, §7.4; spec/08-modules.md §8.5 — CO1 owns TK1's unlike-result cached legs (QA delta §13.79).
+// defect: class=wrong-reject locus=src/session_v4/lifecycle.rs::release_declarations_the_recompile_records found=S130 owner=/dev
+#[test]
+fn s130_co1_unlike_trait_results_restore_together() {
+    use s130_overlap_evidence as e;
+    let mut evidence = e::Evidence::default();
+    for wildcard in [false, true] {
+        for mode in ["run", "link", "repl"] {
+            let imports = if wildcard {
+                "(import [m [*]])\n(import [n [*]])"
+            } else {
+                "(import [m [ma] n [nb]])"
+            };
+            let cr=e::bare().file("a.cl","(deftrait Z (zz [self] primitives/Int))").file("b.cl","(deftrait Z (zz [self] primitives/String))")
+                .file("m.cl","(import [a [Z zz]])\n(impl a/Z primitives/Int (defn zz [x] 7))\n(defn ma [] (a/zz 1))")
+                .file("n.cl","(import [b [Z zz]])\n(impl b/Z primitives/Int (defn zz [x] \"s\"))\n(defn nb [] (b/zz 1))")
+                .user(&format!("{imports}\n(defn main [] (primitives/pure (if (primitives/eq-i64 (ma) 7) (primitives/str-len (nb)) 99)))"));
+            let mut o = s130_co1_start(cr, mode);
+            for start in 0..4 {
+                if start > 0 {
+                    o = s130_co1_start(o.run_again(), mode);
+                }
+                evidence.leg(
+                    &format!("CO1 TK1 unlike wildcard={wildcard} {mode} start={start}"),
+                    e::clean(&e::text(&o))
+                        && if mode == "repl" {
+                            o.status.success() && e::value(&o.stdout, 1)
+                        } else {
+                            o.status.code() == Some(1)
+                        },
+                    &o,
+                );
+                evidence.leg(
+                    &format!("CO1 TK1 cache wildcard={wildcard} {mode} start={start}"),
+                    o.tmp_exists(".cranelisp-cache/m.meta.json")
+                        && o.tmp_exists(".cranelisp-cache/n.meta.json")
+                        && o.tmp_exists(".cranelisp-cache/m.o")
+                        && o.tmp_exists(".cranelisp-cache/n.o"),
+                    &o,
+                );
+            }
+        }
+    }
+    evidence.finish();
+}
+
+fn s130_co1_ok(o: &helpers::e2e::CrOutput, mode: &str, case: &str) -> bool {
+    use s130_overlap_evidence as e;
+    let t = e::text(&o);
+    match case {
+        "valid" | "single" => {
+            let n = if case == "single" { 1 } else { 3 };
+            e::clean(&t)
+                && if mode == "repl" {
+                    o.status.success() && e::value(&o.stdout, n)
+                } else {
+                    o.status.code() == Some(n)
+                }
+        }
+        _ => {
+            t.to_lowercase().contains("error")
+                && !t.to_lowercase().contains("internal")
+                && if case == "overlap" {
+                    t.contains("overlap")
+                } else {
+                    t.contains("no matching signature") || t.contains("no matching declaration")
+                }
+                && o.status.code() == Some(if mode == "repl" { 0 } else { 1 })
+        }
+    }
+}
+
+// spec: spec/08-modules.md §8.5; spec/05-definitions.md §5.4 — CO1's same overload and overlap checks with four workers.
+// defect: class=wrong-reject locus=src/session_v4/lifecycle.rs::release_declarations_the_recompile_records found=S130 owner=/dev
+#[test]
+fn s130_co1_overloads_four_workers_sixty_fresh_twenty_cached() {
+    use s130_overlap_evidence as e;
+    let mut ev = e::Evidence::default();
+    for wildcard in [false, true] {
+        for case in ["valid", "no-signature", "overlap", "single"] {
+            for mode in ["run", "link", "repl"] {
+                let imports = if case == "single" {
+                    "(import [a [x]])"
+                } else if wildcard {
+                    "(import [a [*]])\n(import [b [*]])"
+                } else {
+                    "(import [a [x]])\n(import [b [x]])"
+                };
+                let expr = match case {
+                    "valid" => "(primitives/add-i64 (x 1) (x \"s\"))",
+                    "no-signature" => "(x true)",
+                    _ => "(x 1)",
+                };
+                e::four_worker_starts(
+                    || {
+                        e::bare()
+                            .file("a.cl", "(defn x [:primitives/Int p] 1)")
+                            .file(
+                                "b.cl",
+                                if case == "overlap" {
+                                    "(defn x [:primitives/Int p] 2)"
+                                } else {
+                                    "(defn x [:primitives/String p] 2)"
+                                },
+                            )
+                            .user(&format!(
+                                "{imports}\n(defn main [] (primitives/pure {expr}))\n"
+                            ))
+                    },
+                    |cr| s130_co1_start(cr, mode),
+                    |i, cached, o| {
+                        ev.leg(&format!("CO1 four wildcard={wildcard} {case} {mode} cached={cached} start={i}"),s130_co1_ok(o,mode,case),o)
+                    },
+                    true,
+                );
+            }
+        }
+    }
+    ev.finish();
+}
+
+// spec: spec/07-traits.md §7.3, §7.4; spec/08-modules.md §8.5 — CO1's unlike trait results restored with four workers.
+// defect: class=wrong-reject locus=src/session_v4/lifecycle.rs::release_declarations_the_recompile_records found=S130 owner=/dev
+#[test]
+fn s130_co1_unlike_results_four_workers_sixty_fresh_twenty_cached() {
+    use s130_overlap_evidence as e;
+    let mut ev = e::Evidence::default();
+    for wildcard in [false, true] {
+        for mode in ["run", "link", "repl"] {
+            let imports = if wildcard {
+                "(import [m [*]])\n(import [n [*]])"
+            } else {
+                "(import [m [ma] n [nb]])"
+            };
+            e::four_worker_starts(
+                || {
+                    e::bare().file("a.cl","(deftrait Z (zz [self] primitives/Int))")
+            .file("b.cl","(deftrait Z (zz [self] primitives/String))")
+            .file("m.cl","(import [a [Z zz]])\n(impl a/Z primitives/Int (defn zz [x] 7))\n(defn ma [] (a/zz 1))")
+            .file("n.cl","(import [b [Z zz]])\n(impl b/Z primitives/Int (defn zz [x] \"s\"))\n(defn nb [] (b/zz 1))")
+            .user(&format!("{imports}\n(defn main [] (primitives/pure (if (primitives/eq-i64 (ma) 7) (primitives/str-len (nb)) 99)))"))
+                },
+                |cr| s130_co1_start(cr, mode),
+                |i, cached, o| {
+                    ev.leg(
+                        &format!(
+                            "CO1 unlike four wildcard={wildcard} {mode} cached={cached} start={i}"
+                        ),
+                        e::clean(&e::text(o))
+                            && o.status.code() == Some(if mode == "repl" { 0 } else { 1 })
+                            && (mode != "repl" || e::value(&o.stdout, 1))
+                            && ["m", "n"].iter().all(|m| {
+                                o.tmp_exists(&format!(".cranelisp-cache/{m}.meta.json"))
+                                    && o.tmp_exists(&format!(".cranelisp-cache/{m}.o"))
+                            }),
+                        o,
+                    )
+                },
+                true,
+            );
+        }
+    }
+    ev.finish();
+}
+
+#[path = "helpers/s130_cache_starts.rs"]
+mod s130_cache_starts;
+
+// ---------------------------------------------------------------------------
+// RH1 and RH2: a file changed and then put back to its earlier text answers as
+// that text does, however the session or the run between them ended.
+// QA: tests/plan/s130-evidence-delta.md §13.217 items 2, 6, 7 and 9.
+// ---------------------------------------------------------------------------
+
+const RH_THREE: &str = "(defn c [] 3)\n";
+const RH_FOUR: &str = "(defn c [] 4)\n";
+
+/// A project that `--run` has started once with `lib.cl` at 3. `lib.o` of that
+/// start is kept as `seed.o`.
+fn rh_seeded(main: &str) -> CrOutput {
+    let seed = Cranelisp::new()
+        .with_prelude(helpers::e2e::PreludeVariant::None)
+        .file("lib.cl", RH_THREE)
+        .user(&format!("(import [lib [c]])\n{main}\n"))
+        .run("user.cl")
+        .output()
+        .assert_exit(3);
+    fs::copy(
+        seed.tmpdir.join(".cranelisp-cache/lib.o"),
+        seed.tmpdir.join("seed.o"),
+    )
+    .expect("the first start publishes lib.o");
+    seed
+}
+
+/// Waits for the object made from the changed `lib.cl`. Without it the stale
+/// pair cannot arise, and a wrong compiler would answer rightly.
+fn rh_new_object(root: &std::path::Path) -> Result<(), String> {
+    let seed = fs::read(root.join("seed.o")).map_err(|e| e.to_string())?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if fs::read(root.join(".cranelisp-cache/lib.o")).is_ok_and(|now| now != seed) {
+            // The files that go with it follow at once.
+            std::thread::sleep(Duration::from_millis(300));
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Err("the changed lib.cl was not compiled into the cache".into())
+}
+
+/// Reports each start that does not answer `value`: two cached, one without the
+/// cache, and one cached at the prompt.
+fn rh_starts(label: &str, mut o: CrOutput, value: i32) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for start in ["first cached", "second cached", "uncached"] {
+        let mut cr = o.run_again();
+        if start == "uncached" {
+            cr = cr.cli_flag("--no-cache");
+        }
+        // A stale 4 makes the interrupted program's `main` loop.
+        o = match cr
+            .timeout(Duration::from_secs(10))
+            .run("user.cl")
+            .try_output()
+        {
+            Ok(o) => o,
+            Err(e) => {
+                wrong.push(format!("{label}, {start} run: {e}"));
+                return wrong;
+            }
+        };
+        if o.status.code() != Some(value) {
+            wrong.push(format!("{label}, {start} run: {:?}", o.status));
+        }
+    }
+    let o = o.run_again().stdin("(c)\n/quit\n").output();
+    if !o.stdout.contains(&format!(":primitives/Int {value}\n")) {
+        wrong.push(format!("{label}, prompt: {}", o.stdout));
+    }
+    wrong
+}
+
+const RH_MAIN: &str = "(defn main [] (primitives/pure (c)))";
+const RH_SAVED: &[Stage] = &[
+    Stage::Line("(c)"),
+    Stage::Write("lib.cl", RH_FOUR.as_bytes()),
+    Stage::Wait(Duration::from_millis(400)),
+    Stage::Line(""),
+    Stage::Line("(c)"),
+    Stage::Observe(rh_new_object),
+];
+const RH_TYPED: &[Stage] = &[
+    Stage::Line("(c)"),
+    Stage::Line("/mod lib"),
+    Stage::Line("(defn c [] 4)"),
+    Stage::Line("/mod user"),
+    Stage::Line("(c)"),
+    Stage::Observe(rh_new_object),
+];
+
+/// Changes `lib.cl` to 4 in a session that `end` ends, then puts `left` there.
+fn rh_session(change: &[Stage], end: Stage, left: &str) -> CrOutput {
+    let stages: Vec<Stage> = change.iter().cloned().chain([end]).collect();
+    let o = rh_seeded(RH_MAIN).run_again().staged_output(&stages);
+    assert!(
+        o.stdout.contains(":primitives/Int 3") && o.stdout.contains(":primitives/Int 4"),
+        "the session answers 3 and then 4: {}",
+        o.stdout
+    );
+    assert_eq!(o.read_tmp("lib.cl").trim(), RH_FOUR.trim());
+    fs::write(o.tmpdir.join("lib.cl"), left).unwrap();
+    o
+}
+
+// spec: repl/spec/00-cli-invocation.md §0.6; design/int/int.md §7.6.5 — RH1: a module saved during a session and put back to its earlier text answers as that text, with the cache as without.
+// defect: class=artifact-underkey locus=src/session_v4/lifecycle.rs::rebuild_from_file found=S130 owner=/dev
+#[test]
+fn cache_file_saved_in_a_session_then_restored_matches_uncached() {
+    let mut wrong = rh_starts(
+        "saved by an editor",
+        rh_session(RH_SAVED, Stage::Line("/quit"), RH_THREE),
+        3,
+    );
+    wrong.extend(rh_starts(
+        "typed control",
+        rh_session(RH_TYPED, Stage::Line("/quit"), RH_THREE),
+        3,
+    ));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Runs `main`, which loops while `(c)` is 4, and interrupts it.
+#[cfg(unix)]
+fn rh_interrupted_run() -> CrOutput {
+    use std::os::unix::process::ExitStatusExt;
+    let seed = rh_seeded(
+        "(defn lp [n] (if (primitives/eq-i64 n 0) (lp 1) (lp n)))
+(defn main [] (primitives/pure (if (primitives/eq-i64 (c) 4) (lp 1) (c))))",
+    );
+    let root = seed.tmpdir.clone();
+    fs::write(root.join("lib.cl"), RH_FOUR).unwrap();
+    let mut child = std::process::Command::new(helpers::e2e::binary_path())
+        .args(["--run", "user.cl"])
+        .current_dir(&root)
+        .env("CRANELISP_LIB", root.join("lib"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let compiled = rh_new_object(&root);
+    // Only `main` can keep the run alive once its modules are compiled.
+    std::thread::sleep(Duration::from_millis(500));
+    // SAFETY: the child is not reaped, so its id is still its own.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        match child.try_wait().unwrap() {
+            Some(status) => break Some(status),
+            None if std::time::Instant::now() >= deadline => break None,
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    compiled.unwrap();
+    assert_eq!(
+        status.and_then(|s| s.signal()),
+        Some(libc::SIGINT),
+        "the interrupt ends the run while `main` runs: {status:?}"
+    );
+    fs::write(root.join("lib.cl"), RH_THREE).unwrap();
+    seed
+}
+
+// spec: repl/spec/00-cli-invocation.md §0.6; repl/spec/14-file-watching.md §14.7; design/int/int.md §7.6.5 — RH2: the same when a signal ends the session, or a run whose `main` does not end.
+// defect: class=artifact-underkey locus=src/cache.rs::commit_meta found=S130 owner=/dev
+#[cfg(unix)]
+#[test]
+fn cache_file_changed_before_a_signal_matches_uncached() {
+    let mut wrong = Vec::new();
+    for (label, change, signal, left, value) in [
+        ("saved, hangup", RH_SAVED, libc::SIGHUP, RH_THREE, 3),
+        ("saved, kill", RH_SAVED, libc::SIGKILL, RH_THREE, 3),
+        ("typed, hangup", RH_TYPED, libc::SIGHUP, RH_THREE, 3),
+        (
+            "saved, hangup, left control",
+            RH_SAVED,
+            libc::SIGHUP,
+            RH_FOUR,
+            4,
+        ),
+    ] {
+        use std::os::unix::process::ExitStatusExt;
+        let o = rh_session(change, Stage::Signal(signal), left);
+        assert_eq!(o.status.signal(), Some(signal), "{label}");
+        wrong.extend(rh_starts(label, o, value));
+    }
+    wrong.extend(rh_starts("run, interrupt", rh_interrupted_run(), 3));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

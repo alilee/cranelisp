@@ -1,0 +1,5 @@
+(deftype (Box t) (Bx [:t v]))
+(deftrait (P [a]) (w1 [self :a y] primitives/Int))
+(defn both [:(P b) s :b a :(P c) u :c v] 5)
+(impl P (Box t) (defn w1 [x y] (both x "s" (Bx 3) 4)))
+(defn main [] (primitives/pure 0))

@@ -83,7 +83,7 @@ Per `design/arch/bounded-contexts.md` §6 — `int` is the *integration layer* s
 - File watcher — `notify`-based, polled at REPL prompt boundary
 - REPL session: line editor, slash-command dispatch, prompt formatting, banner, eval cursor, `current_repl_module`, `regenerate_backing_file`
 - Per-symbol introspection store on `SharedState.introspection` (mode-conditional Decision 38) — populated by parse + codegen, consumed by `/source`/`/sexp`/`/clif`/`/disasm`/`/time`
-- Error formatter (`Sess::format_error`) — resolves `ErrorLocation` against introspection at display time (Decisions 39 + 42)
+- Error presentation — one rendering of a `CranelispError` in every mode (§9; Decisions 39 + 42)
 - REPL display / pretty-printing (Sess::format_eval_result, Sess::pretty_print) — including the relocated `display.rs` (post-FIXME 0108)
 - Platform DLL session retention (`SharedState.kept_dlls`) and the `(platform "name")` load orchestration
 - Diagnostic ring buffers — scheduler trace, IO trace (post-Decision 40), GOT trace (post-FIXME 0099). All env-var activated, all parallel `src/*_trace/` modules
@@ -196,7 +196,9 @@ Each direct or expansion-produced `defmacro` becomes visible only after its
 parent, all active clauses and complete expansion-time dependency/generated-
 realization closure have typechecked and codegen has succeeded. It then
 publishes immediately through the ordinary one-module prepared transaction and
-remains live if a later form fails. Ordinary forms on both sides accumulate
+remains live if a later form fails. In a REPL turn, a failure of an earlier
+form that is found after the walk withdraws it
+([S130 band §11.3](s130-src-defects.md#113-withdrawing-a-checkpoint)). Ordinary forms on both sides accumulate
 into one HM binding cluster and retain all-or-nothing publication.
 
 A `ResolutionGap` retains only the uncommitted source/emitted continuation and
@@ -413,7 +415,7 @@ real finalised function
 - Backing-file rehydration fills absent authored-form records for entries installed from the object cache, on first read ([session persistence §2.4.2](session-persistence.md#242-backing-file-rehydration)).
 - The compiled pieces: the one code-facts writer (§4.3.1), called by publication and by the drain's trace recompile. Disassembly is not among them.
 
-**Read sites**: the slash-command accessors on `CompilerSession` (`symbol_source`, `symbol_sexp`, `symbol_clif`); `/info`, `/clif` and `/disasm` through the one owner-code read (§4.3.2); `Sess::format_error` for rich inline display; `Sess::regenerate_backing_file` for source emission.
+**Read sites**: the slash-command accessors on `CompilerSession` (`symbol_source`, `symbol_sexp`, `symbol_clif`); `/info`, `/clif` and `/disasm` through the one owner-code read (§4.3.2); `Sess::regenerate_backing_file` for source emission.
 
 Cited principles: P1 (Decoupling), P6 (Complexity has a budget — production carries no overhead), P7 (Single source of truth — one place per-symbol metadata lives), P11 (Single pipeline — one mode discriminator at the integration layer).
 
@@ -822,7 +824,7 @@ module has in-memory completion and is still `TypecheckWorking`. So
 `register_module_with_source`'s whole-world in-memory wait
 (`src/session_v4/lifecycle.rs`) can return while a non-empty entry is
 mid-pass, and so can startup recovery's wait for the entry's in-memory
-outcome. Only `restart_entry_empty` also waits for the pass to settle. In
+outcome. Only `rebuild_empty` also waits for the pass to settle. In
 that window a requeue of the entry is refused and silently lost,
 which is the refused-requeue symptom and the S82 reload race. `qa` pinned the
 scheduler cause in
@@ -1034,6 +1036,9 @@ dependency's typecheck and codegen, and nothing is speculatively JIT-compiled.
 
 **Termination** — each gap advances dependency state monotonically, so each retry sees
 strictly more committed state. The loop ends on success, a non-gap error, or a cycle error.
+The scheduler grants a retry only on a module that is ready or at the end of a wait on one
+that is loading. It refuses a wait on a module neither registered nor loaded
+([the S130 band §20](s130-src-defects.md#20-a-load-request-without-progress-is-refused)).
 
 #### 6.3.1 Locating a gap at its reference site
 
@@ -1056,6 +1061,10 @@ FQ type-only loading. Typecheck's half produces the `Type` gap
   - its name is the gap's member;
   - its qualifier is the gap's module, either as written or after
     `cranelisp_types::substitute_module_alias` from the cluster's module.
+- **What the walk offers.** Every type reference the program wrote, in value
+  and type position, including one inside a bound's arguments (row IV-1,
+  designed S130; [S130 band §9.5](s130-src-defects.md#95-the-reference-walk)).
+  A trait reference raises no gap and is not offered.
 - **The gap's module** (ACT-1082; designed 2026-11-18; not built; waits on
   `arch` and the user's gate for an inter-crate contract change). Every gap
   names the module that resolution probed,
@@ -1224,8 +1233,10 @@ gap sites (checked 2026-12-12).
     starts are the entry of `process_cluster_once` and of `/type`'s check. The
     observation answers `fq_module_is_loaded`'s scheduler composition for any
     module at that instant: a registered module must be ready for declaration;
-    an untracked module must have reached a terminal state, or be seeded. Only
-    the scheduler constructs it, as with 1090's snapshot.
+    an untracked module must have the scheduler's loaded record, which a
+    terminal typecheck, a platform's load and the session's construction (for
+    the seeded modules) each make. Only the scheduler constructs it, as with
+    1090's snapshot.
   - One verdict reads a gap's module against the observation and the live
     state. It answers *absent* when the module was ready at the observation and
     is loaded now. Otherwise it answers *load*. The three gap sites take the
@@ -1290,6 +1301,50 @@ gap sites (checked 2026-12-12).
   observation. *Measured* by rows G1 to G4. *Asserted, with a falsifier*, as
   for 1090: the publisher writes the live table before it marks publication.
   A reading that shows the reverse order falsifies it.
+- **A type gap is decided as a value gap is** (designed 2026-12-16, S130,
+  for typecheck's revised [§7.3.1](../typecheck/typecheck.md), which records
+  `ResolutionGap::Type(module/name)` for a qualified type reference whose
+  present module lacks the member, as it already did for an absent module;
+  `arch` gates that change of meaning). **The binary needs no production
+  change.** Read in source 2026-12-16:
+  - `gap_target_module` and `gap_member` (`src/process_form/dependency.rs`)
+    answer the `Type` arm as they answer `SymbolTypechecked`, so all three
+    gap sites take the type gap's module and member.
+  - `finalize_cluster`'s gap arm and `/type`'s `gap_error`
+    (`src/process_form/type_query.rs`) refuse an `Absent` verdict through
+    the one author, `module_has_no_member_error`, with §8.5.4 edge 4's
+    "module X has no member Y", whatever the gap's kind. A `Load` verdict
+    drives the module and parks or retries, so a module still loading is
+    waited for and the attempt re-run; a module absent from the session
+    loads first.
+  - The reference-site locator already searches type positions:
+    `WrittenRef::Type` matches a `TypeRef` by its written qualifier, and a
+    type reference, which carries no span, reports its innermost spanned
+    carrier (a parameter, a field, a method), as §6.3.1 states.
+  - `macro_checkpoint_gap_target` refuses an `Absent` gap of either kind as
+    "unresolved cross-module reference", not with edge 4's wording. That is
+    today's behaviour for a value gap too, and outside this change; it is
+    recorded, not altered.
+  - `primitives` has the scheduler's loaded record from the session's
+    construction, so it reads as ready before any attempt, and a type gap on
+    it is `Absent` at once, in either mode and either load order.
+
+  **Rows (`dev`, `src/process_form/tests.rs`), which pin the binary's half:**
+  1. A cluster whose parameter annotation names `primitives/Result`, with
+     the gap typecheck now raises, is refused with
+     `module 'primitives' has no member 'Result'`, located at the
+     parameter.
+  2. A type gap on a module present but not yet ready parks and, once the
+     module publishes with the member, the retry compiles; published
+     without it, the retry is refused with edge 4's message.
+  3. `/type` of an expression whose annotation names a present module's
+     missing type answers edge 4's message.
+
+  Detection proof: with the `Type` arm removed from `gap_target_module`,
+  row 1 no longer names the member. **End to end:**
+  `spec_08_modules::empty_prelude_has_no_result_type` turns green under
+  `--run` and at the REPL once typecheck's change lands, with no binary
+  change; its `Option` control stays green.
 
 ### 6.4 `notify_*` cadence
 
@@ -1360,6 +1415,31 @@ reader-quote family before binding-form or macro-head recognition:
 - The shield raises no quotation diagnostic; the fold owns them, including
   unquote-splicing at the top level of a template. The macro expansion-depth limit
   still applies inside a live unquote.
+- **An annotated form inside a template is walked, both halves** (decided
+  2026-12-16, S130, on `dev`'s lead after the `/expand` fixes; a defect, fixed in
+  S130). Language §9.4.2 lets an unquote stand in either half of an annotated form
+  (`` `(f : ~t x) ``, `` `(:Int ~v) ``), and the frontend's fold lowers both halves
+  (`crates/cranelisp-frontend/src/quasiquote.rs`, `SexpAnnotated`). The shield
+  (`shield_qq` in `src/expander.rs`) holds every node it does not name verbatim,
+  `Sexp::Annotated` included, so a live unquote under an annotation is never
+  re-entered: a macro call in its body is not expanded, and the fold then lowers a
+  call of a macro name, which a valid program does not survive (§9.3.3's fixed
+  point, §9.4.4). The rule is the fold's: under a quasiquote, an annotated form is
+  descended at the same depth, annotation half then subject, exactly as a list or a
+  bracket is.
+  - **One rule for every walk.** §5.4's pass and the `/expand` printer
+    ([expansion qualification §5.4, §5.11](expansion-qualification-scope.md#54-the-fixed-point-pass))
+    already descend an annotated form inside a quasiquote; the shield joins them, so
+    the expander, the pass, the printer and the fold agree on which nodes under a
+    quasiquote are live. A walk that holds an annotated form verbatim is the
+    disagreement this section forbids.
+  - **Rows** (`src/expander.rs` tests): with `(defmacro m [] '5)`, a template
+    `` `(:Int ~(m)) `` expands `(m)` in the subject's unquote; `` `(f : ~(t) x) ``
+    with `t` a macro expands it in the annotation half; under a nested quasiquote,
+    `` `(:Int `~(m)) `` leaves `(m)` unexpanded, the depth rule. End to end, `test`:
+    a macro whose body is such a template defines and runs. Detection proof: with
+    the annotated arm removed from `shield_qq`, the first two rows keep `(m)` and
+    `(t)` unexpanded.
 
 The interaction rows, including nested-depth agreement, are in
 `tests/spec_09_macros.rs`.
@@ -1460,197 +1540,411 @@ driven by `process_form/macro_resolution.rs::try_expand_sexp`) keeps these rules
 
 ### 6.9 Bare module names in `import` and `export`
 
-Status: **implemented, independently reviewed and QA-adequate 2026-09-27.**
-All six end-to-end legs pass in the final workspace run; the adjacent cache
-crash replay passed 800 sessions. Private to `src/`.
+Status: the declared-children resolver (IR-1) is built and reviewed
+(2026-09-27). Row MP-1 under the user's ruling "D" (2026-12-14) is
+**designed 2026-12-14 (S130 Phase 3), not built**. Under D the binary's part
+is a set of removals. It is private to `src/`:
+[arch's row MP-1](../arch/interfaces.md#module-path-ambiguity-row-mp-1) has
+no public line, and row MP-1a removes the types function that `/exports`
+stops using. The heading is kept because other owners' documents cite its
+anchor.
 
-**Rule.** Inside module `M`, a bare (undotted) module name in an `import` or
-`export` spec names `M.name` exactly when `M` declares `(mod name)` or
-`(mod- name)`. Otherwise it names the absolute module `name`, found by the
-root-then-lib search. Every int stage that reads the spec reaches the same
-module (spec §8.11.2 item 1, §8.11.2.1; §8.5.4 edge 2 forbids inventing a
-child). A dotted spelling is always absolute.
+**Rule** ([spec §8.11.2.1](../../spec/08-modules.md#81121-module-path-ambiguity);
+[Appendix D S130-Q11](../../spec/appendix-d-open-questions.md#s130-q11-dotted-import-under-a-declared-child)).
+`(mod q)` in `M` establishes the child `M.q` and installs no short name.
+Every module path written in an import, an export, a qualified reference or
+a module-name command starts at the top level, subject to an alias the
+writer declares explicitly, or to `super`. A top-level `q` never makes the
+declaration illegal, and nothing refuses it.
 
-**Corrected defect (IR-1).** Neither former stage applied the rule:
+**In overview.**
 
-- *Discovery* (`handle_import`, `handle_export`) took `M.name` when any module
-  had registered it or a file backed it.
-- *Installation* (`install_imports`, `install_exports`) took `name` when that
-  table existed, else `M.name`.
-- The other readers read the spelling as absolute:
-  - the static import closure;
-  - the restore walk;
-  - the import-alias writer's target;
-  - the dependency record;
-  - the watcher.
-- **Observed:** in
-  `tests/spec_08_modules.rs::import_and_export_of_undeclared_file_backed_child_resolve_to_root_module`,
-  both undeclared subjects bound `a.q`; all four legs now pass.
-- **Module evidence:** pre-fix rows observed a raw-spelling alias target and
-  a false cycle through root `q`. The installer rows detected a planted
-  as-is-first fallback. The final test visit adds the root-first and alias
-  end-to-end legs; their pre-fix end-to-end outcomes remain unobserved.
+- *The child's short name exists in three places in the binary, all
+  removed* (§6.9.1): the alias map's child entry, the spec resolver's child
+  row, and `/mod`'s use of that resolver. `/exports` leaves the types
+  function that reads a child first.
+- *The alias walk keeps its shape for every path but `super`.* Without
+  the child's entry, a full path `M.q.r` still resolves, because the walk
+  joins the segments. `arch`'s rows MP-1b to MP-1d carry `super`:
+  - a spec's module is a `ModuleReference`, either `Parent` (written
+    `super`) or `Path`;
+  - the frontend builds it through `ModuleReference::read`;
+  - the alias walk reads `super` in a qualifier, and answers no module
+    (`None`) for `super` in a top-level module.
+  The binary's part is its readers of the two arms (§6.9.7, *The fix*),
+  regeneration (§6.9.1), and the walk's nine callers, which handle `None`
+  (§6.9.2).
+- *The import that does not finish* (§6.9.7). Cell C6's trigger goes with
+  the child's entry. The same failure through an explicit import alias
+  remains. An alias may lead an import's path (language §8.11.2.1), so the
+  fix substitutes the module's own alias once in the spec resolver, and
+  every reader and the drive take one module.
+- *No refusal and no record fact.* ACT-0995's check is not built.
+  `CACHE_SCHEMA_VERSION` +1 discards caches compiled under the short name
+  ([§7.6.7](#767-child-classification-members-row-mp-1)).
 
-**One resolver.** A crate-private pure function in `src/imports.rs` takes
-three inputs:
+Withdrawn, none of it in source: the declaration check of the clarified
+"Q51 C" and its routes, record fact, fileless arm, and library renames;
+before that, the classifier, the contest, the fallible walk, and the mount
+question.
 
-- the referring module;
-- that module's declared child names;
-- the written spelling.
+#### 6.9.1 What is removed
 
-It returns `M.name` for a declared bare name inside a non-root module, and the
-spelling unchanged otherwise. The child path is the one `<parent>.<name>` that
-declared-child enrollment derives. The resolver has no symbol-table,
-filesystem or load-state input. A registered or file-backed undeclared child
-therefore cannot capture a name (Principle 24).
+Verified against `src/` 2026-12-14; **built in S130 Wave 3b**. The first
+column names each site as it stood before the removal; the deleted ones
+are no longer in source.
 
-The as-built private type is `imports::DeclaredChildren`; its `resolve`
-method performs that pure resolution. `ResolvedSpec` pairs the written spec
-with its resolved module, and only the resolver constructs that pair.
-Installers accept the pair rather than a raw spec.
-
-**Declared children come from settled state (Principle 26).**
-
-- **A cluster:** the `mod` forms among the cluster's own forms, together with
-  the declarations already recorded on the module's table from earlier REPL
-  turns. The set is computed once per pass, before the static closure and Pass
-  0. `(import [q …])` written before `(mod q)` therefore resolves as it does
-  after it.
-- **A module walked from its file** (the static closure's transitive walk):
-  the `mod` forms of its parsed file.
-- **A settled table:** its recorded `submodules`.
-
-**Resolve once per pass.** Pass 0 resolves each spec once. That module then
-feeds the private-submodule check, the fast path, the load, and installation.
-The installer takes each spec paired with its resolved module and does no
-module-path resolution. A missing table for that module is a hard error that
-names it. The import-alias writer records the resolved module as its target.
-
-| Stage | Consumer | Declared children from |
+| Site, before Wave 3b | Before | Under D, as built |
 |---|---|---|
-| Dependency discovery | `handle_import` (including the alias-only path) and `handle_export` | The cluster |
-| Signature barrier and cycle check | `static_import_closure` and its transitive walk | The cluster for the root; each walked module's parsed file |
-| Installation | `install_imports`, `install_exports` and the import-alias writer | Pass 0's resolved module |
-| Restore ([restoration parity](#75-restoration-parity)) | The import and re-export walk; the alias rebuild in `install_module_session_env` | The restored table |
-| Settled-table readers | Dependency-record edges ([§7.6](#76-dependency-record-and-validity)); the watcher's dependent closure and reload ordering in `session_v4/lifecycle.rs` | The table |
-| Background index | The installer in `session_v4/index_worker.rs` | The parsed declarations |
+| `register_submodule_alias` in `src/process_form/dependency.rs`, called from `handle_mod` | Wrote `module_alias_key(M, q)` → `M.q` (Private) at Pass 0 | Deleted with its call. `handle_mod` keeps its inline-body write, its parent rewrite (batch) and its deferred load of the child |
+| `src/imports.rs::install_declared_aliases`, its submodule loop | Wrote the same entry on restore | The loop is deleted. The import-alias and mount writers stay |
+| `DeclaredChildren` in `src/imports.rs`, renamed `SpecResolver` by `dev` | Read a bare declared name as `M.q` | The child row is gone. The declared names stay for one reader, the mount-alias refusal (`ModuleRoutes`): a mount named like a declared child would put two modules at `M.q`. The resolver's one remaining row is the alias row of §6.9.7, `src/imports.rs::SpecResolver` |
+| `resolve_mod_target` in `src/repl/commands.rs` (`/mod`) | Ran the resolver over the current module's declarations | Deleted. `/mod` reads its name through the prompt's alias walk (§6.9.2, §8.5.2), `src/repl/commands.rs::module_argument` |
+| `resolve_module_by_name` in `src/session_v4/lifecycle.rs` (`/exports`) | Called `cranelisp_types::resolve_module_by_name_chain`, which tried the current module's child first | Deleted. `/exports` reads its name as `/mod` does. Row MP-1a removes the types function |
+| `src/session_v4/lifecycle.rs::reset_module_session_state` | Removed a displaced table's import aliases, mounts and declared child names from the alias map | The child names left the list, because no entry is written under them. Had they stayed, the removal would delete an import alias or mount that shares a child's name |
 
-The restore walk's `register_transitive_cached_imports` is private to its
-module; no external caller requires its former parent-module visibility.
+**Every other construction** of the resolver, eleven sites by `arch`'s
+count (the cluster, the two walks, the index, restore, the record's edges and
+selection), loses the child row. Each now builds the resolver from the
+module's import and export specs as well, for the alias row (§6.9.7). Every
+site already holds them. `/mod`'s construction is deleted with
+`resolve_mod_target`.
 
-**Unchanged:**
+**What stays.** `ResolvedSpec` stays, as the one way an installer receives a
+spec's module. A child that its parent only declares is no
+edge of the reload graph, and is to leave the parent's cache record
+([S130 band §29](s130-src-defects.md#the-preload-goes), *A dotted entry's
+parent*). Row SM-1's
+refusal of an undeclared child, and the drive's establishment of a dotted
+path's ancestors, are unchanged.
 
-- `ImportSpec`, `ExportSpec` and the persisted spelling, so source
-  regeneration still writes what the user wrote;
-- the cache schema;
-- `super` rewriting;
-- qualified-name resolution through `(mod q)`'s alias (R1-V, typecheck);
-- the private-submodule rule.
+**The prelude test by spelling** (`gets_prelude_fallback`, and the save
+filter of the implicit prelude import in `src/save.rs::generate_imports`)
+reads `Path` only (row MP-1c), so a `Parent` is never the prelude by
+spelling. The test reads the spelling, not the module the spelling reaches:
+an import spelled `prelude` suppresses the implicit import. Under D no
+declared child answers that spelling, so the earlier residual closes. A
+module's own import alias named `prelude` is the one case where the spelling
+reaches another module, through the alias row (§6.9.7). The import still
+suppresses the implicit import, which conforms to
+[§8.8.1](../../spec/08-modules.md#881-implicit-import) as written, because
+§8.8.1 keys the fallback on the source spelling (unit row 8). `spec` is
+settling §8.8.1's sentence on a submodule named `prelude` against D; the test
+by spelling does not depend on that sentence.
 
-**Behaviour changes:**
+**Regeneration writes `super` for `Parent`** (row MP-1c).
+`src/save.rs::render_pair` writes the spec's module for an import and an
+export. Today a save of `a.b` rewrites `(import [super [f]])` as
+`(import [a [f]])`. Under an alias `a` that the module declares, the
+rewritten spelling would name the alias's target when the file is next read
+(`arch` probed the rewrite at the checkpoint). It writes `super` for
+`Parent(_)`, and the path for `Path(p)`.
 
-- A declared child whose file is missing now fails at the import, naming
-  `M.name`. Before, the import could silently bind root `name` until
-  enrollment failed. Both outcomes are §8.2.5 compile errors.
-- An import of a declared child loads it before `drive_submodules` does, as
-  today. Enrollment then finds it loaded.
-- Suppose a parent imports its declared child, and the child imports `super`.
-  The static closure now reports the cycle before any load. Today
-  `block_for_typecheck` reports the same cycle when the child waits on the
-  parent. The error class is unchanged, but its location may differ; spec
-  §8.3.8 permits the rejection.
-- **Census, 2026-09-27.** No `.cl` source under `stdlib/`, `exemplar/`,
-  `examples/`, `repl/`, `user/` or `platforms/` imports or exports an
-  undeclared file-backed child. The four bare child references, in
-  `stdlib/core.cl` and `stdlib/seq.cl`, are all declared. A heuristic scan of
-  the fixtures in `tests/*.rs` found only lib-directory modules and the
-  declared-child cells. The full suite remains the census of record.
+#### 6.9.2 Module names at the prompt
 
-**Rejected:**
+`/mod`, `/exports` and `/doc <module>` read the typed name from the top
+level, subject to the current module's explicit aliases (REPL §3.5, §3.9,
+§17.5.1). They read it through the alias walk that a qualified argument at
+the prompt already takes (`resolve_symbol_arg`, over
+`substitute_module_alias`), and load an unloaded module (§8.5.2). With
+`(import [(user.q p) []])` in `user`, `/mod p` switches to `user.q`. `/doc q`
+not finding a declared child `user.q` is the rule.
 
-- *Read the declarations from the module-alias map.* The alias is written
-  only when Pass 0 reaches the `mod` form, so the answer would depend on form
-  order. The map also holds import aliases.
-- *Keep file probing and add a declaration test.* The resolver would keep two
-  inputs, and a stage could consult the wrong one.
-- *Persist the resolved module on the spec.* This is the complete form of
-  Principle 24. It changes the types-owned public spec and the cache schema,
-  which is user-gated, and IR-1 does not need it. Potential extension. Trigger:
-  a reader that needs the identity but lacks the module's declarations.
+- **The contradicting test.** `tests/repl_lifecycle.rs::mod_import_alias_neg_not_a_module_name`
+  refuses an import alias as a `/mod` target, against REPL §3.9. It goes to
+  `qa` and `test`.
+- **`super` at the prompt** needs no step of the commands' own. The alias
+  walk reads it (row MP-1d), so `/mod super` in `a.b` switches to `a`. In a
+  top-level module the walk answers no module, and the command reports
+  REPL §3.9's unknown-module error naming `super` and loads nothing. A
+  top-level file `super.cl` is not consulted: language §8.3.8 makes
+  `super` in a top-level module an error even beside one
+  ([row MP-1d](../arch/interfaces.md#super-in-a-qualified-reference-row-mp-1d)).
+
+**The walk's `None` at the binary's nine callers** (row MP-1d). The walk
+answers `None` only for `super` written in a top-level module, and `None`
+carries no path, so no caller can look up, load or record a module named
+`super`. Every caller but one passes the referring module it holds; the
+drive's `through_mounts` passes the top level (below). Re-read 2026-12-15
+after Wave 3b: `through_mounts` replaced the drive's two walks, and
+`module_argument` joined as the prompt commands' one walk, so the callers
+are still nine.
+Read in source 2026-12-14:
+
+| Caller | Today | On `None` |
+|---|---|---|
+| `GapReference::is_written_as` (`src/process_form.rs`) | matches a gap's module against the written qualifier or its substitution | matches the written qualifier only. Typecheck raises no gap for `super` here, so nothing matches |
+| `SymbolTableMacroResolver`'s qualified-head load (`src/process_form/macro_resolution.rs`), the load-on-reference boundary for a macro head | substitutes the head's qualifier, then waits on or blocks for an absent module | refused at expansion by `resolve_macro_head`. Under row MH-1 the walk runs from the head symbol's scope, the defining module for a template head ([expansion qualification §5.3](expansion-qualification-scope.md#53-heads-during-re-expansion)); the other scans of this table read a symbol's scope the same way. `recognize` takes no qualifier, no load and no wait, records no lookup dependency, and goes straight to `resolve_macro_head`, which answers `Err(NoParentModule)` |
+| `through_mounts` (`src/process_form/dependency.rs`), called by `drive_through_mount` before and after an owner loads | reads a path that has no file through **other modules' public export mounts only**, walking from the top level (`""`), so no module's own or private alias applies; the drive loads what it answers | refuses as not found, loading nothing. Unreachable: every asker passes a path the referring module's aliases already read, and none is `super` |
+| `qualified_references` (same file), the begin-split discovery | each qualifier's substitution becomes a module to drive | the reference is dropped: no drive, no wait |
+| `qualified_modules` (same file), a failed attempt's dependencies | each qualifier's substitution becomes a dependency | no dependency |
+| the static closure's walk of a file (same file) | each qualifier's substitution, or its owner, becomes an edge, else it pends | no edge, and the qualifier does not pend |
+| the static closure's `resolve_pending` (same file) | a pending qualifier re-substituted through later aliases | not reachable, since such a qualifier never pends; it is dropped if met |
+| `resolve_symbol_arg` (`src/repl/mod.rs`) | a `/`-qualified argument's qualifier, substituted | the argument names no module: the introspection command reports REPL §3.9's unknown-module error naming `super` |
+| `module_argument` (`src/repl/commands.rs`), for `/mod`, `/exports` and `/doc <module>` | the typed module name, read from the current module (§8.5.2) | REPL §3.9's unknown-module error naming `super`, loading nothing |
+
+In source the refusal is therefore `NoParentModule` alone, raised once:
+by `resolve_macro_head` at expansion for a macro head, and by typecheck for
+every other reference. The binary words no refusal of its own, and the
+drive's `None` arm is a guard, not a second refusal.
+
+**The macro head's refusal is located** (read in source 2026-12-14).
+`recognize_macro_head` (`src/expander.rs`) projects `resolve_macro_head`'s
+`Err` through `From<ResolveError> for CranelispError`
+(`crates/cranelisp-types/src/resolve.rs`), which builds a `TypeError` from
+`ResolveError::message()` and a location from `ResolveError::span()`. Both
+are exhaustive matches with no wildcard arm inside types, so the new variant
+does not compile until each answers it, and the projection then carries its
+message and span with no binary change. `SymbolTableMacroResolver::recognize`
+propagates the error with `?`, as it does `QualifiedModuleUnknown` today.
+`resolve_macro_head`'s own match is exhaustive too, so `arch` must place the
+variant among its hard failures. The prompt's three module-name commands read their argument
+through the same walk (§8.5.2, step 1) and take the prompt's arm.
+
+Subsections 6.9.3 to 6.9.6 belonged to the withdrawn readings. §6.9.7 and
+§6.9.8 keep their numbers because other documents cite them.
+
+#### 6.9.7 The C6 hang: two keys for one import
+
+**Cell C6 under D.** With only the child's files on disk, `(import [q.r [h]])`
+inside `a` names a top-level `q.r` that does not exist. With no child entry,
+the drive's mount route finds no substitution and no owning file, and refuses
+at once, as the control without `(mod q)` does today
+([S130 review §3.10](../../sprints/s130-architecture-review.md#310-row-mp-1-module-path-ambiguity)).
+The cell's expectation becomes that refusal.
+
+**The same failure through an import alias.** `arch` probed it on the
+checkpoint's debug build. Inside `a`, which declares `(mod q)` with
+`a.q.r` on disk, take `(import [(a.q p) []])`, then `(import [p.r [h]])`. The
+second import gives no output in 25 seconds. Read in source 2026-12-14:
+
+1. The resolver answers `p.r`, the spelling, at every reader:
+   `declared_dependencies` for the static closure and signature barrier, the
+   reload edges, the record's edges and the failed attempt's set.
+2. `drive_load(p.r)` finds no table and no file and takes
+   `drive_through_mount`. There, as read on 2026-12-14,
+   `substitute_module_alias` read `a`'s own import alias `p` and answered
+   `a.q.r`, which the drive loaded.
+   `handle_import` installs from `reached_as(a.q.r)`.
+3. So one import has two modules: `p.r` at every reader keyed by the
+   resolver, and `a.q.r` at the drive and the installer. This is C6's shape
+   exactly, with the child's entry replaced by an explicit alias. The full
+   spelling `(import [a.q.r [h]])` gives the two the same key, and the probe
+   finishes it, answering 11.
+
+**Attribution: `src/`, the spec resolver's answer for an alias-led path.**
+The attribution rests on the shared shape and on the full-spelling control.
+Which reader keeps the attempt waiting was not observed at its seam. Two
+readings stay open. Mounts give a path two keys the same way and finish, so
+the two keys alone may not be the cause. The alias's target also lies in
+the asker's own subtree, which the mount route's owner filter excludes and
+the substitution does not.
+
+- **Discriminating control** (for `qa`, before the fix): the same pair of
+  imports with the alias targeting a module outside `a`'s subtree,
+  `(import [(b p) []])` with a top-level `b.r`. If it finishes, the subtree
+  is the factor, and the fix below is still necessary but must be re-checked
+  against it. If it hangs, the alias substitution in the drive is the
+  factor.
+- **Refuted by:** the hang persisting once the resolver answers `a.q.r`.
+
+**The fix: one module per spec, decided before any reader.** Language
+§8.11.2.1 applies a declared alias to every written import path, so inside
+`a`, `(import [p.r [h]])` after `(import [(a.q p) []])` addresses `a.q.r`
+(`spec`, confirmed by `sprint`, 2026-12-14). The spec resolver gains one
+row:
+
+- **Two arms** (row MP-1c). `Parent(p)` is `p`, and no alias applies to it.
+  This holds even when the module declares an alias named like `p`'s leading
+  segment, because language §8.3.8 makes `super` the parent.
+- **The alias row, for `Path` only.** A path whose leading segment is one of
+  the module's own routes substitutes that segment once with the route's
+  target: `p.r` → `a.q.r`. The routes are the import aliases and mounts the module declares,
+  the set `ModuleRoutes` already holds per module (`src/imports.rs`). The
+  alias walk reads the same entries keyed by the same module, so a written
+  spec and a qualified reference of one path agree
+  ([Principle 24](../arch/principles/24-resolve-once.md)).
+- **Where the routes come from.** The table's recorded specs, together with
+  the cluster's own import and export forms, gathered where the prologue
+  already gathers the cluster's declarations. So an alias declared later in
+  the cluster reads the same as one declared earlier, and the static closure
+  and Pass 0 agree. A walked file and the index use the file's own specs;
+  settled readers use the table's.
+- **A route's target** is resolved by the same two arms. A `Path` target
+  reads through the routes ordered before it: **the module's import aliases
+  in their order, then its export mounts in theirs** (ruled 2026-12-15,
+  below). So `(import [(p.r s) []])` after the alias `p` targets `a.q.r`. A `Parent`
+  target, as in `(import [(super s) []])`, is the parent and reads through
+  no route. A route never resolves through itself or a later route, so no
+  chain loops.
+- **The route order is the language's: imports, then mounts.** The user
+  ruled Q-0061 "A" (2026-12-15), and
+  [language §8.11.2.1](../../spec/08-modules.md#81121-module-path-ambiguity)
+  now requires it: import-alias targets in their written order, then
+  export-mount targets in theirs, whatever the interleaving in source, each
+  reading only the routes before it. `dev` had built that order in Wave 3b
+  (`src/imports.rs::SpecResolver::of`), and this design accepted it the same
+  day for three reasons, read in source, which remain its rationale:
+  - *Regeneration reorders the text.* `src/save.rs` writes a module's
+    structural sections in REPL §15.4 rule 4's order, exports before
+    imports. Under source order, a saved session whose mount target is led
+    by an import alias would read that target differently after a save
+    than before it. A fixed order by kind survives every save.
+  - *The tables already hold this order.* A table stores imports and
+    exports in two lists, and a fresh cluster, a restored table and the
+    index all build from them, so they agree with nothing extra stored.
+  - *Source order is not recoverable across REPL turns.* Each spec keeps
+    its span, but a turn's spans count from that turn's text, so spans of
+    two turns do not order the specs; source order would need a per-module
+    declaration sequence persisted in the table, a cache-shape change for
+    this case alone.
+
+  The consequence, as §8.11.2.1's example states it: an import alias's
+  target is never led by a mount. With `(export [(x m) []])` written before
+  `(import [(m.k a) []])`, `a` names top-level `m.k`, not `x.k`; a mount's
+  target may be led by an import alias written after it. A spec that
+  declares no route still reads through every route, mounts included.
+- **Every reader and the drive take `a.q.r`.** The drive finds its file and
+  never reaches the mount route for this spec.
+- **The drive reads no alias of the asker** (built in Wave 3b, on
+  `review`'s finding). Every asker hands the drive a path the referring
+  module's aliases have already read: a spec by `SpecResolver`, a
+  reference by typecheck's walk. Reading it through them again gave one
+  spec two modules: a self-led alias recursed without bound, and chained
+  aliases loaded one module while the edge named another. `dev`'s
+  `through_mounts` walks a path that has no file through other modules'
+  public export mounts alone, from the top level, so the resolver's answer
+  is the one identity of the spec.
+- **A mount whose target extends its own path** (`p` mounting `s` →
+  `p.s.a`) made the drive's mount walk grow a path at every hop and never
+  finish. It is refused in the walk, by language §8.6.6's chain-follow
+  depth limit counted across hops
+  ([S130 band §4.2](s130-src-defects.md#42-a-mount-whose-target-extends-its-own-path)).
+- **An export** led by an alias takes the same row.
+- **A qualified reference** `p.r/h` is unchanged: the typecheck walk already
+  substitutes the alias before a gap names a module.
+- **Build.** `dev` arms the alias-led import red, with the discriminating
+  control first. The fix flips it.
+
+#### 6.9.8 Assurance, residuals and evidence
 
 **Assurance.**
 
-- *Structural:*
-  - the resolver cannot consult load state or files;
-  - the installer receives the resolved module and cannot re-resolve it.
-- *Measured:* the IR-1 cell's four legs and the unit rows below.
-- *Asserted, with named falsifiers:*
-  - Every reader of a spec's module identity uses the resolver. Falsifier: an
-    int reader in `src/` that uses a spec's `module_path` as a module key
-    without going through the resolver (a review check).
-  - The watcher readers have no row. Falsifier: `a` declares `(mod q)` and
-    imports `[q …]`, and an edit to `a/q.cl` fails to reload `a`, or an edit to
-    root `q.cl` reloads it.
+- *Structural:* the short name has no writer, so no reader can find it. A
+  spec's module is decided once, by the resolver, so the drive and the
+  readers keyed by it cannot disagree for an alias-led path. A reader of a
+  spec's module does not compile until it handles `Parent` (row MP-1c).
+  A caller of the alias walk does not compile until it handles `None`, and
+  `None` holds no path, so no caller can load a file named `super`
+  (row MP-1d).
+- *Measured:* `qa`'s cells for condition 96 as restated (C6, C9, C15, C17,
+  the full-path and explicit-alias controls, and `super` in a top-level
+  module beside a `super.cl`) and the unit rows below.
+- *Asserted, with a named falsifier:* no binary site writes a module-alias
+  entry from a `mod` declaration. *Falsifier:* a search of `src/` for an
+  alias-map insert keyed by a `ModDecl`'s name.
 
-**Residuals (for `qa` intake; not designed here):**
+**Residuals.**
 
-- *`super` capture.* The frontend rewrites `super` to the parent's path, which
-  is bare for a top-level parent. A child that declares a submodule named like
-  its parent would capture it. Today any file-backed child captures it; this
-  correction narrows the case. Falsifier: `a.q` declares `(mod a)` and imports
-  `[super [x]]`.
-- *Prelude test by spelling.* The fallback-bit test treats `(import [prelude
-  …])` as naming the prelude even where `M` declares `(mod prelude)`.
-- *REPL turn order.* A turn that imports root `q` keeps that binding after a
-  later turn declares `(mod q)`. Whether §8.11.2.1's uniformity spans REPL
-  turns and how persistence preserves the outcome are deferred by the user
-  to the next increment under [ACT-0995](../../sprints/actions/ACT-0995-repl-later-submodule-declaration-resolution.md).
-  No behavior was selected. Within one cluster, form order does not change
-  the chosen module. Loading an inline child body remains a separate lead:
-  an import before its inline `mod` can reach the child before its backing
-  file is written. This is unobserved; its falsifier is that ordering in a
-  fresh project. QA routes it to design(int), without selecting a remedy.
-- *Stale declarations.* The resolver inherits the lifetime of the recorded
-  declarations, like enrollment. A reload that keeps a removed `(mod q)`
-  affects both the same way.
-- *Pre-fix caches.* A cache written before the fix may hold a wrong binding.
-  Its shape is unchanged, and a committed build's `BUILD_ID` separates the
-  two, so no schema bump is needed (§7.3). An uncommitted build shares the
-  prior `BUILD_ID`. E2e cells use fresh projects.
+- *A qualified path in a foreign macro's template* — **closed 2026-12-14**
+  by the user's ruling "Q57. B" (language §9.8): a template's names,
+  `super/f` and alias-led paths included, bind in the module that defines
+  the macro. `arch`'s row MH-1 decides the boundary and
+  [expansion qualification §5](expansion-qualification-scope.md#5-row-mh-1-a-templates-references-bind-where-the-macro-is-defined)
+  designs the binary's part: the symbol carries `Module(x.y)`, and
+  typecheck reads `super/f` there with row MP-1d's walk. The falsifier
+  this residual named is a `qa` cell: a macro in `x.y` whose template
+  writes `(super/f)`, expanded in `u.v`, calls `x/f`.
+- *An inline child loaded before its file* (an import before its inline
+  `mod`): unchanged, and unobserved. QA routes it.
 
-**Unit rows (`dev`).** Arm each row RED against the pre-fix source where its
-seam exists. Arm the resolver rows by planting file-backed capture.
+**Unit rows (`dev`).**
 
-1. `src/imports/tests.rs`, the resolver:
-   - a declared `(mod q)` gives `M.q`;
-   - a declared `(mod- q)` gives `M.q`;
-   - an undeclared name gives `q`;
-   - `q.r`, whose first segment is declared, is unchanged;
-   - a root-level referring module leaves the name unchanged.
-2. `src/imports/tests.rs`, the installers. Tables for both `q` and `a.q` exist:
-   - a spec resolved to `a.q` installs from `a.q`;
-   - a spec resolved to `q` installs from `q`;
-   - an import alias records the resolved target;
-   - a resolved module with no table errors, naming it.
+1. `src/imports/tests.rs`, the resolver: a bare declared name and a dotted
+   path under it are unchanged, and both name top-level modules. Invert the
+   IR-1 rows that expect the child.
+2. `src/imports/tests.rs`, `install_declared_aliases`: a restored table with
+   declared children writes no entry under a child's name, and its import
+   aliases and mounts are written.
+3. `src/process_form/dependency.rs` tests, `handle_mod`: no alias-map entry
+   after a `mod`. Both an inline and a file-backed child still load.
+4. `src/session_v4/lifecycle.rs` tests, `reset_module_session_state`: an
+   import alias that shares a declared child's name is removed once, and a
+   child's name is not removed when no alias carries it.
+5. The commands' rows are §8.5.2's.
+6. `src/imports/tests.rs`, the alias row:
+   - `p.r` under the import alias `p` → `a.q`, and under a mount alias,
+     resolves to `a.q.r`;
+   - an alias declared later in the cluster gives the same answer;
+   - a route's target resolves through an earlier route only, in the
+     order imports then mounts: an import alias whose target is led by a
+     mount written before it names the top-level path, and a mount whose
+     target is led by an import alias written after it reads through the
+     alias;
+   - `Parent(a)` under a declared alias `a` → `x` names `a`, not `x`, both
+     as a spec and as a route's target;
+   - a path led by no route is unchanged.
 
-   These rows replace
-   `install_imports_resolves_bare_submodule_current_module_relative` and
-   `install_imports_bare_name_without_submodule_errors`.
-3. `src/process_form/dependency.rs`. Retire `current_module_relative_tests`:
-   its registered-child and file-backed rows assert the defect. Add cluster
-   rows:
-   - `(import [q …])` before `(mod q)` in one cluster resolves to the child;
-   - a declaration recorded by an earlier turn does the same;
-   - with neither, the name resolves to root `q` even when `a/q.cl` exists.
-4. The static closure, over a temporary project:
-   - with `(mod q)`, the closure names `a.q`, and a root `q.cl` importing `a`
-     is no cycle;
-   - without it, the same files report the cycle.
-5. `install_module_session_env`: a restored table with `(mod q)` and
-   `(import [(q qq) []])` maps `qq` to `a.q`; without the declaration, `qq`
-   maps to `q`.
-6. The dependency-record edges: a declared child adds no root `q` edge; an
-   undeclared `q` adds one.
+   `src/process_form/dependency.rs` tests: an import of `p.r` asks the drive
+   for `a.q.r`, and the static closure's edge is `a.q.r`. Arm it red with the
+   discriminating control first.
+7. `src/save.rs` tests:
+   - regeneration of `a.b` holding `(import [super [f]])` writes `super`,
+     and `(export [super [f]])` does the same;
+   - `(import [a [f]])` written in `a.b` writes `a`;
+   - the implicit prelude import is filtered for `Path(prelude)` only.
+8. `src/imports/tests.rs`, `gets_prelude_fallback`: `Path(prelude)` turns
+   the fallback off, and a `Parent` whose path is `prelude` does not. A
+   `Path(prelude)` in a module with an import alias named `prelude` turns
+   it off too: the test reads the spelling, not the alias's target.
+9. The walk's `None` (§6.9.2), in a top-level module beside a top-level
+   `super.cl`:
+   - `src/process_form/dependency.rs` tests: `qualified_references`,
+     `qualified_modules` and the static closure give no module, edge or
+     pending entry for `super/f`, and `super.cl` is not loaded;
+   - `src/process_form/dependency.rs` tests: `drive_through_mount` on
+     `super` refuses and loads nothing; `through_mounts` ignores the
+     asker's own import alias and private mount, so a self-led alias and a
+     chain of aliases each drive the module the resolver answered;
+   - `src/process_form.rs` tests: `is_written_as` does not match a gap
+     against `super/f` through the walk;
+   - `src/repl` tests: `resolve_symbol_arg` of `super/f` names no module;
+   - `src/process_form/macro_resolution.rs` tests: a head `super/m` records
+     no lookup dependency, does not wait or block, and fails with the
+     located `NoParentModule` message at the head's span.
+   Negative leg: in `a.b` each names `a`.
+
+**Returns.**
+
+- `arch`: row MP-1 is +0, and row MP-1a stands.
+- `arch`: the macro-template lead, closed by "Q57. B" and row MH-1
+  (*Residuals*).
+- `arch`, closed 2026-12-14: a macro head `(super/m …)` in a top-level
+  module is refused at expansion. `resolve_macro_head` answers
+  `Err(NoParentModule)` with its other hard failures
+  ([row MP-1d](../arch/interfaces.md#super-in-a-qualified-reference-row-mp-1d)),
+  and the binary reaches it with no load (§6.9.2).
+- `spec`: answered by "Q57. B" (*Residuals*).
+- `spec`: the route order, closed by the user's ruling Q-0061 "A" and
+  language §8.11.2.1 (§6.9.7, *The route order*).
+- `qa`:
+  - the discriminating control of §6.9.7;
+  - C6 restated as a refusal;
+  - `tests/repl_lifecycle.rs::mod_import_alias_neg_not_a_module_name`,
+    which contradicts REPL §3.9 (§6.9.2).
+
+**Not changed:** the private-submodule rule; the watcher. Row MP-1d
+changes `substitute_module_alias` to answer `Option<ModuleFullPath>`, so
+each of its nine binary callers decides `None` (§6.9.2). The specs change
+with row MP-1c, and regeneration with them (§6.9.1).
+
+**Rejected:**
+
+- *Keeping the child's entry and refusing its use.* That is a second
+  mechanism to express an absence (arch, S130 review §3.10).
+- *Substituting the alias in the drive only.* That is today's shape, and the
+  one that gives an import two keys.
+- *Refusing an alias-led path.* Language §8.11.2.1 permits it.
 
 ### 6.10 The import generation
 
@@ -2278,7 +2572,8 @@ parent restored from cache too (§7.5).
       with the child (`src/scheduler/tests.rs`).
     - Neither leg has an end-to-end cell: a valid parent entry keys its
       whole dependency closure, so a source change that fails the child
-      also makes the parent miss (§7.6, *Known gaps* 5).
+      also makes the parent miss (§7.6, *The record is the transitive
+      closure*).
 - **A restored module that declares no children (`a812faaa`).** It waits
   for its walk like a parent does, so a failed walk fails it, as a fresh
   module's failed dependency registration does. A reader on a cycle with it
@@ -2537,10 +2832,19 @@ remedy the spec names.
   children before it is terminal (the FIXME 0342 deferral in
   `process_cluster_once`), and a declared child of a module the prelude
   re-exports keeps the implicit import: the stdlib's `(mod- test)` children
-  do. A barrier wait on the prelude would deadlock `prelude → parent → child →
-  prelude`, although declared children are not dependency edges (§6.9;
+  do, and declared children are not dependency edges (§6.9;
   [REPL lifecycle §1.2](repl-lifecycle.md#12-poll-and-reload)). The prelude's
-  readiness stays with its injection (§6.5).
+  readiness stays with its injection (§6.5). *Corrected 2026-12-17:* this
+  bullet said that a wait on the prelude would deadlock `prelude → parent →
+  child → prelude`. It does not: a publication does not wait for declared
+  children, and none of 768 starts hung.
+- **Designed, not built: the injection waits.** A module that receives the
+  prelude waits for it, or is refused as the first offender of a cycle
+  ([S130 §38](s130-src-defects.md#38-a-module-waits-for-the-prelude-it-receives-pr1)).
+  When built it replaces, below: the *Cycle exception* of a failed prelude,
+  *Reach the static gate does not see*, cycle precedence at the failure exit,
+  *Why only the prelude edge*, and the two outcomes by `export` or `x/…`. Until
+  then they describe the source.
 - **Reload and publication predicate.** The edge is present exactly when the
   module's bit is on. Each reader supplies the bit of the generation it
   reads: `SharedState.prelude_fallback` for a live or staged table, and the
@@ -2935,16 +3239,18 @@ designed S124 W8, not scheduled: the user has not pulled ACT-1079 into S124).
 **Export mounts — the writer** ([alias contract](../arch/module-alias-scoped-lookup.md)
 §5.1; `arch` names the binary as its owner).
 
-- **One function, two routes.** One crate-private function installs a
-  module's mount: a `Public` alias entry under
+- **One function, two routes.** One crate-private function checks a
+  module's mount and answers the entry to write: a `Public` alias entry under
   `cranelisp_types::module_alias_key(<exporting module>, <alias>)`, targeting
-  the module the spec resolves to through §6.9's resolver. The fresh route
-  calls it from the export handler, before any load decision. The restore
-  route calls it from the declared-alias installer, which now reads the
+  the module the spec resolves to through §6.9's resolver. The fresh
+  route calls it from the export installer, once every module of the form is
+  loaded, and writes the mounts with the names, after every check (S130,
+  [band §24](s130-src-defects.md#24-a-refused-import-of-several-modules-keeps-its-first-half-im2)).
+  The restore route calls it from the declared-alias installer, which now reads the
   restored table's `exports` beside its `imports` and `submodules`. A
   whole-file rebuild's session-state reset removes the module's mount keys
   with its import-alias and submodule keys.
-- **Declaration errors are raised here.** This writer is the declaration
+- **Declaration errors are raised here.** This check is the declaration
   seam §5.1 names. It refuses, located at the spec:
   - a mount alias equal to a child the module declares (`mod` or `mod-`),
     read from the declared children, so the order of the `mod` and `export`
@@ -3202,7 +3508,8 @@ register dependency M:
     install M's decoded table into a vacant entry
     publish M as typechecked-from-cache; the claim becomes M's restore,
       which owns M's held object load and M's end
-    walk M's reference edges (§7.6.1), never its lookup dependencies (§7.6.2):
+    walk M's reference edges (§7.6.1), the prelude if M receives it,
+      and the modules its lookup dependencies name (§7.6.2):
       each is installed, restored, registered fresh, or claimed elsewhere
       and waited on until its table exists
     enrol M's written trait impls and declared children
@@ -3812,6 +4119,24 @@ Step that runs compiled code (REPL expression turn, /run-tests, /run-all-tests;
        before it mutates, whenever it lands, including between the
        displacement and the release. Rule 2 discards its reports.
 
+     **The settle wait and the hold are one operation** (S130, ACT-1127).
+     One scheduler operation takes the registration in its first critical
+     section, which supersedes a running pass and purges queued packets
+     (rule 6). It then waits for that pass's end report, any cached load
+     outstanding and any open load claim. No claim can be won while it
+     waits, because the module is registered from that first section. A
+     claim won between two
+     separate calls would run its prologue against the held module, and
+     that prologue writes the preamble, typecheck product, file map and
+     source hash outside the scheduler, where no registration check can
+     order them. Waiting the claim out lands those writes before the
+     rebuild's prologue displaces the table they reached; a claim asked
+     for after the hold finds the module registered and loses. The wait
+     is bounded because a claimant section never waits (*The walk waits
+     for a claimed table*). A plan member that waits unattempted takes its
+     hold the same way. Mechanism and evidence:
+     [S130 band §1.3](s130-src-defects.md#13-the-rebuilds-settle-wait-and-hold-are-one-operation-act-1127).
+
      So a module has one writer at a time, the owner of its current
      registration (§7.7, *One writer per module*). The hold is a
      scheduler mark that dispatch skips. `dev` chooses the representation.
@@ -3887,6 +4212,54 @@ Step that runs compiled code (REPL expression turn, /run-tests, /run-all-tests;
   `src/`. All of it is inside `src/`, so the public-API delta is +0.
   If `dev` finds a report path outside that set, `qa` files an action for
   it rather than widening this change.
+- **A write about a module's own attempt** (S130, ACT-1132; designed
+  2026-12-13, not built). Rules 1–4 gate a pass's reports; this rule
+  extends the gate to every record an attempt writes about its own
+  module. Such a write carries the registration that made the attempt
+  and counts only while it is current; a stale one does nothing, or
+  dispatches a pending re-registration, as rule 2 says of reports.
+  - The registration names its module, so a write takes no separate
+    module argument. The optional registration parameters and the
+    wrappers that pass none retire.
+  - A compiler either owns its module's registration or visits on another
+    module's behalf. A visitor holds none, so it cannot write an
+    own-attempt record. An own-attempt write without a registration does
+    not compile.
+  - Holders: a pool pass; a load claim, from its grant through its fresh
+    queueing or its restore's end, publication keeping the claim's
+    registration; a rebuild, from its hold, for every later plan write
+    about the module; the eval thread's turn, under its module's current
+    registration read at the turn's start.
+  - A claimant whose prologue fails ends its claim with the located
+    error. Starting a failed generation stays the plan owner's, under its
+    hold.
+
+  The census of today's ungated writes, the evidence and the falsifiers
+  are in [S130 band §1](s130-src-defects.md#1-registration-gated-writes-and-the-rebuilds-hold-act-1132-act-1127).
+  Private to `src/`.
+- **6. One attempt in flight per module** (S130; user rulings Q-0010
+  item 1, "we should cancel previous attempts somehow so that only one can
+  be in flight", and Q-0054, "A, queue model"; designed 2026-12-13, revised
+  2026-12-14, not built). Drawing a new registration enqueues a newer
+  version, and an attempt under an older one is superseded.
+  - An unstarted packet, including a gapped pass's resumption, is purged
+    when taken.
+  - A started pass runs to its end, error or not. Its publication is
+    refused (rule 4), its reports and diagnostics are suppressed (rule 2),
+    and it makes one end report that records no outcome. The scheduler
+    dispatches the newer version only after that report.
+  - The rebuild's hold draws the registration first, which purges queued
+    packets, then waits for the end report and for open claims and cached
+    loads.
+  - Load claims and restores are short, and are waited out, not superseded.
+  - The token rule above guards every write in between, so a superseded
+    attempt leaves no scheduler record, cache file or diagnostic. Its table
+    writes are displaced by the newer version's prologue.
+  - No pass is stopped mid-way, and no notice is printed. The checks sit at
+    binary boundaries (the take and publication), so the public API is +0.
+
+  Answers to `qa`'s seven statements, the reload interleavings and the seam:
+  [S130 band §1.5](s130-src-defects.md#15-one-attempt-in-flight-per-module-q-0010-item-1).
 - **Fresh dependency of a restored module.** `M.o` embeds slot indices from
   the build that wrote it, and nothing shows that a fresh rebuild of unchanged
   source assigns the same ones. The slot-layout key closes that
@@ -3983,19 +4356,24 @@ Step that runs compiled code (REPL expression turn, /run-tests, /run-all-tests;
       and a pool referrer is requeued by the publication. A restore walk is
       the exception: it needs the table, not the publication (*The walk
       waits for a claimed table*, below).
-    - A table exists only for a registered module. `register_dep_for_eval`
+    - A table exists only for a registered module, or for one with the
+      scheduler's loaded record. `register_dep_for_eval`
       no longer seeds a table before its wait; the claimant creates it.
+      The entry takes a claim too, and a platform's install is one
+      ([the S130 band §20.6](s130-src-defects.md#206-no-table-without-a-load-follow-up)).
     - The claimant's section from its won claim to its table performs no
       dependency load and no wait: a restore re-resolves its platforms and
       installs, and a fresh load reads, parses and creates its table. A
       thread therefore never waits on a claim it holds, and every wait for a
-      claimed table is bounded by that section.
+      claimed table is bounded by that section. The entry's claim is the one
+      exception: it is held while a dotted entry's ancestors load. No thread
+      waits for its end, because the entry already has a table.
     - A refused restore (session-environment refusal, failed walk) ends its
       claim through the scheduler's failure path, which wakes every waiter.
   - **Satisfied means published.** `try_cache_hit_load` answers *satisfied*
     only for a module whose table exists and which is ready for declaration
     (§6.11): the one predicate the Pass-0 declaration gate reads
-    (`dependency_table_is_ready`), so a restore and a declaration cannot
+    (`fq_module_is_loaded`), so a restore and a declaration cannot
     disagree on one module (Principle 07). A table for a module that is not
     ready answers *in flight*. That covers a fresh dependency's table
     between its claim's end and its publication, which holds no
@@ -4003,7 +4381,8 @@ Step that runs compiled code (REPL expression turn, /run-tests, /run-all-tests;
     satisfied and `install_imports` reported a false `'name' not found in
     module 'dep'`, the Sprint 60 Round 4 shape. Every caller already handles
     *in flight* by waiting, so the rule adds no caller branch. A module the
-    scheduler does not track, such as `primitives`, is ready and satisfied.
+    scheduler does not track, such as `primitives`, is satisfied only with
+    the loaded record.
     - The rule does not cover a qualified reference's
       `has no member` refusal
       ([QA §17.2](../../tests/plan/s126-evidence-delta.md#172-intake-module-pb-has-no-member-bf-once)).
@@ -4326,7 +4705,7 @@ returns `Result<bool, CranelispError>`:
 | Import and re-export targets | The resolver in [§6.9](#69-bare-module-names-in-import-and-export), over the cluster's declared children | The same resolver, over the restored table's `submodules`. The restore walk never reads a persisted bare spelling as an absolute module. |
 | Monomorphic instances | `Concrete` entries in the demanding module's table, each with its `minted_from` link | Restored with that table; no separate step. |
 | Platform functions | Platform load wraps the DLL's GOT (`design/arch/platform-interface.md` §6.4) | The persisted declarations re-run the same load; a failure is a miss ([cache-hit flow](#71-cache-hit-flow-inside-register_module)). |
-| Lookup dependencies | Typecheck and the macro recogniser record into staging, and publication unions them into the table ([lookup dependencies](#762-lookup-dependencies)) | Restored with the table; no separate step. They are validity edges only, so restore loads none of them. A later compilation that needs one loads it on demand (`spec/08-modules.md` §8.5.4). |
+| Lookup dependencies | Typecheck and the macro recogniser record into staging, and publication unions them into the table ([lookup dependencies](#762-lookup-dependencies)) | Restored with the table; no separate step. The restore walk loads each module they name, since the restored code reads it ([§7.6.2](#762-lookup-dependencies), *A restore edge*); a module with no file is skipped. |
 
 The types crate defines lifecycle legality of a decoded table. The backend
 decoder maps only an instance-key mismatch from `validate_lifecycle` to
@@ -4353,10 +4732,19 @@ graph changes, even though the direct dependency's own source does not.
   - Validating recursively through other modules' current manifest entries is
     also unsound: a rebuilt `a` rewrites its own entry to match the new `b`.
 - **Edges.** A module's edges are:
-  - every import spec, including alias-only and null imports
-    (`spec/08-modules.md` §8.3.6–8.3.7), because qualified access still reads
-    the target;
-  - every re-export target;
+  - every import spec whose names list loads, and every re-export whose
+    names list loads, resolved through the module's spec resolver. **A
+    name-less import or export is no edge** (revised 2026-12-16, S130, on
+    `qa`'s grade-C defect: [S130 band §18](s130-src-defects.md#18-a-null-import-is-no-dependency-of-the-record)).
+    Language §8.3.7 says a null import "does not trigger module loading or
+    resolution", so a module compiled with one read nothing of its target.
+    What it does read through it, a qualified reference by an alias-only
+    spec, is recorded where it is read: as a callee module or a lookup
+    dependency below. The earlier text kept every null and alias-only
+    target "because qualified access still reads the target", which
+    predates lookup dependencies, and the record then waited forever on a
+    module the session never loads. `names_load` (`src/imports.rs`) is the
+    one test, as for reference edges;
   - every declared child;
   - the prelude, when the module's prelude-fallback bit is set;
   - every callee module: the storage home of each callable M's bindings
@@ -4388,10 +4776,17 @@ graph changes, even though the direct dependency's own source does not.
   edges.
   Define the edge set once (Principle 7). The fallback bit has one
   structural rule, which the restore environment and the record builder
-  share. Two kinds of module are excluded:
+  share. Two kinds of module are not source edges:
   - `primitives` and `macros`, which are compiler-owned and keyed by the build
     identity and compiler fingerprint;
-  - platform modules (see *Known gaps* below).
+  - platform modules, which the record keys by the interface the session
+    loaded instead of a source hash
+    ([§7.6.6](#766-platform-members-act-1139)).
+
+  A module that declares a child also holds one member that is not an
+  edge: the fingerprint of its child classification
+  ([§7.6.7](#767-child-classification-members-row-mp-1); designed S130,
+  not built).
 
   The edges are read from a module's table. Only the nice worker writes a
   record ([§7.7](#77-one-generation-beside-an-entry-act-1083)), and its
@@ -4453,12 +4848,14 @@ graph changes, even though the direct dependency's own source does not.
   build identity already invalidates every older `.meta` and discards the
   manifest.
 - **Known gaps.** Each open gap below can serve a stale artefact silently.
+  Gap 5 is closed and keeps its number.
   - **Status.** Gap 1's correction is committed at `56e4d2e1` and reviewed,
     and QA judged the evidence adequate on 2026-09-26 (§7.6.2). Its
-    empty-publication defect, LD-9, is corrected and reviewed in the uncommitted tree (§7.6.2.1). No user ruling accepts gaps 2–6; their disposition is
+    empty-publication defect, LD-9, is corrected and reviewed in the uncommitted tree (§7.6.2.1). No user ruling accepts gaps 2–4 or 6; their disposition is
     open (§16.0). QA's evidence plan
-    lists gaps 4 and 5 as unallocated accepted residuals. This design does not
-    accept them on the user's behalf.
+    lists gap 4 as an unallocated accepted residual. This design does not
+    accept it on the user's behalf.
+  - **Gap 5** was closed in S130 (§7.6.6), on the user's ruling Q-0006.
   - **Gap 7 (C-A)** is the only user ruling.
 
   The gaps:
@@ -4485,9 +4882,9 @@ graph changes, even though the direct dependency's own source does not.
      hash can then match a record written against the edited file while the
      live module is still the older version. Falsifier: in the REPL, edit
      `b.cl` without reloading it, then `/import` a cached `a`.
-  5. **Platform signatures.** A platform DLL's manifest signatures change
-     without a `.cl` edit. Falsifier: rebuild a DLL with one changed signature
-     and check whether a cached importer restores.
+  5. **Platform signatures: closed.** A platform library's interface that
+     changes without a `.cl` edit makes each importer's record miss
+     ([§7.6.6](#766-platform-members-act-1139)).
   6. **Absent prelude.** A module cached while no prelude resolved records no
      prelude member, so adding a prelude later does not invalidate it. A
      prelude name that collides with an explicit import makes bare use
@@ -4557,7 +4954,8 @@ Evidence and limits: [F1 acceptance](../../tests/plan/s122-evidence-delta.md#f1-
   - Explicit edges, their restore walks and the null-import rule for import
     specs.
   - The validated record is never used as the restore list: it is the
-    staleness key, and it holds null-import targets that §8.3.7 never loads.
+    staleness key. Since S130 it holds no null-import target, which §8.3.7
+    never loads (§7.6, *Edges*).
   - The builder's settlement, deferral and prelude rules (Principle 26).
   - The manifest and `.meta.json` shapes. This correction changed neither;
     lookup dependencies later add one `.meta.json` field (§7.6.2).
@@ -4686,11 +5084,14 @@ producer, consumers and lifecycle within them.
     [load drive §5](s127-module-load-drive.md#5-lookup-dependencies-and-failure-records-row-ac-1)). Recording is unfiltered
     apart from the types recorder's own-module rule, so a clause body records
     the compiler-owned `macros`; the filter belongs to the consumer.
-  - **Not a load, link or restore edge.** The restore walk, the object load
-    and `--link` ignore lookup dependencies (§7.1, §7.5). A warm `--link`
-    therefore omits a lookup-only module's object, while a fresh one includes
-    it because the fresh compile loaded it. Nothing binds that object, so the
-    difference is not observable.
+  - **A restore edge, and no other load edge.** Since S130 the restore walk
+    loads each module that a restored table's look-ups name, as a fresh compile
+    would have. It was ignored until then, on the claim that no difference could
+    be seen. A constructor is compiled in place, so a type's home named by a
+    path is recorded as a look-up alone, and each cached start failed with
+    "keying drift" ([S130 defects §39](s130-src-defects.md#39-a-start-from-the-cache-loads-everything-a-restored-module-reads-pr3), LK1).
+    The object load and `--link` add no edge of their own: they take the
+    modules that the session holds.
   - **Not a redefinition blocker.** Blocking-dependent detection still reads
     `callees` only.
 - **Table lifecycle.** Census of 2026-09-26 (production `src/`):
@@ -4708,12 +5109,11 @@ producer, consumers and lifecycle within them.
     The second is the refusal of an undeclared rebuild
     ([load drive §2.1](s127-module-load-drive.md#21-the-readiness-condition)).
     It drops only the table and keeps the module held and watched.
-  - A table starts in one of three ways:
-    - empty, at first fresh registration, followed by a full compile;
+  - A table starts in one of two ways:
+    - empty, at first fresh registration, the entry's included, followed by a
+      full compile;
     - decoded by a cache restore, carrying the persisted set of the compile
       that wrote it;
-    - decoded by the REPL entry-slot preload, followed by a full compile from
-      source.
   - A reload recompiles every form onto the existing table (`Replace`
     preserves slots). A REPL turn compiles its forms onto it. Both union into
     the set.
@@ -4723,12 +5123,11 @@ producer, consumers and lifecycle within them.
     - within a session no set shrinks. A qualified reference dropped by
       redefinition or reload stays recorded;
     - a stale member costs misses only. It heals once a session misses the
-      module's entry and compiles it onto a new empty table. The preload runs
-      only on a valid entry, so it skips that session.
+      module's entry and compiles it onto a new empty table.
 - **Rewritten restored modules.** A restored module's set can name a module
-  this session never loaded, because restore loads no lookup dependency. If
-  the module is rewritten, its record reaches that member and stays
-  unsettled.
+  this session never loaded, if that member has no file now: restore loads
+  every other one (§39 of the S130 defects). If the module is rewritten, its
+  record reaches that member and stays unsettled.
   - Rewrites include a REPL turn, the quit-time final persist and a
     dependent re-check.
   - The entry is deferred, then dropped. The earlier entry remains
@@ -4741,10 +5140,8 @@ producer, consumers and lifecycle within them.
     are unchanged, and the earlier entry was validated this session. It
     restores the rewritten artefact, which adds only session-local expression
     wrappers.
-  - A module compiled on an empty table never reaches this state, because a
-    qualified lookup answers only from a loaded table. A preloaded entry
-    module reaches it only through a stale member, and the outcomes above
-    apply.
+  - A module compiled on an empty table, the entry included, never reaches
+    this state, because a qualified lookup answers only from a loaded table.
   - **Accepted cost.** A defining turn in a restored module with a
     lookup-only member forces one rebuild of that module next session. No
     object is loaded to avoid it.
@@ -4817,8 +5214,10 @@ producer, consumers and lifecycle within them.
   - *Recording at recognition directly into the live table.* It would record
     from unsettled state. It would also write the table the recogniser is
     reading.
-  - *Loading lookup dependencies on restore.* Validity needs only their
-    hashes (the user's 2026-09-26 direction).
+  - *Loading lookup dependencies on restore, for validity.* Validity needs
+    only their hashes (the user's 2026-09-26 direction), and it still reads
+    no more. They are loaded since S130 for another reason: the restored
+    module's code reads them (§39 of the S130 defects).
   - *Settling an unloaded member from the module's own earlier record.* This
     keeps a hit after a defining turn. It needs the earlier record retained
     past the source refresh, plus a second settlement rule. Build it only if
@@ -4925,10 +5324,9 @@ source hash together with a fingerprint of its authored slot layout.
 - **Authored slot layout.** The map from each codegen target of the member's
   table to its slot index, excluding minted instances (`minted_from:
   Some(_)`) and the synthetic `__expr`. This is the set another module's
-  object can embed. The exclusion is the same ground on which the entry
-  preload releases those slots
-  ([session transaction §8.2](session-transaction.md#82-faithful-writes),
-  "Why a release is safe"): one ground, two readers. Retired slots are not
+  object can embed: an instance is minted in the module that demands it
+  ([monomorphisation §3.7](../typecheck/monomorphisation.md#37-cross-module-body-recheck-scoping)),
+  and no other module refers to `__expr`. Retired slots are not
   part of it; only live assignments are.
 - **Writing.** The record builder keys each walked member, fresh or restored,
   by its stashed source hash and the layout of its live table when the entry
@@ -4937,8 +5335,9 @@ source hash together with a fingerprint of its authored slot layout.
   (as today) and the layout of the version the session will link the
   importer against:
   1. the member's live table, when the session holds one: a terminal table,
-     a restored table, the entry after its slot preload, or the table of a
-     load still in flight;
+     a restored table, or the table of a load still in flight, which matches
+     nothing. The entry is such a load while a dotted entry's ancestors load
+     ([S130 band §29](s130-src-defects.md#the-preload-goes));
   2. otherwise the authored layout of the member's stored `.meta`, when
      the member's own restore verdict is that it restores from that
      `.meta` ([§7.6.5](#765-a-regenerated-modules-key-r-meta-span), *A
@@ -5142,8 +5541,9 @@ decoded `.meta` table and a session table answer alike.
 1. **The restore walk.** `walk_restored_module` registers each reference
    edge of the decoded table in place of its three loops over imports,
    re-export targets and callee modules, and then enrols declared children
-   as today. The added targets are session-installed, and
-   `register_cached_dependency` returns at once for them. Registration order
+   as today. Since S130 it also walks the prelude, when the module receives
+   it, and the modules its look-ups name; `register_cached_dependency` loads
+   each as any other, and skips one with no file (§39 of the S130 defects). Registration order
    becomes the set's order. A miss registers without blocking, so the order
    changes no result. That is asserted; the restore rows and REPRO-1081's
    routes are its falsifiers.
@@ -5549,8 +5949,114 @@ shift maps the old spans onto the new text.
   and every importer's member key (`build_dependency_record`). No plain
   hash for the module escapes until a read replaces the key.
 - **A read restores the plain key.** A load, reload, `/mod` recompile or
-  entry recompile records the plain hash it read, as today
-  (`record_source_hash`). Only a read makes positions the file's.
+  entry recompile records the plain hash of the text it compiled
+  (`record_source_hash`), after an inline body is cut from it. Only a read
+  makes positions the file's.
+  *Census, by reading, 2026-12-22.* Each path that compiles a module from a
+  file, or gives it a table that is not its file's:
+
+  | Path | Records |
+  |---|---|
+  | The entry at startup (`register_module_with_source`) | the text it compiled |
+  | A dependency, a child, a prelude, a cycle's fresh load (`register_dep`) | the text it compiled |
+  | A cache restore | the hash it was validated against |
+  | A reload, its dependents, and `/mod`'s recompile (`rebuild_from_file`) | the text it compiled |
+  | A session's write of the file | a regeneration key |
+  | `rebuild_empty`, and a table its file did not receive | divergence: nothing is stored |
+  | A module that waits | nothing, and no pass runs for it |
+
+  The first two and the reload record through one function,
+  `SharedState::record_read_source`. Until 2026-12-23 the reload recorded
+  nothing, so the earlier hash stayed beside the new object, and a file put
+  back to its earlier text answered with the later one (RH1;
+  [S130 source defects §35](s130-src-defects.md), row 6p). A rebuild from a
+  kept text is keyed by that text's hash. A reload that fails leaves the stored
+  entry as it was, hash and object. No schema step is needed for
+  the wrong entries: schema 50 has not been committed (the last commit has
+  44), so it discards every entry a committed compiler wrote. A cache that an
+  uncommitted build wrote at 50 can still hold one, and is to be deleted. If
+  a commit takes 50 without this repair, the repair steps it to 51.
+- **An entry leaves the disk before the files it names are replaced**
+  (built 2026-12-23; S130 source defects §35, point 10, row 6q).
+  *The fault.* The manifest was written once, by `flush_manifest`, when a
+  session ends or a batch run drains its object work. A session ended by a
+  signal had already replaced a module's `.meta` and `.o`, and the manifest
+  on disk still paired the module with the earlier text. Shown by a run with
+  a hangup: a cached start answered 4 over a file with 3.
+  *The rule.* On disk, an entry names only files that its own pass wrote.
+  `commit_meta`, the one place that begins to replace a module's files, does
+  this first (`CacheState::retire_entry`), under the lock it already holds:
+  1. if the manifest on disk may name the module, it is written again without
+     it, by the existing `write_manifest`. A failed write stops the pass, and
+     the earlier files and entry stand;
+  2. the entry is removed from the manifest in memory;
+  3. the `.o` is removed, the `.meta` written and the `.o` published, as today.
+
+  The entry returns to memory when the pass records it, and to disk at the
+  flush. Step 2 also stops a flush in the middle of a pass, or after a pass
+  that stopped, from writing the earlier entry back.
+  `CacheState` gains one field, the names the manifest on disk holds: read at
+  the start, set at each write, empty when there is no manifest, and "unknown"
+  when one was discarded for another compiler or polarity, so that one is
+  written over too. The write
+  in step 1 also leaves out every module the session compiled from source and
+  has not flushed, so modules reloaded together mostly share one write, and it
+  marks the manifest to be flushed. Leaving out too much costs a compile and is
+  never wrong.
+
+  | The process ends | On disk |
+  |---|---|
+  | before step 1's rename | the earlier entry, `.meta` and `.o`: right |
+  | after it, at any point before the flush | no entry: the module is compiled from its file |
+  | before the flush's rename | the same |
+  | after it | the new entry with its own files: right |
+
+  Each file is written beside its target, flushed and renamed, so no reader
+  sees part of one. *Structural* for the end of the process, since every
+  replacement goes through `commit_meta`. For a power loss it is *asserted*: it
+  needs the file system to keep the order of renames in one directory tree.
+  *Cost.* At most one manifest write for each module the manifest on disk
+  names, once until the next flush; a module reloaded again costs nothing.
+  **Every start compiles its entry module again,** so every cached start removes
+  the entry's own entry and writes the manifest twice, where it wrote it once.
+  This section first said that a start that compiles nothing pays nothing; no
+  such start exists. Measured by `dev`, with the repair and without: 55 ms and
+  48 on a one-line program, 140 and 108 in another set of runs, and 2.73 s and
+  2.67 on the exemplar. `sprint` accepts this for S130, since it removes a
+  silent wrong value. After a signal,
+  the modules that session compiled, and their importers, are compiled again
+  at the next start.
+  *Schema.* No persisted shape changes. Entries that earlier builds paired
+  wrongly are discarded by 50 while it is uncommitted, under the condition
+  above for RH1.
+  *Not taken:* removing the whole manifest at a session's first write is one
+  line, but each closed terminal would then compile the whole project again.
+
+  *A cheaper form, for later (proposed, not built).* An entry need not leave
+  the disk when the pass would write **the same entry**: the same source hash
+  **and** the same dependency record.
+  - *The text alone is not safe.* `user.cl` is unchanged and `lib.cl` goes from 3
+    to 4. `user`'s object is compiled again against 4, beside an entry that
+    says `lib` at 3. Put `lib.cl` back after a signal, and that entry
+    validates with an object made from 4: this fault again.
+  - *The text and the record are safe, by reading.* The record holds the key of
+    every module in the closure, slot layout and platforms included, and the
+    manifest's global keys are this compiler's. So the new files are made from
+    what the entry names, which is all that any restore relies on. If the
+    process ends in the middle of the pass, the entry stands beside an old
+    `.meta` or a new one with no `.o`, which is a miss, or beside a whole
+    new pair, which is right. A typed turn's key is a regeneration key and never
+    matches, so its entry leaves the disk as now.
+  - *How.* The pass builds its record before `commit_meta`, outside the cache's
+    lock, which the record's builder takes. If the record is unsettled or
+    differs, the entry leaves as now. If the pass records an entry equal to
+    the one in memory, the manifest is not marked to be flushed. A cached start
+    then writes no manifest at all, one fewer than before this repair.
+  - *Size:* 30 to 40 lines in `src/`; no schema step and no backend change.
+    *Rows it needs:* the program above ended by a signal, 3 (plant: the text
+    compared alone); a start over an unchanged project leaves the manifest's
+    bytes and its modification time (plant: always removed); a record unsettled when
+    the pass begins, so the entry leaves.
 - **Faithful writes continue.** The `.o` and `.meta` are still written from
   the live table after every definition turn, so slot numbers persist
   ([session transaction §8.2](session-transaction.md#82-faithful-writes);
@@ -5561,8 +6067,8 @@ shift maps the old spans onto the new text.
   missed and compiled from its file. That compile writes a read-built entry
   only in a session that drains its object work: a run whose `main`
   returns, whatever its exit code, a `--link`, or a REPL at exit. A `--run`
-  refused at the batch gates returns before the manifest flush and writes
-  nothing, so each refused run compiles the module again. The first
+  refused at the batch gates returns before the manifest flush and records no
+  entry, so each refused run compiles the module again. The first
   draining session writes the entry, and the run after it hits
   ([S126 evidence §26.7](../../tests/plan/s126-evidence-delta.md#267-addendum-the-warm-hit-clause-the-importer-evidence-and-reviews-finding-2026-12-02),
   the warm-hit clause).
@@ -5614,7 +6120,7 @@ against a member's stored `.meta` only when that `.meta` will be restored.
   through the current-key source. A prediction for a member and its own
   restore therefore cannot disagree on any gate the verdict holds. Every
   validity reader inherits the rule: the dependency handlers, the index
-  worker, the nice worker's generation check and the entry slot preload.
+  worker and the nice worker's generation check.
   *Grade:* structural for the gates the verdict holds, since the prediction
   and the restore are one function, and pinned at the session tier by
   test 5's invariant. The residual below is asserted with a named
@@ -5685,33 +6191,8 @@ against a member's stored `.meta` only when that `.meta` will be restored.
     records `m`. The hot run misses `m` and locates at `m.cl:3:1`,
     `66..72`. After the settling session, the warm run hits `m` and locates
     the same.
-- **The entry slot preload inherits the rule.** An entry whose record
-  names a member written by a regeneration, such as a module defined into
-  through `/mod` in the previous REPL session, is no longer preloaded. The
-  entry is then compiled with fresh numbering. That is the cache-invalid
-  path, which renumbers and yields no wrong value
-  ([ownership inference §5.6](../arch/ownership-inference.md), fact (ii)).
-  A regenerated entry whose members were not regenerated is still
-  preloaded, as test 4 below requires.
-  - *Potential extension:* the preload asks only for the entry's own key and
-    stored layout, since it recompiles the entry from source and links
-    nothing against the members' stored layouts. *Trigger:* a requirement
-    for slot stability across restarts, or a measured cost from the lost
-    preload.
-- **The entry slot preload accepts it.** The preload
-  (`preload_entry_slot_assignments`) accepts the current hash in either form.
-  It keeps the persisted slots and recompiles the entry from source over the
-  decoded table. That recompile records every form's declaration and written
-  origin again. Regeneration round-trips every definition (REPL §15.4
-  rule 1), so no decoded position survives. This keeps the REPL's slot
-  stability across restarts.
-  - *Grade:* asserted with a named falsifier, plus a module test.
-  - *Measured on one case* (`design`, 2026-12-02, binary at the working tree):
-    the R-META-SPAN fixture run with `m.cl` as the entry after the REPL
-    rewrite. The preload loaded and the refusal located at `m.cl:3:1`,
-    `66..72`, which is the rewritten file's position.
-  - *Falsifier:* a preloaded entry whose table, after its recompile, holds
-    a span that is not a position in the file.
+- **No start reads the entry's stored table.** The entry is compiled from its file into an
+  empty table. A preload that kept its slots is deleted ([S130 band §29](s130-src-defects.md#the-preload-goes)).
 - **Other validity readers.** The index worker and the nice worker's
   generation check validate against the plain hash, and they treat the key
   as stale. Each then takes its uncached path. That is conservative, and
@@ -5729,8 +6210,7 @@ against a member's stored `.meta` only when that `.meta` will be restored.
   producer of positions beside the read path (Principle 7), and it would
   cost a compile at every turn.
 - *Retire the module's files at the write, which is the divergence path.*
-  The `.meta` would be gone after every REPL definition. The entry would lose
-  its slot preload, and the arch facts that REPL definitions persist would no
+  The `.meta` would be gone after every REPL definition. The arch facts that REPL definitions persist would no
   longer hold. Green cells pin those facts, for example
   `tests/repl_persist_redefine.rs::persist_abi_change_redefinition_restart_runs_correctly_from_cache`.
 - *Keep the startup hash.* A later save that restores the original text
@@ -5826,11 +6306,9 @@ which accepted them.
    - a read recorded after it (`record_source_hash`) restores the plain key;
    - a member keyed by a regeneration key does not match its plain current
      key.
-4. `a_regenerated_entry_preloads_its_slots_and_relocates_from_its_file`,
-   in `persistence_tests.rs`, the preload leg. Session 2 registers `m` as
-   the entry. The preload ran: `bad`'s slot equals the slot in session 1's
-   `.meta`. `written_origin("bad")` is the rewritten span. It was red at the
-   step that introduced the key before the preload accepted it.
+4. `a_regenerated_entry_is_numbered_afresh_and_relocates_from_its_file`, in `persistence_tests.rs`: a regenerated entry is compiled from its
+   file with fresh slots, and `written_origin("bad")` is the rewritten span. Before
+   row MN1's repair this test asserted that the stored slots were kept.
 5. `an_importer_recorded_before_a_regeneration_is_not_restored_over_a_fresh_member`,
    in `persistence_tests.rs`: condition 33 at the session tier.
    - *Fixture:* `m.cl` holds `(defn a [] 10)` and `(defn f [] 20)`; `w.cl`
@@ -5842,7 +6320,7 @@ which accepted them.
      Drain the objects, then shut down.
    - *Session B (REPL, entry `m`):* `/mod w`, `(import [q [qf]])`, then
      `/mod m` and `(defn f [] 20)`. Drain the objects, then shut down.
-     *Preconditions:* the entry preload ran for `m`; `m.cl` is
+     *Preconditions:* `m.cl` is
      byte-identical before and after the definition; `q`'s `.meta` exists;
      and `q`'s manifest entry records `m`.
    - *Session C (batch):* `batch_registering(root, "p")`.
@@ -5871,6 +6349,100 @@ which accepted them.
    - `a` and `b` import each other and both entries are valid: each is
      `Valid`, and the query terminates. With `b`'s entry under a
      regeneration key, `a` is `Stale`.
+
+#### 7.6.6 Platform members (ACT-1139)
+
+**Status: built in S130 Wave 3c** (`src/cache/dependency_record.rs`,
+`src/platform.rs`). The mechanism and the evidence are in
+[the S130 band §7](s130-src-defects.md#7-a-rebuilt-platform-invalidates-its-importers-act-1139).
+Private to `src/`: `check_manifest` and the record's map of opaque strings
+are unchanged. It changed what a stored record means, so the backend's
+`CACHE_SCHEMA_VERSION` stepped with the wave.
+
+**The fault.** An importer's object calls a platform effect through
+`__cranelisp_got_platform_<name>` at the effect's manifest index, and its
+typecheck fixed the effect's signature and scheduling class
+([platform interface §5.1](../arch/platform-interface.md#51-the-exported-got--the-dlls-facts)).
+While the record excluded platform modules, a library rebuilt with an effect
+moved, retyped or reclassified, and no `.cl` edit, left the importer's
+entry valid. Only a dependency restores; the entry module is always built
+from source. The exposed objects are therefore exactly the non-entry
+modules that call a platform.
+
+**Why the gate does not.** The layout-hash gate
+([io integration §2.5](io-integration.md#25-layout-hash-gate)) compares the
+library's embedded schema with one the host regenerates from the library's
+own signatures and the current type modules. It binds the library to its
+type modules. It reads no cached object, and the schema it hashes is the
+closure of the types the signatures name, so it does not change when an
+effect moves slot, takes another scalar type or changes scheduling class.
+A fresh gate on the entry's `platform` form therefore says nothing about
+an importer compiled against the earlier library.
+
+**The rule.** A platform is a member of every record whose module reaches it,
+keyed by the interface the session loaded.
+
+- **The interface key.** A fingerprint of every fact the load stages into
+  the `platform.<name>` table, effect by effect in manifest order: name,
+  slot, signature text, scheduling class, poll shape, docstring and
+  parameter names. It is computed once, when the load stages the table,
+  and published with the table in the one retain step
+  ([io integration §2.4](io-integration.md#24-registration-checked-aside-published-with-the-library)).
+  A published platform table therefore always has its key. The key's form
+  cannot equal a source member's key.
+- **The platform's own edges.** The modules its signatures name. They join
+  the closure as ordinary source members, so a type-module edit invalidates
+  an importer that reached the type only through the platform.
+- **Writing.** The builder keys a platform member by the key the session
+  published for it. A record that names a platform the session never
+  published is unsettled and not written (Principle 26). An inherited
+  member keeps the key its restored record holds.
+- **Validating.** A platform member's current key is the key of the
+  platform the session holds now, never a read of the library on disk.
+  None is a miss. A platform the entry has not yet declared when the
+  importer is validated is therefore a miss, and the importer builds
+  fresh, as it would cold (Principle 11).
+- **A platform is recognised by its namespace.** No source module is named
+  `platform` (user ruling, Q-0065), so a path under `platform.` is always a
+  platform's. The builder and the edge sets test that prefix, and a platform
+  has no file, no ancestor and no reload. The refusal that makes this true is
+  [the S130 band §19](s130-src-defects.md#19-no-source-module-is-named-platform-q-0065).
+
+*Grade.* Structural for the key's coverage: the binary stages a platform
+effect from one projection of its descriptor, and the fingerprint
+destructures that projection without a rest pattern, so a staged fact
+added later does not compile until it is placed in the key. Measured by
+`rebuilt_platform_with_reordered_effects_rebuilds_its_importer_run`
+(`tests/cache.rs`). *Falsifier:* a warm run that restores a
+non-entry importer after its platform's interface changed.
+
+**Gaps it does not close.** A platform reloaded at the REPL with a changed
+interface rekeys records written after the reload, including those of
+importers compiled before it: gap 3's class. The `--link` archive is
+resolved apart from the library (io integration §2.2), and a skew between
+them is the linked start's check, not the record's.
+
+#### 7.6.7 Child-classification members (row MP-1)
+
+**Withdrawn 2026-12-14 under the ruling "D": the record gains no member for
+row MP-1.** The heading is kept for the anchor other documents cite.
+
+- **No fact is needed.** A written path has one meaning. The module it names
+  is already a member of the record, as an import edge, a reference edge, or
+  a declared child's full path. A top-level module that appears later
+  changes no accepted module's meaning, so no validity rule changes.
+- **The schema step stays.** `CACHE_SCHEMA_VERSION` +1, because accepted
+  programs change meaning: a cached module holds the bindings its imports
+  made, so one compiled under the short name would restore a child where its
+  source now names a top-level module. The step discards every such cache,
+  and no restore code reads an old binding. It rides a step the wave already
+  takes ([S130 review §4](../../sprints/s130-architecture-review.md#4-persistence-and-abi)).
+- **Evidence.** No public input writes a cache under the earlier schema, so
+  no cell can present one. `qa`'s cell C9 holds the parity of a restored and
+  a fresh module: a module restored from a cache written under the new
+  schema answers as the same module compiled fresh. The step itself, that the
+  version moves and an old cache is discarded, is `review`'s to read in the
+  change-set; it carries no cell.
 
 ### 7.7 One generation beside an entry (ACT-1083)
 
@@ -6190,21 +6762,22 @@ as the refusal's location states.
        |---|---|
        | Re-registration (`scheduler.rs`) | Its pass's `typecheck_done_locked`; never if the pass fails |
        | `displace_table` in the whole-file rebuild (`install_fresh_generation`) | The rebuild pass's `typecheck_done_locked`; never if the rebuild fails, which is the rule's "or nothing" |
-       | `displace_table` in `restart_entry_empty` | The empty pass's `typecheck_done_locked`, which closes, but the write must be nothing (below) |
+       | `displace_table` in `rebuild_empty` | The empty pass's `typecheck_done_locked`, which closes, but the write must be nothing (below) |
        | The startup entry's source hash (`lifecycle.rs`) | The entry's `typecheck_done_locked`; never if the entry fails |
+       | A reload's source hash (`lifecycle.rs`) | The rebuild pass's `typecheck_done_locked`; never if the rebuild fails |
        | A dependency load's source hash (`dependency.rs`) | That load's `typecheck_done_locked` or settled restoration; never if the load fails |
        | Regeneration's new hash (`lifecycle.rs`) | The `mark_object_stale` that follows it |
        | A live publication's open (`worker.rs`) | The end of that publication |
        | `drop_table` (`settle.rs`) | Never: the module leaves the session |
 
-       **`restart_entry_empty` must write nothing.** It gives an entry that
+       **`rebuild_empty` must write nothing.** It gives an entry that
        failed at startup an empty table and registers it again with empty
        source. Its pass reaches `TypecheckDone` and closes. The recorded
        hash is still that of the failing file, so the pass would persist an
        empty table as a valid hit for that source. The next session would
        then restore an empty entry instead of reporting the failure. That
        is ACT-1127's class, derived from source and not reproduced. The
-       existing carrier fixes it: `restart_entry_empty` calls
+       existing carrier fixes it: `rebuild_empty` calls
        `ObjectCache::record_divergence` for the entry when it opens. That
        makes `write_meta` return `MetaWrite::Diverged`, so nothing is
        written until a regeneration or reload brings the table and the file
@@ -6230,7 +6803,7 @@ as the refusal's location states.
        - **The mutations that require it.** Each changes a module's table or
          its recorded hash:
          - `displace_table(&OpenGeneration)`, from `install_fresh_generation`
-           and `restart_entry_empty`;
+           and `rebuild_empty`;
          - `drop_table`'s removal, which goes through
            `remove_table(OpenGeneration)`;
          - the live publication's write, where `publish_under_guard` takes
@@ -6318,7 +6891,10 @@ as the refusal's location states.
            registration first, so only the owner of a module's current
            registration publishes, and so closes, it. Any other opener's
            publication ends unpublished, and its `restore` closes nothing,
-           because the generation was already open when it opened.
+           because the generation was already open when it opened. A load
+           claimant cannot open one after the hold either: the hold waits
+           out an open claim and no claim is won after it (§7.1, rule 5,
+           S130).
 
            The mutation assert therefore checks what the safety needs: that
            the module's generation is open (`object_closed_gen !=
@@ -6336,9 +6912,9 @@ as the refusal's location states.
            `serde(skip)`;
          - a callable's docstring.
 
-         Their edits are `save::apply_preamble_edit` and
-         `set_plain_callable_docstring` in `agent/pull.rs`, which run
-         before `regenerate_backing_file` opens. An outstanding claim could
+         Both edits are made by the session's `save_document_edit` since
+         S130, inside its own bracket. When this was found, they ran before
+         `regenerate_backing_file` opened. An outstanding claim could
          therefore persist the edited table under the old source hash. If
          regeneration is then skipped, for example because the session is
          locked and `regenerate_backing_file` returns early, the next
@@ -6620,11 +7196,10 @@ to the entry module.
 
 **Flow.** `/mod` adds no resolver and no loader of its own:
 
-1. **Resolve.** Read `<name>` from the current module through the one
-   bare-module-name resolver (`imports::DeclaredChildren`, §6.9), built from
-   the current module's declared children. A declared submodule `M.name`
-   therefore wins over a root module `name` (spec §8.11.2.1); a dotted name is
-   absolute.
+1. **Name.** The typed `<name>` starts at the top level, subject to the
+   current module's explicit aliases. Under the ruling "D" no resolver reads
+   it as a child of the current module
+   ([§8.5.2](#852-the-module-argument-of-exports-and-doc)).
 2. **Loaded.** If the session holds a table for the resolved module, switch
    to it. A cache-installed generation is first recompiled from source
    ([session persistence §2.4.5](session-persistence.md#245-editing-a-cache-installed-module)).
@@ -6686,7 +7261,8 @@ unchanged.
   current module and the set of tables unchanged.
 - On an unloaded file-backed module it loads the file and switches; the
   module's definitions resolve.
-- A declared submodule wins over a root module of the same name.
+- A declared submodule's short name names the top-level module, not the
+  child (§8.5.2).
 - On a file that fails to compile it reports the error, stays put, leaves
   no table and leaves the module standing failed; the session-lock rows
   are [REPL lifecycle §1.3.2](repl-lifecycle.md#132-module-evidence-dev).
@@ -6695,6 +7271,90 @@ End to end: NAV-1, NAV-2 and the six NAV-3 fixture repairs
 ([navigation](../../tests/plan/s122-evidence-delta.md#mod-navigation-nav-1nav-3));
 `tests/repl_persist.rs::persist_mod_definition_keeps_dependency_source_failed_at_startup`
 stays green.
+
+#### 8.5.2 The module argument of `/exports` and `/doc`
+
+Status: **designed 2026-12-13, revised 2026-12-14 under the ruling "D", not
+built.** Private to `src/`.
+
+**Rule.** `/mod`, `/exports` and `/doc <module>` read a module name the way
+an import does: from the top level, with no implicit child shorthand
+([REPL §3.5, §3.9](../../repl/spec/03-slash-commands.md);
+[§17.5.1](../../repl/spec/17-embedded-agent.md)). `/doc q` not finding a
+declared child `user.q` is the rule; `user.q` reaches it. An explicit alias
+of the current module is a module name: with `(import [(user.q p) []])`,
+`/mod p` switches to `user.q` (REPL §3.9). Each command loads a module that
+is not yet loaded: §17.5.1 requires it for `/doc`, §3.5 recommends it for
+`/exports`, and §3.9 requires it for `/mod`.
+
+**Read in source (2026-12-13, re-read 2026-12-14), before Wave 3b built
+the step below.**
+
+- `handle_doc` tries the definition reading first. When no candidate
+  answers, it keys the tables by the typed name. A loaded module with no
+  preamble then answers "unknown symbol", although §17.5.1 requires a
+  no-preamble line that differs from "not found".
+- `handle_exports` went through a lifecycle lookup that tried the current
+  module's child first, and read only loaded tables (§6.9.1).
+- `/mod` went through its own resolver construction (§6.9.1).
+- Neither `/doc` nor `/exports` loads anything, and both take `&self`.
+
+**One step for the module argument.** It answers a loaded module or the
+report to print.
+
+1. **Name the module.** Read the typed name through the alias walk a
+   qualified argument at the prompt already takes (`resolve_symbol_arg`'s
+   `substitute_module_alias` over the current module). A name led by no
+   alias is its own full path. §6.9.1 deleted the two earlier readers, so
+   this walk is the only reading (`module_argument`, as built). The walk
+   reads `super` (row MP-1d), so the commands need no step of their own
+   (§6.9.2). When the walk answers no module (`super` in a top-level
+   module), report `Module 'super' not found` at once: steps 2 to 4 do not
+   run, and no file is consulted.
+2. **Loaded:** answer the module.
+3. **No file** (`pipeline::resolve_module_file`): report
+   `Module '<name>' not found`.
+4. **Load** through `load_module_by_reference`, `/mod`'s drive, wait and
+   settle (§8.5.1 step 4). The wait ends at in-memory completion, so the
+   module's public names and its preamble are present.
+
+**Failure.** `/mod` keeps its outcome: no switch, and the failed load's
+record, which locks the session (REPL §3.9, §14.5). `/doc` and `/exports`
+take a code turn's outcome
+([load drive §2.3](s127-module-load-drive.md#23-a-failed-ancestor-fails-the-attempt),
+the route table): report, discard what the load registered, record nothing,
+and leave the session unlocked. Appendix D S130-Q11 confirms that REPL §14.5
+names neither command as a lock trigger. Both handlers become `&mut self`
+for the load.
+
+**`/doc`'s order is unchanged.** The definition reading comes first, and the
+module step runs only when no candidate answers (§17.5.1, *Ambiguity note*).
+A module with no preamble prints the no-preamble line, which differs from
+"not found". A preamble that is present but empty prints as present.
+
+**Module evidence (`dev`)**, beside the handlers in `src/repl`:
+
+- `/doc q` and `/exports q` with a declared child `user.q` and no top-level
+  `q` report `Module 'q' not found`. `/doc user.q` and `/exports user.q`
+  answer the child (C15, restated).
+- `/doc q` and `/exports q` with a top-level `q` and a declared `user.q`
+  answer the top-level module.
+- `/mod q` with a declared child switches to a top-level `q`, or reports it
+  not found. `/mod user.q` switches to the child.
+- `/doc` and `/exports` on an unloaded file-backed module load it and answer
+  it (C19). A file that fails reports the failure, leaves no table and leaves
+  the session unlocked.
+- `/doc` on a loaded module with no preamble prints the no-preamble line.
+- A definition and a module of one name: `/doc` answers the definition.
+- In `a.b`, `super` names `a` to all three commands. In a top-level module,
+  `super` reports `Module 'super' not found`, also with a top-level
+  `super.cl` on disk, and nothing loads (the session's module set is
+  unchanged). `/source super/f` in a top-level module reports the same
+  error through `resolve_symbol_arg`.
+- An import alias `p` → `user.q` is the module `user.q` to all three
+  commands, and `p.r` names `user.q.r`. This inverts
+  `tests/repl_lifecycle.rs::mod_import_alias_neg_not_a_module_name`, which is
+  `qa`'s and `test`'s.
 
 ### 8.6 Live redefinition — guarded publication and slot versioning
 
@@ -6721,112 +7381,124 @@ cures it relies on are in **`s102-defect-wave.md`**.
 
 ## 9. Error formatting (Decisions 39 + 42)
 
-`Sess::format_error(&self, err: &CranelispError) -> String` is the integration-layer formatter. It resolves `ErrorLocation` against the current mode and chooses a display strategy:
+Every stage's failure reaches the user as a `CranelispError`, whose
+`Display` gives the category, the position and the message. There is one
+rendering in every mode (Principle 11): the REPL prints it through
+`style::error_line`, the watcher notice and the startup report embed it, and
+batch modes add a `file:line:col: error:` prefix in `main.rs::format_error`.
 
-| Available | Strategy |
-|---|---|
-| `ctx` (inline snippet) populated | Use it directly — parser path is self-contained |
-| `fq` populated + introspection enabled | Look up `shared.introspection[fq].source`; slice using `line_col` for inline rich display |
-| Neither (production batch) | `file:line:col: error: message` style |
-
-REPL display path AND production batch CLI display path call this — one formatter, mode-conditional input. Cited principle: P11 (single pipeline — error formatting is one path with mode-conditional input, not separate REPL vs production).
-
-**Error variants formatted**:
-- `CranelispError::Parse` / `Reader` / `Expansion` / `Type` / `Codegen` — go through the `ErrorLocation` resolution path above.
-- `CranelispError::Platform(PlatformError)` — per Decision 42, post-FIXME 0104. Each variant carries `ErrorLocation`. `format_error` adds a `Platform(PlatformError)` arm using the same mode-conditional source-resolution path. The `(platform "name")` form's span flows into the `location` field at the load call site.
-- `CompilationError` (from backend, post-FIXME 0100 Phase 2) — variants like `SymbolNotCompilable` carry `ErrorLocation`; same path.
-
-`Warning` carries the same `ErrorLocation` shape; `Sess::format_warning` (or the same formatter, type-dispatched) handles the warning case uniformly. Cited principles: P5 (testability — error structure is permissive data, formatter is policy layer; both independently testable), P7 (single formatter).
+- **The position.** As built, `Display` prints the internal byte span, and
+  `format_error` reads the file again to derive line and column. REPL §5.1
+  requires Unicode scalar values. [S130 band §17](s130-src-defects.md#17-a-presented-span-counts-unicode-scalar-values-q-0062-b)
+  is the design: an error carries its presented position from where its text
+  is in hand, and presentation converts nothing. It is not built.
+- **`PlatformError`** carries an `ErrorLocation` in every variant. The
+  `(platform "name")` form's span is set where the library is loaded.
+- **`CompilationError`** (backend) never reaches the formatter itself. The
+  binary's one codegen conversion (§9.1) turns it into a `CranelispError`
+  with the subject already presented.
+- **`Warning`** carries a byte span that no presentation prints.
 
 ### 9.1 The compiler-stage SUBJECT is presented, never carried — RULING (S119, FIXME 0915 item 4)
 
 `/qa` split FIXME 0915 (S118 P6 close): items 1–3 (the doubled located prefix,
-`user/user/…`, and the `0..0` span) are backend frame-composition defects; item 4
-— **the subject presentation** — is int's, and this is its ruling.
+`user/user/…`, and the `0..0` span) were backend frame-composition defects,
+closed by the backend's Rules 1–3
+([release contract §7.2.1](../backend/non-concrete-release-contract.md)).
+Item 4, **the subject presentation**, is int's, and this is its ruling.
 
-Two spellings reach the user that never should
+Two kinds of noun reach the user that never should
 (`repl/spec/05-error-presentation.md` §5.5):
 
 | Seen | What the user wrote |
 |---|---|
-| `codegen failed for user/__expr: …` | the expression they just typed |
-| `codegen failed for user/user/then$primitives/IO$Int+primitives/IO$Int: …` | `then` |
+| `codegen failed for __expr in user: …` | the expression they just typed |
+| `codegen failed for` an instance key, an overload arm's or a macro clause's generated label | the definition they wrote (`then`) |
 
-**Ruled: int rewrites the SUBJECT at the display boundary; the carrier is never
-touched.** This is Decision 39 applied unchanged — coordinates and identities
-travel as data, formatting happens downstream in int — and it is why the fix is
-not "stop naming the instance in the error". The `Symbol` backend put in
-`CompilationError::CodegenFailed` is **correct data**: it is the compilation unit
-that failed, it is what a `/clif`/`/disasm` probe takes, and it is what a future
-cache or attribution reader keys on. Only its *rendering to a human* is wrong.
+**Ruled: the binary presents the subject; the backend carries it as data.**
+This is Decision 39: coordinates and identities travel as data, and int
+formats them. The backend's `CodegenFailed` carries the failing
+`CallableTarget` it was given (row CE-1,
+[interfaces](../arch/interfaces.md)). That target is correct data: it is the
+compilation unit that failed and what a `/clif` or `/disasm` probe reaches.
+Only its rendering to a human is the binary's.
 
-Three normative statements:
+Four normative statements:
 
-1. **One subject-presentation function, in `format_error`'s neighbourhood, and
-   nowhere else.** It maps a compilation subject to the name the user would
-   write: `__expr` → the entered form (or the neutral phrase "this expression"
-   when no form text is available); a monomorphised instance
-   `f$T1+T2` → its base `f`; an already-qualified symbol → itself, not
-   re-composed. **It is a presentation projection, not a resolver** — it must
-   never look a name up, and it must never become a second home for the
-   `$`-mangling scheme. The mangle's canonical home is backend/types; int reads
-   the projection inverse only (the `bare_member_name` precedent,
-   `dotted-ctor-canonical-keys.md` §10.4).
-2. **It applies at `Sess::format_error`, once, for every error variant that
-   carries a compilation subject** — not at the `CompilationError` `Display`
-   (that is backend's and is items 1–3), and not per-command. §9's table already
-   makes `format_error` the single mode-conditional formatter for REPL and batch
-   alike; a per-site rewrite would be the `display-envelope-mirror` class.
+1. **One presentation, in one function, and nowhere else.** The binary's
+   codegen conversion takes a `CompilationError` and the symbol tables the
+   failed compile ran against, and returns the `CranelispError`. It maps the
+   target to the name the user would write:
+   - the entered-form wrapper (the binding the binary itself names,
+     `SYNTHETIC_EXPR_WRAPPER`, in the turn's module) → "this expression",
+     with the error's location pointing at the form;
+   - an overload arm or a macro clause → its owning declaration;
+   - a binding whose table entry is a monomorphised instance → its template's
+     owner, read by `CallableArm::template_owner()`;
+   - any other binding → itself, as qualified, never re-composed.
+
+   **It is a projection, not a resolver.** It never resolves a spelling and
+   never re-derives a key or a mangle. Its one table read is admissible on
+   `arch`'s four conditions
+   ([S130 review §3.4](../../sprints/s130-architecture-review.md#34-row-ce-1-the-codegen-subject)):
+   1. the key is the error's own `CallableTarget`, through
+      `SymbolTable::callable_target`; no key is built from text;
+   2. the tables are the ones the failed compile ran against: a failed turn
+      discards its staged tables, so the read happens in the conversion and
+      cannot wait for the formatter;
+   3. a missing entry, or an arm that is not an instance, presents the
+      target's own owner; no fallback parses;
+   4. statement 3's labelled secondary comes from the same target.
+
+   `ModuleFailed` has a module as its only subject, which the user can act on,
+   so it is converted without a table read. `SymbolNotCompilable` is
+   `/disasm`'s refusal, which discards it; were it converted, it takes the
+   same rules.
+2. **It applies once per error, in the conversion, at every compile site.**
+   All six sites that receive a `CompilationError` call it: the prepared
+   turn's codegen (`worker::compile_and_publish_prepared`), the trace
+   recompile (`trace_recompile::compile_from_view`), the object pass
+   (`session_v4/nice_worker::emit_object`), the two platform release units
+   (`exe::write_release_object`, `platform/releases::register_releases`) and
+   the test-only `worker::inline_jit_codegen_for_names`. The object pass
+   records the converted error's rendering as its stop cause. The two release
+   sites keep the `platform` form's span as the location; they replace only
+   the location, never the text. The formatter (§9) then renders the result as
+   any other `CranelispError`; a per-command rewrite would be the
+   `display-envelope-mirror` class.
 3. **Presentation must not erase the investigative handle.** Where the internal
-   subject is the only way to reach the failing artifact (`/clif`, `/disasm`),
-   the projection may render the user-facing name and keep the internal spelling
-   available in the same diagnostic — but as a *labelled* secondary, never as the
-   headline noun. The self-documenting-REPL principle is that the diagnostic's
-   central noun must be actionable at the prompt; `then` is, `user/then$…` is not.
+   identity is the only way to reach the failing artifact (`/clif`,
+   `/disasm`), the conversion may keep it in the same diagnostic as a
+   *labelled* secondary, never as the headline noun. For an instance that is
+   the instance's own table key. The self-documenting-REPL principle is that
+   the diagnostic's central noun is actionable at the prompt.
+4. **The conversion is the only renderer of a codegen failure.**
+   `CompilationError` has no `Display` and no outward conversion (row CE-1),
+   so a site that skips the projection does not compile. The conversion writes
+   Rule 3's sentence over the presented subject (subject once, module as a
+   separate noun) and leaves the location as data, so the `CodegenError`'s
+   own rendering adds Rule 1's one located prefix.
 
-**As built, read at `26fbee2f`: statement 2 has no carrier at the seam it
-names.** No subject projection is in source.
+**Read in source at `cacc2f7a`: none of this is built.** Three sites convert
+through the backend's `From` impl and three render through
+`CompilationError`'s `Display`, so an `__expr` or an instance key is still
+the rendered noun. The earlier note here declined re-composing the message
+in the binary as a second renderer of the backend's text. Under row CE-1 the
+backend has no renderer, so that objection no longer applies. It is not
+built in S130: the user carried FIXME 0915 on 2026-12-13 (Q-0007 B), and its
+trigger, a user-visible codegen message whose subject is `__expr` or a
+compiled instance's key, schedules the build. The design is retained: a
+backend step then the binary's in one change-set, with the mechanism and its
+cells in
+[S130 band §8](s130-src-defects.md#8-the-codegen-subject-row-ce-1-fixme-0915).
+Until then that message is the falsifier.
 
-- **The seams.** There is no `Sess::format_error`. Batch modes render
-  through `main.rs::format_error`, and the REPL through `style::error_line`
-  over the error's text. Both take a `CranelispError`.
-- **The subject arrives as text.** The JIT caller converts the backend's
-  `CompilationError` through the backend's outward conversion
-  (`.map_err(Into::into)` in `worker::compile_and_publish_prepared`). That
-  yields `CranelispError::CodegenError`, whose message is the backend's
-  rendering. The object pass formats the error into its stop cause. No
-  production site in `src/` names `CompilationError`.
-- **So a projection at `format_error` could only re-parse the backend's
-  text.** Statement 1 forbids that: it would make int a second home for the
-  `$` mangle and for the message the backend owns
-  ([release contract](../backend/non-concrete-release-contract.md) §7.2.1,
-  Rule 3).
-- **Row B15 changes nothing here.** The binary still reaches the type only
-  through that outward conversion, which gains `ModuleFailed`'s arm. That
-  variant's only subject is a module, which the user can already act on,
-  so it needs no projection. The two removed items have no consumer in
-  `src/`. B15 supplies no carrier for statement 2 either.
-- **What remains of the ruling.** The backend's Rule 3 now names the
-  subject once, which closed items 1 to 3's doubling. Item 4 is open: an
-  `__expr` or an instance key is still the rendered noun.
-- **Where statement 2 can be realised.** Decision 39 says the subject
-  travels as data and int formats it. That needs the codegen subject to
-  reach `format_error` as data, for example as a typed subject on the
-  `CranelispError` that the outward conversion produces. That is a public
-  change in types and the backend, so it is `arch`'s. Re-composing the
-  message in int from the `CompilationError` fields is not chosen, because
-  it would be a second renderer of the backend's text.
-- **State.** Carried, with no failing test. `qa` deferred the §5.5 frame
-  guard (*Sequencing*, below). The ruling stands as intent until `arch`
-  decides the carrier.
-
-**Sequencing.** Items 1–3 change the string int receives; item 4 changes how int
-renders the subject inside it. They are independent in mechanism but **the guard
-is shared**: every currently-reachable e2e trigger for this frame is FIXME 0907's
-refusal, so a guard authored against it dies when 0907 lands. `/qa` has deferred
-the §5.5 frame guard to be authored in the 0907/0903 fix window against whatever
-codegen-refusal trigger remains. Int's rider rides that guard; it does **not** get
-a private one keyed on 0907's message text.
+**Evidence.** The projection's cells are module cells at the conversion,
+which reach every target kind without a public trigger. The §5.5 e2e frame
+guard needs a codegen refusal a user can reach; FIXME 0907's refusal, which
+was the only one, is closed, and whether another exists is `qa`'s S130
+finding (review §6, item 2). The rider rides that guard if one exists; it
+gets no private guard keyed on a message's text.
 
 **Non-goal.** The `Bind`/`IO` undiscoverability the FIXME calls "the sharpest
 part" is 0907's (they are seeded by `src/bootstrap.rs`, which is why `Pure`
@@ -7031,6 +7703,22 @@ dispositions never executed, and on files since deleted.
 The S121 C6 visit delivered most of its bundles; these obligations remain open
 in source. Each owning filing stays the tracker; this list is the design intent.
 
+- **S130: the binary defect band (designed 2026-12-13; not built).**
+  Registration-gated writes and the rebuild's one-operation hold
+  (ACT-1132, ACT-1127; §7.1), one text per plan root (L-1), regeneration
+  from the turn's own record (L-7;
+  [session persistence §1.1](session-persistence.md#11-trigger)), the
+  removal of a declared child's short name and one module per alias-led
+  spec (row MP-1, ruling "D"; §6.9), the capacity diagnostic's
+  binary part, and the bootstrap's part of moving `Result` and `race` to
+  the library ([S130 band](s130-src-defects.md)), and the bootstrap's
+  seeded constructor views through the strict builder (row R18-1, band
+  §14). The capacity diagnostic's types and typecheck steps are row MC-1,
+  approved; the rest changes no inter-crate public API. The codegen
+  subject's projection (FIXME 0915; §9.1; public half row CE-1) is designed
+  in the band's §8 and not built in S130: the user carried it on its
+  trigger (Q-0007 B, 2026-12-13).
+
 - **S127: the module-load drive and the REPL's load-failure routes
   (designed 2026-12-05 to 2026-12-07; built in S127, `cc59af49`; checked
   against source 2026-12-12).** One part is open: the rebuild reads its
@@ -7074,8 +7762,7 @@ in source. Each owning filing stays the tracker; this list is the design intent.
 - **S126: R-META-SPAN, a regenerated module's key (designed 2026-12-02;
   the key is built in the uncommitted tree; condition 33's rule is not in
   source).** A regeneration write keys the module so that no wholesale
-  restore or importer accepts the REPL-written entry. The entry slot
-  preload still accepts it. An importer is keyed against a member's stored
+  restore or importer accepts the REPL-written entry. An importer is keyed against a member's stored
   `.meta` only when that member will itself restore
   ([§7.6.5](#765-a-regenerated-modules-key-r-meta-span)). `dev`(`src/`)
   builds module tests 5 and 6 there red first, then the rule. `test` revises
@@ -7300,7 +7987,7 @@ in source. Each owning filing stays the tracker; this list is the design intent.
     combinators, whose lowering is the backend's (`IoCombinator`). The
     backend's wrapper arm is the correction, and it needs nothing from int.
     - *A latent representation fault int owns, not part of the correction.*
-      `src/bootstrap.rs` installs `bind`, `race`, `select` and `sleep` as
+      `src/bootstrap.rs` installs `bind`, `select` and `sleep` (`race` was removed in S130) as
       host-promised callables, which claims a host symbol imported by name.
       None exists, because the backend lowers each one inline. Their
       truthful state is `Life::Inline`. If the backend keys its wrapper arm
@@ -7594,12 +8281,12 @@ in source. Each owning filing stays the tracker; this list is the design intent.
   printer unit row that fails before the deletion — a hand-built
   `(:Int 42)`-shaped list with a colon-spelled head symbol takes no
   type-annotation span — plus colour-off identity and colour-on span rows.
-- **Import-alias key mint.** The one import-alias writer,
-  `src/imports.rs::install_import_alias`, still keys through the private
-  `alias_key` helper. The key value equals
-  `cranelisp_types::module_alias_key`'s, but the private mint must delete so the
-  one types-owned mint is the only key source (§12.1 reject 4). It deletes in
-  the S124 D3 change-set, which adds the second alias writer (§6.13).
+- **Import-alias key mint: closed.** The private `alias_key` helper is gone, and
+  `cranelisp_types::module_alias_key` is the only key source (§12.1 reject 4).
+  Since S130 an alias is checked and written apart: `src/imports.rs`'s
+  `check_import_alias` and `check_export_mount` build the key and answer the entry,
+  and it is written only once every module of the form is loaded and checked
+  ([S130 band §24](s130-src-defects.md#24-a-refused-import-of-several-modules-keeps-its-first-half-im2)).
 - **Located platform-signature refusal.** A manifest signature whose checked
   type retains a free type variable is refused structurally:
   `SymbolTable::install_platform` requires a concrete type, and
@@ -7654,9 +8341,9 @@ in source. Each owning filing stays the tracker; this list is the design intent.
     - Open residuals: §7.1's fresh-dependency residual and the five
       *load before execution* exclusions, including *Claim and
       re-registration* (review FA-1, QA intake).
-  - **Unaccepted gaps 2–6** (version conflict, write-time stash, same-session
-    disk edit, platform signatures, absent prelude). These need a disposition
-    through `sprint`.
+  - **Unaccepted gaps 2–4 and 6** (version conflict, write-time stash,
+    same-session disk edit, absent prelude). These need a disposition
+    through `sprint`. Gap 5 (platform signatures) is closed (§7.6.6).
   - **Deferred-entry drop (review F2).** A deferred entry is retried before the
     flush, so a child that imports `super` is recorded once its parent
     settles. An entry still unsettled then is not written; an earlier entry
@@ -7669,8 +8356,7 @@ in source. Each owning filing stays the tracker; this list is the design intent.
     ([index-worker isolation §3.3](index-worker-isolation.md#33-the-cache-channel)),
     which retires this gap with it.
   - **Behaviour change and unmeasured points.** A changed recorded dependency
-    now also skips the REPL entry-slot preload, so the module gets fresh
-    numbering. Restore-time closure hashing and the trait-home reverse
+    is a miss. Restore-time closure hashing and the trait-home reverse
     dependency are unmeasured.
   - **`dev` cleanup (review F5, F6).** `introduce_module` is an uncalled
     cache-install path that skips validity. Two compiler-owned module lists

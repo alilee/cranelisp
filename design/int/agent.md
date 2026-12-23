@@ -623,17 +623,25 @@ A stub scripted broken-then-fixed drives the loop deterministically; see §11.
 
 ### 17.1 The preamble write path
 
-`save::apply_preamble_edit` sets the module's `module_preamble` field directly
-and the session regenerates the backing file. Section 0 of the regenerated
-source re-emits the field byte-stably (`design/int/session-persistence.md`
-§1.3). The agent supplies stripped prose; `/doc <module>` reads the same field.
+A document edit changes its own block of the module's file and no other byte.
+It writes the file first and then the session's field, so "recorded" is
+printed only after a write that succeeded. A refusal says why and changes
+neither ([S130 defects §22.2](s130-src-defects.md#222-step-1-a-document-edit);
+built and accepted). The session's `save_document_edit` is the one path,
+for a preamble and for a docstring. The agent supplies stripped prose;
+`/doc <module>` reads the same field.
+
+Only the current module's preamble can be recorded. Any other target, loaded
+or not, is refused before anything is shown or asked
+([S130 defects §20.7](s130-src-defects.md#207-the-agents-preamble-edit-and-a-checked-list-of-table-makers);
+built, not yet accepted). The user switches module with `/mod`, and the agent is to do only what a user can.
 
 ### 17.2 The consultative gate
 
 `set-preamble <module> <text>` and `set-doc <symbol> <text>` route to
 `run_document_edit`. It renders the exact canonical `;;` block or docstring it
-proposes, asks the consultative question, and on accept applies the edit and
-regenerates. `apply_docstring_edit` sets the live docstring, which regeneration
+proposes, asks the consultative question, and on accept makes the edit
+(§17.1). `apply_docstring_edit` sets the live docstring, which a later save
 treats as authoritative (`design/int/session-persistence.md` §11.3a). The tool
 name is the discriminator between the Build confirm gate and this gate; no
 content sniffing is involved. A missing target is refused, not reported as

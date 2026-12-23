@@ -91,7 +91,8 @@ fn bare_ctor_as_map_io_function_run_and_link() {
 #[test]
 fn bare_ctor_through_race_map_io_run_and_link() {
     assert_run_and_link(
-        "(defn my-map-io [f io] (bind io (fn [x] (primitives/pure (f x)))))\n\
+        "(defn race [a b] (primitives/select [a b]))\n\
+         (defn my-map-io [f io] (bind io (fn [x] (primitives/pure (f x)))))\n\
          (defn opt-or [o d] (match o [(Some x) x None d]))\n\
          (defn main []\n\
          \x20 (bind (race (my-map-io Some (primitives/pure 6))\n\

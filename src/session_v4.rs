@@ -60,11 +60,12 @@ impl From<cranelisp_types::CranelispError> for BatchError {
 // `session_v4::X` paths used by main.rs / eval.rs / repl.rs / worker.rs /
 // cluster.rs / platform.rs.
 pub(crate) use self::types::{
-    AuthoredPosition, BuiltIdentity, DefinitionOrigin, EntryKey, FailedModule, FailureCause,
-    ImplIdentities, ImplRecordMatch, MacroCall, TurnDefinitions, UndeclaredAncestor,
-    compile_thread, dedup_platform_names_preserving_order, definition_identity, file_display_name,
-    impl_identity, intrinsic_type_from_name, is_comment_only, match_impl_record, parens_balanced,
-    resolve_priority_worker_count,
+    Asked, AuthoredPosition, BuiltIdentity, Declarations, DeclaredChild, DefinitionOrigin,
+    EntryKey, FailedModule, FailureCause, HeldText, ImplIdentities, ImplRecordMatch, MacroCall,
+    SavedText, TurnDefinitions, TurnRecord, UndeclaredAncestor, UnsavedText, compile_thread,
+    dedup_platform_names_preserving_order, definition_identity, file_display_name, impl_identity,
+    intrinsic_type_from_name, is_comment_only, match_impl_record, parens_balanced,
+    resolve_priority_worker_count, unsaved_display_name,
 };
 pub use self::types::{
     CommandResult, EvalResult, Introspection, RunMode, SessionSettings, StartupRecovery,
@@ -331,6 +332,9 @@ pub struct SharedState {
     /// retain step, cleared by the settle in the readiness step before
     /// compiled code next runs (`design/int/io-integration.md` §2.7).
     pub(crate) owed_platform_releases: crate::platform::releases::OwedPlatformReleases,
+    /// The interface key of every platform the session holds, published by
+    /// its retain step with its table (`design/int/s130-src-defects.md` §7.1).
+    pub(crate) platform_interfaces: crate::platform::PlatformInterfaces,
     /// Per-symbol introspection data, **REPL-only** (D1/D1b). `Some(map)` only
     /// under `RunMode::Repl`; `None` in `--run`/`--link` — the store does not
     /// exist in batch (it is not merely unpopulated). The compile pipeline reads
@@ -413,12 +417,12 @@ pub struct SharedState {
     /// unpublished (`design/int/s117-conformance-recovery.md` §2.4.1). Empty
     /// for a state not held behind an `Arc`.
     pub(crate) this: std::sync::Weak<SharedState>,
-    /// Impl-shell rollbacks deferred because the trait home's table was held
-    /// when their owner dropped, in the order to roll back. Drained where no
-    /// compile is in flight (`design/int/s117-conformance-recovery.md`
-    /// §2.4.1).
-    pub(crate) pending_shell_rollbacks:
-        Mutex<Vec<cranelisp_types::StagedImplShell<crate::code::Code>>>,
+    /// The trait homes with which an impl-shell rollback was parked because
+    /// the home's table was held when its owner dropped (row SH-2): a hint
+    /// for the drain sites, visited where no compile is in flight. The
+    /// parked rollback itself lives in the home's registry
+    /// (`design/int/s117-conformance-recovery.md` §2.4.1).
+    pub(crate) parked_shell_homes: Mutex<std::collections::BTreeSet<ModuleFullPath>>,
     // Sprint 58 Step 5a (Decision 33): `module_structures` was a parallel
     // store for `(import …)`/`(export …)`/`(platform …)`/`(mod …)` decls in
     // source order. Those are now fields on `SymbolTable` itself
@@ -467,6 +471,41 @@ pub struct CompilerSession {
     /// when it is non-empty ([`Self::is_locked`]); no lock flag is stored.
     /// Session state only, so a restart compiles the saved source afresh.
     pub(crate) failed_modules: BTreeMap<ModuleFullPath, FailedModule>,
+    /// What the current or last eval turn installed (`TurnRecord`).
+    pub(crate) turn_record: TurnRecord,
+    /// The save error the last turn owes the prompt
+    /// ([`CompilerSession::take_save_error`]).
+    pub(crate) save_error: Option<String>,
+    /// The notices of the reload a typed inline `mod` ran, printed at the
+    /// turn's poll point (`design/int/s130-src-defects.md` §35, step 3).
+    pub(crate) turn_notices: Vec<String>,
+    /// The children whose bodies the turn's inline `mod` forms wrote.
+    pub(crate) typed_children: std::collections::BTreeSet<ModuleFullPath>,
+    /// The failed loads of those children, recorded at the turn's end.
+    pub(crate) typed_failed_loads: Vec<crate::scheduler::ResetModule>,
+    /// The input of the turn being evaluated, which its errors' spans count
+    /// from.
+    pub(crate) turn_text: std::sync::Arc<crate::source_text::SourceText>,
+    /// The reload plan's saved text per root, made by its declaration phase
+    /// and moved into the root's rebuild (`SavedText`).
+    pub(crate) saved_texts: HashMap<ModuleFullPath, SavedText>,
+
+    /// The source of each module that has no file and whose rebuild has not
+    /// yet succeeded (`UnsavedText`). It outlives a plan: the module's table is
+    /// empty while it fails or waits, so nothing else holds its definitions.
+    pub(crate) unsaved_texts: HashMap<ModuleFullPath, UnsavedText>,
+
+    /// Each module's held text and what it owes its file
+    /// (`design/int/s130-src-defects.md` §32).
+    pub(crate) held_texts: BTreeMap<ModuleFullPath, HeldText>,
+    /// Each failed module's requests, as its last attempt's search recorded
+    /// them, each with every place its module would be read from, so that a
+    /// file's appearance tries the asker again. No folder is watched for one
+    /// (REPL §14.1).
+    pub(crate) asked_files:
+        BTreeMap<ModuleFullPath, Vec<(crate::scheduler::MissingRequest, Vec<PathBuf>)>>,
+    /// The step after a turn has run this turn.
+    pub(crate) files_settled: bool,
 
     /// Each module's established reference while its whole-file rebuilds keep
     /// failing: the table the first failing rebuild displaced
@@ -607,4 +646,47 @@ mod list_classification_tests;
 mod persistence_tests;
 
 #[cfg(test)]
+mod error_position_tests;
+
+#[cfg(test)]
+mod reserved_module_tests;
+
+#[cfg(test)]
+mod entry_claim_tests;
+
+#[cfg(test)]
+mod refused_load_tests;
+
+#[cfg(test)]
 mod authored_record_tests;
+
+#[cfg(all(test, unix))]
+mod unsaved_reload_tests;
+
+#[cfg(test)]
+pub(crate) mod cached_start_tests;
+#[cfg(test)]
+mod parent_record_tests;
+
+#[cfg(all(test, unix))]
+mod save_error_tests;
+
+#[cfg(all(test, unix))]
+pub(crate) mod inline_file_tests;
+
+#[cfg(all(test, unix))]
+mod kept_text_tests;
+#[cfg(all(test, unix))]
+mod restored_reads_tests;
+
+#[cfg(all(test, unix))]
+mod refused_mod_tests;
+
+#[cfg(all(test, unix))]
+mod typed_mod_tests;
+
+#[cfg(test)]
+mod own_module_macro_tests;
+
+#[cfg(all(test, unix))]
+mod patched_save_tests;

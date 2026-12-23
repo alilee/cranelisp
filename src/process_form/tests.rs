@@ -357,11 +357,16 @@ fn recognize_captures_unloaded_fq_macro_module() {
         macro_lookup_dependencies: Default::default(),
         recognised_macros: Default::default(),
         waiter: None,
+        expansion_ids: &mut Default::default(),
     };
 
     // `mac` is not loaded — recognising an FQ head `mac/twice` captures it.
     let r = resolver
-        .recognize("mac/twice", Span::SYNTHETIC)
+        .recognize(
+            "mac/twice",
+            &cranelisp_types::ReferenceScope::Enclosing,
+            Span::SYNTHETIC,
+        )
         .expect("recognition does not hard-error on an unloaded FQ module");
     assert!(r.is_none(), "aborted walk treats the head as a non-macro");
     assert_eq!(
@@ -398,10 +403,15 @@ fn recognize_bare_head_is_not_fq_block() {
         macro_lookup_dependencies: Default::default(),
         recognised_macros: Default::default(),
         waiter: None,
+        expansion_ids: &mut Default::default(),
     };
 
     let r = resolver
-        .recognize("plain-fn", Span::SYNTHETIC)
+        .recognize(
+            "plain-fn",
+            &cranelisp_types::ReferenceScope::Enclosing,
+            Span::SYNTHETIC,
+        )
         .expect("bare unresolved head is Ok(None)");
     assert!(r.is_none());
     assert_eq!(
@@ -415,8 +425,7 @@ fn recognize_bare_head_is_not_fq_block() {
 // reference. The FQ-autoload pre-scan in `recognize` must NOT split it on
 // `/` and treat `:primitives` as an unloaded module: doing so registers a
 // bogus `:primitives` block dep and contaminates resolution (the field type
-// then fails with `unknown type 'primitives' (from module '')`). The sibling
-// `qualify_expanded_sexp` already guards this with a `starts_with(':')` skip.
+// then fails with `unknown type 'primitives' (from module '')`).
 #[test]
 fn recognize_skips_colon_prefixed_type_annotation() {
     use crate::expander::MacroResolver;
@@ -442,12 +451,17 @@ fn recognize_skips_colon_prefixed_type_annotation() {
         macro_lookup_dependencies: Default::default(),
         recognised_macros: Default::default(),
         waiter: None,
+        expansion_ids: &mut Default::default(),
     };
 
     // The FQ type annotation `:primitives/Int` must NOT be mis-split into a
     // `:primitives` block dep — it is a type leaf, not a value reference.
     let r = resolver
-        .recognize(":primitives/Int", Span::SYNTHETIC)
+        .recognize(
+            ":primitives/Int",
+            &cranelisp_types::ReferenceScope::Enclosing,
+            Span::SYNTHETIC,
+        )
         .expect("a `:`-prefixed annotation is Ok(None), not a hard error");
     assert!(r.is_none(), "a type annotation is never a macro head");
     assert_eq!(
@@ -458,7 +472,11 @@ fn recognize_skips_colon_prefixed_type_annotation() {
 
     // A bare `:Int` annotation (no `/`) is likewise inert.
     let r = resolver
-        .recognize(":Int", Span::SYNTHETIC)
+        .recognize(
+            ":Int",
+            &cranelisp_types::ReferenceScope::Enclosing,
+            Span::SYNTHETIC,
+        )
         .expect("a bare `:`-prefixed annotation is Ok(None)");
     assert!(r.is_none());
     assert_eq!(resolver.blocked_on_fq_module, None);
@@ -504,7 +522,7 @@ mod clause_reach {
             table.imports = imports
                 .iter()
                 .map(|target| ImportSpec {
-                    module_path: m(target),
+                    module: cranelisp_types::ModuleReference::Path(m(target)),
                     alias: None,
                     names: ImportNames::Glob,
                     span: Span::SYNTHETIC,
@@ -579,9 +597,14 @@ mod clause_reach {
                 macro_lookup_dependencies: Default::default(),
                 recognised_macros: Default::default(),
                 waiter: None,
+                expansion_ids: &mut Default::default(),
             };
             let answer = resolver
-                .recognize("c/tm", Span::SYNTHETIC)
+                .recognize(
+                    "c/tm",
+                    &cranelisp_types::ReferenceScope::Enclosing,
+                    Span::SYNTHETIC,
+                )
                 .map_err(|error| error.to_string());
             let _ = tx.send(answer);
         });
@@ -819,203 +842,7 @@ fn layout_hash_empty_host_hash_accepts() {
     ));
 }
 
-// spec: spec/08-modules.md §8.2.2 — parent-file rewrite (FIXME 0217). The
-// self-locating splice re-parses the CURRENT source, finds the live inline
-// `(mod child form…)` form, and replaces it with a bare `(mod child)`,
-// preserving surrounding forms + whitespace + comments.
-#[test]
-fn splice_inline_mod_rewrites_to_bare_reference() {
-    let source = "(mod child (defn helper [] 7))\n(defn main [] 0)\n";
-    let rewritten = splice_inline_mod_to_bare(source, "child")
-        .expect("an inline (mod child …) form MUST be rewritten to bare");
-    assert_eq!(
-        rewritten, "(mod child)\n(defn main [] 0)\n",
-        "the inline body MUST be spliced out, surrounding forms/whitespace \
-             preserved (spec §8.2.2 step 2)",
-    );
-}
-
-// spec: spec/08-modules.md §8.2.2 — idempotence. Re-running over a file
-// whose form is ALREADY the bare `(mod child)` reference MUST NOT rewrite
-// (returns None — no spurious mtime bump on reload of an extracted file).
-#[test]
-fn splice_inline_mod_is_idempotent_on_bare_reference() {
-    let source = "(mod child)\n(defn main [] 0)\n";
-    assert!(
-        splice_inline_mod_to_bare(source, "child").is_none(),
-        "an already-bare (mod child) reference MUST NOT be rewritten \
-             (idempotence — spec §8.2.2 step 2)",
-    );
-}
-
-// spec: spec/08-modules.md §8.2.2 — FIXME 0336 regression. The defect: the
-// S78 cluster retry-from-top re-runs Pass-0 and invokes the parent rewrite a
-// SECOND time. The old splice trusted the original-parse `decl.span` (e.g.
-// 0..30 over the 96-byte file); against the already-rewritten 77-byte file,
-// that stale range no longer addresses the `(mod child)` form, so the
-// idempotence guard MISSED and the splice overwrote the wrong range,
-// truncating the surrounding `main` form. The self-locating splice re-parses
-// the CURRENT content each call, so the second call finds NO inline form
-// (only a bare `(mod child)`) and is a no-op — the file stays valid.
-//
-// This test pins the exact seam: call the splice TWICE, feeding the output of
-// the first call (the already-rewritten content) into the second, simulating
-// the cluster-retry double-invocation. The second call MUST be a no-op and
-// MUST NOT corrupt the file.
-#[test]
-fn splice_inline_mod_double_invocation_is_idempotent_no_corruption() {
-    let original = "(import [primitives [pure]])\n\
-                        (mod child (defn helper [] 7))\n\
-                        (defn main [] (pure (child/helper)))\n";
-
-    // First call: the live inline form is located and spliced to bare.
-    let after_first = splice_inline_mod_to_bare(original, "child")
-        .expect("first call MUST rewrite the inline (mod child …) form");
-    assert_eq!(
-        after_first,
-        "(import [primitives [pure]])\n\
-             (mod child)\n\
-             (defn main [] (pure (child/helper)))\n",
-        "first rewrite splices out the inline body, preserving `main` intact",
-    );
-
-    // Second call (the cluster-retry re-invocation) against the ALREADY-
-    // rewritten content. The self-locating splice finds no inline form, so
-    // this is a no-op — the file is NOT corrupted (the 0336 defect).
-    assert!(
-        splice_inline_mod_to_bare(&after_first, "child").is_none(),
-        "the second (cluster-retry) call MUST be a no-op — re-locating in \
-             the current content finds only the bare (mod child), never the \
-             stale original span (FIXME 0336)",
-    );
-
-    // The parent file content is unchanged after the second call — `main` is
-    // fully preserved, the file still parses.
-    assert!(
-        cranelisp_frontend::parse(&after_first).is_ok(),
-        "the rewritten parent MUST still parse after the double invocation",
-    );
-}
-
-// spec: spec/08-modules.md §8.2.2 — multiple inline mods in one file. Each
-// named submodule's rewrite locates ITS OWN form; rewriting one leaves the
-// others' inline bodies intact for their own extraction pass.
-#[test]
-fn splice_inline_mod_handles_multiple_inline_mods() {
-    let source = "(mod a (defn fa [] 1))\n(mod b (defn fb [] 2))\n(defn main [] 0)\n";
-    let after_a = splice_inline_mod_to_bare(source, "a")
-        .expect("the inline (mod a …) form MUST be rewritten");
-    assert_eq!(
-        after_a, "(mod a)\n(mod b (defn fb [] 2))\n(defn main [] 0)\n",
-        "rewriting `a` leaves `b`'s inline body untouched",
-    );
-    let after_b = splice_inline_mod_to_bare(&after_a, "b")
-        .expect("the inline (mod b …) form MUST be rewritten");
-    assert_eq!(
-        after_b, "(mod a)\n(mod b)\n(defn main [] 0)\n",
-        "rewriting `b` afterward leaves the already-bare `a` untouched",
-    );
-    // Both bare now — further rewrites are no-ops.
-    assert!(splice_inline_mod_to_bare(&after_b, "a").is_none());
-    assert!(splice_inline_mod_to_bare(&after_b, "b").is_none());
-}
-
-// spec: spec/08-modules.md §8.2.2 — a source with no inline form for the
-// named submodule (or that does not parse) MUST leave the file untouched
-// rather than panicking or splicing at a bogus offset.
-#[test]
-fn splice_inline_mod_skips_when_no_inline_form() {
-    // Bare reference only — no inline body.
-    assert!(
-        splice_inline_mod_to_bare("(mod child)", "child").is_none(),
-        "a bare (mod child) reference is not an inline form — no-op",
-    );
-    // Inline form for a DIFFERENT submodule name — no-op for `child`.
-    assert!(
-        splice_inline_mod_to_bare("(mod other (defn f [] 0))", "child").is_none(),
-        "an inline form for a different submodule name MUST NOT match",
-    );
-    // Unparseable source — best-effort no-op, no panic.
-    assert!(
-        splice_inline_mod_to_bare("(mod child (defn", "child").is_none(),
-        "a source that does not parse MUST be a no-op (best-effort)",
-    );
-}
-
-// FIXME 0423 (path-resolution half): an inline `(mod …)` backing file MUST
-// be written next to the PARENT module's own on-disk file (lib-dir-relative
-// when the parent lives in a lib-dir), NEVER under the process CWD /
-// project root. Before the fix `write_inline_mod_to_disk` joined
-// `project_root` to the dotted module path, producing stray
-// `<cwd>/<module>/<name>.cl` trees outside the lib-dir. (The e2e guard is
-// tests/spec_08_modules.rs::inline_mod_test_extraction_writes_lib_dir_relative_not_cwd.)
-// spec: spec/08-modules.md §8.2.2 — extraction writes {parent_dir}/{stem}/{name}.cl
-#[test]
-fn write_inline_mod_resolves_lib_dir_relative_not_project_root() {
-    let project_root = tempfile::tempdir().expect("project root tmpdir");
-    let lib = tempfile::tempdir().expect("lib tmpdir");
-
-    // Parent module `accum` lives in the lib-dir (NOT the project root).
-    std::fs::write(lib.path().join("accum.cl"), "(defn double [x] x)\n").unwrap();
-
-    let body = cranelisp_frontend::parse("(defn check [x] x)").unwrap();
-    let lib_dirs = vec![lib.path().to_path_buf()];
-    write_inline_mod_to_disk(
-        &ModuleFullPath::from("accum"),
-        &cranelisp_types::ModuleName::from("test"),
-        &body,
-        project_root.path(),
-        &lib_dirs,
-    )
-    .expect("write inline mod");
-
-    // CORRECT: backing file next to parent in the lib-dir.
-    assert!(
-        lib.path().join("accum/test.cl").is_file(),
-        "backing file MUST be written lib-dir-relative at <lib>/accum/test.cl"
-    );
-    // NEGATIVE: no stray write under the project root (the 0423 symptom).
-    assert!(
-        !project_root.path().join("accum/test.cl").exists(),
-        "NO stray backing file may appear under the project root (CWD) — FIXME 0423"
-    );
-}
-
-// The "prefer recognizing an existing backing file" half (FIXME 0423 point
-// 2): if an extraction-stable backing file already exists, it is read, not
-// re-emitted (the call is a no-op that leaves the canonical copy intact).
-// spec: spec/08-modules.md §8.2.2
-#[test]
-fn write_inline_mod_prefers_existing_backing_file() {
-    let project_root = tempfile::tempdir().expect("project root tmpdir");
-    let lib = tempfile::tempdir().expect("lib tmpdir");
-    std::fs::write(lib.path().join("accum.cl"), "(defn double [x] x)\n").unwrap();
-
-    // A canonical backing file already exists.
-    std::fs::create_dir_all(lib.path().join("accum")).unwrap();
-    let backing = lib.path().join("accum/test.cl");
-    std::fs::write(&backing, "(defn canonical [] 7)\n").unwrap();
-
-    let body = cranelisp_frontend::parse("(defn regenerated [x] x)").unwrap();
-    let lib_dirs = vec![lib.path().to_path_buf()];
-    write_inline_mod_to_disk(
-        &ModuleFullPath::from("accum"),
-        &cranelisp_types::ModuleName::from("test"),
-        &body,
-        project_root.path(),
-        &lib_dirs,
-    )
-    .expect("write inline mod");
-
-    // Untouched — the canonical copy is recognized, not overwritten.
-    assert_eq!(
-        std::fs::read_to_string(&backing).unwrap(),
-        "(defn canonical [] 7)\n",
-        "an existing extraction-stable backing file MUST be preferred, not re-emitted"
-    );
-}
-
-/// Minimal `ModuleCompiler` for exercising `handle_mod`'s Pass-0 behaviour.
+/// Minimal `ModuleCompiler` for exercising Pass-0 behaviour.
 /// (Mirrors `worker::tests::mk_writer_test_ctx`, which is not visible here.)
 fn mk_mod_test_ctx<'a>(
     symbol_tables: &'a dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
@@ -1047,59 +874,9 @@ fn mk_mod_test_ctx<'a>(
     }
 }
 
-// FIXME 0342 — Pass-0 `handle_mod` MUST NOT register+block the submodule
-// for typecheck: it returns `Continue` (only the lightweight alias /
-// inline-write work happens in Pass 0). The submodule is driven AFTER
-// `finalize_cluster` commits the parent's symbols (so a `super` import of a
-// parent symbol resolves). This pins "no block during Pass-0".
-// spec: spec/08-modules.md §8.3.8
-#[test]
-fn handle_mod_pass0_returns_continue_no_block() {
-    let module = ModuleFullPath::from("user");
-    let symbol_tables: dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable> =
-        dashmap::DashMap::new();
-    symbol_tables.insert(
-        module.clone(),
-        crate::code::SessionSymbolTable::new_with_params(module.clone()),
-    );
-    let next_type_id = std::sync::atomic::AtomicU32::new(0);
-    let scheduler = CompileScheduler::new();
-    let typecheck_products = dashmap::DashMap::new();
-    let mut ctx = mk_mod_test_ctx(
-        &symbol_tables,
-        &next_type_id,
-        &scheduler,
-        &typecheck_products,
-        module.clone(),
-    );
-
-    // A bare `(mod test)` decl (no inline body — the inline-write path is
-    // skipped, so no FS access). Pass-0 handling MUST return `Continue` —
-    // it does NOT resolve the submodule file or block on its typecheck.
-    let decl = cranelisp_types::ModDecl {
-        name: "test".into(),
-        visibility: Visibility::Public,
-        inline_body: None,
-        span: Span::SYNTHETIC,
-    };
-    let action = handle_mod(&mut ctx, &module, &decl)
-        .expect("Pass-0 handle_mod must not error for a bare (mod test)");
-    assert!(
-        matches!(action, BlockAction::Continue),
-        "Pass-0 handle_mod MUST return Continue (defer submodule drive to \
-             post-finalize), got a Block",
-    );
-    // The submodule is NOT yet registered (drive is deferred).
-    assert!(
-        !symbol_tables.contains_key(&ModuleFullPath::from("user.test")),
-        "Pass-0 handle_mod MUST NOT register the submodule (deferred to \
-             drive_submodules after finalize)",
-    );
-}
-
 fn null_import_spec(target: &str, alias: Option<&str>) -> cranelisp_types::ImportSpec {
     cranelisp_types::ImportSpec {
-        module_path: ModuleFullPath::from(target),
+        module: cranelisp_types::ModuleReference::Path(ModuleFullPath::from(target)),
         alias: alias.map(cranelisp_types::ModuleName::from),
         names: cranelisp_types::ImportNames::None,
         span: Span::SYNTHETIC,
@@ -1126,7 +903,7 @@ fn run_null_import(spec: cranelisp_types::ImportSpec) -> ModuleAliasProbe {
         &typecheck_products,
         module.clone(),
     );
-    let declared = crate::imports::DeclaredChildren::of(&module, std::iter::empty());
+    let declared = crate::imports::SpecResolver::of(std::iter::empty(), &[], &[]);
     let action = handle_import(&mut ctx, &module, vec![spec], &declared)
         .expect("a name-less import must not attempt to load its target");
     ModuleAliasProbe {
@@ -1182,6 +959,7 @@ fn null_import_registers_no_alias_and_loads_nothing() {
 
 fn var(name: &str, start: u32, end: u32) -> Expr {
     Expr::Var {
+        scope: cranelisp_types::ReferenceScope::Enclosing,
         name: Symbol::from(name),
         span: Span::new(start, end),
         resolved_call: None,
@@ -1589,6 +1367,43 @@ fn reanchor_leaves_native_span_diagnostic_untouched() {
     );
 }
 
+// design/int/s130-src-defects.md §17.3 — an error whose position is fixed is
+// about another text, such as a failed dependency's, so it is returned
+// unchanged; the same error unfixed re-anchors at a fresh location that keeps
+// the definition's identity.
+#[test]
+fn reanchor_returns_an_error_with_a_fixed_position_unchanged() {
+    use cranelisp_types::{FQSymbol, Span, Symbol};
+    let origin = cranelisp_frontend::parse("(mkbad)").unwrap().remove(0);
+    let fq = FQSymbol {
+        module: ModuleFullPath::from("dep"),
+        symbol: Symbol::from("f"),
+    };
+    let error = || {
+        let mut location = ErrorLocation::from_span(Span::new(40, 47));
+        location.set_fq(Some(fq.clone()));
+        CranelispError::TypeError {
+            message: "undefined variable: missing".to_string(),
+            location,
+        }
+    };
+    let dep =
+        crate::source_text::SourceText::of_file(std::path::Path::new("/p/dep.cl"), "é".repeat(30));
+    let fixed = dep.located(error());
+    let text = fixed.to_string();
+    let kept = reanchor_expansion_diagnostic(fixed, origin.span(), &origin);
+    assert_eq!(kept.to_string(), text);
+    assert_eq!(
+        kept.location().file(),
+        Some(std::path::Path::new("/p/dep.cl"))
+    );
+
+    let moved = reanchor_expansion_diagnostic(error(), origin.span(), &origin);
+    assert_eq!(moved.span(), origin.span());
+    assert_eq!(moved.location().fq(), Some(&fq));
+    assert!(moved.location().line_col().is_none());
+}
+
 // FIXME 0650 §2.1 — the FINALIZE/typecheck application site. A synthetic-
 // located TYPECHECK error over a single-form `def`/`const` cluster re-anchors
 // to that origin form + appends `in expansion of` (a def/const typecheck
@@ -1689,7 +1504,13 @@ fn unexpanded(src: &str) -> OriginatedForm {
 /// A written form `src` whose expansion is `(defn <name> [] x)`, every node
 /// at its own synthetic span from `base`.
 fn expanded(src: &str, name: &str, base: u32) -> OriginatedForm {
-    let symbol = |text: &str, at: u32| Sexp::Symbol(text.to_string(), synthetic(at));
+    let symbol = |text: &str, at: u32| {
+        Sexp::Symbol(
+            text.to_string(),
+            synthetic(at),
+            cranelisp_types::ReferenceScope::Enclosing,
+        )
+    };
     OriginatedForm {
         expansion: None,
         authored: cranelisp_frontend::parse(src).unwrap().remove(0),
@@ -2065,7 +1886,7 @@ mod gap_verdict {
     use super::super::gap_hooks::GAP_DECIDED;
     use crate::scheduler::{LoadClaimAnswer, LoadRoute, ModuleLoadClaim};
     use crate::session_v4::{CompilerSession, RunMode, SessionSettings, SharedState};
-    use cranelisp_types::{CodegenBehaviour, CranelispError, ErrorLocation, ModuleFullPath, Sexp};
+    use cranelisp_types::{CodegenBehaviour, CranelispError, ErrorLocation, ModuleFullPath};
 
     /// Two priority workers: one may sit in the hook while the other
     /// publishes `d`.
@@ -2100,21 +1921,21 @@ mod gap_verdict {
     struct UnpublishedD {
         shared: &'static SharedState,
         claim: ModuleLoadClaim<'static>,
-        sexps: Arc<[Sexp]>,
+        source: crate::source_text::ReadSource,
     }
 
     fn unpublished_d(s: &CompilerSession, root: &Path) -> UnpublishedD {
         // Leaked so the claim can ride a `'static` hook.
         let shared: &'static SharedState = Box::leak(Box::new(Arc::clone(&s.shared)));
-        let LoadClaimAnswer::Won(claim) =
+        let LoadClaimAnswer::Won(mut claim) =
             shared.scheduler.claim_module_load(&d(), LoadRoute::Fresh)
         else {
             panic!("precondition: `d` is unregistered");
         };
         let file = root.join("d.cl");
-        let sexps = s
+        let source = s
             .with_eval_compiler(&ModuleFullPath::from("user"), |ctx| {
-                super::super::dependency::register_dep(ctx, None, &d(), &file, |e| {
+                super::super::dependency::register_dep(ctx, None, &d(), &file, &mut claim, |e| {
                     CranelispError::ModuleError {
                         message: e.to_string(),
                         location: ErrorLocation::unknown(),
@@ -2127,7 +1948,7 @@ mod gap_verdict {
         UnpublishedD {
             shared,
             claim,
-            sexps,
+            source,
         }
     }
 
@@ -2144,7 +1965,7 @@ mod gap_verdict {
             }
             count.fetch_add(1, Ordering::SeqCst);
             if let Some(fixture) = pending.take() {
-                fixture.claim.register_fresh(fixture.sexps, true);
+                fixture.claim.register_fresh(&fixture.source, true);
                 fixture
                     .shared
                     .scheduler
@@ -2282,6 +2103,91 @@ mod gap_verdict {
         assert!(!error.contains("has no member"), "{error}");
         s.shutdown();
     }
+
+    // spec: spec/08-modules.md §8.5.4 edge 4; design/int/int.md §6.3.2, type
+    // gap row 1 — a parameter annotation naming a type the present module
+    // `primitives` lacks is refused with edge 4's message, located at the
+    // parameter's signature.
+    #[test]
+    fn a_type_gap_on_a_present_module_names_the_member_at_the_parameter() {
+        let root = project(&[]);
+        let mut s = session(root.path());
+        let source = "(defn h [:primitives/Result x] x)";
+        let error = s
+            .eval(source)
+            .map(|_| ())
+            .expect_err("the annotation's type is absent");
+        let text = error.to_string();
+        assert!(
+            text.contains("module 'primitives' has no member 'Result'"),
+            "{text}"
+        );
+        let span = error.span();
+        let parameter = source.find('[').unwrap();
+        assert!(
+            span.start as usize <= parameter && parameter < span.end as usize,
+            "located at the parameter's signature: {span:?} in {source}"
+        );
+        s.shutdown();
+    }
+
+    // spec: §8.5.4 edge 4; §6.3.2 type gap row 2 — a type gap on a module
+    // present but not ready parks: published with the member, the retry
+    // compiles; published without it, the retry is refused with edge 4's
+    // message.
+    #[test]
+    fn a_type_gap_on_a_module_not_ready_parks_then_compiles_or_refuses() {
+        let with = project(&[("d.cl", "(deftype T [:primitives/Int v])\n")]);
+        let mut s = session(with.path());
+        let fixture = unpublished_d(&s, with.path());
+        let decided = on_gap_publish(Some(fixture));
+        let compiled = s.eval("(defn h [:d/T x] x)").map(|_| ());
+        clear_hook();
+        assert!(
+            decided.load(Ordering::SeqCst) >= 1,
+            "precondition: a gap on `d` was decided"
+        );
+        compiled.expect("the retry compiles against `d`'s `T`");
+        s.shutdown();
+
+        let without = project(&[("d.cl", "(defn f [] 1)\n")]);
+        let mut s = session(without.path());
+        let fixture = unpublished_d(&s, without.path());
+        let decided = on_gap_publish(Some(fixture));
+        let refused = s.eval("(defn h [:d/T x] x)").map(|_| ());
+        clear_hook();
+        let refused = refused.expect_err("`d` has no `T`").to_string();
+        assert!(
+            refused.contains("module 'd' has no member 'T'"),
+            "{refused}"
+        );
+        assert_eq!(
+            decided.load(Ordering::SeqCst),
+            2,
+            "the first attempt gaps and its one retry refuses"
+        );
+        s.shutdown();
+    }
+
+    // spec: §8.5.4 edge 4; §6.3.2 type gap row 3 — `/type` of an expression
+    // annotated with a type its present module lacks answers edge 4's
+    // message.
+    #[test]
+    fn type_of_an_expression_annotated_with_a_missing_type_names_the_member() {
+        let root = project(&[("d.cl", "(defn f [] 1)\n")]);
+        let mut s = session(root.path());
+        s.eval("(import [d [f]])").expect("`d` loads");
+        let user = ModuleFullPath::from("user");
+        let sexp = cranelisp_frontend::parse(":d/Nope 1").unwrap().remove(0);
+        let answer = s.with_eval_compiler(&user, |ctx| {
+            super::super::type_query::type_of_expression(ctx, &user, &sexp)
+        });
+        let error = answer
+            .expect_err("`/type` answers with an error")
+            .to_string();
+        assert!(error.contains("module 'd' has no member 'Nope'"), "{error}");
+        s.shutdown();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2398,6 +2304,10 @@ mod refused_load_publishes_nothing {
         );
         assert_eq!(kept(&s), 0, "a refused load retains no handle");
         assert!(s.shared.owed_platform_releases.owed().is_empty());
+        assert!(
+            !s.shared.scheduler.has_loaded(&shapes_table()),
+            "a refused load is not recorded as loaded"
+        );
     }
 
     // spec: design/arch/platform-interface.md §6.4 — a refused reload after
@@ -2449,6 +2359,7 @@ mod refused_load_publishes_nothing {
         });
         assert_eq!(kept(&s), 1);
         assert_eq!(s.shared.owed_platform_releases.owed(), vec![shapes_table()]);
+        assert!(s.shared.scheduler.has_loaded(&shapes_table()));
     }
 
     // -----------------------------------------------------------------
@@ -2554,4 +2465,312 @@ mod refused_load_publishes_nothing {
             "the refused reload owes no release"
         );
     }
+}
+
+fn shapes_point_span(src: &str) -> Span {
+    let module = ModuleFullPath::from("shapes");
+    gap_reference_span(
+        &build(src),
+        &GapReference {
+            module: &module,
+            member: "Point",
+            referring_module: &user_module(),
+            module_aliases: &ModuleAliases::default(),
+        },
+    )
+}
+
+// spec: design/int/int.md §6.3.1; s130-src-defects.md §9.5 — a missing type
+// written inside a bound's arguments is located at its form: a parameter
+// bound, a bound type variable in an annotation and an impl target's bound.
+#[test]
+fn gap_inside_a_bound_argument_is_located() {
+    for src in [
+        "(defn f [:(Lookup shapes/Point) s] 1)",
+        "(defn f [:(Fn [:(Lookup shapes/Point) a] primitives/Int) g] 1)",
+        "(impl Disp (Opt :(Lookup shapes/Point) a) (defn disp [o] 1))",
+    ] {
+        assert_ne!(shapes_point_span(src), Span::SYNTHETIC, "{src}");
+    }
+    // Negative: the same bound naming another type locates nothing.
+    assert_eq!(
+        shapes_point_span("(defn f [:(Lookup shapes/Circle) s] 1)"),
+        Span::SYNTHETIC
+    );
+}
+
+// spec: language §5.13.2; design/int/expansion-qualification-scope.md §5.5 —
+// a malformed declaration inside a written `begin` is refused by
+// `begin_members` as a module-phase declaration, not passed on to fail as an
+// expression; the control `begin` dissolves into its members.
+#[test]
+fn begin_members_refuses_a_malformed_module_phase_declaration() {
+    let parse = |text: &str| cranelisp_frontend::parse(text).unwrap().remove(0);
+    let error = begin_members(&parse("(begin (import) (defn two [] 2))"))
+        .expect_err("the malformed (import) is refused");
+    assert!(
+        error.to_string().contains("may not appear inside `begin`"),
+        "{error}"
+    );
+    let members = begin_members(&parse("(begin (defn two [] 2) (f import))"))
+        .expect("no declaration among the members");
+    assert_eq!(members.len(), 2);
+}
+
+// spec: design/int/expansion-qualification-scope.md §5.5 — the predicate reads
+// the head's spelling alone: a scoped head is still a declaration head, and a
+// head merely spelled like one, or `import` as an argument, is not.
+#[test]
+fn module_phase_head_reads_the_head_spelling_only() {
+    use cranelisp_types::{ReferenceScope, Span};
+    use form_dispatch::module_phase_head;
+    let parse = |text: &str| cranelisp_frontend::parse(text).unwrap().remove(0);
+    for head in ["import", "export", "mod", "mod-", "platform"] {
+        let form = parse(&format!("({head} x)"));
+        assert!(module_phase_head(&form).is_some(), "{head}");
+        let Sexp::List(mut items, span) = form else {
+            unreachable!("invariant: a list was parsed")
+        };
+        items[0] = Sexp::Symbol(
+            head.to_string(),
+            Span::SYNTHETIC,
+            ReferenceScope::Module(ModuleFullPath::from("other")),
+        );
+        assert!(
+            module_phase_head(&Sexp::List(items, span)).is_some(),
+            "scoped {head}"
+        );
+    }
+    for form in ["(imports x)", "(f import)", "import", "(defn import [] 7)"] {
+        assert!(module_phase_head(&parse(form)).is_none(), "{form}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The module-capacity diagnostic: the locator
+// (`design/int/s130-src-defects.md` §5.3, §5.6 cells 3 to 6).
+// ---------------------------------------------------------------------------
+
+fn capacity_refusal(module: &str, definition: &str) -> CranelispError {
+    crate::worker::module_capacity_error(crate::worker::exhaustion_for_test(module, definition))
+}
+
+fn authored_definition(module: &ModuleFullPath, name: &str, span: Span) -> AuthoredForm {
+    AuthoredForm {
+        identity: Some(BuiltIdentity::Keyed(FQSymbol {
+            module: module.clone(),
+            symbol: Symbol::from(name),
+        })),
+        span,
+    }
+}
+
+fn capacity_span(error: &CranelispError) -> Span {
+    match error {
+        CranelispError::ModuleCapacity { location, .. } => location.span,
+        other => panic!("expected the capacity variant, got {other:?}"),
+    }
+}
+
+// spec: repl/spec/05-error-presentation.md §5.1 — located at the first definition past the capacity.
+#[test]
+fn capacity_refusal_is_located_at_the_definition_its_key_names() {
+    let module = ModuleFullPath::from("user");
+    let authored = [
+        authored_definition(&module, "a", Span::new(0, 10)),
+        authored_definition(&module, "b", Span::new(11, 20)),
+    ];
+    let located = locate_capacity_refusal(capacity_refusal("user", "b"), &module, &authored);
+    assert_eq!(capacity_span(&located), Span::new(11, 20));
+    // Negative: the same symbol in another module's exhaustion is not matched.
+    let other = locate_capacity_refusal(capacity_refusal("other", "b"), &module, &authored);
+    assert_eq!(capacity_span(&other), Span::SYNTHETIC);
+}
+
+// spec: repl/spec/05-error-presentation.md §5.5 — a definition a macro produced is located at the call.
+#[test]
+fn capacity_refusal_of_a_macro_produced_definition_is_at_the_call_with_no_expansion_note() {
+    let module = ModuleFullPath::from("user");
+    let call = Span::new(30, 50);
+    let authored = [
+        authored_definition(&module, "first", Span::new(0, 20)),
+        authored_definition(&module, "made-a", call),
+        authored_definition(&module, "made-b", call),
+    ];
+    let forms: Vec<OriginatedForm> = cranelisp_frontend::parse("(defn first [] 1)")
+        .unwrap()
+        .into_iter()
+        .map(|form| OriginatedForm {
+            authored: form.clone(),
+            form,
+            expansion: None,
+        })
+        .collect();
+    let placed = place_finalize_error(
+        capacity_refusal("user", "made-b"),
+        &module,
+        &authored,
+        &forms,
+    );
+    assert_eq!(capacity_span(&placed), call);
+    assert!(!placed.to_string().contains("in expansion of"), "{placed}");
+}
+
+// spec: repl/spec/05-error-presentation.md §5.1 — one authored form takes an unmatched key.
+#[test]
+fn capacity_refusal_with_an_unmatched_key_in_one_form_is_at_that_form() {
+    let module = ModuleFullPath::from("user");
+    let form = Span::new(0, 13);
+    let authored = [
+        authored_definition(&module, "Shape", form),
+        AuthoredForm {
+            identity: None,
+            span: form,
+        },
+    ];
+    let located =
+        locate_capacity_refusal(capacity_refusal("user", "Shape.Circle"), &module, &authored);
+    assert_eq!(capacity_span(&located), form);
+}
+
+// spec: repl/spec/05-error-presentation.md §5.1 — with no definition to name,
+// the refusal is the module's, not the first form's, and is not re-anchored.
+#[test]
+fn capacity_refusal_with_an_unmatched_key_in_several_forms_stays_module_level() {
+    let module = ModuleFullPath::from("user");
+    let authored = [
+        authored_definition(&module, "a", Span::new(0, 10)),
+        authored_definition(&module, "b", Span::new(11, 20)),
+    ];
+    let forms: Vec<OriginatedForm> = cranelisp_frontend::parse("(defn a [] 1) (defn b [] 2)")
+        .unwrap()
+        .into_iter()
+        .map(|form| OriginatedForm {
+            authored: form.clone(),
+            form,
+            expansion: None,
+        })
+        .collect();
+    let placed = place_finalize_error(
+        capacity_refusal("user", "Shape.Circle"),
+        &module,
+        &authored,
+        &forms,
+    );
+    assert_eq!(capacity_span(&placed), Span::SYNTHETIC);
+    assert!(!placed.to_string().contains("in expansion of"), "{placed}");
+}
+
+// spec: repl/spec/05-error-presentation.md §5.5 — relocating a capacity refusal keeps its exhaustion.
+#[test]
+fn rebuilding_a_capacity_refusal_keeps_the_exhaustion() {
+    let rebuilt = rebuild_error_with(
+        capacity_refusal("user", "f"),
+        "ignored".to_string(),
+        ErrorLocation::from_span(Span::new(3, 9)),
+    );
+    let CranelispError::ModuleCapacity {
+        exhausted,
+        location,
+    } = &rebuilt
+    else {
+        panic!("expected the capacity variant, got {rebuilt:?}");
+    };
+    assert_eq!(exhausted.definition, Symbol::from("f"));
+    assert_eq!(location.span, Span::new(3, 9));
+}
+
+/// `m` holds the alias `z` → `zz`; `user` holds none.
+fn aliased_m() -> cranelisp_types::ModuleAliases {
+    let aliases = cranelisp_types::ModuleAliases::default();
+    aliases.insert(
+        ModuleFullPath::from("m.z"),
+        cranelisp_types::ModuleAliasEntry::new(
+            ModuleFullPath::from("zz"),
+            cranelisp_types::Visibility::Private,
+            Span::SYNTHETIC,
+        ),
+    );
+    aliases
+}
+
+fn at_m() -> cranelisp_types::ReferenceScope {
+    cranelisp_types::ReferenceScope::Module(ModuleFullPath::from("m"))
+}
+
+// spec: spec/09-macros.md §9.8, §8.6.6; design/int/expansion-qualification-scope.md
+// §5.9 row 7 — the macro-head load reads a `Module(m)` head's qualifier from
+// `m`: `z/twice` names `m`'s `zz`, and the caller's own `z/twice` names `z`.
+#[test]
+fn a_scoped_heads_qualifier_is_read_from_its_module() {
+    use crate::expander::MacroResolver;
+    let user = ModuleFullPath::from("user");
+    let symbol_tables: dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable> =
+        dashmap::DashMap::new();
+    symbol_tables.insert(
+        user.clone(),
+        crate::code::SessionSymbolTable::new_with_params(user.clone()),
+    );
+    let scheduler = CompileScheduler::new();
+    let module_aliases = aliased_m();
+    let prelude_fallback = cranelisp_typecheck::PreludeFallback::default();
+    let blocked = |scope: &cranelisp_types::ReferenceScope| {
+        let mut resolver = SymbolTableMacroResolver {
+            symbol_tables: &symbol_tables,
+            current_module: user.clone(),
+            module_aliases: &module_aliases,
+            prelude_fallback: &prelude_fallback,
+            scheduler: &scheduler,
+            shared_state: None,
+            blocked_on_fq_module: None,
+            macro_lookup_dependencies: Default::default(),
+            recognised_macros: Default::default(),
+            waiter: None,
+            expansion_ids: &mut Default::default(),
+        };
+        resolver
+            .recognize("z/twice", scope, Span::SYNTHETIC)
+            .expect("an unloaded qualifier is a block, not an error");
+        resolver.blocked_on_fq_module
+    };
+    assert_eq!(blocked(&at_m()), Some(ModuleFullPath::from("zz")));
+    assert_eq!(
+        blocked(&cranelisp_types::ReferenceScope::Enclosing),
+        Some(ModuleFullPath::from("z"))
+    );
+}
+
+// spec: §5.9 row 7 — load discovery and a gap's reference site read a
+// `Module(m)` symbol's qualifier from `m`, and the caller's from the caller.
+#[test]
+fn qualifier_scans_read_a_scoped_symbol_from_its_module() {
+    let aliases = aliased_m();
+    let user = ModuleFullPath::from("user");
+    let form = Sexp::List(
+        vec![
+            Sexp::Symbol("z/seven".into(), Span::new(1, 2), at_m()),
+            Sexp::Symbol(
+                "z/seven".into(),
+                Span::new(3, 4),
+                cranelisp_types::ReferenceScope::Enclosing,
+            ),
+        ],
+        Span::SYNTHETIC,
+    );
+    assert_eq!(
+        dependency::qualified_references(&aliases, &user, &form),
+        [
+            (ModuleFullPath::from("zz"), Span::new(1, 2)),
+            (ModuleFullPath::from("z"), Span::new(3, 4)),
+        ]
+    );
+    let gap = GapReference {
+        module: &ModuleFullPath::from("zz"),
+        member: "seven",
+        referring_module: &user,
+        module_aliases: &aliases,
+    };
+    let enclosing = cranelisp_types::ReferenceScope::Enclosing;
+    assert!(gap.is_written_as(WrittenRef::Spelled("z/seven", &at_m())));
+    assert!(!gap.is_written_as(WrittenRef::Spelled("z/seven", &enclosing)));
 }

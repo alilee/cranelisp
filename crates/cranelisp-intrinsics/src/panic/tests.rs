@@ -58,10 +58,10 @@ fn runtime_defect_report_is_one_line() {
 // diagnostic and keeps its own status.
 #[test]
 fn backstop_report_is_the_diagnostic_with_its_own_status() {
-    let backstop = Fault::BackstopExpired("block_on_reactor: OneShot backstop exceeded 1s");
+    let backstop = Fault::BackstopExpired("block_on_reactor: backstop exceeded 1s");
     assert_eq!(
         backstop.report(),
-        "block_on_reactor: OneShot backstop exceeded 1s\n"
+        "block_on_reactor: backstop exceeded 1s\n"
     );
     assert_eq!(backstop.exit_status(), BACKSTOP_EXIT_STATUS);
 }

@@ -427,6 +427,9 @@ impl CompilerSession {
 /// the classifier/request tests (`mod.rs`) construct sessions the same way
 /// (Principle 7 — one source of truth for the fixture).
 #[cfg(test)]
+mod document_edit_tests;
+
+#[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
     use crate::session_v4::{RunMode, SessionSettings};

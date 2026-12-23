@@ -78,7 +78,11 @@ fn product_with_accessor(
         scrutinee: Box::new(Expr::var(self_sym.clone(), Span::SYNTHETIC)),
         arms: vec![MatchArm {
             pattern: Pattern::Constructor {
-                name: SymbolRef::new(None, Symbol::from(name)),
+                name: SymbolRef::new(
+                    None,
+                    Symbol::from(name),
+                    cranelisp_types::ReferenceScope::Enclosing,
+                ),
                 bindings: field_names,
                 span: Span::SYNTHETIC,
             },
@@ -102,7 +106,12 @@ fn product_with_accessor(
         },
     )]);
     let accessor = Symbol::from(format!("{name}.{field}"));
-    let mut view_body = MonoExpr::synthetic_local_from_expr(&ast.body, &pattern_ctors);
+    let mut view_body = cranelisp_types::test_support::lenient_from_expr(
+        &ast.body,
+        &pattern_ctors,
+        &HashMap::new(),
+        &HashMap::new(),
+    );
     if typed_scrutinee {
         let MonoExpr::Match { scrutinee, .. } = &mut view_body else {
             panic!("accessor body is a match");

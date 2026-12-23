@@ -22,7 +22,7 @@ pub(crate) use crate::code::Code;
 #[cfg(test)]
 pub(crate) use crate::code::SessionSymbolTable;
 pub(crate) use crate::display::format_type_qualified;
-use crate::session_v4::FailureCause;
+use crate::session_v4::{Asked, FailureCause};
 pub(crate) use crate::session_v4::{
     CommandResult, CompilerSession, EvalResult, Introspection, ReadOnlyMacroResolver,
     SymbolCategory, intrinsic_type_from_name, is_comment_only, parens_balanced,
@@ -324,7 +324,7 @@ fn body_references(record: &Introspection, target: &str) -> bool {
 /// (bare or as the `/`-qualified tail).
 fn sexp_references(sexp: &Sexp, target: &str) -> bool {
     match sexp {
-        Sexp::Symbol(name, _) => symbol_token_matches(name, target),
+        Sexp::Symbol(name, _, _) => symbol_token_matches(name, target),
         Sexp::List(items, _) | Sexp::Bracket(items, _) => {
             items.iter().any(|s| sexp_references(s, target))
         }
@@ -455,6 +455,21 @@ fn code_run(command: &ReplCommand<'_>) -> CodeRun {
     }
 }
 
+/// Whether `text` is one or more `mod` forms that are saves and nothing else:
+/// each has a body, or `changes` a child's visibility.
+pub(crate) fn is_saved_mods_alone(text: &str, changes: &dyn Fn(&Sexp) -> bool) -> bool {
+    let Ok(forms) = cranelisp_frontend::parse(text) else {
+        return false;
+    };
+    !forms.is_empty()
+        && forms.iter().all(|form| {
+            matches!(form, Sexp::List(items, _) if items.len() > 2
+                && matches!(&items[0], Sexp::Symbol(head, _, _) if head == "mod" || head == "mod-")
+                && matches!(&items[1], Sexp::Symbol(..)))
+                || changes(form)
+        })
+}
+
 impl CompilerSession {
     // -- REPL eval and command dispatch (pipeline-v4.md §6) --
 
@@ -495,8 +510,13 @@ impl CompilerSession {
         }
 
         // The session lock (§14.5): every code turn is refused, whatever the
-        // current module, leaving the session and every file unchanged.
-        if let Some(refusal) = self.session_lock_refusal() {
+        // current module, leaving the session and every file unchanged. A turn
+        // of `mod` forms that are saves alone is admitted, and saves are still
+        // recompiled (`design/int/s130-src-defects.md` §35, *A typed form*).
+        let changes = |form: &Sexp| self.visibility_changed_by(form).is_some();
+        if let Some(refusal) = self.session_lock_refusal()
+            && !is_saved_mods_alone(trimmed, &changes)
+        {
             return CommandResult::Final(refusal);
         }
         if let Some(refusal) = self.ancestor_held_refusal() {
@@ -518,18 +538,99 @@ impl CompilerSession {
         let mut refusal =
             String::from("Cannot evaluate: the session is locked while these files have errors:");
         for (module, failed) in &self.failed_modules {
-            let file = crate::session_v4::file_display_name(&failed.file, module);
-            let remedy = match &failed.cause {
-                FailureCause::FailedSource => {
-                    "does not compile; fix it and save a version that compiles".to_string()
-                }
-                FailureCause::RestartRequired(type_name) => format!(
-                    "changes the structure of type {type_name}, which takes effect only after \
-                     a restart; restart the REPL, or save the live structure"
+            let in_file = || crate::session_v4::file_display_name(&failed.file, module).to_string();
+            let unsaved = || crate::session_v4::unsaved_display_name(module);
+            let (name, remedy) = match &failed.cause {
+                FailureCause::FailedSource => (
+                    in_file(),
+                    "does not compile; fix it and save a version that compiles".to_string(),
                 ),
-                FailureCause::Undeclared(undeclared) => undeclared.remedy(),
+                FailureCause::Missing {
+                    module: missing,
+                    file,
+                    asked,
+                } => {
+                    use crate::scheduler::RequestKind;
+                    let name = |file: &std::path::Path| {
+                        file.file_name()
+                            .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+                    };
+                    let (asks, form) = match asked {
+                        Asked::StillImportedBy(asker) => {
+                            let asks = format!("is missing and still imported by {}", name(asker));
+                            (asks, "import")
+                        }
+                        Asked::By(kind) => {
+                            let (asks, form) = match kind {
+                                RequestKind::Import => (format!("imports {missing}"), "import"),
+                                RequestKind::Export => (format!("exports {missing}"), "export"),
+                                RequestKind::Mount(alias) => {
+                                    (format!("mounts {missing} as {alias}"), "mount")
+                                }
+                                RequestKind::Child(child) => {
+                                    (format!("declares `(mod {child})`"), "declaration")
+                                }
+                                RequestKind::Reference => {
+                                    (format!("refers to {missing}"), "reference")
+                                }
+                            };
+                            (
+                                format!("{asks}, whose file {} is missing", name(file)),
+                                form,
+                            )
+                        }
+                    };
+                    (in_file(), format!("{asks}; make it, or remove the {form}"))
+                }
+                FailureCause::Cycle(cycle) => {
+                    let mut files: Vec<String> = Vec::new();
+                    for member in cycle {
+                        let file = self.source_file_of(member);
+                        let name = crate::session_v4::file_display_name(&file, member).to_string();
+                        if !files.contains(&name) {
+                            files.push(name);
+                        }
+                    }
+                    let path = crate::scheduler::CycleError {
+                        cycle: cycle.clone(),
+                    }
+                    .render();
+                    (
+                        in_file(),
+                        format!(
+                            "is on the cycle {path}, which cannot compile; save {} so that the \
+                             cycle is gone",
+                            files.join(" or ")
+                        ),
+                    )
+                }
+                FailureCause::RestartRequired(type_name) => (
+                    in_file(),
+                    format!(
+                        "changes the structure of type {type_name}, which takes effect only \
+                         after a restart; restart the REPL, or save the live structure"
+                    ),
+                ),
+                FailureCause::Undeclared(undeclared) => (in_file(), undeclared.remedy()),
+                FailureCause::Unsaved(saves) => {
+                    let saves = saves.join(" and ");
+                    (
+                        unsaved(),
+                        format!(
+                            "does not compile against the saved {saves}; save {saves} so that it \
+                             does, or restart, which discards what was not saved"
+                        ),
+                    )
+                }
+                FailureCause::SourceUnavailable(reason) => (
+                    unsaved(),
+                    format!(
+                        "its source is not available ({reason}), so no save can bring it back; \
+                         restart, which discards what was not saved"
+                    ),
+                ),
             };
-            refusal.push_str(&format!("\n  {file} — {remedy}"));
+            refusal.push_str(&format!("\n  {name} — {remedy}"));
         }
         Some(refusal)
     }
@@ -853,17 +954,20 @@ impl CompilerSession {
     /// This is the single argument-shape authority shared across `/sig`,
     /// `/info`, `/source`, `/sexp`, `/clif`, and `/refs` — an FQ name the REPL
     /// prints MUST be pasteable into every introspection command (0487).
-    pub(crate) fn resolve_symbol_arg(&self, name: &str) -> (ModuleFullPath, String) {
+    ///
+    /// `None` when the qualifier is `super` in a top-level module: the
+    /// argument names no module (spec §8.3.8), so no table is consulted.
+    pub(crate) fn resolve_symbol_arg(&self, name: &str) -> Option<(ModuleFullPath, String)> {
         match name.rsplit_once('/') {
             Some((module_part, bare)) => {
                 let resolved = cranelisp_types::substitute_module_alias(
                     &self.shared.module_aliases,
                     &self.current_module_path(),
                     &ModuleFullPath::from(module_part),
-                );
-                (resolved, bare.to_string())
+                )?;
+                Some((resolved, bare.to_string()))
             }
-            None => (self.current_module_path(), name.to_string()),
+            None => Some((self.current_module_path(), name.to_string())),
         }
     }
 
@@ -875,18 +979,19 @@ impl CompilerSession {
         &self,
         name: &str,
     ) -> Option<dashmap::mapref::one::Ref<'_, FQSymbol, Introspection>> {
-        self.introspection_at(&self.introspection_key(name))
+        self.introspection_at(&self.introspection_key(name)?)
     }
 
     /// The identity a written introspection argument names: its alias-resolved
     /// home and bare name. A reader that needs both the record and other state
     /// at that identity (`/disasm`'s live code) resolves it once here.
-    pub(crate) fn introspection_key(&self, name: &str) -> FQSymbol {
-        let (module, bare) = self.resolve_symbol_arg(name);
-        FQSymbol {
+    /// `None` when the argument names no module (`resolve_symbol_arg`).
+    pub(crate) fn introspection_key(&self, name: &str) -> Option<FQSymbol> {
+        let (module, bare) = self.resolve_symbol_arg(name)?;
+        Some(FQSymbol {
             module,
             symbol: Symbol::from(bare),
-        }
+        })
     }
 
     /// The type a written type expression denotes in the current module,
@@ -1212,7 +1317,7 @@ pub(crate) mod test_support {
         let fqtn = FQTypeName::new(user.clone(), TypeName::from("Color"));
         let info = TypeDefInfo {
             name: fqtn.clone(),
-            type_params: Vec::new(),
+            type_params: vec![],
             // Multi-ctor sum ⇒ `format_ctor_display` KEEPS the `Color.` prefix
             // (the doubling-prone case, unlike a single-ctor product).
             constructors: vec![
@@ -1329,7 +1434,7 @@ pub(crate) mod test_support {
             Decl::Trait(TraitRecord::new(
                 cranelisp_types::TraitDeclInfo {
                     name: cranelisp_types::TraitName::from(name),
-                    type_params: vec![],
+                    head: cranelisp_types::TraitHead::Plain,
                     methods: vec![],
                 },
                 None,
@@ -1356,7 +1461,10 @@ pub(crate) mod test_support {
             // S110 W0.1b: this fixture models a same-module impl (shell + method
             // bodies co-located at `home`), so `impl_module == home`.
             home.clone(),
-            vec![Symbol::from("__fixture")],
+            vec![cranelisp_types::ImplMethod {
+                name: Symbol::from("__fixture"),
+                source: cranelisp_types::ImplMethodSource::Written,
+            }],
             Visibility::Public,
             Symbol::from(format!("{trait_name}.{type_name}")),
         );

@@ -8,6 +8,7 @@
 //! entries. The old `TypeDefRegistry` global cache has been eliminated — all lookups
 //! go through the module system.
 
+use cranelisp_types::ReferenceScope;
 use std::collections::HashMap;
 
 use cranelisp_types::{
@@ -276,16 +277,13 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                     let result = if keep_existing_template {
                         Ok(())
                     } else if spec.scheme.ty.is_concrete() {
-                        let view = cranelisp_types::MonoDefnVariant {
-                            name: key.clone(),
-                            params: spec.param_names.clone(),
-                            body: cranelisp_types::MonoExpr::synthetic_local_from_expr(
-                                &variant.body,
-                                &HashMap::new(),
-                            ),
-                            span: variant.span,
-                            mode_summary: None,
-                        };
+                        let view = synthesised_view(
+                            key.clone(),
+                            spec.param_names.clone(),
+                            &variant.body,
+                            &HashMap::new(),
+                            variant.span,
+                        )?;
                         table
                             .install_concrete(
                                 key.clone(),
@@ -489,11 +487,11 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
 
         // Body: `(fn [self] (match self [(Ctor f1 f2 ..) field]))`.
         let self_sym = Symbol::from("self$accessor");
-        let body = Expr::Match {
+        let mut body = Expr::Match {
             scrutinee: Box::new(Expr::var(self_sym.clone(), body_span)),
             arms: vec![MatchArm {
                 pattern: Pattern::Constructor {
-                    name: SymbolRef::new(None, ctor.name.clone()),
+                    name: SymbolRef::new(None, ctor.name.clone(), ReferenceScope::Enclosing),
                     bindings: all_field_names.to_vec(),
                     span: body_span,
                 },
@@ -504,6 +502,9 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             compiler_generated: true,
             inferred_type: None,
         };
+        if scheme.ty.is_concrete() {
+            stamp_accessor_body(&mut body, adt_type, &field.ty);
+        }
         let ast = DefnVariant {
             params: vec![(self_sym, None)],
             body,
@@ -520,9 +521,9 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         // type installs a concrete callable carrying its codegen view; a generic
         // type installs a template carrying its synthesis recipe.
         //
-        // The synthetic body `(match self [(Ctor …) field])` has no inferred
-        // types, so strict `from_expr` cannot build its view. Build it here with
-        // the pattern's constructor identity supplied directly: the synthetic
+        // A concrete accessor's body is stamped with its declaration's types
+        // (`stamp_accessor_body`), so the strict builder builds its view. The
+        // pattern's constructor identity is supplied directly: the synthetic
         // span is outside the span-keyed sidecar, but the identity is known — the
         // product constructor's storage key, which is the bare type name
         // (`ctor.name == fqtn.name`). The backend reads the constructor from this
@@ -553,16 +554,13 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                     symbol: ctor.name.clone(),
                 },
             );
-            let accessor_view = cranelisp_types::MonoDefnVariant {
-                name: qualified_key.clone(),
-                params: vec![Symbol::from("self$accessor")],
-                body: cranelisp_types::MonoExpr::synthetic_local_from_expr(
-                    &ast.body,
-                    &accessor_pattern_ctors,
-                ),
-                span: body_span,
-                mode_summary: None,
-            };
+            let accessor_view = synthesised_view(
+                qualified_key.clone(),
+                vec![Symbol::from("self$accessor")],
+                &ast.body,
+                &accessor_pattern_ctors,
+                body_span,
+            )?;
             if replace_existing_synth {
                 table
                     .replace_unpublished_synthesized_concrete(
@@ -876,6 +874,55 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
             })
         }
     }
+}
+
+/// Stamp a synthesised accessor body `(match self [(Ctor …) field])` with its
+/// types (typecheck §12, row R18-1): the scrutinee, the parameter reference,
+/// carries the product type, and the `match` and the arm's body, the
+/// reference to the bound field, carry the field type. The pattern carries no
+/// type. The declaration site and the instance site in
+/// `traits/monomorphise.rs` share this one rule.
+pub(crate) fn stamp_accessor_body(body: &mut Expr, receiver: &Type, field: &Type) {
+    if let Expr::Match {
+        scrutinee,
+        arms,
+        inferred_type,
+        ..
+    } = body
+    {
+        scrutinee.set_inferred_type(Some(Box::new(receiver.clone())));
+        for arm in arms.iter_mut() {
+            arm.body.set_inferred_type(Some(Box::new(field.clone())));
+        }
+        *inferred_type = Some(Box::new(field.clone()));
+    }
+}
+
+/// The codegen view of a stamped synthesised constructor or accessor body,
+/// built by the strict builder. Its references sit at the synthetic span and
+/// are local, so the reference maps are empty; the pattern's constructor
+/// identities are given. A refusal is a located codegen error, never a
+/// fallback to a lenient walk.
+pub(crate) fn synthesised_view(
+    name: Symbol,
+    params: Vec<Symbol>,
+    body: &Expr,
+    pattern_ctors: &HashMap<Span, FQSymbol>,
+    span: Span,
+) -> Result<cranelisp_types::MonoDefnVariant, CranelispError> {
+    let body =
+        cranelisp_types::MonoExpr::from_expr(body, pattern_ctors, &HashMap::new(), &HashMap::new())
+            .map_err(|error| CranelispError::CodegenError {
+                message: format!("the synthesised body of `{name}` has no codegen view: {error:?}"),
+                location: ErrorLocation::from_span(span),
+            })?;
+    Ok(cranelisp_types::MonoDefnVariant {
+        name,
+        params,
+        body,
+        span,
+        mode_summary: None,
+    })
 }
 
 #[cfg(test)]

@@ -100,6 +100,7 @@ fn constructor_as_value_falls_through_to_fn_as_value() {
         type_name: fqtn.clone(),
         tag: 1,
         fields: vec![Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("v"),
             span: Span::new(10, 11),
             resolved_call: None,
@@ -127,6 +128,7 @@ fn constructor_as_value_falls_through_to_fn_as_value() {
         bindings: vec![(
             Symbol::from("f"),
             Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("Some"),
                 span: Span::new(100, 104),
                 resolved_call: None,
@@ -135,6 +137,7 @@ fn constructor_as_value_falls_through_to_fn_as_value() {
         )],
         body: Box::new(Expr::Apply {
             callee: Box::new(Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("f"),
                 span: Span::new(110, 111),
                 resolved_call: None,
@@ -228,12 +231,11 @@ fn constructor_as_value_falls_through_to_fn_as_value() {
 
     // Register __cranelisp_got_user → the table's GOT slab base BEFORE
     // building the JIT (base_ptr is stable for the GotTable's lifetime).
-    let got_data_name = crate::compiler::got_data_symbol_name(&module);
-    let got_base = tables
+    let (got_data_name, got_base) = tables
         .get(&module)
-        .map(|st| st.got.base_ptr())
+        .map(|st| (st.got_data_symbol(), st.got.base_ptr()))
         .expect("user table just inserted");
-    let extras: Vec<(&str, *const u8)> = vec![(got_data_name.as_str(), got_base)];
+    let extras: Vec<(&str, *const u8)> = vec![(got_data_name.as_ref(), got_base)];
 
     let mut jit = Jit::new_with_symbols(&extras).expect("jit init");
     let names = vec![ctor_defn.name.clone(), consumer_defn.name.clone()];
@@ -308,6 +310,7 @@ fn value_position_plus_float_dispatches_add_f64_not_add_i64() {
     // The value-position `+` reference, fully annotated as typecheck's
     // value-position resolution pass produces (FIXME 0300 Step 2/3).
     let plus_as_value = Expr::Var {
+        scope: cranelisp_types::ReferenceScope::Enclosing,
         name: Symbol::from("+"),
         span: Span::new(100, 101),
         resolved_call: Some(Box::new(cranelisp_types::ResolvedCall::BuiltinFn {
@@ -325,6 +328,7 @@ fn value_position_plus_float_dispatches_add_f64_not_add_i64() {
         bindings: vec![(Symbol::from("f"), plus_as_value)],
         body: Box::new(Expr::Apply {
             callee: Box::new(Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("f"),
                 span: Span::new(110, 111),
                 resolved_call: None,
@@ -350,7 +354,16 @@ fn value_position_plus_float_dispatches_add_f64_not_add_i64() {
         inferred_type: Some(Box::new(Type::Float)),
     };
 
-    let value = test_compile_and_run(&consumer_body, &empty_check(), &empty_tables())
+    // Typecheck records a trait method reference as a table hit.
+    let mut check = empty_check();
+    check.resolved_targets.insert(
+        Span::new(100, 101),
+        cranelisp_types::FQSymbol {
+            module: ModuleFullPath::from("user"),
+            symbol: Symbol::from("+"),
+        },
+    );
+    let value = test_compile_and_run(&consumer_body, &check, &empty_tables())
         .expect("value-position + (add-f64) should compile and run");
 
     let result = f64::from_bits(value as u64);
@@ -381,6 +394,7 @@ fn value_position_eq_string_dispatches_to_mangled_impl_not_eq_i64() {
     // primitive TraitMethod path). The wrapper must call this name, not
     // emit the hard-coded `eq-i64`.
     let eq_as_value = Expr::Var {
+        scope: cranelisp_types::ReferenceScope::Enclosing,
         name: Symbol::from("="),
         span: Span::new(50, 51),
         resolved_call: Some(Box::new(cranelisp_types::ResolvedCall::TraitMethod {
@@ -416,7 +430,15 @@ fn value_position_eq_string_dispatches_to_mangled_impl_not_eq_i64() {
     let tables = empty_tables();
     {
         let mut st = SymbolTable::new(module.clone());
-        install_def_entry(&mut st, defn.clone());
+        // Typecheck records a trait method reference as a table hit.
+        let targets = HashMap::from([(
+            Span::new(50, 51),
+            cranelisp_types::FQSymbol {
+                module: module.clone(),
+                symbol: Symbol::from("="),
+            },
+        )]);
+        install_def_entry_with_targets(&mut st, defn.clone(), &targets);
         tables.insert(module.clone(), st);
     }
 
@@ -633,6 +655,7 @@ fn vec_get_curried_partial_wrapper_inline_emits_and_applies() {
             Symbol::from("g"),
             Expr::Apply {
                 callee: Box::new(Expr::Var {
+                    scope: cranelisp_types::ReferenceScope::Enclosing,
                     name: Symbol::from("vec-get"),
                     span: Span::new(10, 17),
                     resolved_call: None,
@@ -653,6 +676,7 @@ fn vec_get_curried_partial_wrapper_inline_emits_and_applies() {
         )],
         body: Box::new(Expr::Apply {
             callee: Box::new(Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("g"),
                 span: Span::new(50, 51),
                 resolved_call: None,

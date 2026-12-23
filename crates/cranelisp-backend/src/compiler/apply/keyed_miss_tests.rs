@@ -31,6 +31,7 @@ fn caller_calling(callee_name: &str, callee_span: Span, apply_span: Span) -> Def
             params: vec![],
             body: Expr::Apply {
                 callee: Box::new(Expr::Var {
+                    scope: cranelisp_types::ReferenceScope::Enclosing,
                     name: Symbol::from(callee_name),
                     span: callee_span,
                     resolved_call: None,
@@ -82,9 +83,12 @@ fn kc_n1_call_seam_carrier_none_hard_errors() {
         Err(e) => e,
     };
     let msg = format!("{err:?}");
+    // With no carrier the harness records the callee as `VarRef::Local`, and a
+    // local callee is a closure value: the miss surfaces at the binder read,
+    // located and naming the reference, never as a call keyed by its spelling.
     assert!(
-        msg.contains("no resolved_target carrier") && msg.contains("helper"),
-        "carrier-None call miss must name the reference + the missing carrier; got: {msg}"
+        msg.contains("helper") && msg.contains("absent from the backend scope stack"),
+        "carrier-None call miss must name the reference + the missing binder; got: {msg}"
     );
 }
 
@@ -149,6 +153,7 @@ fn local_f() -> Defn {
         variants: vec![DefnVariant {
             params: vec![(Symbol::from("x"), None)],
             body: Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("x"),
                 span: Span::new(10, 11),
                 resolved_call: None,
@@ -170,6 +175,7 @@ fn caller_applying(callee: &str) -> Defn {
             params: vec![],
             body: Expr::Apply {
                 callee: Box::new(Expr::Var {
+                    scope: cranelisp_types::ReferenceScope::Enclosing,
                     name: Symbol::from(callee),
                     span: callee_span(),
                     resolved_call: None,
@@ -269,6 +275,7 @@ fn a_call_whose_carrier_names_a_template_is_refused_naming_it() {
         let variant = DefnVariant {
             params: vec![(Symbol::from("x"), None)],
             body: Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("x"),
                 span: Span::new(10, 11),
                 resolved_call: None,

@@ -123,15 +123,22 @@ resolving names (Principle 17).
 
 ## 4. Type expressions
 
-`build_type_expr` translates a `Sexp` in annotation position:
+`build_type_expr` is the one builder for a `Sexp` in a type position: an
+annotation, an `Fn` parameter or result, an applied type's argument, a field
+type, and `parse_type_expr`'s one form.
 
 | Written | Built |
 |---|---|
-| uppercase symbol | `TypeExpr::Named` |
-| lowercase symbol | `TypeExpr::TypeVar` |
+| uppercase symbol, or any qualified symbol | `TypeExpr::Named` |
+| bare lowercase symbol | `TypeExpr::TypeVar` |
 | `self` | `TypeExpr::SelfType` |
 | `(Fn [params] ret)` | `TypeExpr::FnType` |
 | `(Name args…)` | `TypeExpr::Applied` |
+| `:Bound … var`, an annotated form (row IV-1, §4.3) | `TypeExpr::BoundedVar` |
+
+Each `TypeRef` and `TraitRef` the builder makes carries its symbol's
+reference scope, except an applied head that is a type variable by spelling
+([reference-scope.md](reference-scope.md) §2, §3.1).
 
 A module-qualified lowercase name is **not** a type variable — a type
 variable is a bare lowercase identifier — so it routes to `Named` through the
@@ -145,15 +152,113 @@ form, build the type expression. It takes `&str` alone — no source id — matc
 source file and its spans are byte offsets into the signature string like every
 other frontend parse. It returns `TypeExpr` (syntactic) and never `Type`
 (resolved): the int platform loader chains it into typecheck's resolution entry,
-which does the second half.
+which does the second half. A bound type variable reaches typecheck through it
+and is refused there, because a `Type` holds no bound.
 
 Annotations arrive already folded into `Sexp::Annotated` by the reader
 (`annotation-and-declaration-shape.md` §2). `build_expr` lowers the node to
-`Expr::Annotate`, building its annotation half through `build_type_expr`. In a
-parameter binder, a stacked run such as `:Eq :Display a` is peeled as one run
-because `:` binds the immediately following form. A run of length one stays the
-single `TypeExpr`, so typecheck can try type then trait resolution; a longer run
-can only be trait bounds and becomes `TypeExpr::Bounds`.
+`Expr::Annotate`, building its annotation half through `build_type_expr`.
+
+**Status.** §4.1–§4.3 are in source: the frontend's part of row IV-1
+([public-API record](../arch/interfaces.md#the-impl-fixed-trait-variable-row-iv-1),
+points 4–7).
+
+### 4.1 One conversion from an annotation to a bound
+
+A **bound's place** is any annotation the grammar can only read as a trait
+bound: each element of a parameter's stacked run (§4.2), each element of a bound
+type variable's run (§4.3), and an impl target's constrained variable,
+`(Box :Eq a)`. Every one is converted by one function,
+`bound_from_annotation`, from the annotation's `Sexp` to a `BoundRef`:
+
+| Annotation | `BoundRef` |
+|---|---|
+| a symbol other than `self` | `trait_ref` from the name through `trait_ref_from_name`; no arguments |
+| a list headed by a symbol other than `Fn` | `trait_ref` from the head; each argument built by `build_type_expr`, as written |
+| `self`, an `Fn` type, a vector, a list with a non-symbol head, a literal | a located parse error at the annotation: a bound names a trait, `:Trait` or `:(Trait arg)` |
+
+- **Arguments are kept as written.** The frontend does not judge how many a
+  trait takes, or whether its head is impl-fixed; typecheck judges that once, as
+  it does for a single annotation that arrives as `Applied`
+  ([traits §3.3.4](../typecheck/traits.md#334-bounds-with-a-binding-inference-and-settlement)).
+  `(impl X (Box :(Lookup Int) t))` therefore keeps `Int`.
+- **The refused shapes can never name a trait.** `self` is the implementing type
+  (spec §2.4.3) and an `Fn` type is a type; passed on, they would reach
+  typecheck as phantom trait names. A lowercase symbol is kept:
+  a renamed import may bind a trait to any bare name (spec §8.3.5), and only
+  resolution can tell.
+- **The conversion reads the `Sexp`, not a built `TypeExpr`,** so it names a
+  trait through the reference splitter directly, has the annotation's span for
+  its refusal. Reshaping a built `TypeExpr` instead would lose both the span and
+  an applied bound's arguments.
+
+### 4.2 A parameter's stacked run
+
+A parameter binder peels its run of annotations as one run, because `:` binds
+the immediately following form.
+
+- **A run of one stays the `TypeExpr` it builds to,** so typecheck tries the
+  type reading before the trait reading (spec §3.9.3). `:(Lookup Int) s` stays
+  `Applied`.
+- **A run of two or more** can only be bounds and becomes
+  `TypeExpr::Bounds` of `BoundRef`s, each converted by §4.1.
+
+### 4.3 A bound type variable in a type position
+
+`build_type_expr` has one arm for an annotated form, `build_bounded_var`, the bound type variable
+of `(Fn [a :(user/Lookup a) b] Bool)`:
+
+1. Peel the whole run, `:Eq :Show a` as one run.
+2. Convert each element by §4.1.
+3. Build the innermost subject with `build_type_expr` itself. It must come back
+   a `TypeVar`; anything else is a located parse error at the subject, saying
+   that a bound in a type applies to a type variable.
+4. Build `TypeExpr::BoundedVar(bounds, var)`, a run of one included.
+
+- **A run of one is a bound here, not a type.** In a type position an annotated
+  form has no type reading, so the type-before-trait order of spec §3.9.3 does
+  not arise.
+- **The subject decision is single-sourced.** Step 3 reuses the type-variable
+  decision point above, so `self`, an uppercase or qualified name, and an
+  applied type are refused by the same rule that keeps them from being
+  variables anywhere.
+- **The frontend does not decide which positions admit a bound.** It builds
+  `BoundedVar` wherever `build_type_expr` runs, including a field type and a
+  platform signature, and typecheck refuses it where it is not admitted
+  (`check_type_expr`, a `deftype` field). A field's bound variable is still an
+  occurrence of a type variable for the declared-parameter check
+  (`annotation-and-declaration-shape.md` §3.1).
+- **Nesting.** The run is one built node: its levels are the reader's written
+  nesting, already bounded, and each bound argument and the subject are built
+  through `build_type_expr`, so the gate counts every node below it (§9.1). A
+  parameter run is peeled the same way.
+
+The language admits this form: a bound inside a type expression uses the
+parameter vocabulary, its subject is a type variable only, and it follows the
+bound rules of its surrounding position
+([spec §2.4](../../spec/02-grammar.md#24-type-expressions),
+[§3.9.4](../../spec/03-types.md#394-bounds-inside-type-expressions); the
+question is closed as
+[Appendix D S130-Q9](../../spec/appendix-d-open-questions.md#s130-q9-a-bound-type-variable-inside-a-type-expression)).
+The arm's shape follows from those two rules. A type-variable-only subject is
+what lets `BoundedVar` carry a variable rather than a type expression, and the
+surrounding-position rule is the one the frontend leaves to typecheck.
+
+### 4.4 Module tests
+
+`ast_builder/tests.rs` holds these, through source text and
+`parse_type_expr`:
+
+- `[:Eq :(Lookup Int) x]` builds `Bounds` of two `BoundRef`s, the second
+  holding `Int`; `[:(Lookup Int) s]` stays `Applied`.
+- `[:fmt/Eq :Show x]` splits the first bound's module.
+- `[:self :Eq x]` and `[:(Fn [] Int) :Eq x]` are refused at the first
+  annotation.
+- `(impl X (Box :(Lookup Int) t) …)` keeps `Int` in `type_constraints`.
+- `(Fn [a :(Lookup a) b] Bool)` and `(Fn [:Eq :Show a] a)` build
+  `BoundedVar`, through `parse_type_expr` and inside an annotated expression.
+- `(Fn [:Eq Int] Int)`, `(Fn [:Eq self] Int)`, `(Fn [:Eq m/a] Int)` and
+  `(Fn [:Eq (Box a)] Int)` are refused at the subject.
 
 ## 5. Operand positions and bodies
 
@@ -218,7 +323,9 @@ vocabulary matches the definition vocabulary exactly, so a reader who can write 
 `deftype` can write its patterns.
 
 The constructor-pattern *head* is a reference, so a qualified or dotted spelling
-there is legal and splits; the binding symbols are binders and reject.
+there is legal and splits; the binding symbols are binders and reject. The head
+carries its symbol's reference scope; the bindings ignore theirs
+([reference-scope.md](reference-scope.md)).
 
 ## 9. The nesting gate
 

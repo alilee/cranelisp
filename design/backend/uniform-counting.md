@@ -138,10 +138,11 @@ when the binder is spelled like the enclosing function. Shadowing
   consuming occurrence the plan has classified. A jump would skip it and leave
   the plan unbalanced. The emitter therefore asks the plan, through the one
   shared predicate the plan uses for callee evaluation.
-- **As built, narrower than one source of truth.** One other reader of the
-  self-call predicate does not ask the plan: the spark SCC classifier. It can
-  count a shadowed local call as self-recursive. Converging both readers on
-  the plan's answer is `dev`'s follow-up.
+- **The spark SCC classifier needs no plan.** It is the self-call predicate's
+  other reader. It declines a `VarRef::Local` callee before it asks, and the
+  predicate matches only a `VarRef::Global`
+  ([binding scope](binding-scope.md#which-references-are-local-rows-mh-1-mh-1b)),
+  so it cannot count a shadowing local's call as self-recursive.
 
 ### 2.4 Outside the list
 
@@ -368,14 +369,28 @@ bodies and trait-method instances.
      value-position and curry `vec-set` wrappers, which recover the element
      type from the value's function type.
 
+**Synthesised bodies (row R18-1).** Each synthesised body is
+stamped with its declaration's types and built by the strict view builder
+([release contract §7.4](non-concrete-release-contract.md#74-the-r-1-structural-close-open), *Fixtures after row R18-1*),
+so the accessor's scrutinee node agrees with its binder's record at the
+producer. The scrutinee release still reads the binder's record, the record a
+drop of that binder reads (item 2). Release and drop therefore classify
+alike because they read one record, not because the producers agree.
+No producer gives the scrutinee and its binder different types. The G-1 module
+cells (`match_codegen/synthetic_scrutinee_tests.rs`) still do: they build the
+accessor body through the test-only lenient walk, whose scrutinee carries the
+`Int` placeholder, with a correctly-typed negative beside it. That shape is
+malformed input under the release contract's fixture rule, and the release
+contract records the cells' designed shape as unbuilt.
+
 ## 4. Lowering by construct
 
 | Construct | Lowering under §1 |
 |---|---|
 | Variable | Its plan entry: move, or duplicate |
 | Call to any callee | Each argument is a consuming position. The callee owns every heap parameter and returns an owned result. A closure callee that is itself a temporary is consumed after the call |
-| Inline read-only builtin (`vec-len`, `vec-get`, accessors) | Consumes its operand and releases it after reading; a projected element or field is duplicated before that release. Robust `vec-get` (S126, not in source) moves the duplicate into a fresh success node, or yields the failure tag ([backend.md](backend.md) §7.2) |
-| Copy-on-write builtin (`vec-set`, `vec-push`) | The source is always owned (U2): in place at count 1, otherwise copy and release the source. The new element is consumed into the vector. Robust `vec-set` (S126, not in source) moves the updated vector into a fresh success node; out of range it releases the source and the element and yields the failure tag ([backend.md](backend.md) §7.2–§7.3) |
+| Inline read-only builtin (`vec-len`, `vec-get`, accessors) | Consumes its operand and releases it after reading; a projected element or field is duplicated before that release. Robust `vec-get` moves the duplicate into a fresh success node, or yields the failure tag ([backend.md](backend.md) §7.2) |
+| Copy-on-write builtin (`vec-set`, `vec-push`) | The source is always owned (U2): in place at count 1, otherwise copy and release the source. The new element is consumed into the vector. Robust `vec-set` moves the updated vector into a fresh success node; out of range it releases the source and the element and yields the failure tag ([backend.md](backend.md) §7.2–§7.3) |
 | Constructor | Each field argument is consumed into the new value |
 | `let` | The initialiser's value is moved into the binder; the binder follows §1 |
 | `if` | Each branch entry drops the binders live before the `if` and unused in that branch |

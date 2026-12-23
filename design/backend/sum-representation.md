@@ -19,9 +19,8 @@ Whether a word of a sum type is a tag or a block is a fact of the type.
 `cranelisp-types` derives it once, as the type's case
 (`SumRepr::{Tags, Blocks, TagOrBlock}`), from the constructors' tags and field
 counts and one private policy. The backend holds no number and derives no
-mixed-ness of its own. Every emitter and derivation that today decides from
-field counts or compares a word with `NULLARY_TAG_THRESHOLD` asks the case
-instead:
+mixed-ness of its own. Every emitter and derivation asks the case, never a
+field count or a threshold:
 
 - **One read.** A decision reads `sum_repr` from the table of the type's own
   module, by the head type name. A refusal is a located codegen error; nothing
@@ -68,13 +67,11 @@ SR-4a, approved by `arch` on 2026-12-12 (§11).
   not recorded in its module's table, the keying-drift class
   [backend §2](backend.md#2-the-reading-discipline--a-pure-keyed-consumer)
   already reports. Each site that can locate it returns a keying-drift codegen
-  error at its span. Today's two fallbacks, which choose opposite cases on a
-  miss (`classify` answers `Mixed`, `is_mixed_adt` answers "not mixed"), are
-  deleted with the derivations that hold them
+  error at its span. No site falls back to a case on a miss
   ([Principle 24](../arch/principles/24-resolve-once.md)).
 - **The schema walk stays release-silent.** Its public entries return a
   `String`; a type whose case is refused is skipped under a debug assertion,
-  as a type whose constructors are missing is today. A skipped entry changes
+  as a type whose constructors are missing is. A skipped entry changes
   the layout hash, which the platform load refuses
   ([trace codegen §3](trace-codegen.md#3-field-types-in-descriptors-and-the-schema-act-1062)).
 - **Two ADTs are not sum types.** `primitives/Vec` and `primitives/IO` are
@@ -98,9 +95,8 @@ SR-4a, approved by `arch` on 2026-12-12 (§11).
   `Blocks` for both types, because a type with no constructor is `Blocks`,
   but that is a property of an empty table entry, not the reason these
   values are blocks.
-- **Cost.** `sum_repr` walks the constructors on every call, as
-  `classify_from_ctor_names` does today; no lookup is added. A type of 1,025
-  constructors is walked once per RC decision either way (§13).
+- **Cost.** `sum_repr` walks the constructors on every call. A type of 1,025
+  constructors is walked once per RC decision (§13).
 
 ## 2. Each decision and what answers it
 
@@ -274,10 +270,9 @@ the word from one crate-private function of the payload's type and value:
 `[n_ctors | single_match | case | CtorEntry[n_ctors]]`, the layout on
 `DisplayDescriptor`'s rustdoc that intrinsics reads
 ([trace runtime §9](../intrinsics/trace-runtime.md#9-the-case-in-the-descriptor-and-the-traces-lists-rows-sr-5-sr-6)).
-Today a type with no type definition bakes an `Adt` descriptor with no name
-and no table, and the walker renders the bare word. That walker now has no
-case to read the word by, so the miss becomes the baker's located refusal, as
-its constructor and field reads already are. §9.1 saw none.
+A type with no type definition gives the walker no case to read the word by,
+so the miss is the baker's located refusal, as its constructor and field reads
+are. §9.1 saw none.
 
 **Schema.** Each entry's case is one decimal atom between the key and the
 constructors, `SumRepr::code()` of the entry's head type
@@ -445,7 +440,7 @@ and their link legs turn green.
 
 | Claim | Grade |
 |---|---|
-| No backend site compares a word with a number of its own | *Structural* once row SR-2 lands: the bound is reachable only as `tag_bound()` |
+| No backend site compares a word with a number of its own | *Structural*: the bound is reachable only as `tag_bound()` |
 | A decision about tag or block reads the type's case | *Structural by convergence* for each converted site; the §10 list is the residual until `review` has compared it with source. Falsifier: a `Blocks` cell of `tests/generic_ctor_tag_threshold.rs` failing |
 | A refused case is never answered by a default | *Structural*: no site holds a fallback category |
 | `sum_repr` does not refuse a type the backend reaches | *Asserted, with a named falsifier,* backed by §9.1's one-off measurement. Falsifier: a keying-drift codegen error naming a type's case. A refusal cannot pass silently, because no site holds a fallback |

@@ -31,12 +31,16 @@ fn root_failure_names_the_unrefused_module() {
             failure_dependencies: BTreeSet::new(),
             refusing_dependency: Some(ModuleFullPath::from("p")),
             error: Some(error("dependency 'p' failed")),
+            cycle: None,
+            missing: Vec::new(),
         },
         ResetModule {
             module: ModuleFullPath::from("p"),
             failure_dependencies: BTreeSet::new(),
             refusing_dependency: None,
             error: Some(error("expected Int, got Bool")),
+            cycle: None,
+            missing: Vec::new(),
         },
     ];
     let refusal = root_failure(&reset).expect("a failure").to_string();

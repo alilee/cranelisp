@@ -3,6 +3,7 @@
 //! (`design/typecheck/ast-annotation.md`).
 
 use super::*;
+use cranelisp_types::ReferenceScope;
 
 fn concrete_ast(entry: &Binding) -> Option<&DefnVariant> {
     match entry.callable().map(|callable| &callable.arm.life) {
@@ -119,7 +120,7 @@ fn test_ast_annotation_trait_method_resolved_call() {
         )),
         // Call site: (double 5)
         TopLevel::Defn(make_defn(
-            "__expr",
+            cranelisp_types::EXPRESSION_WRAPPER,
             vec![],
             vec![],
             Expr::Apply {
@@ -617,10 +618,15 @@ fn test_impl_method_not_marked_constrained_after_body_check() {
     // Impl Double for Int: (defn double [x] (+ x x))
     let impl_ = TraitImpl {
         head_con_var: None,
-        trait_name: cranelisp_types::TraitRef::new(None, TraitName::from("Double")),
+        trait_name: cranelisp_types::TraitRef::new(
+            None,
+            TraitName::from("Double"),
+            ReferenceScope::Enclosing,
+        ),
         target: cranelisp_types::TypeExpr::Named(cranelisp_types::TypeRef::new(
             None,
             TypeName::from("Int"),
+            ReferenceScope::Enclosing,
         )),
         type_constraints: vec![],
         methods: vec![Defn {
@@ -651,7 +657,7 @@ fn test_impl_method_not_marked_constrained_after_body_check() {
 
     // The register pass should produce the mangled defn (S102 FQ `$Type`
     // suffix: `primitives/Int`, lock-step with the dispatch site).
-    let mangled_name = Symbol::from("Double.double$primitives/Int");
+    let mangled_name = Symbol::from("Double.double$primitives/Int$test");
     assert!(
         !accumulator.default_method_defns.is_empty(),
         "register should produce default_method_defns"
@@ -689,7 +695,7 @@ fn test_impl_method_not_marked_constrained_after_body_check() {
             !matches!(
                 callable.arm.life,
                 Life::Template {
-                    kind: TemplateKind::Constrained(_),
+                    kind: TemplateKind::Constrained,
                     ..
                 }
             ),

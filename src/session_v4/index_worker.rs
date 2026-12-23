@@ -50,6 +50,7 @@ use super::SharedState;
 use crate::cache::dependency_record::ModuleSources;
 use crate::scheduler::ModulePool;
 use crate::session_setup::CacheValidity;
+use crate::source_text::SourceText;
 
 /// The two purpose-built lookup indices (R3, R16) — int-private, derived
 /// read-caches over the `.meta` cache. NOT a symbol table, NOT serialized, NO
@@ -118,7 +119,8 @@ struct IndicesInner {
     /// drop and leaked to an outside-subtree searcher.
     private_roots: HashSet<ModuleFullPath>,
     /// Modules held pending on a dependency still compiling, by dependency
-    /// (§17.19 R10). A held module is not `indexed`, so it keeps the pending
+    /// (§17.19 R10); a module met while it is itself in flight is held on
+    /// itself. A held module is not `indexed`, so it keeps the pending
     /// count above zero until its dependency settles and it is indexed.
     deferred: std::collections::HashMap<ModuleFullPath, Vec<ModuleFullPath>>,
 }
@@ -307,6 +309,20 @@ impl ImportableIndices {
         if !held.contains(module) {
             held.push(module.clone());
         }
+    }
+
+    /// The modules others are held on.
+    fn awaited(&self) -> Vec<ModuleFullPath> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.deferred.keys().cloned().collect()
+    }
+
+    /// The enumerated modules not yet indexed, in name order.
+    pub(crate) fn pending_modules(&self) -> Vec<ModuleFullPath> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending: Vec<_> = g.file_enumerated.difference(&g.indexed).cloned().collect();
+        pending.sort_by(|a, b| a.as_ref().cmp(b.as_ref()));
+        pending
     }
 
     /// Return every module held on `dependency` to the worklist, exactly once;
@@ -867,10 +883,24 @@ fn enumerate_cl_modules(
 /// index in the slack — §25.5 / R17). Returns `true` if a task was processed,
 /// `false` if the worklist was empty (the worker should park).
 ///
+/// An empty worklist first takes back each held module whose dependency is in
+/// flight no longer. The index asks because it is not always told: a module
+/// failed by the failure of one it waits for runs no hook, and neither does one
+/// a refused turn discards (`design/int/s130-src-defects.md` §41, IX4).
+///
 /// The shutdown flag is checked by the caller BEFORE this call (R18); a task
 /// already popped runs to completion.
 pub(crate) fn run_one_index_task(shared: &SharedState) -> bool {
-    let Some(module) = shared.importable_indices.take_index_task() else {
+    let indices = &shared.importable_indices;
+    let next = indices.take_index_task().or_else(|| {
+        for dependency in indices.awaited() {
+            if dependency_settled(shared, &dependency) {
+                indices.release_deferred(&dependency);
+            }
+        }
+        indices.take_index_task()
+    });
+    let Some(module) = next else {
         return false;
     };
     index_one_module(shared, &module);
@@ -912,11 +942,11 @@ fn index_one_module(shared: &SharedState, module: &ModuleFullPath) {
             // publication hook feeds rows with REPLACE semantics, so recovery is
             // already correct (FIXME 0562).
             shared.importable_indices.mark_skipped(module);
+        } else {
+            // In flight: held on itself, so it stays pending until a hook
+            // reports its end or an idle worker finds that it ended.
+            shared.importable_indices.defer_on(module, module);
         }
-        // In-flight (not terminal, not failed): do nothing — leave pending; the
-        // publication hook (`on_module_published`) records it at its terminal
-        // transition, or the failure hook (`on_module_failed`) skips it if it
-        // fails AFTER this pop.
         return;
     }
 
@@ -974,6 +1004,7 @@ fn try_branch_b(
         &lib_dirs,
         &shared.symbol_tables,
         &shared.cache,
+        &shared.platform_interfaces,
     );
     if !matches!(
         shared.cache.validate(module, &source_hash, &sources),
@@ -1035,17 +1066,18 @@ fn index_branch_c(shared: &SharedState, module: &ModuleFullPath, file: &std::pat
 }
 
 /// Whether `module` has reached a state a deferred dependent can be indexed
-/// against: published (its live table), or failed (indexed from source).
+/// against: published (its live table), failed (indexed from source), or not
+/// registered, as an installed platform and a discarded module are.
 fn dependency_settled(shared: &SharedState, module: &ModuleFullPath) -> bool {
-    shared
-        .scheduler
-        .module_pool(module)
-        .is_some_and(|pool| pool.is_terminal_typecheck() || matches!(pool, ModulePool::Failed))
+    match shared.scheduler.module_pool(module) {
+        Some(pool) => pool.is_terminal_typecheck() || matches!(pool, ModulePool::Failed),
+        None => true,
+    }
 }
 
 /// Return every module deferred on `dependency` to the worklist, and wake the
 /// nice workers when any was.
-fn release_deferred(shared: &SharedState, dependency: &ModuleFullPath) {
+pub(crate) fn release_deferred(shared: &SharedState, dependency: &ModuleFullPath) {
     if shared.importable_indices.release_deferred(dependency) {
         shared.scheduler.wake_object_workers();
     }
@@ -1082,7 +1114,9 @@ fn checked_typecheck_module(
     file: &std::path::Path,
 ) -> Result<PrivateIndex, String> {
     let source = std::fs::read_to_string(file).map_err(|e| format!("read error: {e}"))?;
-    let sexps = cranelisp_frontend::parse(&source).map_err(|e| format!("parse error: {e}"))?;
+    let read = SourceText::of_file(file, source)
+        .read()
+        .map_err(|e| format!("parse error: {e}"))?;
     let mut substrate = PrivateSubstrate::new(shared);
     #[cfg(test)]
     run_after_publication_read(shared);
@@ -1093,7 +1127,7 @@ fn checked_typecheck_module(
     // `debug_assert!`) would otherwise kill the nice worker. A caught unwind
     // becomes a clean per-module skip; the worker survives.
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        substrate.index_from_source(module, &sexps)
+        substrate.index_from_source(module, read.forms())
     }));
 
     match outcome {
@@ -1194,11 +1228,7 @@ impl<'s> PrivateSubstrate<'s> {
             Some(pool) if pool.is_terminal_typecheck() => true,
             Some(ModulePool::Failed) => false,
             Some(_) => return Ok(Readiness::Compiling(module.clone())),
-            None => {
-                self.tables.contains_key(module)
-                    && (self.publication.ever_terminal.contains(module)
-                        || crate::bootstrap::seeded_importable_modules().contains(module))
-            }
+            None => self.tables.contains_key(module) && self.publication.loaded.contains(module),
         };
         if !live {
             let file = crate::pipeline::resolve_module_file(
@@ -1209,9 +1239,10 @@ impl<'s> PrivateSubstrate<'s> {
             .ok_or_else(|| format!("module '{module}' not found"))?;
             let source = std::fs::read_to_string(&file)
                 .map_err(|e| format!("read error in '{module}': {e}"))?;
-            let sexps = cranelisp_frontend::parse(&source)
+            let read = SourceText::of_file(&file, source)
+                .read()
                 .map_err(|e| format!("parse error in '{module}': {e}"))?;
-            if let Readiness::Compiling(on) = self.index_from_source(module, &sexps)? {
+            if let Readiness::Compiling(on) = self.index_from_source(module, read.forms())? {
                 return Ok(Readiness::Compiling(on));
             }
         }
@@ -1219,8 +1250,45 @@ impl<'s> PrivateSubstrate<'s> {
         Ok(Readiness::Ready)
     }
 
-    /// Index `module` from `sexps` into the substrate, after providing every
-    /// module its imports and exports name.
+    /// Set `module`'s prelude bit and, when it receives the prelude, provide it
+    /// (`design/int/s130-src-defects.md` §41). A prelude that has no file, that
+    /// cannot be indexed, or that reaches `module`, is left out without a word:
+    /// its own compile reports it, and `module`'s check names what it misses.
+    fn provide_prelude(
+        &mut self,
+        module: &ModuleFullPath,
+        decls: &cranelisp_frontend::ExtractedDeclarations,
+    ) -> Readiness {
+        let receives =
+            crate::imports::gets_prelude_fallback(module, &decls.import_specs, &decls.export_specs);
+        self.prelude_fallback.insert(module.clone(), receives);
+        if !receives {
+            return Readiness::Ready;
+        }
+        let prelude = ModuleFullPath::from("prelude");
+        self.provide(&prelude).unwrap_or(Readiness::Ready)
+    }
+
+    /// Provide to `module` the prelude it receives, then each of `named`.
+    fn provide_all(
+        &mut self,
+        module: &ModuleFullPath,
+        decls: &cranelisp_frontend::ExtractedDeclarations,
+        named: &[ModuleFullPath],
+    ) -> Result<Readiness, String> {
+        if let Readiness::Compiling(on) = self.provide_prelude(module, decls) {
+            return Ok(Readiness::Compiling(on));
+        }
+        for dependency in named {
+            if let Readiness::Compiling(on) = self.provide(dependency)? {
+                return Ok(Readiness::Compiling(on));
+            }
+        }
+        Ok(Readiness::Ready)
+    }
+
+    /// Index `module` from `sexps` into the substrate, after providing the
+    /// prelude it receives and every module its imports and exports name.
     fn index_from_source(
         &mut self,
         module: &ModuleFullPath,
@@ -1228,7 +1296,11 @@ impl<'s> PrivateSubstrate<'s> {
     ) -> Result<Readiness, String> {
         let (decls, remaining) = cranelisp_frontend::extract_module_declarations(module, sexps)
             .map_err(|e| format!("structural peel error: {e}"))?;
-        let declared = crate::imports::DeclaredChildren::of(module, &decls.mod_decls);
+        let declared = crate::imports::SpecResolver::of(
+            &decls.mod_decls,
+            &decls.import_specs,
+            &decls.export_specs,
+        );
         // A declaration with an empty names list loads nothing (spec §8.3.7),
         // so its module is not provided (review F2).
         let named: Vec<ModuleFullPath> = decls
@@ -1245,13 +1317,11 @@ impl<'s> PrivateSubstrate<'s> {
             )
             .collect();
         self.visiting.insert(module.clone());
-        for dependency in &named {
-            if let Readiness::Compiling(on) = self.provide(dependency)? {
-                self.visiting.remove(module);
-                return Ok(Readiness::Compiling(on));
-            }
-        }
+        let provided = self.provide_all(module, &decls, &named);
         self.visiting.remove(module);
+        if let Readiness::Compiling(on) = provided? {
+            return Ok(Readiness::Compiling(on));
+        }
 
         self.source_macros.insert(
             module.clone(),
@@ -1267,32 +1337,60 @@ impl<'s> PrivateSubstrate<'s> {
             .iter()
             .map(|spec| self.without_source_macros(&declared, spec))
             .collect();
-        // The indexed module starts FRESH (Replace semantics — an
-        // `import`-only or stale entry must not shadow the source).
-        self.tables.insert(
-            module.clone(),
-            crate::code::SessionSymbolTable::new_with_params(module.clone()),
-        );
-        index_typecheck_into_private(
-            &PrivateModule {
-                tables: &self.tables,
-                aliases: &self.aliases,
-                prelude_fallback: &self.prelude_fallback,
-                module,
-                declared: &declared,
-            },
-            &import_specs,
-            &decls.export_specs,
-            remaining,
-        )?;
-        Ok(Readiness::Ready)
+        // A module named only by a qualified reference is provided when the
+        // check meets its gap, and the check runs again, at most once for each
+        // module (`index-worker-isolation.md` §3.1).
+        let mut provided_on_gap = HashSet::new();
+        loop {
+            // The indexed module starts FRESH (Replace semantics — an
+            // `import`-only or stale entry must not shadow the source).
+            self.tables.insert(
+                module.clone(),
+                crate::code::SessionSymbolTable::new_with_params(module.clone()),
+            );
+            let checked = index_typecheck_into_private(
+                &PrivateModule {
+                    tables: &self.tables,
+                    aliases: &self.aliases,
+                    prelude_fallback: &self.prelude_fallback,
+                    module,
+                    declared: &declared,
+                },
+                &import_specs,
+                &decls.export_specs,
+                remaining.clone(),
+            );
+            let gap = match checked {
+                Ok(()) => return Ok(Readiness::Ready),
+                Err(IndexFailure::Other(reason)) => return Err(reason),
+                Err(IndexFailure::Gap(gap)) => gap,
+            };
+            let unresolved = || {
+                format!(
+                    "typecheck error: {}",
+                    crate::process_form::unresolved_reference_message(&gap)
+                )
+            };
+            let Some(named) = crate::process_form::gap_target_module(&gap) else {
+                return Err(unresolved());
+            };
+            if named == *module || !provided_on_gap.insert(named.clone()) {
+                return Err(unresolved());
+            }
+            self.visiting.insert(module.clone());
+            let provided = self.provide(&named);
+            self.visiting.remove(module);
+            if let Readiness::Compiling(on) = provided? {
+                return Ok(Readiness::Compiling(on));
+            }
+        }
     }
 
     /// `spec` without the names that are macros of a module indexed from
     /// source here.
     fn without_source_macros(
         &self,
-        declared: &crate::imports::DeclaredChildren,
+        declared: &crate::imports::SpecResolver,
         spec: &cranelisp_types::ImportSpec,
     ) -> cranelisp_types::ImportSpec {
         let target = declared.resolve_import(spec).module().clone();
@@ -1317,10 +1415,24 @@ fn defmacro_name(form: &cranelisp_types::Sexp) -> Option<Symbol> {
     }
     match form {
         Sexp::List(children, _) => match children.get(1) {
-            Some(Sexp::Symbol(name, _)) => Some(Symbol::from(name.as_str())),
+            Some(Sexp::Symbol(name, _, _)) => Some(Symbol::from(name.as_str())),
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// Why one module's index check did not finish.
+enum IndexFailure {
+    /// The check met a module the substrate does not hold.
+    Gap(cranelisp_types::ResolutionGap),
+    /// Any other refusal, as its message.
+    Other(String),
+}
+
+impl From<String> for IndexFailure {
+    fn from(reason: String) -> Self {
+        IndexFailure::Other(reason)
     }
 }
 
@@ -1330,7 +1442,7 @@ struct PrivateModule<'a> {
     aliases: &'a cranelisp_types::ModuleAliases,
     prelude_fallback: &'a cranelisp_typecheck::PreludeFallback,
     module: &'a ModuleFullPath,
-    declared: &'a crate::imports::DeclaredChildren,
+    declared: &'a crate::imports::SpecResolver,
 }
 
 /// Install the module's own `(import …)` decls into the PRIVATE table, then run
@@ -1342,7 +1454,7 @@ fn index_typecheck_into_private(
     import_specs: &[cranelisp_types::ImportSpec],
     export_specs: &[cranelisp_types::ExportSpec],
     remaining: Vec<cranelisp_types::Sexp>,
-) -> Result<(), String> {
+) -> Result<(), IndexFailure> {
     use cranelisp_typecheck::SymbolTableAccess;
     let PrivateModule {
         tables: priv_tables,
@@ -1376,7 +1488,7 @@ fn index_typecheck_into_private(
     // writes live session state), so it passes `None` for `declared_exports` — it
     // records no `D(M)` into the live map. (Its private tables are discarded; the
     // gate here is a no-op over `D(M) == None`.)
-    crate::imports::install_exports(priv_tables, module, prelude_fallback, None, &exports)
+    crate::imports::install_exports(priv_tables, module, None, prelude_fallback, None, &exports)
         .map_err(|e| format!("export install error: {e}"))?;
 
     // Sprint 121 interim index rule: macros are not an index subject. Drop each
@@ -1427,10 +1539,11 @@ fn index_typecheck_into_private(
                 .map_err(|error| format!("private index publication error: {error}"))?;
             Ok(())
         }
-        Err(e) => Err(format!(
+        Err(cranelisp_typecheck::CheckError::Gap(gap)) => Err(IndexFailure::Gap(gap)),
+        Err(e) => Err(IndexFailure::Other(format!(
             "typecheck error: {}",
             crate::worker::check_error_to_cranelisp_error(e)
-        )),
+        ))),
     }
 }
 
@@ -1444,7 +1557,7 @@ fn public_entries_with_entry(
     let mut out = Vec::new();
     for (sym, entry) in table.public_symbols() {
         let name = sym.as_ref();
-        if crate::worker::is_internal_listing_entry(name, entry) || name.starts_with("__") {
+        if crate::worker::is_internal_listing_entry(name, entry) {
             continue;
         }
         match &entry.declaration {
@@ -1475,7 +1588,7 @@ fn public_entries_from_table(
     let mut out = Vec::new();
     for (sym, entry) in table.public_symbols() {
         let name = sym.as_ref();
-        if crate::worker::is_internal_listing_entry(name, entry) || name.starts_with("__") {
+        if crate::worker::is_internal_listing_entry(name, entry) {
             continue;
         }
         // Macros are deliberately absent from all Sprint-121 search feeds. An
@@ -2226,7 +2339,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, AtomicU32};
         SharedState {
             this: std::sync::Weak::new(),
-            pending_shell_rollbacks: Default::default(),
+            parked_shell_homes: Default::default(),
             scheduler: crate::scheduler::CompileScheduler::new(),
             project_root: std::path::PathBuf::new(),
             lib_dirs: Mutex::new(Vec::new()),
@@ -2243,6 +2356,7 @@ mod tests {
             typecheck_products: dashmap::DashMap::new(),
             kept_dlls: Mutex::new(Vec::new()),
             owed_platform_releases: Default::default(),
+            platform_interfaces: Default::default(),
             introspection: Some(dashmap::DashMap::new()),
             importable_indices: ImportableIndices::default(),
             retained_code: Mutex::new(Vec::new()),
@@ -2564,7 +2678,7 @@ mod tests {
 
         let shared = SharedState {
             this: std::sync::Weak::new(),
-            pending_shell_rollbacks: Default::default(),
+            parked_shell_homes: Default::default(),
             project_root: project.path().to_path_buf(),
             cache: std::sync::Arc::new(crate::cache::ObjectCache::new(
                 Some(cache_dir.clone()),
@@ -2585,7 +2699,13 @@ mod tests {
             std::fs::read_to_string(&object).unwrap(),
             "the earlier generation's object"
         );
-        let sources = ModuleSources::new(project.path(), &[], &shared.symbol_tables, &shared.cache);
+        let sources = ModuleSources::new(
+            project.path(),
+            &[],
+            &shared.symbol_tables,
+            &shared.cache,
+            &shared.platform_interfaces,
+        );
         assert_eq!(
             shared
                 .cache
@@ -2597,6 +2717,227 @@ mod tests {
         assert!(
             hits.iter().any(|hit| hit.module == lib),
             "the index pass still records the module's rows, got {hits:?}"
+        );
+    }
+
+    // spec: repl/spec.md §17.19.3; design/int/s130-src-defects.md §20.6 row 10 —
+    // a module the index defers on a platform being installed is returned to
+    // the worklist when the install ends and is then indexed, and one deferred
+    // just after the install finds its dependency settled.
+    #[test]
+    fn a_module_deferred_on_a_platform_is_indexed_after_its_install() {
+        use crate::session_v4::nice_worker::hooks;
+        let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/debug");
+        if crate::platform::resolve_platform_path("stdio", &target, &[], &[target.clone()])
+            .is_none()
+        {
+            eprintln!("skipping test: stdio platform DLL not built");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("u.cl"),
+            "(import [platform.stdio [print]])\n(defn uf [] (print \"a\"))\n",
+        )
+        .unwrap();
+        let mut s = crate::session_v4::CompilerSession::new(
+            crate::session_v4::SessionSettings {
+                no_color: true,
+                no_cache: true,
+                codegen_behaviour: cranelisp_types::CodegenBehaviour::InMemoryAndObject,
+                priority_workers: 1,
+                nice_workers: 0,
+                run_mode: crate::session_v4::RunMode::Repl,
+            },
+            root.path().to_path_buf(),
+            "user",
+        )
+        .unwrap();
+        s.set_lib_dirs(Vec::new());
+        s.set_platform_dirs(vec![target]);
+        let shared = std::sync::Arc::clone(&s.shared);
+        shared.importable_indices.arm(vec![m("u")]);
+        let during = std::sync::Arc::clone(&shared);
+        hooks::arm(&hooks::PLATFORM_INSERTED, move |_| {
+            assert!(run_one_index_task(&during), "`u` is taken");
+            assert_eq!(during.importable_indices.pending_count(), 1, "deferred");
+            assert!(!run_one_index_task(&during), "`u` is held, not queued");
+        });
+        s.eval("(platform stdio)").unwrap();
+        while run_one_index_task(&shared) {}
+        assert!(has_row(&shared, "uf"), "`u` is indexed after the install");
+        assert!(
+            dependency_settled(&shared, &m("platform.stdio")),
+            "a module deferred just after the install is released at once"
+        );
+        s.shutdown();
+    }
+
+    const PRELUDE_SOURCE: (&str, &str) = ("prelude.cl", "(defn pp [] 7)\n");
+    const CHILD_SOURCE: (&str, &str) = ("c.cl", "(defn k [] (pp))\n");
+
+    /// The trace note index branch (c) would give for `module`, or its rows.
+    fn index_outcome(shared: &SharedState, module: &str) -> Result<bool, String> {
+        let file = shared.project_root.join(format!("{module}.cl"));
+        match checked_typecheck_module(shared, &m(module), &file)? {
+            PrivateIndex::Indexed(rows) => Ok(rows.is_some()),
+            PrivateIndex::Deferred { on } => Err(format!("deferred on {on}")),
+        }
+    }
+
+    // spec: spec/08-modules.md §8.8.1; design/int/s130-src-defects.md §41 — IX3a:
+    // a module the session has not loaded is indexed with the prelude it
+    // receives, though nothing loaded the prelude; a prelude still compiling
+    // defers it.
+    #[test]
+    fn an_unloaded_module_is_indexed_with_the_prelude_it_receives() {
+        let (_tmp, shared) = armed_project(&[PRELUDE_SOURCE, CHILD_SOURCE], &["c"]);
+        assert_eq!(index_outcome(&shared, "c"), Ok(true), "no note is given");
+        while run_one_index_task(&shared) {}
+        assert!(has_row(&shared, "k"));
+        assert!(shared.prelude_fallback.is_empty(), "no live bit is written");
+
+        let (_tmp, shared) = armed_project(&[PRELUDE_SOURCE, CHILD_SOURCE], &["c"]);
+        in_flight(&shared, &m("prelude"));
+        assert_eq!(
+            index_outcome(&shared, "c"),
+            Err("deferred on prelude".to_string())
+        );
+    }
+
+    // spec: spec/08-modules.md §8.8.1 — IX3b: a module that opts out does not
+    // receive the prelude, so a prelude name in it stays undefined and its note
+    // stays.
+    #[test]
+    fn a_module_that_opts_out_is_indexed_without_the_prelude() {
+        let opted = ("c.cl", "(import [prelude []])\n(defn k [] (pp))\n");
+        let (_tmp, shared) = armed_project(&[PRELUDE_SOURCE, opted], &["c"]);
+        let note = index_outcome(&shared, "c").unwrap_err();
+        assert!(note.contains("undefined variable: pp"), "{note}");
+    }
+
+    // spec: spec/08-modules.md §8.8.1, §8.10.2 — IX3c: a module the prelude
+    // reaches is indexed while the prelude is, and no import cycle is noted.
+    #[test]
+    fn a_module_the_prelude_reaches_is_indexed_without_a_cycle_note() {
+        let (_tmp, shared) = armed_project(
+            &[
+                ("prelude.cl", "(import [x [one]])\n(defn pp [] (one))\n"),
+                ("x.cl", "(defn one [] 1)\n"),
+                CHILD_SOURCE,
+            ],
+            &["x", "c"],
+        );
+        for module in ["x", "c", "prelude"] {
+            assert_eq!(index_outcome(&shared, module), Ok(true), "{module}");
+        }
+    }
+
+    /// Register `module`, with an empty table, as one being compiled.
+    fn in_flight(shared: &SharedState, module: &ModuleFullPath) {
+        shared
+            .scheduler
+            .register_module(module.clone(), std::sync::Arc::from(Vec::new()), false);
+        shared.scheduler.force_typecheck_working_for_test(module);
+        cranelisp_types::ensure_module_exists(&shared.symbol_tables, module);
+    }
+
+    /// `modules` in flight, each met once by the index and so left pending.
+    fn met_in_flight(modules: &[&str]) -> SharedState {
+        let shared = test_shared_state();
+        for module in modules {
+            in_flight(&shared, &m(module));
+        }
+        shared
+            .importable_indices
+            .arm(modules.iter().map(|name| m(name)).collect());
+        for _ in modules {
+            assert!(run_one_index_task(&shared));
+        }
+        assert_eq!(shared.importable_indices.pending_count(), modules.len());
+        shared
+    }
+
+    /// Fail `module` as its own pass does, with its hook; the scheduler fails
+    /// those that wait for it, and they get none.
+    fn fail_with_its_hook(shared: &SharedState, module: &ModuleFullPath) {
+        shared.scheduler.notify_module_failed(
+            module,
+            cranelisp_types::CranelispError::ModuleError {
+                message: "does not compile".to_string(),
+                location: cranelisp_types::ErrorLocation::from_span_file(
+                    cranelisp_types::Span::SYNTHETIC,
+                    None,
+                ),
+            },
+        );
+        on_module_failed(shared, module);
+    }
+
+    // spec: repl/spec/17a-agent-language-awareness.md §17.19 R10;
+    // design/int/s130-src-defects.md §41 — IX4a: a module the index met while it
+    // waited for another leaves the pending count after one more look, when the
+    // other fails, when three fail by one member of their cycle, and when a
+    // refused turn discards them.
+    #[test]
+    fn a_module_that_ends_without_a_hook_leaves_the_burndown() {
+        let blocks = |shared: &SharedState, waiter: &str, on: &str| {
+            let symbol = Symbol::from("f");
+            let span = cranelisp_types::Span::SYNTHETIC;
+            shared
+                .scheduler
+                .block_for_typecheck(&m(waiter), &m(on), &symbol, span)
+        };
+        for modules in [&["P", "Q"][..], &["P", "Q", "R"][..]] {
+            let shared = met_in_flight(modules);
+            for pair in modules.windows(2) {
+                blocks(&shared, pair[1], pair[0]).unwrap();
+            }
+            if let [_, _, last] = modules {
+                blocks(&shared, "P", last).expect_err("the cycle is refused");
+            }
+            fail_with_its_hook(&shared, &m("P"));
+            assert!(shared.scheduler.is_failed(&m("Q")), "Q fails by P");
+            while run_one_index_task(&shared) {}
+            assert_eq!(
+                shared.importable_indices.pending_modules(),
+                Vec::<ModuleFullPath>::new(),
+                "{modules:?}"
+            );
+        }
+
+        let shared = met_in_flight(&["P", "Q"]);
+        for module in ["P", "Q"] {
+            shared.scheduler.forget_module(&m(module));
+            shared.symbol_tables.remove(&m(module));
+        }
+        while run_one_index_task(&shared) {}
+        assert_eq!(shared.importable_indices.pending_count(), 0, "discarded");
+    }
+
+    // spec: repl/spec/17a-agent-language-awareness.md §17.19 R10 — IX4b: a
+    // module still in flight stays pending and an idle worker finds no task, so
+    // it parks; one that publishes has its rows once.
+    #[test]
+    fn a_module_still_in_flight_stays_pending_and_gives_no_task() {
+        let shared = met_in_flight(&["P"]);
+        for _ in 0..3 {
+            assert!(!run_one_index_task(&shared), "the worker parks");
+        }
+        assert_eq!(shared.importable_indices.pending_modules(), [m("P")]);
+
+        shared.symbol_tables.insert(
+            m("P"),
+            public_def_table("P", "pf", Type::Fn(vec![Type::Int], Box::new(Type::Int))),
+        );
+        shared.scheduler.notify_typecheck_done(&m("P"));
+        on_module_published(&shared, &m("P"));
+        while run_one_index_task(&shared) {}
+        assert_eq!(shared.importable_indices.pending_count(), 0);
+        assert_eq!(
+            shared.importable_indices.search_by_name("pf").len(),
+            1,
+            "its rows stand once"
         );
     }
 
@@ -2819,5 +3160,61 @@ mod tests {
             1,
             "the pre-arm hook was inert — foo is genuinely pending after arm"
         );
+    }
+
+    const TR_SOURCE: (&str, &str) = ("tr.cl", "(defn gen [x] 1)\n");
+
+    // spec: repl/spec/17a-agent-language-awareness.md §17.19 R10;
+    // `design/int/index-worker-isolation.md` §3.1 — IX1: a module named only by
+    // a qualified reference is provided when the check meets it, one step
+    // away and two; one still compiling defers the module.
+    #[test]
+    fn a_module_named_only_by_a_qualified_reference_is_provided() {
+        let qualified = ("b.cl", "(defn bone [] (tr/gen 1))\n");
+        let (_tmp, shared) = armed_project(&[TR_SOURCE, qualified], &["b"]);
+        assert_eq!(index_outcome(&shared, "b"), Ok(true), "one step");
+        assert!(
+            shared.symbol_tables.get(&m("tr")).is_none(),
+            "nothing is written to the live tables"
+        );
+
+        let two = [
+            TR_SOURCE,
+            ("mid.cl", "(defn gen [x] (tr/gen x))\n"),
+            ("b.cl", "(defn bone [] (mid/gen 1))\n"),
+        ];
+        let (_tmp, shared) = armed_project(&two, &["b"]);
+        assert_eq!(index_outcome(&shared, "b"), Ok(true), "two steps");
+
+        let (_tmp, shared) = armed_project(&[TR_SOURCE, qualified], &["b"]);
+        in_flight(&shared, &m("tr"));
+        assert_eq!(
+            index_outcome(&shared, "b"),
+            Err("deferred on tr".to_string())
+        );
+    }
+
+    // spec: repl/spec/17a-agent-language-awareness.md §17.19 R10 — IX1, the
+    // refused legs: a module that does not exist leaves the module out and
+    // names it; a member the provided module does not have is noted after one
+    // provision, within 5 seconds.
+    #[test]
+    fn a_qualified_reference_that_cannot_be_provided_is_noted_neg() {
+        let missing = ("b.cl", "(defn bone [] (missing/gen 1))\n");
+        let (_tmp, shared) = armed_project(&[TR_SOURCE, missing], &["b"]);
+        let note = index_outcome(&shared, "b").unwrap_err();
+        assert!(note.contains("missing"), "{note}");
+
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let absent = ("b.cl", "(defn bone [] (tr/nope 1))\n");
+            let (_tmp, shared) = armed_project(&[TR_SOURCE, absent], &["b"]);
+            let _ = sent.send(index_outcome(&shared, "b"));
+        });
+        let outcome = received
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the index pass hung: no answer within 5 seconds");
+        let note = outcome.unwrap_err();
+        assert!(note.contains("tr/nope"), "{note}");
     }
 }

@@ -69,7 +69,7 @@ impl World {
 
     fn import(self, from: &str, to: &str, names: ImportNames) -> Self {
         self.table(from).imports.push(ImportSpec {
-            module_path: ModuleFullPath::from(to),
+            module: cranelisp_types::ModuleReference::Path(ModuleFullPath::from(to)),
             alias: None,
             names,
             span: Span::SYNTHETIC,
@@ -79,7 +79,7 @@ impl World {
 
     fn import_alias(self, from: &str, to: &str, alias: &str) -> Self {
         self.table(from).imports.push(ImportSpec {
-            module_path: ModuleFullPath::from(to),
+            module: cranelisp_types::ModuleReference::Path(ModuleFullPath::from(to)),
             alias: Some(ModuleName::from(alias)),
             names: ImportNames::None,
             span: Span::SYNTHETIC,
@@ -89,7 +89,7 @@ impl World {
 
     fn export(self, from: &str, to: &str, names: ImportNames) -> Self {
         self.table(from).exports.push(ExportSpec {
-            module_path: ModuleFullPath::from(to),
+            module: cranelisp_types::ModuleReference::Path(ModuleFullPath::from(to)),
             alias: None,
             names,
             span: Span::SYNTHETIC,
@@ -195,17 +195,18 @@ fn child_of_a_library_parent_is_library_whatever_its_file() {
     assert_eq!(world.chain(), set(&["user"]));
 }
 
-// spec: repl/spec/00-cli-invocation.md §0.2.2 Test Mode (`--test`) — a bare
-// import names the importer's declared child when it declares one, and the
-// root module otherwise (§10 selection row 4).
+// spec: repl/spec/00-cli-invocation.md §0.2.2 Test Mode (`--test`);
+// spec/08-modules.md §8.11.2.1 — a bare import names the root module whether
+// or not the importer declares a child of that name; the declared child is in
+// the chain through its declaration (§10 selection row 4).
 #[test]
-fn bare_import_resolves_through_declared_children() {
+fn bare_import_resolves_from_the_top_level() {
     let declared = World::new()
         .module("q", File::Project)
         .module("user.q", File::Project)
         .declare("user", "q", Visibility::Private)
         .import("user", "q", names(&["f"]));
-    assert_eq!(declared.chain(), set(&["user", "user.q"]));
+    assert_eq!(declared.chain(), set(&["q", "user", "user.q"]));
 
     let undeclared = World::new()
         .module("q", File::Project)

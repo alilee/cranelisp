@@ -7,6 +7,7 @@
 //! so the fixpoint logic is exercised without a full symbol-table fixture. A
 //! `TestFixture` env supplies the (here unused) chain-follow fallback.
 
+use cranelisp_types::ReferenceScope;
 use cranelisp_types::{
     CallableTarget, ConcreteType, FQSymbol, FQTypeName, Mode, ModuleFullPath, MonoExpr, Span,
     Symbol, TypeName,
@@ -20,9 +21,21 @@ use super::*;
 fn s() -> Span {
     Span::SYNTHETIC
 }
+/// A reference to the global `user/{n}`.
+fn global(n: &str) -> MonoExpr {
+    MonoExpr::Var {
+        span: s(),
+        resolved_call: None,
+        ty: ConcreteType::String,
+        resolution: cranelisp_types::VarRef::Global(FQSymbol {
+            module: ModuleFullPath::from("user"),
+            symbol: Symbol::from(n),
+        }),
+    }
+}
+
 fn var(n: &str) -> MonoExpr {
     MonoExpr::Var {
-        name: Symbol::from(n),
         span: s(),
         resolved_call: None,
         ty: ConcreteType::String,
@@ -102,6 +115,7 @@ fn register_layout_type(env: &TypeCheckEnv, module: &str, name: &str, field: FQT
                 type_expr: cranelisp_types::TypeExpr::Named(cranelisp_types::TypeRef::new(
                     Some(field.module),
                     field.name,
+                    ReferenceScope::Enclosing,
                 )),
                 span: s(),
             }],
@@ -515,7 +529,7 @@ fn value_use_harvested_across_cluster() {
     // caller(x) = (sink helper)  — `helper` passed as a value.
     let uni = vec![
         callable("sink", vec!["y"], boxed(vec![var("y")])),
-        callable("caller", vec!["x"], call("sink", vec![var("helper")])),
+        callable("caller", vec!["x"], call("sink", vec![global("helper")])),
     ];
     let c = run(uni);
     assert!(c.value_used.contains(&Symbol::from("helper")));
@@ -1348,5 +1362,214 @@ fn unique_static_site_fact_emitted_by_driver() {
         c.facts[&Symbol::from("f")].unique.get(&boxsp),
         Some(&true),
         "the fresh single-use alloc carries unique_static Some(true)"
+    );
+}
+
+fn global_call(module: &str, name: &str, args: Vec<MonoExpr>) -> MonoExpr {
+    MonoExpr::Apply {
+        dispatch: cranelisp_types::ApplyRef::ViaCallee,
+        callee: Box::new(MonoExpr::Var {
+            span: s(),
+            resolved_call: None,
+            ty: ConcreteType::String,
+            resolution: cranelisp_types::VarRef::Global(FQSymbol {
+                module: ModuleFullPath::from(module),
+                symbol: Symbol::from(name),
+            }),
+        }),
+        args,
+        span: s(),
+        resolved_call: None,
+        ty: ConcreteType::String,
+        escapes: None,
+        confined: None,
+        unique_static: None,
+        provenance: None,
+    }
+}
+
+// spec: design/typecheck/typecheck.md §3.10 row W5 — `terminal_kind` and
+// `summary_of` answer the cluster member `user/seven` and a foreign
+// `m/seven` differently: the member's working summary borrows its argument,
+// while `m/seven`, which no table holds, is a Decision-24 site.
+#[test]
+fn w5_member_and_foreign_global_of_one_spelling_read_differently() {
+    let seven = || {
+        callable(
+            "seven",
+            vec!["y"],
+            MonoExpr::IntLit {
+                value: 7,
+                span: s(),
+                ty: ConcreteType::Int,
+            },
+        )
+    };
+    let member = run(vec![
+        seven(),
+        callable(
+            "caller",
+            vec!["x"],
+            global_call("user", "seven", vec![var("x")]),
+        ),
+    ]);
+    assert_eq!(
+        mode(&member, "caller", 0),
+        Mode::Borrowed,
+        "the member's summary"
+    );
+    let foreign = run(vec![
+        seven(),
+        callable(
+            "caller",
+            vec!["x"],
+            global_call("m", "seven", vec![var("x")]),
+        ),
+    ]);
+    assert_eq!(
+        mode(&foreign, "caller", 0),
+        Mode::Owned,
+        "m/seven is not the member"
+    );
+}
+
+// spec: design/typecheck/typecheck.md §12 rows V1 and V4 (R18-1) — a concrete
+// declaration's synthesised constructor and accessor bodies are stamped, so
+// strictly concrete (V4), and the origin test, not the predicate, keeps them
+// out of the universe (V1).
+#[test]
+fn v1_v4_stamped_declaration_bodies_are_concrete_and_outside_the_universe() {
+    let mut tc = tc_with_prims();
+    check_src(
+        &mut tc,
+        "(deftype Shape Empty (Pair [:primitives/Int n :primitives/String s])) \
+         (deftype Pt [:primitives/Int n :primitives/String s])",
+    );
+    let table = tc.symbol_table();
+    for key in ["Shape.Pair", "Pt.s"] {
+        let callable = table
+            .get(key)
+            .and_then(Binding::callable)
+            .unwrap_or_else(|| panic!("{key} is synthesised"))
+            .clone();
+        let Life::Concrete {
+            ast: Some(ast),
+            minted_from,
+            ..
+        } = &callable.arm.life
+        else {
+            panic!("{key} is a concrete declaration body")
+        };
+        assert!(
+            cranelisp_types::is_strict_type_concrete(&ast.body),
+            "V4: {key}'s body is stamped"
+        );
+        assert!(
+            !in_universe(&callable.origin, minted_from.as_ref(), &ast.body),
+            "V1: {key} is not a member"
+        );
+    }
+}
+
+/// Every synthesised constructor or accessor installed as a monomorphised
+/// instance in the current module: `(key, origin is a constructor, member)`.
+fn synthesised_instances(tc: &TestFixture) -> Vec<(String, bool, bool)> {
+    let table = tc.symbol_table();
+    table
+        .all_symbols()
+        .filter_map(|(key, entry)| {
+            let callable = entry.callable()?;
+            let Life::Concrete {
+                ast: Some(ast),
+                minted_from: Some(link),
+                ..
+            } = &callable.arm.life
+            else {
+                return None;
+            };
+            let is_ctor = match &callable.origin {
+                CallableOrigin::Ctor { .. } => true,
+                CallableOrigin::Accessor { .. } => false,
+                _ => return None,
+            };
+            Some((
+                key.as_ref().to_string(),
+                is_ctor,
+                in_universe(&callable.origin, Some(link), &ast.body),
+            ))
+        })
+        .collect()
+}
+
+// spec: design/typecheck/typecheck.md §12 row V2 (R18-1) — a monomorphised
+// instance of a generic constructor and of a generic accessor is stamped at
+// the instance site and stays a member of the universe.
+#[test]
+fn v2_instances_of_generic_constructors_and_accessors_are_members() {
+    let mut tc = tc_with_prims();
+    check_src(
+        &mut tc,
+        "(deftype (Gs a) Gnone (Gpair [:a n :primitives/String s])) \
+         (deftype (Gp a) [:a n :primitives/String s]) \
+         (defn mk [] (Gpair 1 \"x\")) \
+         (defn rd [] (Gp.s (Gp 1 \"x\")))",
+    );
+    let instances = synthesised_instances(&tc);
+    assert!(
+        instances.iter().any(|(_, is_ctor, _)| *is_ctor),
+        "a constructor instance is minted: {instances:?}"
+    );
+    assert!(
+        instances.iter().any(|(_, is_ctor, _)| !*is_ctor),
+        "an accessor instance is minted: {instances:?}"
+    );
+    for (key, _, member) in &instances {
+        assert!(member, "V2: {key} is a member: {instances:?}");
+    }
+}
+
+// spec: design/typecheck/typecheck.md §12 row V3 (R18-1) — a concrete
+// definition and a monomorphised instance of a definition are members; a
+// definition whose body holds a residual node type is not.
+#[test]
+fn v3_definitions_and_their_instances_are_members_and_a_residual_body_is_not() {
+    let mut tc = tc_with_prims();
+    check_src(
+        &mut tc,
+        "(defn one [] 1) (defn idf [x] x) (defn use-idf [] (idf 1))",
+    );
+    let table = tc.symbol_table();
+    let mut minted = 0;
+    for (key, entry) in table.all_symbols() {
+        let Some(callable) = entry.callable() else {
+            continue;
+        };
+        let Life::Concrete {
+            ast: Some(ast),
+            minted_from,
+            ..
+        } = &callable.arm.life
+        else {
+            continue;
+        };
+        let is_idf_instance = key.as_ref().starts_with("(test/idf ");
+        if key.as_ref() == "one" || is_idf_instance {
+            minted += usize::from(is_idf_instance && minted_from.is_some());
+            assert!(
+                in_universe(&callable.origin, minted_from.as_ref(), &ast.body),
+                "V3: {key} is a member"
+            );
+        }
+    }
+    assert_eq!(minted, 1, "idf is minted at Int once");
+
+    let residual = cranelisp_types::Expr::IntLit {
+        value: 1,
+        span: Span::new(0, 1),
+        inferred_type: Some(Box::new(Type::Var(0))),
+    };
+    assert!(
+        !in_universe(&CallableOrigin::Plain, None, &residual),
+        "V3: a residual node type keeps a definition out"
     );
 }

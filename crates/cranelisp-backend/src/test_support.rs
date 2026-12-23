@@ -1694,6 +1694,65 @@ pub(crate) fn make_object_module() -> cranelift_object::ObjectModule {
     cranelift_object::ObjectModule::new(builder)
 }
 
+/// The GOT data symbol `module`'s table answers.
+pub(crate) fn got_symbol_of(
+    tables: &DashMap<ModuleFullPath, SymbolTable>,
+    module: &ModuleFullPath,
+) -> String {
+    let table = tables.get(module).expect("the module has a table");
+    table.got_data_symbol().to_string()
+}
+
+/// An empty table at `path` over a fresh leaked slab exported as
+/// `exported_as`, as a loaded platform's is.
+pub(crate) fn static_backed_table(path: &str, exported_as: &str) -> SymbolTable {
+    use cranelisp_types::{GOT_TABLE_SIZE, GotTable, LinkerSymbol};
+    use std::sync::atomic::AtomicPtr;
+    let slab: &'static [AtomicPtr<u8>; GOT_TABLE_SIZE] =
+        Box::leak(Box::new(std::array::from_fn(|_| {
+            AtomicPtr::new(std::ptr::null_mut())
+        })));
+    let mut table = SymbolTable::new(ModuleFullPath::from(path));
+    table.got = std::sync::Arc::new(GotTable::with_static_backing(
+        slab,
+        LinkerSymbol::from(exported_as),
+    ));
+    table
+}
+
+/// The GOT data symbols an emitted object imports and exports, each sorted.
+pub(crate) struct ObjectGotSymbols {
+    pub imports: Vec<String>,
+    pub exports: Vec<String>,
+}
+
+/// Read every symbol of `bytes` whose name holds `cranelisp_got`, without
+/// Mach-O's one added underscore.
+pub(crate) fn object_got_symbols(bytes: &[u8]) -> ObjectGotSymbols {
+    use ::object::{BinaryFormat, Object, ObjectSymbol};
+    let object = ::object::File::parse(bytes).expect("the emitted object parses");
+    let macho = object.format() == BinaryFormat::MachO;
+    let mut symbols = ObjectGotSymbols {
+        imports: Vec::new(),
+        exports: Vec::new(),
+    };
+    for symbol in object.symbols() {
+        let name = symbol.name().unwrap_or("");
+        if !name.contains("cranelisp_got") {
+            continue;
+        }
+        let name = if macho { &name[1..] } else { name }.to_string();
+        if symbol.is_undefined() {
+            symbols.imports.push(name);
+        } else {
+            symbols.exports.push(name);
+        }
+    }
+    symbols.imports.sort();
+    symbols.exports.sort();
+    symbols
+}
+
 /// Helper: build a single-defn symbol table with `got_slot: Some(slot)` so
 /// the GOT-data emission step has a slot to populate.
 pub(crate) fn table_with_def_and_slot(
@@ -2011,22 +2070,13 @@ pub(crate) fn run_vec_query_value_consumer(consumer: Defn) -> i64 {
     // slot write; the primitives slab is what the DEFECTIVE path GOT-indirects
     // through (registering it makes the RED failure the production SIGSEGV,
     // not an unresolved-symbol artifact).
-    let got_user_name = crate::compiler::got_data_symbol_name(&user);
-    let got_prims_name = crate::compiler::got_data_symbol_name(&prims);
-    let (got_user_base, got_prims_base) = (
-        tables
-            .get(&user)
-            .map(|st| st.got.base_ptr())
-            .expect("user table"),
-        tables
-            .get(&prims)
-            .map(|st| st.got.base_ptr())
-            .expect("prims table"),
-    );
-    let extras: Vec<(&str, *const u8)> = vec![
-        (got_user_name.as_str(), got_user_base),
-        (got_prims_name.as_str(), got_prims_base),
-    ];
+    let gots = [&user, &prims].map(|m| {
+        let table = tables.get(m).expect("table");
+        (table.got_data_symbol(), table.got.base_ptr())
+    });
+    let extras = gots
+        .each_ref()
+        .map(|(symbol, base)| (symbol.as_ref(), *base));
 
     let mut jit = Jit::new_with_symbols(&extras).expect("jit init");
     compile_names_to_module(
@@ -2084,6 +2134,7 @@ pub(crate) fn vec_query_value_consumer(
         bindings: vec![(
             Symbol::from("f"),
             Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from(prim),
                 span: Span::new(10, 17),
                 resolved_call: None,
@@ -2092,6 +2143,7 @@ pub(crate) fn vec_query_value_consumer(
         )],
         body: Box::new(Expr::Apply {
             callee: Box::new(Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("f"),
                 span: Span::new(20, 21),
                 resolved_call: None,
@@ -2265,4 +2317,29 @@ pub(crate) fn clif_func_ref(clif: &str, id: cranelift_module::FuncId) -> String 
         .into_iter()
         .next()
         .unwrap_or_else(|| panic!("no reference to u0:{}\n{clif}", id.as_u32()))
+}
+
+/// The module function each `op` instruction of a rendered function names, in
+/// body order, by `FuncId` index: `op` is `"call"` or `"func_addr.i64"`.
+pub(crate) fn clif_fn_operands(clif: &str, op: &str) -> Vec<u32> {
+    let refs: HashMap<&str, u32> = clif
+        .lines()
+        .map(str::trim)
+        .filter_map(|line| {
+            let (lhs, rhs) = line.split_once(" = ")?;
+            let index = rhs
+                .split_whitespace()
+                .find_map(|w| w.strip_prefix("u0:")?.parse().ok())?;
+            lhs.starts_with("fn").then_some((lhs, index))
+        })
+        .collect();
+    clif.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace().skip_while(|w| *w != op);
+            words.next()?;
+            let operand = words.next()?;
+            let name = operand.split(['(', ',']).next()?;
+            refs.get(name).copied()
+        })
+        .collect()
 }

@@ -59,6 +59,17 @@ pub(crate) fn format_overloaded_variants_doc<C: cranelisp_types::CodeStore>(
 ///
 /// Render the arm's authoritative scheme. Aggregation removes the former
 /// parent-to-generated-child lookup and its constraint-dropping fallback.
+/// A trait's classification metadata: `; deftrait`, then the head as
+/// declared when it names a variable — `(Lookup [a])`, `(Functor f)`
+/// (`design/int/s130-src-defects.md` §9.2; Q-0018 records the spelling).
+fn trait_classification(trait_name: &str, head: &cranelisp_types::TraitHead) -> String {
+    match head {
+        cranelisp_types::TraitHead::Plain => "; deftrait".to_string(),
+        cranelisp_types::TraitHead::Constructor(var) => format!("; deftrait ({trait_name} {var})"),
+        cranelisp_types::TraitHead::ImplFixed(var) => format!("; deftrait ({trait_name} [{var}])"),
+    }
+}
+
 fn variant_type_str<C: cranelisp_types::CodeStore>(v: &OverloadArm<C>) -> String {
     crate::display::format_scheme_type(&v.callable.scheme)
 }
@@ -352,12 +363,16 @@ impl CompilerSession {
         home: &ModuleFullPath,
     ) -> StyledDoc {
         let tn = TraitName::from(trait_name);
+        let decl = cranelisp_types::lookup_trait_decl_chain(&self.shared.symbol_tables, home, &tn);
         let mut result = StyledDoc::new();
         push_type_annotation(&mut result, &format!("{home}/{trait_name}"));
         result.plain(" ");
+        let head = decl
+            .as_ref()
+            .map_or(&cranelisp_types::TraitHead::Plain, |decl| &decl.head);
         push_metadata(
             &mut result,
-            append_docstring_comment("; deftrait".to_string(), docstring),
+            append_docstring_comment(trait_classification(trait_name, head), docstring),
         );
         // §4.1.4: the `; defn:` (method names) section always surfaces (a trait
         // always has methods). The `; impl:` (implementing types) section is
@@ -365,10 +380,9 @@ impl CompilerSession {
         // `deftype` `; match:` omit-when-empty precedent; the echo and the lookup
         // now agree). FIXME 0192 method 4: `get_trait_methods` deleted; inline the
         // 1-line wrapper over `lookup_trait_decl_chain` — rooted at the trait's HOME.
-        let method_names: Vec<String> =
-            cranelisp_types::lookup_trait_decl_chain(&self.shared.symbol_tables, home, &tn)
-                .map(|decl| decl.methods.iter().map(|m| m.name.to_string()).collect())
-                .unwrap_or_default();
+        let method_names: Vec<String> = decl
+            .map(|decl| decl.methods.iter().map(|m| m.name.to_string()).collect())
+            .unwrap_or_default();
         let fq_trait = FQTraitName::new(home.clone(), tn);
         let impl_type_names: Vec<String> = self
             .impl_pairs_in_trait_home(home)
@@ -690,8 +704,14 @@ mod overloaded_display_tests {
         let module = ModuleFullPath::from("user");
         // The 2-arg owned clause's template: `Num a => (Fn [a a] a)`.
         let vid: TypeId = 7;
-        let mut constraints: HashMap<TypeId, Vec<FQTraitName>> = HashMap::new();
-        constraints.insert(vid, vec![FQTraitName::new(module.clone(), "Num".into())]);
+        let mut constraints: HashMap<TypeId, Vec<cranelisp_types::TraitBound>> = HashMap::new();
+        constraints.insert(
+            vid,
+            vec![cranelisp_types::TraitBound {
+                trait_name: FQTraitName::new(module.clone(), "Num".into()),
+                binding: None,
+            }],
+        );
         let scheme = Scheme {
             type_vars: vec![vid],
             constraints,
@@ -855,7 +875,7 @@ mod fq_arg_format_type_tests {
                     Decl::Trait(TraitRecord::new(
                         TraitDeclInfo {
                             name: TraitName::from("T"),
-                            type_params: vec![],
+                            head: cranelisp_types::TraitHead::Plain,
                             methods: vec![TraitMethodSig {
                                 name: Symbol::from("mm"),
                                 docstring: None,
@@ -1165,6 +1185,31 @@ mod contested_type_name_tests {
         assert_eq!(
             match_rows(&out).split_whitespace().collect::<Vec<_>>(),
             [";", "Qtok"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod trait_head_line_tests {
+    use super::trait_classification;
+    use cranelisp_types::{Symbol, TraitHead};
+
+    // spec: repl/spec/04-self-documentation.md §4.1.4 — the trait line keeps
+    // the head's binder distinction (s130-src-defects.md §9.2); a `Plain`
+    // trait's line is today's.
+    #[test]
+    fn trait_line_writes_the_head_as_declared() {
+        assert_eq!(
+            trait_classification("Display", &TraitHead::Plain),
+            "; deftrait"
+        );
+        assert_eq!(
+            trait_classification("Lookup", &TraitHead::ImplFixed(Symbol::from("a"))),
+            "; deftrait (Lookup [a])"
+        );
+        assert_eq!(
+            trait_classification("Functor", &TraitHead::Constructor(Symbol::from("f"))),
+            "; deftrait (Functor f)"
         );
     }
 }

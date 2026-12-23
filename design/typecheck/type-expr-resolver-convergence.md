@@ -123,10 +123,8 @@ fn resolve_type_expr<C>(texpr, var_map, ctx: &TypeExprCtx<C>, span) -> Result<Ty
 
 Head-arm dispatch inside the ONE resolver:
 
-- **`SelfType`** → `ctx.self_type.clone()` when `Some`; the existing
-  `TypeNotFound("Self")` error when `None`. The `None` arm is byte-behaviour
-  identical to today's canonical resolver → zero regression on the
-  deftype/annotation/platform paths.
+- **`SelfType`** → `ctx.self_type.clone()` when `Some`; when `None`, the
+  `TypeNotFound` refusal of §2.1, naming `self` as written.
 - **`TypeVar(name)`** → (1) `ConVars::Decl` con-var hit → `Type::Var(con_id)`;
   (2) `var_map` hit → `Type::Var(id)`; (3) `ctx.mint_free_var` + `/`-guard →
   mint + record; (4) else `TypeNotFound`. The con-var check precedes the mint
@@ -148,6 +146,39 @@ resolver; the three free-function mirrors in `traits/type_resolve.rs` are
 gain sibling wrappers (`resolve_trait_sig_type_expr` with
 `self_type = Some(..)`, `resolve_hkt_sig_type_expr` with `con_vars = Decl(..)`,
 `resolve_hkt_impl_type_expr` with `con_vars = Impl{..}`).
+
+### 2.1 A refusal names what was written and the scope searched (S130, Z1)
+
+It corrects defect Z1 ([S130 evidence delta §3.16](../../tests/plan/s130-evidence-delta.md#316-self-in-a-type-position-outside-a-trait-is-refused-under-the-wrong-name)):
+`(defn sf [:self x] x)` is refused as an unknown type `self` in `user`, as
+`(defn sh [:Nope x] x)` names `Nope` and `user`. An empty module path in a
+refusal is the fault to keep out: it showed wherever a caller did not
+re-project the failure.
+
+- **The context names its scope.** `TypeExprCtx::module` is the module whose
+  scope is searched, a required field. A `TypeNotFound` names the written
+  qualifier when there is one; otherwise it names the module the reference is
+  read at, which is a macro template's module for a scoped reference and the
+  context's for any other
+  (`crates/cranelisp-typecheck/src/resolve.rs::searched_module`). No arm constructs an
+  empty module path, so the fallback cannot recur at a new caller.
+- **`self` is named as written.** Outside a trait or implementation method
+  signature, `SelfType` is refused as `TypeNotFound` for `self`, the spelling
+  the user wrote, in the context's module (spec §2.4.3: there is no `Self`).
+  The refusal is a `TypeNotFound`, not a variant of its own.
+- **The `Bounds` arm** names the context's module too. With the one
+  parameter-annotation path ([inference §4.6](inference.md#46-a-fn-parameters-annotation)),
+  a stacked run never reaches it, and reaching it remains a routing defect.
+
+**Grade.** *A resolver refusal names a module the program has:* **structural**:
+the context's module is a required field and no arm builds an empty path. *It names the spelling written:* **measured** by the cells below.
+
+**Evidence** (`resolve/tests.rs`):
+`self_outside_a_signature_is_refused_by_its_written_name_in_the_context_module`,
+`unknown_unqualified_type_names_the_context_module`,
+`unbound_type_variable_names_the_context_module` and
+`unknown_qualified_type_names_its_qualifier`. The e2e cell is `qa`'s Z1
+(`tests/spec_05_definitions.rs::self_type_outside_a_trait_is_refused_by_its_written_name_neg`).
 
 ## 3. Ruling — the never-error `Named` fabrication arms are DELETED
 

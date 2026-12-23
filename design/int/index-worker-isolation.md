@@ -35,11 +35,10 @@ never writes one (§3.3).
 
 ### 3.1 Private tables and aliases
 
-> **Designed change (S125; not in source).** A dependency that is absent or
-> unpublished in the copy no longer skips the module (ACT-1092). The private
-> substrate gains the dependency's table, from live, a validated `.meta` or
-> a private index from source; a dependency still compiling defers the
-> module. See [the binary clean and green](s125-binary-clean.md) §5.3.
+> **Built (S125, ACT-1092).** An imported module that is absent or unpublished in
+> the copy no longer skips the importer. The private substrate gains its table,
+> from live or by a private index from source; a module still compiling defers the
+> importer. See [the binary clean and green](s125-binary-clean.md) §5.3.
 
 `checked_typecheck_module` builds a private deep clone of the live symbol
 tables, with the indexed module starting empty, and a fresh alias map.
@@ -47,6 +46,21 @@ tables, with the indexed module starting empty, and a fresh alias map.
 registration and `check_forms` against those private maps only, inside the
 containment `catch_unwind` (agent.md §25.4). The typed entries are read back
 from the private table, and the snapshot drops at function return.
+
+**Open fault: a qualified reference provides nothing** (S130; read in source, and
+seen in two logs). `index_from_source` provides the modules that the indexed
+module's imports and exports name. A module may also be named by a qualified
+reference alone, which loads it (language §8.5.4). The index does not do that. If
+the session has not published the module when the substrate is copied, `check_forms`
+answers a gap, and the indexed module is dropped from the search until it is
+loaded itself: "could not index b: … unresolved cross-module reference: tr/gen".
+REPL §17.19 (R10) forbids the omission. It looks like a race only because the same
+session may load `tr` first; with `tr` never loaded it should happen every time.
+
+*Repair, proposed and not scheduled:* on a gap that names a module, call `provide`
+for it and check again from a fresh private table, at most once for each module. A
+module still compiling defers, as an import of it does. About 25 lines in
+`src/session_v4/index_worker.rs`; public API +0.
 
 ### 3.2 Private prelude fallback
 

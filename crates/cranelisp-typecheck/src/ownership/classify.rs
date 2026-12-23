@@ -21,7 +21,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use cranelisp_types::{ConcreteType, MonoExpr, ResolvedCall, Symbol};
+use cranelisp_types::{ConcreteType, FQSymbol, MonoExpr, ResolvedCall, Symbol, VarRef};
 
 /// The terminal callable kind a callee `Var` chain-resolves to — the
 /// discriminator the `resolved_call == None` row of the §2.1 table needs.
@@ -45,16 +45,39 @@ pub(crate) enum TerminalKind {
     PinnedBoundary,
 }
 
+/// The identity a summarised call reads its callee's facts by (row MH-1b).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum CalleeKey {
+    /// A variable callee: the global its recorded verdict names. A cluster
+    /// member is this identity in the current module; any other is read from
+    /// its own module's entry.
+    Global(FQSymbol),
+    /// A key from a resolution product — the mangled `JitSymbol` for
+    /// `SigDispatch`/`TraitMethod`, the bare name for `BuiltinFn`. Never a
+    /// variable's spelling, so it never meets a binder map.
+    Resolved(Symbol),
+}
+
+#[cfg(test)]
+impl CalleeKey {
+    /// The key's symbol, for the hand-built test environments keyed by name.
+    pub(crate) fn symbol(&self) -> &Symbol {
+        match self {
+            Self::Global(global) => &global.symbol,
+            Self::Resolved(name) => name,
+        }
+    }
+}
+
 /// The classification verdict for one `Apply` site (§2.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CallClass {
     /// A statically-resolved moded call **or** a declared-leaf primitive:
-    /// consult the callee summary looked up under `name` (the mangled
-    /// `JitSymbol` for `SigDispatch`/`TraitMethod`, the bare name for
-    /// `BuiltinFn` and the chain-resolved `Var`). An absent summary reads as
-    /// ⊤ (Decision-24) through the [`ModeSummary`](cranelisp_types::ModeSummary)
-    /// accessors — never indexed directly.
-    Summarised(Symbol),
+    /// consult the callee summary looked up under its [`CalleeKey`]. An absent
+    /// summary reads as ⊤ (Decision-24) through the
+    /// [`ModeSummary`](cranelisp_types::ModeSummary) accessors — never indexed
+    /// directly.
+    Summarised(CalleeKey),
     /// A **Decision-24 site**: closure-valued callee, auto-curry partial,
     /// non-`Var` (computed) callee, or a pinned boundary (constructor /
     /// platform effect). Every heap argument joins `Owned`+`Retained`+escape
@@ -64,14 +87,15 @@ pub(crate) enum CallClass {
 
 /// Classify an `Apply` per the §2.1 table.
 ///
-/// `resolve_callee` maps a callee `Var`'s bare name to its terminal
+/// `resolve_callee` maps a callee `Var`'s global verdict to its terminal
 /// [`TerminalKind`] — consulted **only** for the `resolved_call == None` row.
-/// Returning `None` (a local closure binding, an unresolved name) yields
-/// [`CallClass::Decision24`].
+/// A `Local` verdict is a closure-valued binding and yields
+/// [`CallClass::Decision24`] (Decision 24), as does a global the resolver
+/// answers `None` for.
 pub(crate) fn classify_call(
     resolved_call: Option<&ResolvedCall>,
     callee: &MonoExpr,
-    resolve_callee: impl Fn(&Symbol) -> Option<TerminalKind>,
+    resolve_callee: impl Fn(&FQSymbol) -> Option<TerminalKind>,
 ) -> CallClass {
     match resolved_call {
         // Row 1/2: mangled mono / multi-sig / post-mono trait-impl target —
@@ -80,15 +104,17 @@ pub(crate) fn classify_call(
             cranelisp_types::CallableTarget::Binding(owner)
             | cranelisp_types::CallableTarget::OverloadArm { owner, .. }
             | cranelisp_types::CallableTarget::MacroClause { owner, .. } => {
-                CallClass::Summarised(owner.symbol.clone())
+                CallClass::Summarised(CalleeKey::Resolved(owner.symbol.clone()))
             }
             _ => CallClass::Decision24,
         },
         Some(ResolvedCall::TraitMethod { mangled_name, .. }) => {
-            CallClass::Summarised(Symbol::from(mangled_name.as_ref()))
+            CallClass::Summarised(CalleeKey::Resolved(Symbol::from(mangled_name.as_ref())))
         }
         // Row 3: inline-lowered builtin — declared leaf, facts from §9.
-        Some(ResolvedCall::BuiltinFn { name }) => CallClass::Summarised(name.clone()),
+        Some(ResolvedCall::BuiltinFn { name }) => {
+            CallClass::Summarised(CalleeKey::Resolved(name.clone()))
+        }
         // Auto-curry partial application is a closure value by construction.
         Some(ResolvedCall::AutoCurry { .. }) => CallClass::Decision24,
         // `ResolvedCall` is `#[non_exhaustive]`: a future variant is treated
@@ -96,14 +122,22 @@ pub(crate) fn classify_call(
         Some(_) => CallClass::Decision24,
         // Row 4/5/6: unresolved-at-node — decide by the callee shape.
         None => match callee {
-            MonoExpr::Var { name, .. } => match resolve_callee(name) {
+            MonoExpr::Var {
+                resolution: VarRef::Global(fq),
+                ..
+            } => match resolve_callee(fq) {
                 Some(TerminalKind::UserFnConcrete) | Some(TerminalKind::DeclaredLeaf) => {
-                    CallClass::Summarised(name.clone())
+                    CallClass::Summarised(CalleeKey::Global(fq.clone()))
                 }
                 // Constructor / platform effect stay Decision-24 at the ABI;
-                // a closure-valued binding or an unresolved name likewise.
+                // an unresolved global likewise.
                 Some(TerminalKind::PinnedBoundary) | None => CallClass::Decision24,
             },
+            // A closure-valued local binding (Decision 24).
+            MonoExpr::Var {
+                resolution: VarRef::Local { .. },
+                ..
+            } => CallClass::Decision24,
             // A computed (non-`Var`) callee is a closure value.
             _ => CallClass::Decision24,
         },

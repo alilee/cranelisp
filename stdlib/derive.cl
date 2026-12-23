@@ -19,6 +19,11 @@
 
 (import [prelude []])
 (import [primitives [str-concat]])
+;; The traits the derived impls name, and the `=` the derived `<` arms call. A
+;; template's names are read in this module (spec §9.8), not at the caller.
+(import [compare.eq [Eq =]])
+(import [compare.ord [Ord]])
+(import [text.display [Display]])
 
 (import [macros [*]])
 (import [core.syntax [sfold sreverse]])

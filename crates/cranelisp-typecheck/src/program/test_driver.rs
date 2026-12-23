@@ -3,7 +3,7 @@
 //! production path routes through `check_forms` in `form.rs`.
 
 use super::*;
-use cranelisp_types::{CompileContext, DisplayInfo};
+use cranelisp_types::{CompileContext, DisplayInfo, EXPRESSION_WRAPPER};
 
 impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEnv<'_, C, L> {
     /// Drive the cluster pipeline over a `TopLevel` slice and return the
@@ -11,7 +11,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
     ///
     /// Mirrors `check_forms`'s internal Pass 1 / Pass 2 / finalize ordering.
     /// `Expr` variants are wrapped in a synthetic zero-arg `Defn` named
-    /// `__expr` so they flow through the same passes as regular definitions.
+    /// [`EXPRESSION_WRAPPER`] so they flow through the same passes as regular definitions.
     /// Used by in-crate test fixtures only — the production path is the
     /// `check_forms` free function in `form.rs`.
     #[cfg(test)]
@@ -86,7 +86,8 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         Ok(result)
     }
 
-    /// Wrap `Expr` variants as synthetic zero-arg `Defn` named `__expr`.
+    /// Wrap `Expr` variants as synthetic zero-arg `Defn` named
+    /// [`EXPRESSION_WRAPPER`].
     /// Used only by the `check_via_forms` test driver.
     #[cfg(test)]
     pub(super) fn wrap_exprs_as_defns(program: &[TopLevel]) -> Vec<TopLevel> {
@@ -98,7 +99,7 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
                     let wrapper_span =
                         Span::new(span.start.saturating_sub(1), span.end.saturating_add(1));
                     let synthetic_defn = Defn {
-                        name: Symbol::from("__expr"),
+                        name: Symbol::from(EXPRESSION_WRAPPER),
                         docstring: None,
                         variants: vec![DefnVariant {
                             params: vec![],
@@ -136,11 +137,11 @@ impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TypeCheckEn
         let last = original_program.last()?;
         match last {
             TopLevel::Expr(_expr) => {
-                // The synthetic __expr defn was registered — look up its type.
+                // The synthetic wrapper was registered — look up its type.
                 let r = self.current_symbol_table(state);
                 if let Some(Type::Fn(_, ret_ty)) = r
                     .view()
-                    .lookup(&Symbol::from("__expr"))
+                    .lookup(&Symbol::from(EXPRESSION_WRAPPER))
                     .and_then(Binding::callable)
                     .map(|callable| &callable.arm.scheme.ty)
                 {

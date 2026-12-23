@@ -26,8 +26,8 @@ use std::collections::HashSet;
 use cranelisp_typecheck::PreludeFallback;
 use cranelisp_types::{
     CranelispError, ErrorLocation, ExportSpec, FQSymbol, ImportEntry, ImportNames, ImportSpec,
-    ModDecl, ModuleAliasEntry, ModuleAliases, ModuleFullPath, ModuleName, ResolveError, Span,
-    Symbol, Visibility,
+    ModDecl, ModuleAliasEntry, ModuleAliases, ModuleFullPath, ModuleName, ModuleReference,
+    ResolveError, Span, Symbol, Visibility,
 };
 
 /// The session-side declared-export closure map (FIXME 0604 §2.2): `M → D(M)`,
@@ -49,29 +49,56 @@ struct CandidateExposure {
     visibility: Visibility,
 }
 
-/// The children one module declares with `(mod name)` or `(mod- name)` — the
-/// only fact that makes a bare module name in its `import` and `export` specs
-/// name a child (spec §8.11.2 item 1, §8.11.2.1; `design/int/int.md` §6.9).
+/// The resolver of one module's `import` and `export` specs (spec §8.11.2.1;
+/// `design/int/int.md` §6.9, §6.9.7). A written path starts at the top level:
+/// a `mod` declaration installs no short name. A `Path` whose leading segment
+/// is one of the module's own routes — an import alias or a mount it declares —
+/// has that segment substituted once with the route's target, the reading the
+/// alias walk gives a qualified reference of the same path
+/// ([Principle 24](../design/arch/principles/24-resolve-once.md)). `super` is
+/// the parent and reads through no route.
 ///
-/// Built from declarations alone. The resolver has no symbol-table, filesystem
-/// or load-state input, so a registered or file-backed child that the module
-/// does not declare cannot capture a name.
+/// The declared children's names are kept for one reader, the mount refusal
+/// of [`ModuleRoutes`]: a mount named like a declared child would put two
+/// modules at `<parent>.<name>`.
 #[derive(Debug, Clone)]
-pub(crate) struct DeclaredChildren {
-    parent: ModuleFullPath,
+pub(crate) struct SpecResolver {
     names: HashSet<ModuleName>,
+    /// In declaration order: the imports' aliases, then the exports' mounts.
+    routes: Vec<ResolvedRoute>,
+}
+
+/// One route of the module, with its target resolved through the routes
+/// declared before it.
+#[derive(Debug, Clone)]
+struct ResolvedRoute {
+    alias: ModuleName,
+    written: ModuleReference,
+    span: Span,
+    target: ModuleFullPath,
 }
 
 /// An `import` or `export` spec paired with the module it names. Only
-/// [`DeclaredChildren`] constructs one, so an installer receives the resolved
+/// [`SpecResolver`] constructs one, so an installer receives the resolved
 /// module and cannot re-resolve the spelling.
 #[derive(Debug)]
 pub(crate) struct ResolvedSpec<'s, S> {
     spec: &'s S,
+    /// The module the spec names, which a mount targets.
+    named: ModuleFullPath,
+    /// The module the names install from.
     module: ModuleFullPath,
 }
 
 impl<'s, S> ResolvedSpec<'s, S> {
+    fn naming(spec: &'s S, module: ModuleFullPath) -> Self {
+        ResolvedSpec {
+            spec,
+            named: module.clone(),
+            module,
+        }
+    }
+
     pub(crate) fn module(&self) -> &ModuleFullPath {
         &self.module
     }
@@ -85,56 +112,129 @@ impl<'s, S> ResolvedSpec<'s, S> {
     {
         ResolvedSpec {
             spec: self.spec,
+            named: self.named.clone(),
             module,
         }
     }
 }
 
-impl DeclaredChildren {
+impl SpecResolver {
+    /// The resolver of a module whose declarations are `declarations`,
+    /// `imports` and `exports`. A route's target reads through the routes
+    /// declared before it — the imports' aliases in order, then the exports'
+    /// mounts — so no route resolves through itself or a later one.
     pub(crate) fn of<'d>(
-        parent: &ModuleFullPath,
         declarations: impl IntoIterator<Item = &'d ModDecl>,
+        imports: &[ImportSpec],
+        exports: &[ExportSpec],
     ) -> Self {
-        DeclaredChildren {
-            parent: parent.clone(),
+        let declared = imports
+            .iter()
+            .map(|spec| (&spec.alias, &spec.module, spec.span))
+            .chain(
+                exports
+                    .iter()
+                    .map(|spec| (&spec.alias, &spec.module, spec.span)),
+            );
+        let mut routes: Vec<ResolvedRoute> = Vec::new();
+        for (alias, written, span) in declared {
+            let Some(alias) = alias else {
+                continue;
+            };
+            let target = resolve_through(&routes, written);
+            routes.push(ResolvedRoute {
+                alias: alias.clone(),
+                written: written.clone(),
+                span,
+                target,
+            });
+        }
+        SpecResolver {
             names: declarations
                 .into_iter()
                 .map(|decl| decl.name.clone())
                 .collect(),
+            routes,
         }
     }
 
-    /// The module `spelling` names inside the parent: its declared child
-    /// `<parent>.<spelling>` for a bare declared name in a non-root module,
-    /// otherwise the absolute module `spelling`.
-    pub(crate) fn resolve(&self, spelling: &ModuleFullPath) -> ModuleFullPath {
-        let name: &str = spelling.as_ref();
-        let names_child =
-            !self.parent.as_ref().is_empty() && !name.contains('.') && self.names.contains(name);
-        if names_child {
-            declared_child_path(&self.parent, name)
-        } else {
-            spelling.clone()
+    /// Each alias of the module with the module it names, in declaration
+    /// order: what a save compares between two places of a new form
+    /// (`design/int/s130-src-defects.md` §22.4, *A new import goes at the top*).
+    pub(crate) fn alias_targets(&self) -> Vec<(ModuleName, ModuleFullPath)> {
+        self.routes
+            .iter()
+            .map(|route| (route.alias.clone(), route.target.clone()))
+            .collect()
+    }
+
+    /// The module a written spec names. A spec that declares a route answers
+    /// that route's target, read through the routes declared before it; any
+    /// other reads through every route of the module.
+    fn resolve_spec(
+        &self,
+        alias: Option<&ModuleName>,
+        written: &ModuleReference,
+        span: Span,
+    ) -> ModuleFullPath {
+        let Some(alias) = alias else {
+            return resolve_through(&self.routes, written);
+        };
+        let own = self
+            .routes
+            .iter()
+            .find(|route| route.alias == *alias && route.written == *written && route.span == span);
+        match own {
+            Some(route) => route.target.clone(),
+            None => {
+                let others: Vec<ResolvedRoute> = self
+                    .routes
+                    .iter()
+                    .filter(|route| route.alias != *alias)
+                    .cloned()
+                    .collect();
+                resolve_through(&others, written)
+            }
         }
     }
 
     pub(crate) fn resolve_import<'s>(&self, spec: &'s ImportSpec) -> ResolvedSpec<'s, ImportSpec> {
-        ResolvedSpec {
+        ResolvedSpec::naming(
             spec,
-            module: self.resolve(&spec.module_path),
-        }
+            self.resolve_spec(spec.alias.as_ref(), &spec.module, spec.span),
+        )
     }
 
     pub(crate) fn resolve_export<'s>(&self, spec: &'s ExportSpec) -> ResolvedSpec<'s, ExportSpec> {
-        ResolvedSpec {
+        ResolvedSpec::naming(
             spec,
-            module: self.resolve(&spec.module_path),
-        }
+            self.resolve_spec(spec.alias.as_ref(), &spec.module, spec.span),
+        )
     }
 
     /// Whether the parent declares a child named `name`.
     fn declares(&self, name: &str) -> bool {
         self.names.contains(name)
+    }
+}
+
+/// The module `written` names, its leading segment substituted once through
+/// the first of `routes` aliased by it. `super` reads through no route.
+fn resolve_through(routes: &[ResolvedRoute], written: &ModuleReference) -> ModuleFullPath {
+    let path = match written {
+        ModuleReference::Parent(parent) => return parent.clone(),
+        ModuleReference::Path(path) => path,
+    };
+    let (leading, rest) = match path.as_ref().split_once('.') {
+        Some((leading, rest)) => (leading, Some(rest)),
+        None => (path.as_ref(), None),
+    };
+    match routes.iter().find(|route| route.alias.as_ref() == leading) {
+        Some(route) => match rest {
+            Some(rest) => ModuleFullPath::from(format!("{}.{rest}", route.target)),
+            None => route.target.clone(),
+        },
+        None => path.clone(),
     }
 }
 
@@ -158,13 +258,17 @@ pub(crate) fn declared_child_path(parent: &ModuleFullPath, name: &str) -> Module
 /// Install resolved import bindings for `specs` into `current_module`'s symbol
 /// table, and each spec's import alias through `routes`.
 ///
-/// Each spec's names come from the module it was resolved to, through the
+/// The specs are one form, or the whole of a module's: every one is checked
+/// before any is written, so a refusal leaves nothing of the others (repl
+/// §15.4; `design/int/s130-src-defects.md` §24). Each is checked at its own
+/// place. Its names come from the module it was resolved to, through the
 /// access rule ([`cranelisp_types::exposed_terminals`]; spec §8.2.3, §8.7.3),
-/// and its batch is refused before any write when it would give a spelling
-/// two overlapping declarations ([`cranelisp_typecheck::check_exposure_overlap`];
-/// spec §8.6.4). The module installed from is recorded as a lookup
-/// dependency of the current module, in the same write as its exposures. A
-/// spec whose names list loads nothing installs only its alias.
+/// and may not give a spelling two overlapping declarations, with the names of
+/// the specs before it as with those the module holds
+/// ([`cranelisp_typecheck::check_exposure_overlap`]; spec §8.6.4). The module
+/// installed from is recorded as a lookup dependency of the current module, in
+/// the same write as its exposures. A spec whose names list loads nothing
+/// installs only its alias.
 pub(crate) fn install_imports(
     symbol_tables: &SessionTables,
     current_module: &ModuleFullPath,
@@ -173,9 +277,12 @@ pub(crate) fn install_imports(
     prelude_fallback: &PreludeFallback,
     specs: &[ResolvedSpec<'_, ImportSpec>],
 ) -> Result<(), CranelispError> {
+    let mut aliases = Vec::new();
+    let mut batch = Vec::new();
+    let mut exposed: Vec<CandidateExposure> = Vec::new();
     for resolved in specs {
         let spec = resolved.spec;
-        routes.install_import_alias(current_module, module_aliases, resolved)?;
+        aliases.extend(routes.check_import_alias(current_module, resolved)?);
         if !names_load(&spec.names) {
             continue;
         }
@@ -191,19 +298,27 @@ pub(crate) fn install_imports(
         for exposure in &to_add {
             check_candidate_closure(current_module, exposure, spec.span, None)?;
         }
+        exposed.extend(to_add.iter().cloned());
         refuse_overlap(
             symbol_tables,
             current_module,
             prelude_fallback,
-            &to_add,
+            &exposed,
             spec.span,
         )?;
+        batch.push((resolved, to_add));
+    }
+
+    for alias in aliases {
+        alias.write(module_aliases);
+    }
+    for (resolved, to_add) in batch {
         install_candidates(
             symbol_tables,
             current_module,
             &resolved.module,
             to_add,
-            spec.span,
+            resolved.spec.span,
         )?;
     }
     Ok(())
@@ -211,11 +326,12 @@ pub(crate) fn install_imports(
 
 /// Install re-export bindings for `specs` into `current_module`'s symbol
 /// table: `Public` exposures from the module each spec was resolved to, by
-/// the access rule, as one batch. A spec whose names list loads nothing
-/// installs nothing here; its mount, if any, is
-/// [`ModuleRoutes::install_export_mount`]'s.
+/// the access rule, as one batch; and each spec's mount through `mounts`, which
+/// is `None` for the index path, whose private maps hold no mount. A spec whose
+/// names list loads nothing installs only its mount.
 ///
-/// The batch is refused before any write when an exposure overlaps another
+/// The batch is refused before any write, a mount's included, when a mount is
+/// refused ([`ModuleRoutes::check_export_mount`]), an exposure overlaps another
 /// declaration under its spelling (spec §8.6.4, [`refuse_overlap`]) or would
 /// sit beside the module's own definition of that spelling
 /// ([`check_definition_export`]).
@@ -233,13 +349,18 @@ pub(crate) fn install_imports(
 pub(crate) fn install_exports(
     symbol_tables: &SessionTables,
     current_module: &ModuleFullPath,
+    mut mounts: Option<(&mut ModuleRoutes, &ModuleAliases)>,
     prelude_fallback: &PreludeFallback,
     declared_exports: Option<&DeclaredExports>,
     specs: &[ResolvedSpec<'_, ExportSpec>],
 ) -> Result<(), CranelispError> {
+    let mut aliases = Vec::new();
     let mut batch = Vec::new();
     for resolved in specs {
         let spec = resolved.spec;
+        if let Some((routes, _)) = &mut mounts {
+            aliases.extend(routes.check_export_mount(current_module, resolved)?);
+        }
         if !names_load(&spec.names) {
             continue;
         }
@@ -268,6 +389,11 @@ pub(crate) fn install_exports(
         batch_span,
     )?;
 
+    if let Some((_, module_aliases)) = mounts {
+        for alias in aliases {
+            alias.write(module_aliases);
+        }
+    }
     for (resolved, to_add) in batch {
         let span = resolved.spec.span;
         // FIXME 0604 §2.2: RECORD this module's declared exports `D(M)` from the
@@ -527,7 +653,7 @@ pub(crate) fn check_exposed_candidate_closure(
 }
 
 /// Establish a module's session-env companions (prelude-fallback bit, import
-/// aliases, export mounts, submodule short-name aliases) from its
+/// aliases, export mounts) from its
 /// **already-installed** symbol table's structural fields (S102 CS-D3a;
 /// `design/int/s102-defect-wave.md` §6.2). These companions are session-side and
 /// UNSERIALIZED, so a module that enters the session by any route OTHER than the
@@ -539,7 +665,7 @@ pub(crate) fn check_exposed_candidate_closure(
 /// uniformly across every route, from the table's OWN structural representation
 /// — never as a side effect of one route's Pass 0. This is the structural mirror
 /// of the fresh path's `inject_prelude_if_needed` (`!sexps_reference_prelude`),
-/// the Pass-0 alias and mount writers, and `register_submodule_alias`.
+/// and the Pass-0 alias and mount writers.
 ///
 /// Idempotent: re-running for an already-established module recomputes the same
 /// bit + aliases (DashMap insert overwrites with the same values).
@@ -576,10 +702,10 @@ pub(crate) fn install_module_session_env(
 }
 
 /// Install the module-path routes `module`'s declarations make: each import
-/// alias, each export mount, each targeting the module its spec resolves to
-/// among `submodules`, and each `(mod util)` short name, targeting
-/// `<module>.util`. Every entry is keyed by `module`. This is the restore route
-/// of the writers Pass 0 calls, so it raises the same refusals.
+/// alias and each export mount, targeting the module its spec resolves to.
+/// Every entry is keyed by `module`; a `mod` declaration writes none
+/// (spec §8.11.2.1). This is the restore route of the writers Pass 0 calls, so
+/// it raises the same refusals.
 pub(crate) fn install_declared_aliases(
     module: &ModuleFullPath,
     module_aliases: &ModuleAliases,
@@ -587,20 +713,17 @@ pub(crate) fn install_declared_aliases(
     exports: &[ExportSpec],
     submodules: &[ModDecl],
 ) -> Result<(), CranelispError> {
-    let declared = DeclaredChildren::of(module, submodules);
+    let declared = SpecResolver::of(submodules, imports, exports);
     let mut routes = ModuleRoutes::declared(declared.clone(), &[], &[]);
     for spec in imports {
-        routes.install_import_alias(module, module_aliases, &declared.resolve_import(spec))?;
+        if let Some(alias) = routes.check_import_alias(module, &declared.resolve_import(spec))? {
+            alias.write(module_aliases);
+        }
     }
     for spec in exports {
-        routes.install_export_mount(module, module_aliases, &declared.resolve_export(spec))?;
-    }
-    for decl in submodules {
-        let sub_path = declared_child_path(module, decl.name.as_ref());
-        module_aliases.insert(
-            cranelisp_types::module_alias_key(module, decl.name.as_ref()),
-            ModuleAliasEntry::new(sub_path, Visibility::Private, decl.span),
-        );
+        if let Some(mount) = routes.check_export_mount(module, &declared.resolve_export(spec))? {
+            mount.write(module_aliases);
+        }
     }
     Ok(())
 }
@@ -615,9 +738,10 @@ pub(crate) fn gets_prelude_fallback(
     exports: &[ExportSpec],
 ) -> bool {
     let is_prelude = |path: &ModuleFullPath| path.as_ref() == "prelude";
+    let spelled_prelude = |reference: &ModuleReference| matches!(reference, ModuleReference::Path(path) if is_prelude(path));
     !is_prelude(module)
-        && !imports.iter().any(|s| is_prelude(&s.module_path))
-        && !exports.iter().any(|s| is_prelude(&s.module_path))
+        && !imports.iter().any(|s| spelled_prelude(&s.module))
+        && !exports.iter().any(|s| spelled_prelude(&s.module))
 }
 
 /// Which declaration family a module-path route came from.
@@ -641,18 +765,32 @@ struct ModuleRoute {
 /// each with the module its spec resolves to (`design/int/int.md` §6.13; alias
 /// contract §5.1).
 ///
-/// The import-alias and mount writers are its two methods, shared by the fresh
-/// route (Pass 0) and the restore route ([`install_declared_aliases`]). Import
-/// aliases and mounts of one module share the key
-/// `module_alias_key(<module>, <alias>)`, and the lookup holds one entry per
-/// key, so each writer refuses a spelling the module's declarations already
-/// route to a different module, whichever family declared it and whichever
-/// came first. Each writer then records its own route, so a later declaration
-/// of the same form sees it. Targets are compared as resolved modules, never
+/// Its two methods check an import alias and a mount, and answer the entry to
+/// write ([`CheckedRoute`]). The fresh route (Pass 0) and the restore route
+/// ([`install_declared_aliases`]) share them. Import aliases and mounts of one
+/// module share the key `module_alias_key(<module>, <alias>)`, and the lookup
+/// holds one entry per key, so each refuses a spelling the module's
+/// declarations already route to a different module, whichever family declared
+/// it and whichever came first. Each then records its own route here, so a
+/// later declaration of the same form sees it. Targets are compared as resolved modules, never
 /// as spellings.
 pub(crate) struct ModuleRoutes {
-    children: DeclaredChildren,
+    children: SpecResolver,
     routes: Vec<ModuleRoute>,
+}
+
+/// A module-path route its check accepted, not yet written. Only
+/// [`ModuleRoutes`] makes one, so no alias is written unchecked.
+#[must_use]
+pub(crate) struct CheckedRoute {
+    key: ModuleFullPath,
+    entry: ModuleAliasEntry,
+}
+
+impl CheckedRoute {
+    pub(crate) fn write(self, module_aliases: &ModuleAliases) {
+        module_aliases.insert(self.key, self.entry);
+    }
 }
 
 impl ModuleRoutes {
@@ -660,7 +798,7 @@ impl ModuleRoutes {
     /// `children`: the module's recorded declarations from earlier forms and
     /// turns.
     pub(crate) fn declared(
-        children: DeclaredChildren,
+        children: SpecResolver,
         imports: &[ImportSpec],
         exports: &[ExportSpec],
     ) -> Self {
@@ -668,7 +806,7 @@ impl ModuleRoutes {
             let alias = spec.alias.clone()?;
             Some(ModuleRoute {
                 alias,
-                target: children.resolve(&spec.module_path),
+                target: children.resolve_import(spec).module,
                 family: RouteFamily::ImportAlias,
             })
         });
@@ -676,7 +814,7 @@ impl ModuleRoutes {
             let alias = spec.alias.clone()?;
             Some(ModuleRoute {
                 alias,
-                target: children.resolve(&spec.module_path),
+                target: children.resolve_export(spec).module,
                 family: RouteFamily::Mount,
             })
         });
@@ -688,7 +826,7 @@ impl ModuleRoutes {
     pub(crate) fn recorded(
         symbol_tables: &SessionTables,
         module: &ModuleFullPath,
-        children: &DeclaredChildren,
+        children: &SpecResolver,
     ) -> Self {
         match symbol_tables.get(module) {
             Some(table) => Self::declared(children.clone(), &table.imports, &table.exports),
@@ -696,55 +834,51 @@ impl ModuleRoutes {
         }
     }
 
-    /// Register a resolved import spec's module-path alias (§8.3.4, §8.3.6),
+    /// Check a resolved import spec's module-path alias (§8.3.4, §8.3.6),
     /// if it has one, targeting the module the spec names. It needs no loaded
     /// target: a name-less alias-only import registers its alias without
     /// loading anything.
     ///
     /// Refuses an alias the module already routes to a different module, by
     /// an import alias (§8.6.4) or a mount (§8.4.4). An alias the module
-    /// mounts to the same module stays the mount's `Public` entry.
-    pub(crate) fn install_import_alias(
+    /// mounts to the same module stays the mount's `Public` entry, and has
+    /// nothing to write.
+    pub(crate) fn check_import_alias(
         &mut self,
         current_module: &ModuleFullPath,
-        module_aliases: &ModuleAliases,
         resolved: &ResolvedSpec<'_, ImportSpec>,
-    ) -> Result<(), CranelispError> {
+    ) -> Result<Option<CheckedRoute>, CranelispError> {
         let spec = resolved.spec;
         let Some(alias) = &spec.alias else {
-            return Ok(());
+            return Ok(None);
         };
         self.refuse_rerouted(alias, &resolved.module, RouteFamily::ImportAlias, spec.span)?;
         let mounted = self
             .routes
             .iter()
             .any(|route| route.alias == *alias && route.family == RouteFamily::Mount);
-        if !mounted {
-            module_aliases.insert(
-                cranelisp_types::module_alias_key(current_module, alias.as_ref()),
-                ModuleAliasEntry::new(resolved.module.clone(), Visibility::Private, spec.span),
-            );
-        }
         self.record(alias, &resolved.module, RouteFamily::ImportAlias);
-        Ok(())
+        Ok((!mounted).then(|| CheckedRoute {
+            key: cranelisp_types::module_alias_key(current_module, alias.as_ref()),
+            entry: ModuleAliasEntry::new(resolved.module.clone(), Visibility::Private, spec.span),
+        }))
     }
 
-    /// Install a resolved export spec's mount (§8.4.4), if it has one: a
+    /// Check a resolved export spec's mount (§8.4.4), if it has one: a
     /// `Public` alias entry targeting the module the spec names.
     ///
     /// Refuses a mount alias equal to a child the module declares, and one the
     /// module already routes to a different module, by a mount or an import
     /// alias (§8.6.4). A repeated mount to the same module is idempotent, and
     /// an import alias to the same module becomes this one `Public` entry.
-    pub(crate) fn install_export_mount(
+    pub(crate) fn check_export_mount(
         &mut self,
         current_module: &ModuleFullPath,
-        module_aliases: &ModuleAliases,
         resolved: &ResolvedSpec<'_, ExportSpec>,
-    ) -> Result<(), CranelispError> {
+    ) -> Result<Option<CheckedRoute>, CranelispError> {
         let spec = resolved.spec;
         let Some(alias) = &spec.alias else {
-            return Ok(());
+            return Ok(None);
         };
         if self.children.declares(alias.as_ref()) {
             return Err(route_refusal(
@@ -755,13 +889,12 @@ impl ModuleRoutes {
                 spec.span,
             ));
         }
-        self.refuse_rerouted(alias, &resolved.module, RouteFamily::Mount, spec.span)?;
-        module_aliases.insert(
-            cranelisp_types::module_alias_key(current_module, alias.as_ref()),
-            ModuleAliasEntry::new(resolved.module.clone(), Visibility::Public, spec.span),
-        );
-        self.record(alias, &resolved.module, RouteFamily::Mount);
-        Ok(())
+        self.refuse_rerouted(alias, &resolved.named, RouteFamily::Mount, spec.span)?;
+        self.record(alias, &resolved.named, RouteFamily::Mount);
+        Ok(Some(CheckedRoute {
+            key: cranelisp_types::module_alias_key(current_module, alias.as_ref()),
+            entry: ModuleAliasEntry::new(resolved.named.clone(), Visibility::Public, spec.span),
+        }))
     }
 
     fn refuse_rerouted(

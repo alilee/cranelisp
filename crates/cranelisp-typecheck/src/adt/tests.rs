@@ -1,6 +1,7 @@
 use super::*;
 use crate::builtins::FixtureBuilder;
 use crate::checker::TestFixture;
+use cranelisp_types::ReferenceScope;
 use cranelisp_types::{
     ApplyRef, Binding, Callable, CallableOrigin, ConstructorDef, Life, ModuleFullPath, TraitName,
     VarRef,
@@ -252,6 +253,7 @@ fn test_register_product_type_with_fields() {
                     type_expr: cranelisp_types::TypeExpr::Named(cranelisp_types::TypeRef::new(
                         None,
                         TypeName::from("Int"),
+                        ReferenceScope::Enclosing,
                     )),
                     span: Span::SYNTHETIC,
                 },
@@ -260,6 +262,7 @@ fn test_register_product_type_with_fields() {
                     type_expr: cranelisp_types::TypeExpr::Named(cranelisp_types::TypeRef::new(
                         None,
                         TypeName::from("Bool"),
+                        ReferenceScope::Enclosing,
                     )),
                     span: Span::SYNTHETIC,
                 },
@@ -342,6 +345,7 @@ fn product_int_field(type_name: &str, field: &str) -> ConstructorDef {
             type_expr: cranelisp_types::TypeExpr::Named(cranelisp_types::TypeRef::new(
                 None,
                 TypeName::from("Int"),
+                ReferenceScope::Enclosing,
             )),
             span: Span::SYNTHETIC,
         }],
@@ -553,7 +557,7 @@ fn cross_type_duplicate_field_poisons_bare_accessor() {
             scrutinee: Box::new(scrutinee),
             arms: vec![MatchArm {
                 pattern: Pattern::Constructor {
-                    name: SymbolRef::new(None, Symbol::from(ty)),
+                    name: SymbolRef::new(None, Symbol::from(ty), ReferenceScope::Enclosing),
                     bindings: vec![Symbol::from("v")],
                     span: Span::SYNTHETIC,
                 },
@@ -943,6 +947,7 @@ fn dotted_accessor_disambiguates_poisoned_bare_field() {
                 type_expr: cranelisp_types::TypeExpr::Named(cranelisp_types::TypeRef::new(
                     None,
                     TypeName::from("Bool"),
+                    ReferenceScope::Enclosing,
                 )),
                 span: Span::SYNTHETIC,
             }],
@@ -1008,6 +1013,7 @@ fn contested_bare_accessor_selects_by_argument_and_records_canonical_identity() 
                 type_expr: cranelisp_types::TypeExpr::Named(cranelisp_types::TypeRef::new(
                     None,
                     TypeName::from("Bool"),
+                    ReferenceScope::Enclosing,
                 )),
                 span: Span::SYNTHETIC,
             }],
@@ -1383,7 +1389,7 @@ fn dotted_accessor_nonfield_member_is_undefined() {
 fn assert_impl_method_beside_box_accessor(tc: &TestFixture) {
     assert!(tc.has_impl(&TraitName::from("HasV"), &TypeName::from("Box")));
     let table = tc.symbol_table();
-    assert!(table.get("HasV.v$user/Box").is_some());
+    assert!(table.get("HasV.v$user/Box$user").is_some());
     assert!(table.get("Box.v").and_then(Binding::callable).is_some());
 }
 
@@ -1395,8 +1401,12 @@ fn collide_impl(target: &str, method: &str) -> cranelisp_types::TraitImpl {
     use cranelisp_types::{Defn, DefnVariant, TraitImpl, TraitRef, TypeExpr, TypeRef};
     TraitImpl {
         head_con_var: None,
-        trait_name: TraitRef::new(None, TraitName::from("HasV")),
-        target: TypeExpr::Named(TypeRef::new(None, TypeName::from(target))),
+        trait_name: TraitRef::new(None, TraitName::from("HasV"), ReferenceScope::Enclosing),
+        target: TypeExpr::Named(TypeRef::new(
+            None,
+            TypeName::from(target),
+            ReferenceScope::Enclosing,
+        )),
         type_constraints: vec![],
         methods: vec![Defn {
             name: Symbol::from(method),
@@ -1557,6 +1567,7 @@ fn contested_constructor_selects_from_binder_use_and_records_canonical_identity(
                     type_expr: cranelisp_types::TypeExpr::Named(cranelisp_types::TypeRef::new(
                         None,
                         TypeName::from(field_type),
+                        ReferenceScope::Enclosing,
                     )),
                     span: Span::SYNTHETIC,
                 }],
@@ -1576,7 +1587,7 @@ fn contested_constructor_selects_from_binder_use_and_records_canonical_identity(
             scrutinee: Box::new(Expr::var(Symbol::from("subject"), Span::new(101, 108))),
             arms: vec![MatchArm {
                 pattern: Pattern::Constructor {
-                    name: SymbolRef::new(None, Symbol::from("Hit")),
+                    name: SymbolRef::new(None, Symbol::from("Hit"), ReferenceScope::Enclosing),
                     bindings: vec![Symbol::from("value")],
                     span: pattern_span,
                 },
@@ -1657,9 +1668,9 @@ fn impl_method_named_like_field_accessor_registers_on_polymorphic_target() {
     // bare (under-applied) `Box`.
     let poly_impl = TraitImpl {
         head_con_var: None,
-        trait_name: TraitRef::new(None, TraitName::from("HasV")),
+        trait_name: TraitRef::new(None, TraitName::from("HasV"), ReferenceScope::Enclosing),
         target: TypeExpr::Applied(
-            TypeRef::new(None, TypeName::from("Box")),
+            TypeRef::new(None, TypeName::from("Box"), ReferenceScope::Enclosing),
             vec![TypeExpr::TypeVar(Symbol::from("a"))],
         ),
         type_constraints: vec![],
@@ -2141,20 +2152,35 @@ fn test_resolution_validates_registered_arity() {
     // zero args is rejected. (`Color` is registered in `user`; `Int` lives
     // in `primitives` and is not import-reachable from `user` here.)
     let opt_color = TypeExpr::Applied(
-        TypeRef::new(None, TypeName::from("Option")),
-        vec![TypeExpr::Named(TypeRef::new(None, TypeName::from("Color")))],
+        TypeRef::new(None, TypeName::from("Option"), ReferenceScope::Enclosing),
+        vec![TypeExpr::Named(TypeRef::new(
+            None,
+            TypeName::from("Color"),
+            ReferenceScope::Enclosing,
+        ))],
     );
     assert!(tc.resolve_type_expr_in_user(&opt_color).is_ok());
 
-    let opt_zero = TypeExpr::Applied(TypeRef::new(None, TypeName::from("Option")), vec![]);
+    let opt_zero = TypeExpr::Applied(
+        TypeRef::new(None, TypeName::from("Option"), ReferenceScope::Enclosing),
+        vec![],
+    );
     assert!(tc.resolve_type_expr_in_user(&opt_zero).is_err());
 
     // `Color` has arity 0: bare `Color` resolves to its ADT type.
-    let color = TypeExpr::Named(TypeRef::new(None, TypeName::from("Color")));
+    let color = TypeExpr::Named(TypeRef::new(
+        None,
+        TypeName::from("Color"),
+        ReferenceScope::Enclosing,
+    ));
     assert!(tc.resolve_type_expr_in_user(&color).is_ok());
 
     // Unknown type name errors.
-    let bogus = TypeExpr::Named(TypeRef::new(None, TypeName::from("Nope")));
+    let bogus = TypeExpr::Named(TypeRef::new(
+        None,
+        TypeName::from("Nope"),
+        ReferenceScope::Enclosing,
+    ));
     assert!(tc.resolve_type_expr_in_user(&bogus).is_err());
 }
 
@@ -2236,7 +2262,11 @@ fn typed_field(name: &str, type_expr: cranelisp_types::TypeExpr) -> cranelisp_ty
 }
 
 fn named_type(name: &str) -> cranelisp_types::TypeExpr {
-    cranelisp_types::TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from(name)))
+    cranelisp_types::TypeExpr::Named(cranelisp_types::TypeRef::new(
+        None,
+        TypeName::from(name),
+        ReferenceScope::Enclosing,
+    ))
 }
 
 /// Every key the registration of `type_name` added to the user table, with
@@ -2360,4 +2390,103 @@ fn every_key_a_type_registers_carries_its_visibility() {
             }
         }
     }
+}
+
+// ---- Synthesised bodies carry their types (typecheck §12, row R18-1) ----
+//
+// The shared fixture: a two-constructor type whose fielded constructor holds
+// an `Int` and a `String`, and a product of the same fields with an accessor
+// for the second.
+
+const R18_FIXTURE: &str = "(deftype Shape Empty (Pair [:primitives/Int n :primitives/String s])) \
+     (deftype Pt [:primitives/Int n :primitives/String s])";
+
+fn r18_view(tc: &TestFixture, key: &str) -> cranelisp_types::MonoDefnVariant {
+    tc.symbol_table()
+        .get(key)
+        .and_then(Binding::codegen_view)
+        .unwrap_or_else(|| panic!("{key} has an installed view"))
+        .clone()
+}
+
+fn test_adt(name: &str) -> cranelisp_types::ConcreteType {
+    cranelisp_types::ConcreteType::ADT(user_fqtn_in("test", name), vec![])
+}
+
+fn user_fqtn_in(module: &str, name: &str) -> FQTypeName {
+    FQTypeName::new(ModuleFullPath::from(module), TypeName::from(name))
+}
+
+// spec: spec/05-definitions.md §5.2.6; design typecheck §12 row Y2 (R18-1) —
+// the concrete accessor's installed view: its parameter reference carries the
+// declared type, and its `match` and the arm's body (the bound field) carry
+// the second field's type, not the first's and not the declared type.
+#[test]
+fn y2_concrete_accessor_view_is_stamped_with_the_field_type() {
+    let mut tc = crate::program::test_support::tc_with_prims();
+    crate::program::test_support::check_src(&mut tc, R18_FIXTURE);
+    let (scrutinee, matched, arm, _) =
+        crate::program::test_support::accessor_stamps(&r18_view(&tc, "Pt.s"));
+    assert_eq!(scrutinee, test_adt("Pt"));
+    assert_eq!(matched, cranelisp_types::ConcreteType::String);
+    assert_eq!(arm, cranelisp_types::ConcreteType::String);
+}
+
+// spec: spec/05-definitions.md §5.2; design typecheck §12 row Y3 (R18-1) — the
+// declaration sites' views carry the stamps: the fielded constructor's
+// construction is the declared type and each field reference its own
+// field's type; the nullary constructor is the declared type; the
+// accessor's arm carries the product constructor's identity.
+#[test]
+fn y3_declaration_views_carry_the_stamps_and_the_constructor_identity() {
+    use cranelisp_types::{ConcreteType, MonoExpr};
+    let mut tc = crate::program::test_support::tc_with_prims();
+    crate::program::test_support::check_src(&mut tc, R18_FIXTURE);
+    let pair = r18_view(&tc, "Shape.Pair");
+    let MonoExpr::ConstrADT { fields, ty, .. } = &pair.body else {
+        panic!("a construction: {:?}", pair.body)
+    };
+    assert_eq!(*ty, test_adt("Shape"));
+    let field_types: Vec<_> = fields.iter().map(|field| field.ty().clone()).collect();
+    assert_eq!(field_types, vec![ConcreteType::Int, ConcreteType::String]);
+    assert_eq!(*r18_view(&tc, "Shape.Empty").body.ty(), test_adt("Shape"));
+
+    let (_, _, _, ctor) = crate::program::test_support::accessor_stamps(&r18_view(&tc, "Pt.s"));
+    assert_eq!(
+        ctor,
+        Some(FQSymbol {
+            module: ModuleFullPath::from("test"),
+            symbol: Symbol::from("Pt"),
+        })
+    );
+}
+
+// spec: spec/03-types.md §3.9.4 — traits §3.3.4 position table, cell 4 of
+// the bound-type-variable cells: a type definition declares no constraint, so
+// a bound type variable in a `deftype` field is refused, naming the trait and
+// the subject. Its control writes the field type bare.
+#[test]
+fn a_bound_type_variable_in_a_deftype_field_is_refused() {
+    let check = |source: &str| {
+        let mut tc = crate::traits::test_helpers::tc_with_prims();
+        let forms =
+            cranelisp_frontend::build_forms(&cranelisp_frontend::parse(source).expect("parse"))
+                .expect("build");
+        tc.check_program_self(&forms)
+            .map(|_| ())
+            .map_err(|error| error.message().to_string())
+    };
+    let disp = "(deftrait Disp (disp [x] primitives/Int))\n";
+    let message = check(&format!(
+        "{disp}(deftype (Box a) (B [:(Fn [:Disp a] primitives/Int) f]))"
+    ))
+    .expect_err("a type definition declares no constraint");
+    assert!(
+        message.contains(":Disp") && message.contains("`a`") && message.contains("field"),
+        "{message}"
+    );
+    check(&format!(
+        "{disp}(deftype (Box a) (B [:(Fn [a] primitives/Int) f]))"
+    ))
+    .expect("the bare field type");
 }

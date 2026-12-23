@@ -73,16 +73,33 @@ impl CompilerSession {
     /// write its saved `mod`/`mod-` list onto the root's live table, and
     /// retire every loaded module that list no longer declares. Returns the
     /// retired modules.
+    ///
+    /// An inline `mod` in a root's file is moved to its child's own file here
+    /// (`design/int/s130-src-defects.md` §35), and each loaded child this
+    /// changes joins `roots`. A parent is read before its descendants, so a
+    /// child saved at the same moment is read with the body in it.
     pub(crate) fn retire_undeclared_children(
         &mut self,
-        roots: &[(ModuleFullPath, PathBuf)],
+        roots: &mut Vec<(ModuleFullPath, PathBuf)>,
     ) -> Vec<ModuleFullPath> {
         let mut retired = Vec::new();
-        for (root, file) in roots {
-            let saved: Option<Vec<ModDecl>> = std::fs::read_to_string(file)
-                .ok()
-                .and_then(|source| cranelisp_frontend::parse(&source).ok())
-                .map(|sexps| crate::process_form::mod_declarations(&sexps, root));
+        roots.sort_by_key(|(root, _)| root.as_ref().split('.').count());
+        let mut next = 0;
+        while let Some((root, file)) = roots.get(next).cloned() {
+            next += 1;
+            let root = &root;
+            let (text, changed) = super::SavedText::read(&file).settled(&self.shared, root, &file);
+            for (child, file) in changed {
+                if !roots.iter().any(|(held, _)| *held == child) {
+                    roots.push((child, file));
+                }
+            }
+            let saved: Option<Vec<ModDecl>> = text
+                .parsed()
+                .map(|sexps| crate::process_form::mod_declarations(sexps, root));
+            // The root's rebuild consumes this text and reads no file
+            // (`design/int/s130-src-defects.md` §2).
+            self.saved_texts.insert(root.clone(), text);
             if let (Some(declared), Some(mut table)) =
                 (&saved, self.shared.symbol_tables.get_mut(root))
             {
@@ -139,9 +156,10 @@ impl CompilerSession {
     }
 
     /// Reach `user` as the retired entry's destination: load a file-backed
-    /// `user` as `/mod` does, recording a failed load, or create an empty one
-    /// through the registration startup recovery uses. Returns a failure to
-    /// report.
+    /// `user` as `/mod` does, or create an empty one through the entry's
+    /// registration. A `user` that fails to load is recorded as failed and
+    /// rebuilt empty, as startup recovery does with the entry. Returns a
+    /// failure to report.
     fn reach_user(&mut self, user: &ModuleFullPath, source: UserSource) -> Option<String> {
         match source {
             UserSource::Loaded => None,
@@ -149,8 +167,12 @@ impl CompilerSession {
                 Ok(()) => None,
                 Err(mut failure) => {
                     self.record_failed_load(&mut failure.reset);
-                    cranelisp_types::ensure_module_exists(&self.shared.symbol_tables, user);
-                    Some(failure.error.to_string())
+                    let mut report = failure.error.to_string();
+                    if let Err(error) = self.rebuild_empty(user) {
+                        report.push('\n');
+                        report.push_str(&error.to_string());
+                    }
+                    Some(report)
                 }
             },
             UserSource::Absent(backing) => {

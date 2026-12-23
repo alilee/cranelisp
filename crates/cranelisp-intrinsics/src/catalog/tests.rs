@@ -19,6 +19,7 @@ const EXPECTED_NAMES: &[&str] = &[
     "runtime/vec_drop_scalar",
     "runtime/vec_drop_counted",
     "runtime/free_io_node",
+    "runtime/drain_discharge",
     "runtime/run_io",
     "runtime/sleep_pollfn",
     "cranelisp_ivar_create",
@@ -114,6 +115,10 @@ fn rows_carry_their_functions_register_classes() {
     };
     assert_eq!(classes("runtime/rc_stat_inc"), (&[][..], Some(Word)));
     assert_eq!(classes("runtime/free_io_node"), (&[Word][..], None));
+    assert_eq!(
+        classes("runtime/drain_discharge"),
+        (&[Word, Word][..], None)
+    );
     assert_eq!(classes("cranelisp_trace_begin"), (&[][..], Some(Word)));
     assert_eq!(
         classes("cranelisp_trace_swap_got"),

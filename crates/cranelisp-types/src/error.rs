@@ -1,13 +1,13 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use crate::{FQSymbol, FQTypeName, Span};
+use crate::{FQSymbol, FQTypeName, GotExhausted, Span};
 
 // ---------------------------------------------------------------------------
 // Error location — Decision 39 / Decision 42
 // ---------------------------------------------------------------------------
 
-/// 1-based line + column, derived from byte offsets when source is in hand.
+/// 1-based line and column. The column counts Unicode scalar values.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LineCol {
@@ -36,19 +36,27 @@ impl LineColRange {
     }
 }
 
-/// Permissive error-location carrier per Decision 39.
+/// Where an error is, as far as its holders have learned (Decision 39).
 ///
-/// Producers populate the fields they have on hand at error-construction
-/// time; the integration-layer formatter (`Sess::format_error`) selects
-/// display strategy based on what's present.
+/// A producer sets the facts it has when it constructs the error. The
+/// position a user is shown is fixed later, by
+/// [`CranelispError::locate_in`], where the text the span counts from is in
+/// hand. Presentation reads the location and looks up no text.
 ///
-/// - `span` is always populated — even synthetic forms use `Span::SYNTHETIC`.
-/// - `file` set when the error originates in a file-based module.
-/// - `fq` set for post-parse errors (lets formatter resolve via
-///   `shared.introspection[fq].source` for inline snippets).
-/// - `line_col` set when source was in hand at error-construction time.
-/// - `context` set when producer captures inline source snippet (parse
-///   errors always; typecheck/codegen typically defer to introspection).
+/// - `span` is always present and is a byte range of the producer's text.
+///   `Span::SYNTHETIC` means the producer had none. Writing `span` after the
+///   position is fixed leaves the fixed position stale; no code may do so.
+/// - [`file`](Self::file) is the file of that text, when it has one.
+/// - [`fq`](Self::fq) is the definition the error belongs to, for post-parse
+///   errors.
+/// - [`line_col`](Self::line_col) is `Some` exactly when the position is
+///   fixed.
+/// - [`context`](Self::context) is an inline source snippet, when the
+///   producer captured one.
+///
+/// The four optional facts sit behind one pointer, so a location is two
+/// words and an error that holds one stays under clippy's
+/// `result_large_err` limit. A location with none of them allocates nothing.
 ///
 /// See `design/arch/decisions/README.md (Decision 39)`
 /// for the operative rationale and `design/arch/bounded-contexts.md` §7
@@ -57,10 +65,84 @@ impl LineColRange {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ErrorLocation {
     pub span: Span,
-    pub file: Option<PathBuf>,
-    pub fq: Option<FQSymbol>,
-    pub line_col: Option<LineColRange>,
-    pub context: Option<String>,
+    detail: Option<Box<LocationDetail>>,
+}
+
+/// The optional facts of an [`ErrorLocation`], allocated on the first one set.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct LocationDetail {
+    file: Option<PathBuf>,
+    fq: Option<FQSymbol>,
+    position: Option<FixedPosition>,
+    context: Option<String>,
+}
+
+/// The position [`CranelispError::locate_in`] fixes. Its two facts are
+/// derived from one text in one step, so neither exists without the other.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FixedPosition {
+    line_col: LineColRange,
+    scalars: ScalarSpan,
+}
+
+/// A range of Unicode scalar values, start inclusive and end exclusive: the
+/// unit a presented span counts in. [`Span`] is a byte range everywhere.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct ScalarSpan {
+    start: u32,
+    end: u32,
+}
+
+impl std::fmt::Display for ScalarSpan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}..{}", self.start, self.end)
+    }
+}
+
+/// The scalar count and the line and column of a byte offset in a text.
+#[derive(Clone, Copy)]
+struct TextPoint {
+    scalars: u32,
+    line: u32,
+    col: u32,
+}
+
+impl TextPoint {
+    const START: Self = Self {
+        scalars: 0,
+        line: 1,
+        col: 1,
+    };
+
+    fn after(self, ch: char) -> Self {
+        let (line, col) = if ch == '\n' {
+            (self.line + 1, 1)
+        } else {
+            (self.line, self.col + 1)
+        };
+        Self {
+            scalars: self.scalars + 1,
+            line,
+            col,
+        }
+    }
+
+    fn line_col(self) -> LineCol {
+        LineCol::new(self.line, self.col)
+    }
+}
+
+/// The span a located error presents: scalar values once its position is
+/// fixed, and the producer's bytes before.
+struct PresentedSpan<'a>(&'a ErrorLocation);
+
+impl std::fmt::Display for PresentedSpan<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0.position() {
+            Some(position) => position.scalars.fmt(f),
+            None => self.0.span.fmt(f),
+        }
+    }
 }
 
 impl ErrorLocation {
@@ -69,35 +151,109 @@ impl ErrorLocation {
     /// constructs `LoadFailed` with `ErrorLocation::unknown()`; the caller
     /// rewrites at the call site). Span is `Span::SYNTHETIC`.
     pub fn unknown() -> Self {
-        Self {
-            span: Span::SYNTHETIC,
-            file: None,
-            fq: None,
-            line_col: None,
-            context: None,
-        }
+        Self::from_span(Span::SYNTHETIC)
     }
 
     /// Construct from a span only — common for typecheck/codegen sites that
     /// have a span but defer file/fq/line_col resolution to the formatter.
     pub fn from_span(span: Span) -> Self {
-        Self {
-            span,
-            file: None,
-            fq: None,
-            line_col: None,
-            context: None,
-        }
+        Self { span, detail: None }
     }
 
     /// Construct from a span and file path.
     pub fn from_span_file(span: Span, file: Option<PathBuf>) -> Self {
-        Self {
-            span,
-            file,
-            fq: None,
-            line_col: None,
-            context: None,
+        let mut location = Self::from_span(span);
+        location.set_file(file);
+        location
+    }
+
+    /// The file the error originates in, when its producer knew one.
+    pub fn file(&self) -> Option<&Path> {
+        self.detail.as_ref()?.file.as_deref()
+    }
+
+    /// The definition the error belongs to, when its producer knew one.
+    pub fn fq(&self) -> Option<&FQSymbol> {
+        self.detail.as_ref()?.fq.as_ref()
+    }
+
+    /// The 1-based line and column range, counted in Unicode scalar values.
+    /// `Some` exactly when [`CranelispError::locate_in`] has fixed the
+    /// position.
+    pub fn line_col(&self) -> Option<&LineColRange> {
+        Some(&self.position()?.line_col)
+    }
+
+    fn position(&self) -> Option<&FixedPosition> {
+        self.detail.as_ref()?.position.as_ref()
+    }
+
+    fn presented_span(&self) -> PresentedSpan<'_> {
+        PresentedSpan(self)
+    }
+
+    /// [`CranelispError::locate_in`] for this location.
+    fn locate_in(&mut self, file: Option<&Path>, text: &str) {
+        if self.span == Span::SYNTHETIC || self.position().is_some() {
+            return;
+        }
+        // A character wholly before the start precedes the span, so a start
+        // inside a character rounds down; a character that begins before the
+        // end is within it, so an end inside a character rounds up.
+        let (span_start, span_end) = (self.span.start as usize, self.span.end as usize);
+        let (mut start, mut end) = (TextPoint::START, TextPoint::START);
+        for (offset, ch) in text.char_indices() {
+            if offset >= span_end.max(span_start) {
+                break;
+            }
+            if offset + ch.len_utf8() <= span_start {
+                start = start.after(ch);
+            }
+            end = end.after(ch);
+        }
+        self.set_file(file.map(Path::to_path_buf));
+        self.detail.get_or_insert_with(Box::default).position = Some(FixedPosition {
+            line_col: LineColRange::new(start.line_col(), end.line_col()),
+            scalars: ScalarSpan {
+                start: start.scalars,
+                end: end.scalars,
+            },
+        });
+    }
+
+    /// The inline source snippet, when the producer captured one.
+    pub fn context(&self) -> Option<&str> {
+        self.detail.as_ref()?.context.as_deref()
+    }
+
+    /// Set or clear the originating file.
+    pub fn set_file(&mut self, file: Option<PathBuf>) {
+        if let Some(detail) = self.detail_for(file.is_some()) {
+            detail.file = file;
+        }
+    }
+
+    /// Set or clear the definition the error belongs to.
+    pub fn set_fq(&mut self, fq: Option<FQSymbol>) {
+        if let Some(detail) = self.detail_for(fq.is_some()) {
+            detail.fq = fq;
+        }
+    }
+
+    /// Set or clear the inline source snippet.
+    pub fn set_context(&mut self, context: Option<String>) {
+        if let Some(detail) = self.detail_for(context.is_some()) {
+            detail.context = context;
+        }
+    }
+
+    /// The detail to write a fact into. Clearing a fact on a location that
+    /// holds none allocates nothing.
+    fn detail_for(&mut self, setting: bool) -> Option<&mut LocationDetail> {
+        if setting {
+            Some(self.detail.get_or_insert_with(Box::default))
+        } else {
+            self.detail.as_deref_mut()
         }
     }
 }
@@ -106,9 +262,12 @@ impl ErrorLocation {
 // CranelispError — variant reshape (Decision 39)
 // ---------------------------------------------------------------------------
 
-/// All errors carry an `ErrorLocation` for source location data. The integration
-/// layer formatter (`Sess::format_error`) decides how to display based on which
-/// fields are populated.
+/// Every error carries an [`ErrorLocation`].
+///
+/// `Display` prints a located variant's span in Unicode scalar values once
+/// [`locate_in`](Self::locate_in) has fixed its position, and in the
+/// producer's bytes before. Embedding one error's `Display` in another's
+/// message therefore keeps the unit.
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum CranelispError {
@@ -135,6 +294,14 @@ pub enum CranelispError {
     /// Platform-origin failures — DLL load, manifest parse, ABI or schema mismatch.
     /// Decision 42.
     Platform(PlatformError),
+    /// A module's slot table is full: a callable's slot could not be minted.
+    ///
+    /// `exhausted.definition` is the table key whose mint failed; the binary
+    /// locates the refusal from it. `location` is synthetic until it does.
+    ModuleCapacity {
+        exhausted: GotExhausted,
+        location: ErrorLocation,
+    },
 }
 
 impl CranelispError {
@@ -147,9 +314,43 @@ impl CranelispError {
             | CranelispError::TypeError { location, .. }
             | CranelispError::CodegenError { location, .. }
             | CranelispError::ModuleError { location, .. }
-            | CranelispError::MacroError { location, .. } => location.span,
+            | CranelispError::MacroError { location, .. }
+            | CranelispError::ModuleCapacity { location, .. } => location.span,
             CranelispError::Platform(p) => p.location().span,
         }
+    }
+
+    /// Fix this error's position against `text`, the text its span counts
+    /// from, and `file`, that text's file if it has one.
+    ///
+    /// Records together the 1-based line and column range and the span in
+    /// Unicode scalar values, and sets the location's file to `file`,
+    /// replacing or clearing one it held. The byte span is unchanged.
+    ///
+    /// - Changes nothing when the span is `Span::SYNTHETIC`, which names no
+    ///   text, or when the position is already fixed: the first text wins,
+    ///   so an error about one module keeps its position as it passes
+    ///   through another's turn.
+    /// - Total: an offset inside a character rounds outward, the start down
+    ///   and the end up, and an offset past the text takes its end.
+    ///
+    /// The caller owes the right text; nothing here can check it.
+    pub fn locate_in(&mut self, file: Option<&Path>, text: &str) {
+        let location = match self {
+            CranelispError::ParseError { location, .. }
+            | CranelispError::TypeError { location, .. }
+            | CranelispError::CodegenError { location, .. }
+            | CranelispError::ModuleError { location, .. }
+            | CranelispError::MacroError { location, .. }
+            | CranelispError::ModuleCapacity { location, .. } => location,
+            CranelispError::Platform(
+                PlatformError::LoadFailed { location, .. }
+                | PlatformError::ManifestNotFound { location, .. }
+                | PlatformError::AbiVersionMismatch { location, .. }
+                | PlatformError::LayoutHashMismatch { location, .. },
+            ) => location,
+        };
+        location.locate_in(file, text);
     }
 
     pub fn message(&self) -> &str {
@@ -160,6 +361,7 @@ impl CranelispError {
             | CranelispError::ModuleError { message, .. }
             | CranelispError::MacroError { message, .. } => message,
             CranelispError::Platform(p) => p.message_static(),
+            CranelispError::ModuleCapacity { .. } => "module slot table full",
         }
     }
 
@@ -173,7 +375,8 @@ impl CranelispError {
             | CranelispError::TypeError { location, .. }
             | CranelispError::CodegenError { location, .. }
             | CranelispError::ModuleError { location, .. }
-            | CranelispError::MacroError { location, .. } => location,
+            | CranelispError::MacroError { location, .. }
+            | CranelispError::ModuleCapacity { location, .. } => location,
             CranelispError::Platform(p) => p.location(),
         }
     }
@@ -183,30 +386,52 @@ impl std::fmt::Display for CranelispError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CranelispError::ParseError { message, location } => {
-                write!(f, "parse error at {}: {message}", location.span)
+                write!(f, "parse error at {}: {message}", location.presented_span())
             }
             CranelispError::TypeError { message, location } => {
-                write!(f, "type error at {}: {message}", location.span)
+                write!(f, "type error at {}: {message}", location.presented_span())
             }
             CranelispError::CodegenError { message, location } => {
-                write!(f, "codegen error at {}: {message}", location.span)
+                write!(
+                    f,
+                    "codegen error at {}: {message}",
+                    location.presented_span()
+                )
             }
             CranelispError::ModuleError { message, location } => {
-                if let Some(path) = &location.file {
+                if let Some(path) = location.file() {
                     write!(
                         f,
                         "module error in {}: at {}: {message}",
                         path.display(),
-                        location.span
+                        location.presented_span()
                     )
                 } else {
-                    write!(f, "module error at {}: {message}", location.span)
+                    write!(
+                        f,
+                        "module error at {}: {message}",
+                        location.presented_span()
+                    )
                 }
             }
             CranelispError::MacroError { message, location } => {
-                write!(f, "macro error at {}: {message}", location.span)
+                write!(f, "macro error at {}: {message}", location.presented_span())
             }
             CranelispError::Platform(p) => write!(f, "{p}"),
+            CranelispError::ModuleCapacity {
+                exhausted,
+                location,
+            } => {
+                if location.span == Span::SYNTHETIC {
+                    write!(f, "module capacity error: {exhausted}")
+                } else {
+                    write!(
+                        f,
+                        "module capacity error at {}: {exhausted}",
+                        location.presented_span()
+                    )
+                }
+            }
         }
     }
 }
@@ -343,7 +568,6 @@ impl std::fmt::Display for PlatformError {
 
 impl std::error::Error for PlatformError {}
 
-
 // ---------------------------------------------------------------------------
 // ResolutionGap
 // ---------------------------------------------------------------------------
@@ -363,8 +587,12 @@ pub enum ResolutionGap {
     /// consumer typechecks `fq.module` and retries.
     SymbolTypechecked(FQSymbol),
 
-    /// A qualified name in a type position or a trait bound names a module
-    /// that is not loaded. The consumer typechecks that module and retries.
+    /// A qualified name in a type position or a trait bound names, after
+    /// alias substitution, a module other than the current one that is not
+    /// loaded, or that is present and lacks the member. The consumer decides
+    /// from the module's live state, as for [`Self::SymbolTypechecked`]: it
+    /// typechecks a module not yet loaded and retries, and reports a module
+    /// already loaded as having no such member.
     Type(FQTypeName),
 }
 

@@ -11,7 +11,7 @@ pub type TypeId = u32;
 /// All variants exist from Ring 0. Ring 0 exercises Int, Bool, Float, simple Fn, Var,
 /// and ADT (enum-only). Ring 1 adds String, ADT with fields, Fn-with-closures.
 /// Ring 2 adds constrained Var usage and TyConApp.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Type {
     Int,
     Bool,
@@ -205,13 +205,31 @@ pub fn render_type(ty: &Type, prim: PrimitiveNaming, vars: VarNaming<'_>) -> Str
     }
 }
 
+/// One resolved trait bound on a type variable of a [`Scheme`].
+///
+/// `binding` is present exactly when the trait's head is
+/// [`TraitHead::ImplFixed`](crate::TraitHead::ImplFixed): it is the type the
+/// trait's impl-fixed variable takes for the bounded variable (spec §3.4,
+/// §7.8). The rule spans this bound and the trait's record; it is stated
+/// here, not represented, and typecheck is its producer.
+///
+/// A binding shares type variables with the scheme's type. Generalisation,
+/// instantiation and substitution rename it with the type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraitBound {
+    /// The fully-qualified trait the variable must implement.
+    pub trait_name: FQTraitName,
+    /// The impl-fixed variable's type for this bound, for an impl-fixed trait.
+    pub binding: Option<Type>,
+}
+
 /// Polymorphic type scheme: universally quantified type with optional trait constraints.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Scheme {
     /// Quantified type variables
     pub type_vars: Vec<TypeId>,
-    /// Trait constraints on type variables: TypeId -> list of required fully-qualified trait names
-    pub constraints: HashMap<TypeId, Vec<FQTraitName>>,
+    /// Trait constraints on type variables: each variable's resolved bounds.
+    pub constraints: HashMap<TypeId, Vec<TraitBound>>,
     /// The underlying type
     pub ty: Type,
 }

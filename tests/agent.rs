@@ -2422,18 +2422,17 @@ fn agent_document_edit_keeps_ancestor_held_module_saved_file() {
 }
 
 // spec: repl/spec/00-cli-invocation.md §0.1; repl/spec/15-session-persistence.md §15.4 — S127 §19.57, design/int/int.md §7.7: a skipped regeneration must not strand shutdown.
-// The lock refuses agent edits before the bracket; an inline module lets the
-// edit reach it, then makes regeneration decline without failing a module.
+// The source remains readable while its directory refuses a prepared save.
 #[cfg(feature = "agent")]
 #[test]
 fn quit_after_an_edit_that_skips_regeneration_exits() {
-    let source = "(defn seed [] 1)\n(mod nested (defn child [] 2))\n";
+    let source = "(defn seed [] 1)\n";
     let cl = Cranelisp::new()
         .with_prelude(PreludeVariant::None)
         .user(source)
         .file(
             "agent_script.txt",
-            "tool: set-doc seed Edited live without regeneration.\ndone: edit-complete-marker\n",
+            "tool: set-doc seed Unsaved notes.\ndone: edit-complete-marker\n",
         )
         .cli_flag("--agent")
         .cli_flag("--yes")
@@ -2442,31 +2441,25 @@ fn quit_after_an_edit_that_skips_regeneration_exits() {
     let out = cl
         .env("CRANELISP_AGENT_PROVIDER", "stub")
         .env("CRANELISP_AGENT_STUB_SCRIPT", script.to_str().unwrap())
-        .stdin("/ask document seed\n/doc seed\n/quit\n")
-        .output();
-    eprintln!(
-        "repl: status={:?}\n{}{}",
-        out.status.code(),
-        out.stdout,
-        out.stderr
-    );
-    let out = out
-        .assert_ok()
-        .assert_stdout_contains("recorded seed's docstring");
-    let after_edit = out
-        .stdout
-        .split_once("edit-complete-marker")
-        .expect("the stub completed its edit")
-        .1;
+        .stdin("/sh chmod a-w .\n/ask document seed\n/doc seed\n/sh chmod u+w .\n/quit\n")
+        .output()
+        .assert_ok();
+    let text = format!("{}{}", out.stdout, out.stderr);
+    assert!(text.contains("edit-complete-marker"), "{text}");
     assert!(
-        after_edit.contains("Edited live without regeneration."),
-        "/doc must read the live edit after the agent completed: {after_edit}"
+        text.lines().any(|line| line.contains("user.cl")
+            && [
+                "not saved",
+                "failed to save",
+                "cannot save",
+                "could not save"
+            ]
+            .iter()
+            .any(|word| line.contains(word))),
+        "the edit must actually fail to save: {text}"
     );
-    assert_eq!(
-        out.read_tmp("user.cl"),
-        source,
-        "the inline-module guard must leave the source unchanged"
-    );
+    assert!(!text.contains("recorded seed's docstring"), "{text}");
+    assert_eq!(out.read_tmp("user.cl"), source);
 }
 
 /// The stripped preamble prose the script records (no `;;`), and its canonical
@@ -4952,4 +4945,500 @@ mod s123_defaults {
     fn agent_free_banner_names_not_built_in() {
         state(&base().output().assert_ok(), "not built in");
     }
+}
+// Sprint 130, evidence delta §13.33–§13.34: AG1–AG3.
+#[cfg(feature = "agent")]
+fn document_stub(script: &str) -> Cranelisp {
+    let cl = Cranelisp::new()
+        .repl()
+        .with_prelude(PreludeVariant::None)
+        .cli_flag("--agent")
+        .cli_flag("--no-color")
+        .file("agent_script.txt", script);
+    let script_path = cl.tmpdir_path().join("agent_script.txt");
+    cl.env("CRANELISP_AGENT_PROVIDER", "stub")
+        .env("CRANELISP_AGENT_STUB_SCRIPT", script_path.to_str().unwrap())
+}
+
+#[cfg(feature = "agent")]
+const GHOST_SOURCE: &str = "(defn f [] 7)\n";
+#[cfg(feature = "agent")]
+const GHOST_PREAMBLE_EDIT: &str =
+    "tool: set-preamble ghost New ghost notes.\ndone: AG-edit-complete\n";
+
+// spec: spec/08-modules.md §8.4; repl/spec/17-embedded-agent.md §17.15.2
+// AG1 leg 1: attempting a document edit must not poison a later import.
+// defect: class=partial-record-update locus=src/save.rs::apply_preamble_edit found=S130 owner=/dev
+#[cfg(feature = "agent")]
+#[test]
+fn agent_preamble_attempt_on_unloaded_module_keeps_it_importable() {
+    for edit in [false, true] {
+        let input = if edit {
+            "/ask document ghost\n(import [ghost [f]])\n(f)\n/quit\n"
+        } else {
+            "(import [ghost [f]])\n(f)\n/quit\n"
+        };
+        let out = document_stub(GHOST_PREAMBLE_EDIT)
+            .file("ghost.cl", GHOST_SOURCE)
+            .stdin(input)
+            .output()
+            .assert_ok();
+        assert!(
+            out.stdout.contains(":primitives/Int 7"),
+            "AG1 leg 1, edit={edit}: import and call must succeed: {}{}",
+            out.stdout,
+            out.stderr
+        );
+        assert!(
+            !out.stdout
+                .contains("not loaded and no load of it is in progress")
+                && !out.stdout.contains("not found in module")
+                && !out.stdout.contains("Error:"),
+            "AG1 leg 1, edit={edit}: import must not be refused: {}",
+            out.stdout
+        );
+        let saved = out.read_tmp("ghost.cl");
+        assert!(saved.contains(GHOST_SOURCE), "AG1 must retain f: {saved:?}");
+        if out.stdout.contains("recorded ghost's preamble") {
+            assert!(
+                saved.starts_with(";; New ghost notes.\n"),
+                "AG1: a success report requires a write to ghost.cl: {saved:?}"
+            );
+        }
+    }
+}
+
+// spec: repl/spec/17-embedded-agent.md §17, §17.15.2; sprints/actions/ACT-1147-agent-uses-only-what-the-user-can.md
+// This pins the current target restriction while ACT-1147 carries the shared user-command surface.
+// defect: class=partial-record-update locus=src/agent/pull.rs::run_document_edit found=S130 owner=/dev
+#[cfg(feature = "agent")]
+#[test]
+fn agent_preamble_other_module_refused_before_consent_provisional_a() {
+    for loaded in [false, true] {
+        for auto_accept in [false, true] {
+            let mut cl = document_stub(GHOST_PREAMBLE_EDIT).file("ghost.cl", GHOST_SOURCE);
+            if auto_accept {
+                cl = cl.cli_flag("--yes");
+            }
+            let load = if loaded { "(import [ghost [f]])\n" } else { "" };
+            let consent = if auto_accept { "" } else { "y\n" };
+            let out = cl
+                .stdin(&format!("{load}/ask document ghost\n{consent}/quit\n"))
+                .output()
+                .assert_ok()
+                .assert_stdout_contains("AG-edit-complete");
+            assert!(
+                out.stdout.contains("/mod") && out.stdout.contains("ghost"),
+                "AG1 leg 2, loaded={loaded}, --yes={auto_accept}: refusal must explain how to switch: {}",
+                out.stdout
+            );
+            assert!(
+                !out.stdout.contains("record this as ghost's preamble?")
+                    && !out.stdout.contains("recorded ghost's preamble"),
+                "AG1 leg 2: refuse before consent, without success: {}",
+                out.stdout
+            );
+            assert_eq!(
+                out.read_tmp("ghost.cl"),
+                GHOST_SOURCE,
+                "AG1 leg 2: no write"
+            );
+        }
+    }
+}
+
+// spec: repl/spec/17-embedded-agent.md §17.15.2; spec/08-modules.md §8.4
+// AG1 leg 3: switching to the target permits the edit and later import.
+#[cfg(feature = "agent")]
+#[test]
+fn agent_preamble_current_module_records_and_remains_importable() {
+    let out = document_stub(GHOST_PREAMBLE_EDIT)
+        .file("ghost.cl", GHOST_SOURCE)
+        .stdin(
+            "/mod ghost\n/ask document this module\ny\n/mod user\n\
+             (import [ghost [f]])\n(f)\n/quit\n",
+        )
+        .output()
+        .assert_ok()
+        .assert_stdout_contains("recorded ghost's preamble")
+        .assert_stdout_contains(":primitives/Int 7")
+        .assert_stdout_does_not_contain("Error:");
+    let saved = out.read_tmp("ghost.cl");
+    assert!(
+        saved.starts_with(";; New ghost notes.\n"),
+        "AG1 leg 3: {saved:?}"
+    );
+    assert!(
+        saved.contains(GHOST_SOURCE),
+        "AG1 leg 3 must retain f: {saved:?}"
+    );
+}
+
+#[cfg(feature = "agent")]
+const DOCUMENT_SOURCE: &str = concat!(
+    ";; Old module notes.\n",
+    "\n",
+    ";; Keep before a.\n",
+    "(defn a \"Old a notes.\" [] 1) ; Keep trailing a.\n",
+    "\n",
+    ";; Keep between forms.\n",
+    "(defn b\n  []\n  2)\n",
+    ";; Keep after b.\n",
+);
+
+// spec: repl/spec/17-embedded-agent.md §17.15.2; spec/08-modules.md §8.16.5
+// AG2: the expression-only twin distinguishes edit loss from loading the file.
+// defect: class=enumeration-miss locus=src/save.rs::generate_module_source found=S130 owner=/dev
+#[cfg(feature = "agent")]
+#[test]
+fn agent_preamble_edit_preserves_all_other_source_bytes() {
+    let control = document_stub("done: unused\n")
+        .user(DOCUMENT_SOURCE)
+        .stdin("(a)\n/quit\n")
+        .output()
+        .assert_ok()
+        .assert_stdout_contains(":primitives/Int 1")
+        .assert_stdout_does_not_contain("Error:");
+    assert_eq!(
+        control.read_tmp("user.cl"),
+        DOCUMENT_SOURCE,
+        "AG2 load control"
+    );
+
+    let out = document_stub("tool: set-preamble user New module notes.\ndone: AG-edit-complete\n")
+        .user(DOCUMENT_SOURCE)
+        .stdin("/ask update documentation\ny\n/quit\n")
+        .output()
+        .assert_ok()
+        .assert_stdout_contains("recorded user's preamble");
+    let expected = DOCUMENT_SOURCE.replacen(";; Old module notes.", ";; New module notes.", 1);
+    assert_eq!(
+        out.read_tmp("user.cl"),
+        expected,
+        "AG2: only the leading preamble may change; comments, blank lines and hand layout must survive"
+    );
+}
+
+// spec: repl/spec/17-embedded-agent.md §17.15.2
+// defect: class=enumeration-miss locus=src/save.rs::generate_module_source found=S130 owner=/dev
+#[cfg(feature = "agent")]
+#[test]
+fn agent_docstring_edit_preserves_all_other_source_bytes() {
+    let out = document_stub("tool: set-doc a New a notes.\ndone: AG-edit-complete\n")
+        .user(DOCUMENT_SOURCE)
+        .stdin("/ask update documentation\ny\n/quit\n")
+        .output()
+        .assert_ok()
+        .assert_stdout_contains("recorded a's docstring");
+    let expected = DOCUMENT_SOURCE.replacen("Old a notes.", "New a notes.", 1);
+    assert_eq!(
+        out.read_tmp("user.cl"),
+        expected,
+        "AG2: only the docstring may change; comments, blank lines and hand layout must survive"
+    );
+}
+
+#[cfg(feature = "agent")]
+const LATER_TURN_DOCUMENT_SOURCE: &str =
+    ";; Old module notes.\n\n(defn f \"Old.\" [] ; KEEP-INNER\n  1)\n";
+
+#[cfg(feature = "agent")]
+fn assert_document_bytes_after_turn(edit: Option<&str>, later_definition: bool) {
+    let (script, edit_input, expected, recorded) = match edit {
+        Some("set-doc") => (
+            "tool: set-doc f New.\ndone: AG-edit-complete\n",
+            "/ask update documentation\ny\n",
+            LATER_TURN_DOCUMENT_SOURCE.replace("\"Old.\"", "\"New.\""),
+            Some("recorded f's docstring"),
+        ),
+        Some("set-preamble") => (
+            "tool: set-preamble user New module notes.\ndone: AG-edit-complete\n",
+            "/ask update documentation\ny\n",
+            LATER_TURN_DOCUMENT_SOURCE.replace(";; Old module notes.", ";; New module notes."),
+            Some("recorded user's preamble"),
+        ),
+        None => (
+            "done: unused\n",
+            "",
+            LATER_TURN_DOCUMENT_SOURCE.to_owned(),
+            None,
+        ),
+        _ => unreachable!(),
+    };
+    let definition = if later_definition {
+        "(defn g [] 2)\n(g)\n"
+    } else {
+        ""
+    };
+    let out = document_stub(script)
+        .user(LATER_TURN_DOCUMENT_SOURCE)
+        .stdin(&format!("{edit_input}{definition}/quit\n"))
+        .output()
+        .assert_ok()
+        .assert_stdout_does_not_contain("Error:");
+    if let Some(recorded) = recorded {
+        assert!(
+            out.stdout.contains(recorded),
+            "{}{}",
+            out.stdout,
+            out.stderr
+        );
+    }
+    if later_definition {
+        assert!(out.stdout.contains(":primitives/Int 2"), "{}", out.stdout);
+    }
+    let saved = out.read_tmp("user.cl");
+    // The appended definition has no byte-layout obligation in this cell.
+    // The pre-existing file does, including its final newline.
+    let original_part = if later_definition {
+        saved
+            .strip_suffix("\n(defn g [] 2)\n")
+            .expect("the later definition must be appended to the backing file")
+    } else {
+        &saved
+    };
+    assert_eq!(
+        original_part, expected,
+        "AG2 §13.44: edit={edit:?}, later_definition={later_definition}; saved={saved:?}"
+    );
+}
+
+// spec: repl/spec/17-embedded-agent.md §17.15.2; spec/08-modules.md §8.16.5
+#[cfg(feature = "agent")]
+#[test]
+fn agent_document_later_turn_definition_only_control() {
+    assert_document_bytes_after_turn(None, true);
+}
+
+// spec: repl/spec/17-embedded-agent.md §17.15.2; spec/08-modules.md §8.16.5
+#[cfg(feature = "agent")]
+#[test]
+fn agent_document_later_turn_docstring_edit_only_control() {
+    assert_document_bytes_after_turn(Some("set-doc"), false);
+}
+
+// spec: repl/spec/17-embedded-agent.md §17.15.2; spec/08-modules.md §8.16.5
+// defect: class=partial-record-update locus=src/agent/pull.rs::apply_docstring_edit found=S130 owner=/dev
+#[cfg(feature = "agent")]
+#[test]
+fn agent_document_later_turn_after_docstring_edit_preserves_source_bytes() {
+    assert_document_bytes_after_turn(Some("set-doc"), true);
+}
+
+// spec: repl/spec/17-embedded-agent.md §17.15.2; spec/08-modules.md §8.16.5
+#[cfg(feature = "agent")]
+#[test]
+fn agent_document_later_turn_preamble_edit_only_control() {
+    assert_document_bytes_after_turn(Some("set-preamble"), false);
+}
+
+// spec: repl/spec/17-embedded-agent.md §17.15.2; spec/08-modules.md §8.16.5
+#[cfg(feature = "agent")]
+#[test]
+fn agent_document_later_turn_after_preamble_edit_preserves_source_bytes() {
+    assert_document_bytes_after_turn(Some("set-preamble"), true);
+}
+
+#[cfg(feature = "agent")]
+fn assert_function_docstring_recorded_and_reloaded(parameters: &str) {
+    let source = format!("(defn idf \"Old.\" {parameters} x)\n");
+    let first = document_stub("tool: set-doc idf New.\ndone: AG-edit-complete\n")
+        .user(&source)
+        .stdin("/ask update documentation\ny\n/doc idf\n/quit\n")
+        .output()
+        .assert_ok()
+        .assert_stdout_contains("AG-edit-complete");
+    let recorded = first.stdout.contains("recorded idf's docstring");
+    let live_doc = first
+        .stdout
+        .split_once("AG-edit-complete")
+        .unwrap()
+        .1
+        .to_owned();
+    let first_output = format!("{}{}", first.stdout, first.stderr);
+    let saved = first.read_tmp("user.cl");
+    let second = first
+        .run_again()
+        .repl()
+        .stdin("/doc idf\n/quit\n")
+        .output()
+        .assert_ok();
+    // Collect every observation before asserting, so the red reports all legs.
+    assert!(
+        recorded
+            && live_doc.contains("New.")
+            && !live_doc.contains("Old.")
+            && saved == source.replace("\"Old.\"", "\"New.\"")
+            && second.stdout.contains("New.")
+            && !second.stdout.contains("Old."),
+        "AG4 parameters={parameters}: first session={first_output:?}; live /doc={live_doc:?}; saved={saved:?}; restarted /doc={:?}; stderr={:?}",
+        second.stdout,
+        second.stderr
+    );
+}
+
+// spec: repl/spec/17-embedded-agent.md §17.15.2, §17.15.3
+// defect: class=wrong-reject locus=src/agent/pull.rs::apply_docstring_edit found=S130 owner=/dev
+#[cfg(feature = "agent")]
+#[test]
+fn agent_document_polymorphic_function_docstring_survives_restart() {
+    assert_function_docstring_recorded_and_reloaded("[x]");
+}
+
+// spec: repl/spec/17-embedded-agent.md §17.15.2, §17.15.3
+#[cfg(feature = "agent")]
+#[test]
+fn agent_document_typed_function_docstring_survives_restart_control() {
+    assert_function_docstring_recorded_and_reloaded("[:primitives/Int x]");
+}
+
+// spec: repl/spec/17-embedded-agent.md §17.15.4
+#[cfg(feature = "agent")]
+#[test]
+fn agent_document_non_function_docstring_not_recorded_neg() {
+    let source = "(deftype Color Red)\n";
+    let first = document_stub("tool: set-doc Red New.\ndone: AG-edit-complete\n")
+        .user(source)
+        .stdin("/ask update documentation\ny\n/doc Red\n/quit\n")
+        .output()
+        .assert_ok()
+        .assert_stdout_contains("only function definitions persist a docstring")
+        .assert_stdout_does_not_contain("recorded Red's docstring");
+    let live_doc = first.stdout.split_once("AG-edit-complete").unwrap().1;
+    assert!(!live_doc.contains("New."), "{live_doc}");
+    assert_eq!(first.read_tmp("user.cl"), source);
+    first
+        .run_again()
+        .repl()
+        .stdin("/doc Red\n/quit\n")
+        .output()
+        .assert_ok()
+        .assert_stdout_does_not_contain("New.");
+}
+
+// spec: repl/spec/17-embedded-agent.md §17.15.2, §17.15.3, §17.15.4
+// defect: class=partial-record-update locus=src/agent/pull.rs::run_document_edit found=S130 owner=/dev
+#[cfg(feature = "agent")]
+#[test]
+fn agent_failed_document_write_reports_failure_and_keeps_live_documentation() {
+    for (tool, target, old_text, new_text, noun) in [
+        (
+            "set-preamble",
+            "user",
+            "Old module notes.",
+            "New module notes.",
+            "preamble",
+        ),
+        ("set-doc", "a", "Old a notes.", "New a notes.", "docstring"),
+    ] {
+        let script = format!("tool: {tool} {target} {new_text}\ndone: AG-edit-complete\n");
+        let out = document_stub(&script)
+            .user(DOCUMENT_SOURCE)
+            .stdin(&format!(
+                "/sh chmod a-w .\n/ask update documentation\ny\n/doc {target}\n/sh chmod u+w .\n/quit\n"
+            ))
+            .output()
+            .assert_ok()
+            .assert_stdout_contains("AG-edit-complete");
+        let diagnostics = format!("{}{}", out.stdout, out.stderr);
+        assert!(
+            diagnostics.lines().any(|line| {
+                line.contains("user.cl")
+                    && (line.contains("failed to save")
+                        || line.contains("not saved")
+                        || line.contains("cannot save")
+                        || line.contains("could not save"))
+            }),
+            "AG3 {tool}: fixture must actually prevent the write, with a diagnostic naming the file: {diagnostics}"
+        );
+        eprintln!("WF1 agent {tool}: {diagnostics}");
+        assert!(
+            out.stdout.contains("Permission denied"),
+            "WF1 agent must show the write-failure reason on stdout: {diagnostics}"
+        );
+        assert_eq!(
+            out.read_tmp("user.cl"),
+            DOCUMENT_SOURCE,
+            "AG3: write failed"
+        );
+        assert!(
+            !out.stdout.contains(&format!("recorded {target}'s {noun}")),
+            "AG3 {tool}: failed write must not report success: {diagnostics}"
+        );
+        let doc = out.stdout.split_once("AG-edit-complete").unwrap().1;
+        assert!(
+            doc.contains(old_text) && !doc.contains(new_text),
+            "AG3 {tool}: /doc must agree with the unchanged backing file: {doc}"
+        );
+    }
+}
+
+// spec: repl/spec/17-embedded-agent.md §17.15.2, §17.15.3 — AG4, several function signatures.
+// defect: class=wrong-reject locus=src/agent/pull.rs::apply_docstring_edit found=S130 owner=/dev
+#[cfg(feature = "agent")]
+#[test]
+fn agent_document_several_signatures_docstring_survives_restart() {
+    let source = "(defn idf \"Old.\" ([:primitives/Int x] x) ([:primitives/Bool x] x))\n";
+    let first = document_stub("tool: set-doc idf New.\ndone: AG-edit-complete\n")
+        .user(source)
+        .stdin("/ask update documentation\ny\n/doc idf\n/quit\n")
+        .output()
+        .assert_ok()
+        .assert_stdout_contains("AG-edit-complete");
+    let live_doc = first
+        .stdout
+        .split_once("AG-edit-complete")
+        .unwrap()
+        .1
+        .to_owned();
+    let recorded = first.stdout.contains("recorded idf's docstring");
+    let first_text = format!("{}{}", first.stdout, first.stderr);
+    let saved = first.read_tmp("user.cl");
+    let second = first
+        .run_again()
+        .repl()
+        .stdin("/doc idf\n/quit\n")
+        .output()
+        .assert_ok();
+    assert!(
+        recorded
+            && live_doc.contains("New.")
+            && !live_doc.contains("Old.")
+            && saved == source.replace("\"Old.\"", "\"New.\"")
+            && second.stdout.contains("New.")
+            && !second.stdout.contains("Old."),
+        "AG4 several signatures: first={first_text}; saved={saved:?}; restart={}{}",
+        second.stdout,
+        second.stderr
+    );
+}
+
+// spec: spec/09-macros.md §9.3.4; repl/spec/17-embedded-agent.md §17.14.3; repl/spec/15-session-persistence.md §15.1 — MC1 row 5: an agent submission cannot persist the own-module macro that the prompt must refuse.
+// defect: class=wrong-accept locus=src/process_form/macro_clause.rs found=S130 owner=/dev
+// Exact refusal expectations wait for Q-0085; the standing no-lock cell is independent.
+#[cfg(feature = "agent")]
+#[test]
+fn agent_s130_mc1_submit_keeps_own_module_macro_out_of_saved_source() {
+    let original = "(defn h [x] :macros/Sexp x)\n";
+    let o = document_stub("tool: submit (defmacro m [a] (h a))\ndone: MC1-agent-finished\n")
+        .user(original)
+        .stdin("/ask define the macro\ny\n919191\n/quit\n")
+        .output();
+    let t = format!("{}{}", o.stdout, o.stderr);
+    assert!(
+        t.contains("MC1-agent-finished") && o.status.success(),
+        "agent must reach its submission: {t}"
+    );
+    let saved = o.read_tmp("user.cl");
+    let preserved = saved == original;
+    let o = o.run_again().stdin("919191\n/quit\n").output();
+    assert!(
+        preserved
+            && o.status.success()
+            && o.stdout.contains(":primitives/Int 919191")
+            && !format!("{}{}", o.stdout, o.stderr).contains("locked"),
+        "MC1 agent saved={saved:?}; first start: {t}; restart: {}{}",
+        o.stdout,
+        o.stderr
+    );
 }

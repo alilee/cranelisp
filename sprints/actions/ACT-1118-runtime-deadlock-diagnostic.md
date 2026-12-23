@@ -21,6 +21,16 @@ should language and defer to a future sprint."
 
 The spec keeps the SHOULD. S126 builds nothing for it.
 
+The reactor's existing detector covers only part of this condition.
+`reactor_is_armed` counts every live launched strand and every parked permit
+waiter as able to progress, and the detector is skipped once the top future has
+completed. Since S130 removed the default I/O timeout, such a stall waits
+forever. The only route known today is a launched platform poll leaf that
+returns `Pending` with nothing armed; launch does not admit `select`. The
+diagnostic should judge strands by whether anything can wake them, and should
+also run after `main` completes. See `design/intrinsics/reactor.md` §5 and §8.2.
+
+
 Route:
 
 1. `arch`: place the stall detection across the scheduler and platform

@@ -13,7 +13,7 @@ primitive and macro-data names use explicit imports from `primitives` and
 `macros`, as in the [language example conventions](../../spec/index.md#example-scope).
 `user/` ADTs and macros are session-local example definitions. A transcript
 naming a library module (such as `core.num`, `core.str`, `text.display`,
-`prelude` or `core.trace`) assumes that module has been supplied and the queried
+`prelude` or `core.tracing`) assumes that module has been supplied and the queried
 names explicitly imported. Its contents are illustrative; formatting,
 qualification, resolution and introspection apply to the actual definitions.
 No transcript seeds those library bindings into the language.

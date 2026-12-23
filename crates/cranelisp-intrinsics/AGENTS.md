@@ -80,6 +80,14 @@ the consuming dec sequences (those stay per-module by design).
   type's `SumRepr` (`SLIST_REPR` for `SList`; a trace ADT's case from its
   descriptor). An `SList` block's stored tag decides its fields: `SNil` held as
   a block has none.
+- **A final release that owns children goes through the release drain**
+  (`ownership-and-disposal.md` §4.1, row DG-1): hand the zero-count block and
+  its discharge to `drop::drain_discharge`; never call a discharge from
+  another discharge's frame. `consume_io_tree` and `consume_closure` defer
+  this way; the `Sexp` walk keeps its private work list. A holder that keeps
+  code mapped across a release records its drop as a pair before entering
+  the release, as `platform_host::release` does, because the release can
+  return with its pairs still pending.
 - **An `Effect` node owns its platform thunk** (`ownership-and-disposal.md`
   §6.2): a force borrows it; the IO teardown tail discharges it once through
   `cranelisp_platform::drop_effect_thunk`. Build test `Effect` nodes with
@@ -146,7 +154,8 @@ read is a configuration fault.
 | `CRANELISP_SPARK_STATS` | `[SPARK_STATS]` atexit — spark spawns + `ivar_force` outcomes + executing/peak utilization signals | S104 W0 / FIXME 0534 |
 | `CRANELISP_SPARK_BUDGET=N` / `_CORE_MULT=k` / `_SATURATION_GATE=1` | in-flight-spark cap; default `k=2 × threads` (M-dynamic, default-on; `k=4` = pre-S104 static budget, `k=0`/`BUDGET=0` = fully serial); saturation gate = `1×` | S104 W2 §2.8.3 |
 | `CRANELISP_NO_LENIENT` / `_SPARK_MAX_DEPTH` / `_HIER_DECLINE` / `_IVAR_SPIN=1` | disable lenient eval / depth cap / hierarchical decline / restore pure busy-spin wait | `ivar.rs` |
-| `CRANELISP_DRIVE_MODE=server` / `_REACTOR_BACKSTOP_MS` / `_DEGREE` | reactor drive mode (default OneShot w/ 30s hang guard), scaled backstop, program-degree throttle | FIXME 0479 / `reactor.md` §8.3 |
+| `CRANELISP_REACTOR_BACKSTOP_MS=N` | opt-in limit on one reactor drive, to catch an armed leaf that never readies: exits 70 with one line. Unset, zero or unparsable = no limit; the runtime has no default | `reactor.md` §8.2 |
+| `CRANELISP_DEGREE=N` | program-degree throttle | `reactor.md` §2.13 |
 | `CRANELISP_QUARANTINE_FREED` (+ `_MAX_BYTES=N`) | M1 — withhold freed blocks from the system allocator so `is_live` stays false forever (stale-dec/inc asserts fire deterministically); FIFO-release the coldest past `N` bytes (unset = unbounded) | S113 W5a / `design/intrinsics/diagnostic-modes.md` §3 |
 | `CRANELISP_SCRUB_FREED` | M2 — poison header+payload with `0xDEAD2FEE_DEAD2FEE` at the free seam (a stale read is wild-negative / non-canonical ptr / underflow-tripping rc) | S113 W5a / diagnostic-modes.md §3 |
 | `CRANELISP_ALLOC_PARITY` (+ `_DUMP`) | M3 — atexit hard-check `ALLOC_COUNT==DEALLOC_COUNT` (+ empty live-set in debug); dump then non-zero abort on imbalance. `_DUMP` = print-and-continue ledger, no abort | S113 W5a / diagnostic-modes.md §3 |
@@ -199,7 +208,7 @@ unarmed byte-inertness is executed on every suite run.
 **A fault ends the process** (`design/intrinsics/process-lifecycle.md` §1).
 `panic::terminate` is the only fault exit for ordinary execution: platform
 dispatch faults (`io_guard`), runtime defects (the supervised-strand
-`catch_unwind`), the `OneShot` backstop and configuration faults all enter it.
+`catch_unwind`), the opt-in reactor backstop and configuration faults all enter it.
 There is no language-panic kind and no exported raise entry (row PN-1). The terminator claims termination once per process (later
 claimants park forever, never return), flushes stdout, writes one stderr report
 and exits; nothing is carried back to a host, so there is no error slot, no

@@ -376,6 +376,8 @@ refers_to:
 …
 ```
 
+**Question for the user** — a `Q-NNNN-short-name.md` file under `sprints/questions/`, written to [its guide](questions/AGENTS.md) from [the template](questions/TEMPLATE.md). Every decision `sprint` puts to the user takes this form. Its directory, `first/`, `next/` or `last/`, says how soon the answer is needed.
+
 **FIXME** — the pre-existing `NNNN-short-name.md` form under `design/arch/fixmes/`, with `number`, `target`, `filed_by`, `filed_at`, `sprint_filed`, `refers_to`, `status`. No new ones are authored; the open set is run down in place.
 
 Numbers are allocated above the highest used, never reused or backfilled. Only the owning role resolves and deletes; `sprint` gates but does not delete — the narrow exception is a Phase-1 audit disposal where an assessment has verified resolution against source and the user has approved it.

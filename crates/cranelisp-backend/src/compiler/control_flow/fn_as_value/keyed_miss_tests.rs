@@ -34,6 +34,7 @@ fn value_ref_defn(ref_name: &str, ref_span: Span) -> Defn {
         variants: vec![DefnVariant {
             params: vec![],
             body: Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from(ref_name),
                 span: ref_span,
                 resolved_call: None,
@@ -60,6 +61,7 @@ fn curry_partial_defn(target: &str, apply_span: Span) -> Defn {
             params: vec![],
             body: Expr::Apply {
                 callee: Box::new(Expr::Var {
+                    scope: cranelisp_types::ReferenceScope::Enclosing,
                     name: Symbol::from(target),
                     span: Span::new(apply_span.start + 1, apply_span.start + 4),
                     resolved_call: None,
@@ -210,6 +212,7 @@ fn kc_n5_value_seam_slotless_template_hard_errors() {
         let param_variant = DefnVariant {
             params: vec![(Symbol::from("a"), None)],
             body: Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("a"),
                 span: Span::new(10, 11),
                 resolved_call: None,
@@ -281,6 +284,7 @@ fn kc_n6_local_none_carrier_is_not_a_miss() {
         variants: vec![DefnVariant {
             params: vec![(Symbol::from("x"), None)],
             body: Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("x"),
                 span: Span::new(700, 701),
                 resolved_call: None,

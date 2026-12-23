@@ -58,7 +58,7 @@ fn process_form_dispatch_macro_after_import_succeeds_in_one_eval() {
             // module_spec names_list`); a `defmacro` is public by default,
             // so no `export` is needed for `my-double` to be importable.
             "helper.cl",
-            "(defmacro my-double [x] `(add-i64 ~x ~x))\n",
+            "(defmacro my-double [x] `(primitives/add-i64 ~x ~x))\n",
         )
         .stdin(
             "(import [primitives [*]])\n\

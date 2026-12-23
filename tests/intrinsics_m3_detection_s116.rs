@@ -101,7 +101,14 @@ fn child(fault: Option<&str>) -> Output {
         cmd.env("CRANELISP_TEST_FAULTS", "s116-detection-proof-v1")
             .env("CRANELISP_TEST_FAULT", plant);
     }
-    cmd.output().expect("run compiler child")
+    cmd.output()
+        .inspect(|out| {
+            helpers::e2e::assert_no_concrete_instance_demand(
+                &String::from_utf8_lossy(&out.stdout),
+                &String::from_utf8_lossy(&out.stderr),
+            )
+        })
+        .expect("run compiler child")
 }
 
 // RED — one suppressed production discharge reaches the real always-on

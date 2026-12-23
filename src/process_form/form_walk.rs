@@ -14,25 +14,29 @@
 //! with the list as the continuation, so no call whose output is in the list
 //! is invoked again.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 
 use cranelisp_types::{
     CranelispError, ErrorLocation, FQSymbol, ModuleFullPath, Sexp, Span, TopLevel,
 };
 
-use super::begin_split::{RefusalKind, kind_of_written};
+use super::begin_split::{
+    PendingCheckpoint, PriorMacro, RecordedCheckpoint, RefusalKind, kind_of_written,
+};
 use super::entry::{self, Open, Recognised};
 use super::form_dispatch::{FormKind, classify_form};
 use super::macro_resolution::SymbolTableMacroResolver;
 use super::{
     AttemptFacts, AuthoredFacts, Built, BuiltProgram, ModuleCompiler, begin_members,
     is_binder_rich_declaration, publish_defmacro, reanchor_expansion_diagnostic,
-    record_built_definition, record_turn_definition,
+    record_built_definition, record_turn_definition, without_bodies,
 };
+use crate::expander::template_scope::{self, ExpansionIds};
 use crate::expander::{self, OneStep};
 use crate::scheduler::{Expansion, OpenEntry, OriginatedForm, SourceContinuation};
 use crate::session_v4::{BuiltIdentity, DefinitionOrigin, EntryKey, MacroCall, TurnDefinitions};
+use crate::template_census;
 
 /// One item of the work list.
 enum Item {
@@ -77,6 +81,9 @@ pub(super) trait GapPolicy {
     /// policy the cluster's typecheck gap is the discovery.
     fn discover(&mut self, ctx: &mut ModuleCompiler<'_>, form: &Sexp)
     -> Result<(), CranelispError>;
+
+    /// A written form is entered, the next kept form at `kept`.
+    fn enter(&mut self, _kept: usize) {}
 }
 
 /// The scheduler's policy: a gap yields the list as the continuation.
@@ -119,6 +126,12 @@ pub(super) struct FormWalk {
     open: Option<Open>,
     /// Where the written form being walked began among the kept forms.
     written_start: usize,
+    /// The open entry's fully expanded forms, held in walk order until its
+    /// end (`design/int/expansion-qualification-scope.md` §5.7).
+    held: Vec<OriginatedForm>,
+    /// The open entry's checkpointed forms, while the template census
+    /// records (`template_census`); empty otherwise.
+    census_group: Vec<Sexp>,
 }
 
 /// Why one expansion step stopped.
@@ -141,6 +154,8 @@ impl FormWalk {
             items,
             open: None,
             written_start: 0,
+            held: Vec::new(),
+            census_group: Vec::new(),
         }
     }
 
@@ -169,6 +184,8 @@ impl FormWalk {
             items,
             open: open.map(|(_, entry)| Open::resumed(entry)),
             written_start: 0,
+            held: Vec::new(),
+            census_group: Vec::new(),
         }
     }
 
@@ -190,9 +207,15 @@ impl FormWalk {
             let stepped = match item {
                 Item::Expanded(form) => self.rebuild(ctx, target, form),
                 Item::Walk { form, depth } => self.step(ctx, target, policy, form, depth),
-                Item::EntryEnd => self.end_entry(ctx, target),
+                Item::EntryEnd => self.end_entry(ctx, target, policy),
             };
             if let Err(halt) = stepped {
+                // A refused group keeps none of its forms; a yield records
+                // nothing, its pending checkpoints riding the continuation
+                // with the open entry (§5.7 step 4).
+                if matches!(halt, Halt::Refused(..)) {
+                    self.record_checkpoints(target, usize::MAX);
+                }
                 if matches!(halt, Halt::Refused(..))
                     && let Some(open) = self.open.take()
                 {
@@ -204,13 +227,15 @@ impl FormWalk {
         Ok(())
     }
 
-    /// What a yield leaves: the forms still to walk, each with its expansion
-    /// depth, and the open entry with the index among them at which it ends.
+    /// What a yield leaves: the open entry's held forms, expanded and not
+    /// yet built (§5.7); the forms still to walk, each with its expansion
+    /// depth; and the open entry with the index among them at which it ends.
     /// Expanded forms all precede the first form walked, so none remains.
-    #[allow(clippy::type_complexity)] // the continuation's two parts, as `resumed` takes them
+    #[allow(clippy::type_complexity)] // the continuation's three parts, as `resumed` takes them
     pub(super) fn remaining(
         self,
     ) -> (
+        Vec<OriginatedForm>,
         Vec<(OriginatedForm, usize)>,
         Option<(usize, Arc<OpenEntry>)>,
     ) {
@@ -226,7 +251,9 @@ impl FormWalk {
         let open = self
             .open
             .map(|open| (ends_at.unwrap_or(forms.len()), Arc::new(open.entry)));
-        (forms, open)
+        #[cfg(test)]
+        hold_probe::yielded(self.held.len());
+        (self.held, forms, open)
     }
 
     /// Walk one form: a written structural form was handled before the walk
@@ -242,6 +269,7 @@ impl FormWalk {
     ) -> Result<(), Halt> {
         if form.expansion.is_none() {
             self.written_start = target.kept.len();
+            policy.enter(self.written_start);
             if self.dissolves(target.module, &form.form)? {
                 return Ok(());
             }
@@ -258,12 +286,41 @@ impl FormWalk {
         }
         // `deftype` and `deftrait` hold declaration binders and type syntax,
         // neither an expression reference: the frontend validates their raw
-        // shape before the expansion walk visits any child.
+        // shape before the expansion walk visits any child. A default's body
+        // is judged after it.
         if is_binder_rich_declaration(&form.form) {
-            crate::worker::build_program_compat(std::slice::from_ref(&form.form))
+            crate::worker::build_program_compat(&[without_bodies(&form.form)])
                 .map_err(|error| Halt::Refused(kind, error))?;
         }
-        let (stepped, recognised) = match expand_step(ctx, target.module, policy, &form) {
+        // A macro the group has checkpointed is the group's declaration: a
+        // template head naming it is read where the group declared it, so the
+        // later forms expand against it (§5.4 rule 2, §5.10). Nothing else of
+        // the pass runs before the group's release.
+        let mut form = form;
+        if let Some(open) = self.open.as_ref().filter(|_| form.expansion.is_some()) {
+            template_scope::return_checkpointed(&mut form.form, &open.checkpointed_names());
+        }
+        // A form of the open entry's output steps with the entry's ids, and
+        // a step that yields gives its invocations back, so its walk again
+        // gives the same names. Any other form steps with ids of its own, made
+        // new at each try (§6.1).
+        let mut written_ids = None;
+        let stepped = match self.open.as_mut().filter(|_| form.expansion.is_some()) {
+            Some(open) => {
+                let invocations = open.entry.expansion_ids.invocations();
+                let ids = &mut open.entry.expansion_ids;
+                let stepped = expand_step(ctx, target.module, policy, &form, ids);
+                if matches!(stepped, Err(Interrupted::Yield(..))) {
+                    open.entry.expansion_ids.restore_invocations(invocations);
+                }
+                stepped
+            }
+            None => {
+                let ids = written_ids.insert(ExpansionIds::new(target.module, &form.form));
+                expand_step(ctx, target.module, policy, &form, ids)
+            }
+        };
+        let (stepped, recognised) = match stepped {
             Ok(expanded) => expanded,
             Err(Interrupted::Yield(dep, span)) => {
                 self.items.push_front(Item::Walk { form, depth });
@@ -276,12 +333,32 @@ impl FormWalk {
             .macro_lookup_dependencies
             .extend(recognised.macro_heads.iter().cloned());
         match stepped {
-            OneStep::Call { fq, output } => {
-                self.splice(ctx, target, (form, depth), (fq, output), recognised)
+            OneStep::Call {
+                fq,
+                output,
+                declaration,
+            } => {
+                if let Some(declaration) = declaration {
+                    return Err(Halt::Refused(
+                        RefusalKind::Cluster,
+                        refuse_declaration(&form, &declaration, &fq),
+                    ));
+                }
+                self.splice(
+                    ctx,
+                    target,
+                    (form, depth),
+                    (fq, output),
+                    (recognised, written_ids),
+                )
             }
-            OneStep::Expanded(expanded) => {
-                self.keep(ctx, target, policy, (form, expanded), recognised)
-            }
+            OneStep::Expanded(expanded) => self.keep(
+                ctx,
+                target,
+                policy,
+                (form, expanded),
+                (recognised, written_ids),
+            ),
         }
     }
 
@@ -297,7 +374,7 @@ impl FormWalk {
             | FormKind::Platform(_) => Ok(true),
             FormKind::Defmacro => Ok(false),
             FormKind::Regular if cranelisp_frontend::is_begin(form) => {
-                let members = begin_members(module, form).map_err(cluster)?;
+                let members = begin_members(form).map_err(cluster)?;
                 for member in members.into_iter().rev() {
                     self.items.push_front(Item::Walk {
                         form: written(member),
@@ -311,22 +388,24 @@ impl FormWalk {
     }
 
     /// Replace a call by its output, its forms at the front of the list. A
-    /// written call opens its entry (step 1), whose end follows the output;
-    /// an emitted call's output joins the entry it is part of.
+    /// written call opens its entry (step 1) with the call's ids, whose end
+    /// follows the output; an emitted call's output joins the entry it is
+    /// part of.
     fn splice(
         &mut self,
         ctx: &mut ModuleCompiler<'_>,
         target: &mut WalkTarget<'_, '_>,
         (form, depth): (OriginatedForm, usize),
         (fq, output): (FQSymbol, Sexp),
-        recognised: Recognised,
+        (recognised, written_ids): (Recognised, Option<ExpansionIds>),
     ) -> Result<(), Halt> {
         let emitted = cranelisp_frontend::flatten_begin(output);
         let expansion = match &form.expansion {
             Some(expansion) => expansion.clone(),
             None => {
                 let call = MacroCall::of(fq, &form.authored);
-                let open = entry::enter(ctx, target, call, &form.authored, &emitted)
+                let ids = written_ids.expect("a written form steps with ids of its own");
+                let open = entry::enter(ctx, target, call, (&form.authored, &emitted), ids)
                     .map_err(|error| Halt::Refused(RefusalKind::Cluster, error))?;
                 let expansion = open.entry.expansion.clone();
                 self.open = Some(open);
@@ -350,26 +429,33 @@ impl FormWalk {
         Ok(())
     }
 
-    /// Keep a fully expanded form: build it, then discover its loads. An
-    /// emitted form carries its entry's expansion and adds its keys to it; a
-    /// written form carries its own.
+    /// Keep a fully expanded form. A form of the open entry's output is held
+    /// until the entry ends (§5.7). Any other is passed (§5.4) against the
+    /// expansion ids of its own step, built, and its loads discovered.
     fn keep(
         &mut self,
         ctx: &mut ModuleCompiler<'_>,
         target: &mut WalkTarget<'_, '_>,
         policy: &mut dyn GapPolicy,
         (form, expanded): (OriginatedForm, Sexp),
-        recognised: Recognised,
+        (recognised, ids): (Recognised, Option<ExpansionIds>),
     ) -> Result<(), Halt> {
-        let emitted = form.expansion.is_some();
+        if form.expansion.is_some()
+            && let Some(open) = self.open.as_mut()
+        {
+            open.recognise(recognised);
+            self.held.push(OriginatedForm {
+                form: expanded,
+                authored: form.authored,
+                expansion: form.expansion,
+            });
+            return Ok(());
+        }
+        let mut expanded = expanded;
+        let ids = ids.expect("a form outside an open entry steps with ids of its own");
+        template_scope::pass_form(&mut expanded, &ids, &HashSet::new());
         let expansion = match form.expansion {
-            Some(expansion) => {
-                if let Some(open) = self.open.as_mut() {
-                    open.recognise(recognised);
-                    open.note_kept(target.kept.len(), target.built);
-                }
-                expansion
-            }
+            Some(expansion) => expansion,
             None => written_expansion(
                 ctx,
                 target,
@@ -383,14 +469,38 @@ impl FormWalk {
             authored: form.authored,
             expansion: Some(expansion),
         };
+        self.build_and_keep(ctx, target, policy, kept)
+    }
+
+    /// Build a kept form, discover its loads, define its keys in the open
+    /// entry when it is one of the entry's, and keep it.
+    fn build_and_keep(
+        &mut self,
+        ctx: &mut ModuleCompiler<'_>,
+        target: &mut WalkTarget<'_, '_>,
+        policy: &mut dyn GapPolicy,
+        kept: OriginatedForm,
+    ) -> Result<(), Halt> {
+        let open = self.open.as_mut().filter(|open| open.carries(&kept));
+        let of_entry = open.is_some();
+        if let Some(open) = open {
+            open.note_kept(target.kept.len(), target.built);
+        }
         let (kind, keys) = build_walked_form(ctx, target, &kept)
             .map_err(|(kind, error)| Halt::Refused(kind, error))?;
         policy
             .discover(ctx, &kept.form)
             .map_err(|error| Halt::Refused(kind, error))?;
-        if emitted && let Some(open) = self.open.as_mut() {
+        if of_entry && let Some(open) = self.open.as_mut() {
             for key in keys {
                 open.define(key);
+            }
+        }
+        if template_census::enabled() {
+            if of_entry {
+                self.census_group.push(kept.form.clone());
+            } else {
+                observe_census(ctx, target.module, std::slice::from_ref(&kept.form), false);
             }
         }
         target.kept.push(kept);
@@ -414,17 +524,20 @@ impl FormWalk {
                 .macro_lookup_dependencies
                 .extend(expansion.macro_heads.iter().cloned());
         }
-        match self.open.as_mut().filter(|open| open.carries(&form)) {
-            Some(open) => open.note_kept(target.kept.len(), target.built),
-            // A form of an entry an earlier walk settled: the entry owns its
-            // whole key set when this cluster publishes.
-            None => {
-                if let Some(expansion) = &form.expansion
-                    && let DefinitionOrigin::Generated(call) = &expansion.origin
-                {
-                    target.built.own_at_publication(call, &expansion.entry_keys);
-                }
-            }
+        // A form the open entry carries was held when the walk yielded: it is
+        // held again, and passed and built at the entry's end (§5.7).
+        if self.open.as_ref().is_some_and(|open| open.carries(&form)) {
+            #[cfg(test)]
+            hold_probe::reheld();
+            self.held.push(form);
+            return Ok(());
+        }
+        // A form of an entry an earlier walk settled: the entry owns its
+        // whole key set when this cluster publishes.
+        if let Some(expansion) = &form.expansion
+            && let DefinitionOrigin::Generated(call) = &expansion.origin
+        {
+            target.built.own_at_publication(call, &expansion.entry_keys);
         }
         build_walked_form(ctx, target, &form)
             .map_err(|(kind, error)| Halt::Refused(kind, error))?;
@@ -440,10 +553,22 @@ impl FormWalk {
         ctx: &mut ModuleCompiler<'_>,
         target: &mut WalkTarget<'_, '_>,
         policy: &mut dyn GapPolicy,
-        form: OriginatedForm,
+        mut form: OriginatedForm,
         depth: usize,
     ) -> Result<(), Halt> {
         let cluster = |error| Halt::Refused(RefusalKind::Cluster, error);
+        // An emitted `defmacro` is passed when it is reached, against the
+        // declarations of the group's forms so far (§5.7 step 2).
+        if form.expansion.is_some()
+            && let Some(open) = self.open.as_ref()
+        {
+            let mut group: Vec<Sexp> = self.held.iter().map(|held| held.form.clone()).collect();
+            group.push(form.form.clone());
+            let mut declared: HashSet<String> =
+                template_scope::declarations(&group).into_keys().collect();
+            declared.extend(open.checkpointed_names());
+            template_scope::pass_form(&mut form.form, &open.entry.expansion_ids, &declared);
+        }
         let info = cranelisp_frontend::parse_defmacro(&form.form).map_err(cluster)?;
         let name = FQSymbol {
             module: target.module.clone(),
@@ -453,6 +578,12 @@ impl FormWalk {
         if let Some(open) = open {
             open.define(EntryKey::Name(info.name.clone()));
         }
+        // A turn records the macro's state before the checkpoint, which a
+        // stop before it restores (`design/int/s130-src-defects.md` §11.3).
+        let prior = target
+            .definitions
+            .is_some()
+            .then(|| PriorMacro::of(ctx, &name));
         loop {
             let facts = self.checkpoint_facts(ctx, target, &form);
             let Some(dep) = publish_defmacro(
@@ -482,9 +613,39 @@ impl FormWalk {
             && let Some(open) = self.open.as_mut()
         {
             open.checkpointed(name.clone());
+            if template_census::enabled() {
+                self.census_group.push(form.form.clone());
+            }
         }
-        record_turn_definition(target.definitions, BuiltIdentity::Keyed(name), true);
+        let pending = PendingCheckpoint {
+            held_before: self.held.len(),
+            name,
+            prior,
+        };
+        // Inside a group the checkpoint is recorded among the held forms, in
+        // source order, when they are built (§5.7).
+        match self.open.as_mut().filter(|_| form.expansion.is_some()) {
+            Some(open) => open.entry.pending_checkpoints.push(pending),
+            None => record_checkpoint(target, pending),
+        }
         Ok(())
+    }
+
+    /// Record, for the turn, each pending checkpoint that preceded the
+    /// `held`th held form.
+    fn record_checkpoints(&mut self, target: &mut WalkTarget<'_, '_>, held: usize) {
+        let Some(open) = self.open.as_mut() else {
+            return;
+        };
+        let due = open
+            .entry
+            .pending_checkpoints
+            .iter()
+            .take_while(|pending| pending.held_before <= held)
+            .count();
+        for pending in open.entry.pending_checkpoints.drain(..due) {
+            record_checkpoint(target, pending);
+        }
     }
 
     /// The facts a checkpoint publishes under: its entry's when it was
@@ -507,17 +668,72 @@ impl FormWalk {
         }
     }
 
-    /// Step 3 at the open entry's end.
+    /// Step 3 at the open entry's end: the held forms are passed together
+    /// (§5.4, §5.7), then built, discovered and kept in walk order, and the
+    /// entry settles.
     fn end_entry(
         &mut self,
-        ctx: &ModuleCompiler<'_>,
+        ctx: &mut ModuleCompiler<'_>,
         target: &mut WalkTarget<'_, '_>,
+        policy: &mut dyn GapPolicy,
     ) -> Result<(), Halt> {
+        let Some(open) = self.open.as_ref() else {
+            return Ok(());
+        };
+        let held = std::mem::take(&mut self.held);
+        let (mut forms, origins): (Vec<Sexp>, Vec<_>) = held
+            .into_iter()
+            .map(|held| (held.form, (held.authored, held.expansion)))
+            .unzip();
+        template_scope::pass_group(
+            &mut forms,
+            &open.entry.expansion_ids,
+            &open.checkpointed_names(),
+        );
+        for (index, (form, (authored, expansion))) in forms.into_iter().zip(origins).enumerate() {
+            self.record_checkpoints(target, index);
+            let kept = OriginatedForm {
+                form,
+                authored,
+                expansion,
+            };
+            self.build_and_keep(ctx, target, policy, kept)?;
+        }
+        self.record_checkpoints(target, usize::MAX);
         let Some(open) = self.open.take() else {
             return Ok(());
         };
+        let group = std::mem::take(&mut self.census_group);
+        observe_census(ctx, target.module, &group, true);
         entry::settle(ctx, target, open).map_err(|error| Halt::Refused(RefusalKind::Cluster, error))
     }
+}
+
+/// Record a checkpoint for the turn at the kept forms' current end: its
+/// prior state, which a stop before it restores, and its definition.
+fn record_checkpoint(target: &mut WalkTarget<'_, '_>, pending: PendingCheckpoint) {
+    if let (Some(definitions), Some(prior)) = (target.definitions.as_deref_mut(), pending.prior) {
+        definitions.record_checkpoint(RecordedCheckpoint::new(
+            target.kept.len(),
+            pending.name.clone(),
+            prior,
+        ));
+    }
+    record_turn_definition(target.definitions, BuiltIdentity::Keyed(pending.name), true);
+}
+
+/// Run the template census over kept forms: one group's when `group`, else
+/// one written form.
+fn observe_census(ctx: &ModuleCompiler<'_>, module: &ModuleFullPath, forms: &[Sexp], group: bool) {
+    if forms.is_empty() {
+        return;
+    }
+    let resolution = template_census::Resolution {
+        symbol_tables: ctx.symbol_tables,
+        module_aliases: ctx.module_aliases,
+        prelude_fallback: ctx.prelude_fallback,
+    };
+    template_census::observe(&resolution, module, forms, group);
 }
 
 /// A written form, its own origin, not yet expanded.
@@ -559,6 +775,7 @@ fn expand_step(
     module: &ModuleFullPath,
     policy: &mut dyn GapPolicy,
     form: &OriginatedForm,
+    ids: &mut ExpansionIds,
 ) -> Result<(OneStep, Recognised), Interrupted> {
     let (tables, aliases, fallback, scheduler, shared) = (
         ctx.symbol_tables,
@@ -587,6 +804,7 @@ fn expand_step(
         macro_lookup_dependencies: BTreeSet::new(),
         recognised_macros: BTreeSet::new(),
         waiter: Some(&mut wait),
+        expansion_ids: ids,
     };
     let stepped = expander::expand_one_step(form.form.clone(), &mut resolver, origin_span);
     let macro_heads = std::mem::take(&mut resolver.macro_lookup_dependencies);
@@ -619,6 +837,23 @@ fn interrupted() -> CranelispError {
         message: "the expansion stopped at a gap".to_string(),
         location: ErrorLocation::from_span(Span::SYNTHETIC),
     }
+}
+
+/// Refuse the call `form` to `emitter`, whose clause wrote `declaration`
+/// (§5.5), located at the written call. An emitted call names the written
+/// call's macro too.
+fn refuse_declaration(
+    form: &OriginatedForm,
+    declaration: &Sexp,
+    emitter: &FQSymbol,
+) -> CranelispError {
+    let written_macro = match form.expansion.as_deref().map(|e| &e.origin) {
+        Some(DefinitionOrigin::Generated(call)) => call.macro_name(),
+        _ => emitter,
+    };
+    let error =
+        expander::emitted_declaration_error(declaration, emitter, written_macro, Span::SYNTHETIC);
+    reanchor_expansion_diagnostic(error, form.authored.span(), &form.authored)
 }
 
 fn depth_error(authored: &Sexp) -> CranelispError {
@@ -705,5 +940,32 @@ fn file_expression_error(authored: &Sexp) -> CranelispError {
                   holds definitions and declarations (spec §2.1)"
             .to_string(),
         location: ErrorLocation::from_span(authored.span()),
+    }
+}
+
+#[cfg(test)]
+mod gensym_name_tests;
+#[cfg(test)]
+mod hold_tests;
+#[cfg(test)]
+mod module_phase_tests;
+#[cfg(test)]
+mod unexpanded_declaration_tests;
+
+/// What a module row observes of the hold across a yield (§5.9 row 11): the
+/// forms held when a walk yielded, and the forms held again on resume.
+#[cfg(test)]
+pub(super) mod hold_probe {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub(crate) static HELD_AT_YIELD: AtomicUsize = AtomicUsize::new(0);
+    pub(crate) static REHELD: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn yielded(held: usize) {
+        HELD_AT_YIELD.fetch_add(held, Ordering::Relaxed);
+    }
+
+    pub(super) fn reheld() {
+        REHELD.fetch_add(1, Ordering::Relaxed);
     }
 }

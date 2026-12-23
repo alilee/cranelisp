@@ -100,6 +100,58 @@ pub(crate) fn record_submodule_on_symbol_table(
     }
 }
 
+/// Leave no trace of `refused`, the children a refused unit's `mod` forms
+/// declared in `module` and did not complete (`design/int/s130-src-defects.md`
+/// §33): each name has the declaration it had before the unit, in its place, or
+/// none. A file the turn wrote for a child stays (Q-0087, rule 2 as ruled).
+pub(crate) fn withdraw_refused_children(
+    tables: &dashmap::DashMap<ModuleFullPath, crate::code::SessionSymbolTable>,
+    module: &ModuleFullPath,
+    refused: Vec<crate::session_v4::DeclaredChild>,
+) {
+    for child in refused {
+        if let Some(mut table) = tables.get_mut(module)
+            && let Some(at) = table
+                .submodules
+                .iter()
+                .position(|held| held.name == child.decl.name)
+        {
+            match child.before {
+                Some(before) => table.submodules[at] = before,
+                None => drop(table.submodules.remove(at)),
+            }
+        }
+    }
+}
+
+/// The head of a module-phase declaration (language §2.1, §8.12.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModulePhaseHead {
+    Import,
+    Export,
+    Mod,
+    Platform,
+}
+
+/// The module-phase declaration `form`'s head spells, if any. Only the
+/// spelling is read: the head's scope is ignored, and a malformed
+/// declaration still answers.
+pub(crate) fn module_phase_head(form: &Sexp) -> Option<ModulePhaseHead> {
+    let Sexp::List(items, _) = form else {
+        return None;
+    };
+    let Some(Sexp::Symbol(head, _, _)) = items.first() else {
+        return None;
+    };
+    match head.as_str() {
+        "import" => Some(ModulePhaseHead::Import),
+        "export" => Some(ModulePhaseHead::Export),
+        "mod" | "mod-" => Some(ModulePhaseHead::Mod),
+        "platform" => Some(ModulePhaseHead::Platform),
+        _ => None,
+    }
+}
+
 /// Classify a top-level sexp for Pass 2 dispatch.
 ///
 /// Recognizes import/export/mod/platform/defmacro forms. Everything else
@@ -111,64 +163,45 @@ pub(crate) fn classify_form(
     sexp: &Sexp,
     containing_module: &ModuleFullPath,
 ) -> Result<FormKind, CranelispError> {
-    match sexp {
-        Sexp::List(items, _span) if !items.is_empty() => {
-            if let Sexp::Symbol(name, _) = &items[0] {
-                match name.as_str() {
-                    // Per Decision 44 + FIXME 0156: `parse_{import,export,mod,
-                    // platform}_sexp` are no longer public on the frontend
-                    // facade. Use `extract_module_declarations` to peel a
-                    // single sexp's structural decl out — it returns the
-                    // typed shape the worker needs.
-                    "import" => {
-                        let (decls, _remaining) = cranelisp_frontend::extract_module_declarations(
-                            &containing_module,
-                            std::slice::from_ref(sexp),
-                        )?;
-                        Ok(FormKind::Import(decls.import_specs))
-                    }
-                    "export" => {
-                        let (decls, _remaining) = cranelisp_frontend::extract_module_declarations(
-                            &containing_module,
-                            std::slice::from_ref(sexp),
-                        )?;
-                        Ok(FormKind::Export(decls.export_specs))
-                    }
-                    "mod" | "mod-" => {
-                        let (decls, _remaining) = cranelisp_frontend::extract_module_declarations(
-                            &containing_module,
-                            std::slice::from_ref(sexp),
-                        )?;
-                        let decl = decls.mod_decls.into_iter().next().ok_or_else(|| {
-                            CranelispError::ParseError {
-                                message: "classify_form: no mod decl produced".into(),
-                                location: ErrorLocation::from_span(sexp.span()),
-                            }
-                        })?;
-                        Ok(FormKind::Mod(decl))
-                    }
-                    "platform" => {
-                        let (decls, _remaining) = cranelisp_frontend::extract_module_declarations(
-                            &containing_module,
-                            std::slice::from_ref(sexp),
-                        )?;
-                        let spec = decls.platform_specs.into_iter().next().ok_or_else(|| {
-                            CranelispError::ParseError {
-                                message: "classify_form: no platform spec produced".into(),
-                                location: ErrorLocation::from_span(sexp.span()),
-                            }
-                        })?;
-                        Ok(FormKind::Platform(spec))
-                    }
-                    "defmacro" => Ok(FormKind::Defmacro),
-                    _ => Ok(FormKind::Regular),
-                }
-            } else {
-                Ok(FormKind::Regular)
-            }
-        }
-        _ => Ok(FormKind::Regular),
-    }
+    let Some(head) = module_phase_head(sexp) else {
+        let defmacro = matches!(
+            sexp,
+            Sexp::List(items, _) if matches!(items.first(), Some(Sexp::Symbol(name, _, _)) if name == "defmacro")
+        );
+        return Ok(if defmacro {
+            FormKind::Defmacro
+        } else {
+            FormKind::Regular
+        });
+    };
+    // `extract_module_declarations` peels one form's declaration into the
+    // typed shape the worker needs (Decision 44, FIXME 0156).
+    let (decls, _remaining) = cranelisp_frontend::extract_module_declarations(
+        containing_module,
+        std::slice::from_ref(sexp),
+    )?;
+    let absent = |what: &str| CranelispError::ParseError {
+        message: format!("classify_form: no {what} produced"),
+        location: ErrorLocation::from_span(sexp.span()),
+    };
+    Ok(match head {
+        ModulePhaseHead::Import => FormKind::Import(decls.import_specs),
+        ModulePhaseHead::Export => FormKind::Export(decls.export_specs),
+        ModulePhaseHead::Mod => FormKind::Mod(
+            decls
+                .mod_decls
+                .into_iter()
+                .next()
+                .ok_or_else(|| absent("mod decl"))?,
+        ),
+        ModulePhaseHead::Platform => FormKind::Platform(
+            decls
+                .platform_specs
+                .into_iter()
+                .next()
+                .ok_or_else(|| absent("platform spec"))?,
+        ),
+    })
 }
 
 /// Record presentation for a macro whose complete checkpoint is already live.
@@ -248,7 +281,7 @@ impl AuthoredFacts {
     }
 }
 
-/// Wrap `Expr` variants as synthetic zero-arg `Defn` named `__expr`.
+/// Wrap `Expr` variants as synthetic zero-arg `Defn` named `(expression)`.
 /// Mirrors `TypeChecker::wrap_exprs_as_defns`.
 pub(crate) fn wrap_exprs_as_defns(program: &[TopLevel]) -> Vec<TopLevel> {
     use cranelisp_types::{DefnVariant, Visibility};
@@ -261,14 +294,15 @@ pub(crate) fn wrap_exprs_as_defns(program: &[TopLevel]) -> Vec<TopLevel> {
                 let wrapper_span =
                     Span::new(span.start.saturating_sub(1), span.end.saturating_add(1));
                 let synthetic_defn = Defn {
-                    name: Symbol::from("__expr"),
+                    name: Symbol::from(cranelisp_types::EXPRESSION_WRAPPER),
                     docstring: None,
                     variants: vec![DefnVariant {
                         params: vec![],
                         body: expr.clone(),
                         span,
                     }],
-                    visibility: Visibility::Public,
+                    // No other module may import it.
+                    visibility: Visibility::Private,
                     span: wrapper_span,
                 };
                 working.push(TopLevel::Defn(synthetic_defn));

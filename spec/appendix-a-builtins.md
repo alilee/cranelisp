@@ -186,7 +186,7 @@ All primitive functions (§A.3) and special forms (§A.4) MUST have docstrings a
 | Form | Description |
 |---|---|
 | `defn` / `defn-` | Function definition (single or multi-sig); `defn-` is module-private | [Tested tests/spec_appendix_a_builtins::primitive_add_i64]
-| `deftype` / `deftype-` | Algebraic data type definition; `deftype-` is module-private | [Tested tests/spec_appendix_a_builtins::primitive_parse_int_valid]
+| `deftype` / `deftype-` | Algebraic data type definition; `deftype-` leaves the type name publicly nameable and makes constructors and generated accessors private (§5.2) | [S130 — cell allocated, red; not built in S130: condition 97, cell G1 (S130 evidence delta §6.20); the row's earlier tag named tests/spec_appendix_a_builtins::primitive_parse_int_valid, which does not read this form]
 | `deftrait` / `deftrait-` | Trait declaration; `deftrait-` is module-private | [Tested tests/spec_07_traits::user_trait_simple]
 | `impl` | Trait implementation | [Tested tests/spec_05_definitions::deftrait_impl_and_dispatch]
 | `defmacro` / `defmacro-` | Macro definition; `defmacro-` is module-private | [Tested tests/repl_introspection::defmacro_display_single_clause]

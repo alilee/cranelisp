@@ -25,38 +25,45 @@ the ordinary call path carries no speculative branch. The outcomes are:
 | Callee is not a named variable | A located error: `((fn [a b] …) 1)` must bind the lambda first (§4.6.3). |
 | Named `Fn` callee with more parameters than arguments | The applied arguments unify with the leading parameters, the result is `Fn(remaining, ret)`, and a pending record goes onto `CheckState.pending_auto_curry`. |
 
-### 1.2 Settlement — the drain and its three seams
+### 1.2 Settlement — the drain and its seams
 
 `program/mono_collect.rs::resolve_auto_curry` drains `pending_auto_curry` into the
 resolution maps. It takes a **required** `AutoCurryDrain`:
 
-- `Deferrable` — a pre-settlement seam. A record whose only carrier is still a
-  trait-method declaration (its overload set is unsettled) moves to
-  `CheckState.deferred_auto_curry` for the settled retry.
-- `Final` — a settled seam. Nothing is held back; an unresolved record is resolved
-  through its fallback carrier.
+- `Deferrable` — a seam that a later one follows. A record whose only carrier is
+  still a trait-method declaration moves to `CheckState.deferred_auto_curry` for
+  the next retry.
+- `Final` — the last seam. Nothing is held back; an unresolved record is recorded
+  without a dispatch target.
 
 `Final` is the dangerous polarity: at a pre-settlement seam it strands an
 unresolved trait-operator curry on a fallback carrier, which the backend then
 diagnoses as a producer contradiction. So no wrapper supplies a default.
 
-Production drains run at exactly three seams (the finalize one is step 3 of
-`monomorphisation.md` §3.3):
+Production calls are exactly three:
 
 | Seam | Discipline | Why |
 |---|---|---|
-| `candidate_selection.rs::settle_body_work` with `BodySettlementScope::TopLevel` — source single-signature bodies and each multi-signature clause (`program/body.rs::check_defn_body`) | `Deferrable` | The callee's overload set may still be unsettled; the record waits for the settled window. |
-| `settle_body_work` with `BodySettlementScope::Isolated` — explicit, synthesised-default and HKT impl methods and mono-instance rechecks (`traits/impl_check.rs::check_defn_body_with_types`) | `Final` | The body is rechecked against already-concrete types, and its resolution maps and module scope are swapped for the recheck, so nothing may be deferred out of it. |
-| `program/finalize.rs`, immediately after `resolve_pending_overloads` | `Final` | Overload sets are settled. This is the only drain of `deferred_auto_curry`: the deferred records are spliced back into `pending_auto_curry` first. |
+| `candidate_selection.rs::settle_body_work` with `BodySettlementScope::TopLevel` — every body checked from source: a definition, a clause (`program/body.rs`), and a written, inherited or higher-kinded implementation method (`crates/cranelisp-typecheck/src/traits/impl_check.rs`) | `Deferrable` | The cluster's drain follows and may decide the receiver. |
+| `mono_collect.rs::settle_ready_auto_curries` — one step of every drain round (`drain_round`), and of an instance recheck's body loop (`BodySettlementScope::Isolated`) | `Deferrable` | Each round first takes the held records back. An overloaded call, a dispatch or a discharged obligation may have decided the receiver since ([traits §7.0.3](traits.md#703-a-dispatch-that-waits-on-the-drain-is-settled-by-it)). |
+| `candidate_selection.rs::close_drain` — the end of the cluster's drain, and of an instance recheck's own | `Final` | The rounds decide nothing more. The held records are taken back first. |
 
-The body kind selects the scope through the two shared body wrappers, and the scope
-selects the drain discipline. A new body-check seam therefore reaches a discipline
-only by choosing a wrapper or passing an explicit scope; it cannot inherit `Final`
-by calling the obvious function.
+An instance's recheck has its own queues, because its resolution maps and module
+scope are swapped for the recheck. It closes its own drain, so it defers nothing
+outward. The body kind selects the scope through the shared body wrappers, and a
+new body-check seam cannot inherit `Final` by calling the obvious function.
 
 The drain takes the pending list by value (`mem::take`), so a `Deferrable` seam that
-holds a record back leaves it for the finalize drain and needs no ordering against
+holds a record back leaves it for the next round and needs no ordering against
 other drains.
+
+**A curried trait method is refined where it dispatches** ([traits §7.0.2](traits.md#702-every-dispatch-is-refined-where-it-settles)).
+The detection branch settles the dispatch at once when the applied arguments fix
+the receiver; otherwise the drain does. Either way the record's callee type, whose
+result the closure shares, meets the selected method's. The drain can therefore
+refuse: a mismatch is a type error at the partial call, and a dispatch error is
+propagated. A receiver that occurs only in the result is read from the method's type at the use
+([traits §7.0.6](traits.md#706-selection-reads-the-methods-type-at-the-use)).
 
 ### 1.3 Carriers
 
@@ -118,11 +125,8 @@ repeat these per-operation controls.
   cells (`crates/cranelisp-typecheck/src/ownership/transfer/tests.rs`,
   `join_lattice_*`).
 - **Asserted, with a named falsifier.** That each seam passes the right
-  discipline rests on §1.2's reasons, not on a per-seam behavioural cell. The
-  isolated recheck seams are `Final` by construction: a recheck starts from settled
-  state, so a `Deferrable` polarity would have nothing to hold back, and a
-  per-seam cell would need a program whose settled carrier differs by discipline
-  there. A production call of either function missing from §1.2's table, or one
+  discipline rests on §1.2's reasons, not on a per-seam behavioural cell. A
+  production call of either function missing from §1.2's table, or one
   whose discipline contradicts its documented settlement state, refutes the claim.
 
 ---

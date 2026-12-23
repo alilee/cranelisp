@@ -33,7 +33,6 @@ fn local_callee(name: &str) -> MonoExpr {
             binder: Symbol::from(name),
             binding_span: Span::SYNTHETIC,
         },
-        name: Symbol::from(name),
         span: Span::SYNTHETIC,
         resolved_call: None,
         ty: ConcreteType::Int,
@@ -43,7 +42,6 @@ fn local_callee(name: &str) -> MonoExpr {
 fn global_callee(module: &str, name: &str) -> MonoExpr {
     MonoExpr::Var {
         resolution: VarRef::Global(fq(module, name)),
-        name: Symbol::from(name),
         span: Span::SYNTHETIC,
         resolved_call: None,
         ty: ConcreteType::Int,

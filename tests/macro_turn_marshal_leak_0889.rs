@@ -127,3 +127,44 @@ fn macro_turn_marshal_nullary_expansion_is_balanced() {
          expansion-result tree exactly once",
     );
 }
+
+// S130 HY2 — a macro whose two templates each use their generated name twice,
+// and a macro that uses one in only one arm, expanded by each arm.
+// The two pairs above expand macros that hold no generated name.
+//
+// spec: spec/12-runtime.md §12.3.1; spec/09-macros.md §9.8.1 — generated names
+// made for one expansion are freed when it is discarded.
+// QA: tests/plan/s130-evidence-delta.md §13.215 item 1.
+#[test]
+fn macro_turn_marshal_generated_names_expansion_is_balanced() {
+    const TWICE: &str = "(defmacro twice \"two templates\" [e] \
+         (let [inner `(let [x# ~e] x#)] `(let [x# ~inner] x#)))\n";
+    // One arm uses the generated name and the other must release what makes it.
+    const PICK: &str = "(defmacro pick \"a generated name in one arm\" [e] \
+         (match e [(macros/SexpInt _) `(let [x# ~e] x#) _ `43]))\n";
+    for (label, name, macdef, plain, call) in [
+        ("two generated names", "twice", TWICE, "41", "(twice 41)"),
+        (
+            "the arm with a generated name",
+            "pick",
+            PICK,
+            "41",
+            "(pick 41)",
+        ),
+        ("the arm without one", "pick", PICK, "43", "(pick true)"),
+    ] {
+        let module = |body: &str| format!("(import [macdef [{name}]])\n(defn use-one [] {body})\n");
+        let m = MarginalPair::new(
+            label,
+            mini_prelude(name, macdef, &module(plain)),
+            mini_prelude(name, macdef, &module(call)),
+        )
+        .measure();
+
+        assert_children_succeeded(&m);
+        m.assert_balanced(
+            "a successful expansion must release every string made for its generated \
+             names exactly once",
+        );
+    }
+}

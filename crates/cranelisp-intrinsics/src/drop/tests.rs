@@ -1181,3 +1181,577 @@ fn release_walk_calls_no_recursive_release() {
         "the release walk must not call itself"
     );
 }
+
+// The release drain (`design/intrinsics/ownership-and-disposal.md` §4.1, row DG-1)
+// -------------------------------------------------------------------------
+//
+// A drain test block is `[header | child | child | child | id]`. Its discharge
+// logs its id, releases each non-zero child through the entry, last to first,
+// logging each nested call's return, then frees the block.
+
+const CHILD_OFFSETS: [isize; 3] = [16, 24, 32];
+const ID_OFFSET: isize = 40;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrainEvent {
+    Discharged(i64),
+    NestedCallReturned(i64),
+    VecTeardownReturned,
+}
+
+thread_local! {
+    static DRAIN_LOG: std::cell::RefCell<Vec<DrainEvent>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Log `event` on this thread. A thread whose log is already destroyed (its
+/// teardown) logs nothing.
+fn log_drain(event: DrainEvent) {
+    let _ = DRAIN_LOG.try_with(|log| log.borrow_mut().push(event));
+}
+
+fn take_drain_log() -> Vec<DrainEvent> {
+    DRAIN_LOG.with(|log| std::mem::take(&mut *log.borrow_mut()))
+}
+
+fn drain_block(id: i64, children: [i64; 3]) -> i64 {
+    let base = alloc_slot(32);
+    for (offset, child) in CHILD_OFFSETS.into_iter().zip(children) {
+        write_field(base, offset, child);
+    }
+    write_field(base, ID_OFFSET, id);
+    base
+}
+
+fn block_id(block: i64) -> i64 {
+    // SAFETY: `block` is a live drain test block.
+    unsafe { heap_access::read_i64(block, ID_OFFSET) }
+}
+
+/// Release one reference to a drain test block; on the last, hand it to the
+/// drain with `discharge`, as generated glue does.
+fn release_drain_block(block: i64, discharge: extern "C" fn(i64)) {
+    if let Some(block) = take_last_reference(crate::handle::test_owned(block)) {
+        drain_discharge(block, discharge);
+    }
+}
+
+/// The body every test discharge shares: release the children last to first
+/// through `discharge`, then free the block.
+fn discharge_drain_children(block: i64, discharge: extern "C" fn(i64)) {
+    for offset in CHILD_OFFSETS.into_iter().rev() {
+        // SAFETY: `block` is a live, solely owned drain test block.
+        let child = unsafe { heap_access::read_i64(block, offset) };
+        if child != 0 {
+            let child_id = block_id(child);
+            release_drain_block(child, discharge);
+            log_drain(DrainEvent::NestedCallReturned(child_id));
+        }
+    }
+    // SAFETY: the block's count is zero and its children are released.
+    unsafe { alloc::dealloc(block as *mut u8) };
+}
+
+extern "C" fn logged_discharge(block: i64) {
+    log_drain(DrainEvent::Discharged(block_id(block)));
+    discharge_drain_children(block, logged_discharge);
+}
+
+fn discharged_ids(log: &[DrainEvent]) -> Vec<i64> {
+    log.iter()
+        .filter_map(|event| match event {
+            DrainEvent::Discharged(id) => Some(*id),
+            _ => None,
+        })
+        .collect()
+}
+
+fn position(log: &[DrainEvent], event: DrainEvent) -> usize {
+    log.iter()
+        .position(|e| *e == event)
+        .unwrap_or_else(|| panic!("{event:?} not in {log:?}"))
+}
+
+/// Root 0 owns 1, 2 and 3; 2 owns 4. Four pairs beyond the root are recorded.
+fn root_with_three_children_and_a_grandchild() -> i64 {
+    let grandchild = drain_block(4, [0; 3]);
+    drain_block(
+        0,
+        [
+            drain_block(1, [0; 3]),
+            drain_block(2, [grandchild, 0, 0]),
+            drain_block(3, [0; 3]),
+        ],
+    )
+}
+
+// spec: design/intrinsics/ownership-and-disposal.md §4.1 — exactly once: each
+// recorded pair is discharged once, and the ledger balances
+#[test]
+fn drain_runs_each_pair_once() {
+    let allocs = alloc_count();
+    let deallocs = dealloc_count();
+    let root = root_with_three_children_and_a_grandchild();
+    release_drain_block(root, logged_discharge);
+    let mut ids = discharged_ids(&take_drain_log());
+    ids.sort();
+    assert_eq!(ids, [0, 1, 2, 3, 4], "every block discharged exactly once");
+    assert_eq!(alloc_count() - allocs, 5);
+    assert_eq!(dealloc_count() - deallocs, 5, "every block freed once");
+}
+
+// spec: design/intrinsics/ownership-and-disposal.md §4.1 — every recorded
+// pair is discharged before the outermost call returns
+#[test]
+fn drain_completes_before_outermost_returns() {
+    let deallocs = dealloc_count();
+    let root = root_with_three_children_and_a_grandchild();
+    release_drain_block(root, logged_discharge);
+    // Observed at the outermost call's return, before anything else runs.
+    assert_eq!(dealloc_count() - deallocs, 5, "nothing is left pending");
+    assert_eq!(discharged_ids(&take_drain_log()).len(), 5);
+}
+
+// spec: design/intrinsics/ownership-and-disposal.md §4.1 — order: last
+// recorded, first discharged
+#[test]
+fn drain_discharges_last_recorded_first() {
+    let root = root_with_three_children_and_a_grandchild();
+    release_drain_block(root, logged_discharge);
+    // The root records 3, 2, 1 (last child first); 1 is taken first. 2 then
+    // records 4, which is taken before 3.
+    assert_eq!(discharged_ids(&take_drain_log()), [0, 1, 2, 4, 3]);
+}
+
+// spec: design/intrinsics/ownership-and-disposal.md §4.1 — inside a
+// discharge, a nested call records its pair and returns before it runs
+#[test]
+fn drain_nested_call_records_and_returns() {
+    let root = drain_block(0, [drain_block(1, [0; 3]), 0, 0]);
+    release_drain_block(root, logged_discharge);
+    let log = take_drain_log();
+    assert!(
+        position(&log, DrainEvent::NestedCallReturned(1))
+            < position(&log, DrainEvent::Discharged(1)),
+        "the nested call returned before its discharge ran: {log:?}"
+    );
+}
+
+static PER_THREAD_GATE: std::sync::Barrier = std::sync::Barrier::new(2);
+
+/// Records child 11 inside thread A's drain, then holds that drain open while
+/// thread B drains on its own.
+extern "C" fn gated_discharge(block: i64) {
+    log_drain(DrainEvent::Discharged(block_id(block)));
+    release_drain_block(drain_block(11, [0; 3]), logged_discharge);
+    PER_THREAD_GATE.wait(); // A's drain is active, with 11 pending
+    PER_THREAD_GATE.wait(); // B has drained and checked
+    // SAFETY: the block's count is zero; it owns nothing.
+    unsafe { alloc::dealloc(block as *mut u8) };
+}
+
+// spec: design/intrinsics/ownership-and-disposal.md §4.1 — scope per thread:
+// every discharge runs on the thread that recorded it, and a call on a thread
+// with no active drain runs at once while another thread's drain is active
+#[test]
+fn drain_record_is_per_thread() {
+    let a = std::thread::spawn(|| {
+        release_drain_block(drain_block(10, [0; 3]), gated_discharge);
+        take_drain_log()
+    });
+    let b = std::thread::spawn(|| {
+        PER_THREAD_GATE.wait();
+        let root = drain_block(20, [drain_block(21, [0; 3]), 0, 0]);
+        release_drain_block(root, logged_discharge);
+        let log = take_drain_log();
+        PER_THREAD_GATE.wait();
+        log
+    });
+    let b_log = b.join().expect("thread B completed");
+    let a_log = a.join().expect("thread A completed");
+    assert_eq!(
+        discharged_ids(&b_log),
+        [20, 21],
+        "B drained completely on its own thread while A's drain was active"
+    );
+    assert_eq!(
+        discharged_ids(&a_log),
+        [10, 11],
+        "A's pending pair ran on A, after its gate opened"
+    );
+}
+
+/// The drain's record peak on a `SMALL_STACK` thread releasing `root`.
+fn drain_on_small_stack(root: i64, discharge: extern "C" fn(i64)) -> usize {
+    std::thread::Builder::new()
+        .stack_size(SMALL_STACK)
+        .spawn(move || {
+            release_drain_block(root, discharge);
+            last_drain_peak()
+        })
+        .expect("spawn the small-stack drain thread")
+        .join()
+        .expect("the small-stack drain thread completed")
+}
+
+extern "C" fn quiet_discharge(block: i64) {
+    discharge_drain_children(block, quiet_discharge);
+}
+
+/// A chain of `length` blocks, each owning the next in child slot `slot`, with
+/// a leaf in slot 0 when `slot` is not 0.
+fn drain_chain(length: usize, slot: usize) -> i64 {
+    (0..length).fold(0, |next, _| {
+        let mut children = [0; 3];
+        children[slot] = next;
+        if slot != 0 {
+            children[0] = drain_block(-1, [0; 3]);
+        }
+        drain_block(0, children)
+    })
+}
+
+// spec: design/intrinsics/ownership-and-disposal.md §4.1 — depth: a chain of
+// 1,000,000 blocks, each discharge releasing the next through the entry, on a
+// 256 KiB stack; allocations equal frees and the record peaks at one pair
+#[test]
+fn drain_releases_a_synthetic_chain_at_depth() {
+    let allocs = alloc_count();
+    let deallocs = dealloc_count();
+    let root = drain_chain(1_000_000, 0);
+    let allocated = alloc_count() - allocs;
+    let peak = drain_on_small_stack(root, quiet_discharge);
+    assert_eq!(dealloc_count() - deallocs, allocated);
+    assert_eq!(peak, 1, "one pair pending at a time");
+}
+
+// spec: design/intrinsics/ownership-and-disposal.md §4.1 — blocks with two
+// owning fields, discharged last field first, peak at two pairs whatever the
+// chain's length
+#[test]
+fn drain_record_peak_is_constant_for_a_last_field_chain() {
+    for length in [10, 1_000, 100_000] {
+        let deallocs = dealloc_count();
+        let allocs = alloc_count();
+        let root = drain_chain(length, 1);
+        let allocated = alloc_count() - allocs;
+        assert_eq!(
+            drain_on_small_stack(root, quiet_discharge),
+            2,
+            "length {length}"
+        );
+        assert_eq!(dealloc_count() - deallocs, allocated);
+    }
+}
+
+fn release_drain_element(element: Owned) {
+    release_drain_block(element.into_raw(), logged_discharge);
+}
+
+/// Owns a Vec of drain test blocks in child slot 0 and releases it through the
+/// runtime's Vec teardown.
+extern "C" fn vec_owner_discharge(block: i64) {
+    log_drain(DrainEvent::Discharged(block_id(block)));
+    // SAFETY: `block` is a live, solely owned drain test block.
+    let vec = unsafe { heap_access::read_i64(block, CHILD_OFFSETS[0]) };
+    consume_vec_with(crate::handle::test_owned(vec), release_drain_element);
+    log_drain(DrainEvent::VecTeardownReturned);
+    // SAFETY: the block's count is zero and its Vec is released.
+    unsafe { alloc::dealloc(block as *mut u8) };
+}
+
+// spec: design/intrinsics/ownership-and-disposal.md §4.1 — reentry is
+// unconditional: a runtime teardown's element callback records through the
+// active drain; the elements are discharged after the teardown returns
+#[test]
+fn drain_records_from_a_runtime_teardown() {
+    let allocs = alloc_count();
+    let deallocs = dealloc_count();
+    let (vec, data) = make_vec_struct(3);
+    for (i, id) in [31, 32, 33].into_iter().enumerate() {
+        // SAFETY: `i < cap`.
+        unsafe { *data.add(i) = drain_block(id, [0; 3]) };
+    }
+    write_field(vec, crate::vec_runtime::LEN_OFFSET as isize, 3);
+    let owner = drain_block(30, [vec, 0, 0]);
+
+    release_drain_block(owner, vec_owner_discharge);
+
+    let log = take_drain_log();
+    let teardown_returned = position(&log, DrainEvent::VecTeardownReturned);
+    for id in [31, 32, 33] {
+        assert!(
+            position(&log, DrainEvent::Discharged(id)) > teardown_returned,
+            "element {id} was recorded, not run beneath the teardown: {log:?}"
+        );
+    }
+    assert_eq!(discharged_ids(&log), [30, 33, 32, 31]);
+    assert_eq!(alloc_count() - allocs, 5);
+    assert_eq!(dealloc_count() - deallocs, 5);
+}
+
+static TEARDOWN_DISCHARGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+extern "C" fn teardown_discharge(block: i64) {
+    TEARDOWN_DISCHARGES.fetch_add(1, Ordering::SeqCst);
+    discharge_drain_children(block, teardown_discharge);
+}
+
+/// Releases its chain when the thread's locals are destroyed.
+struct ReleasesAtThreadExit(i64);
+
+impl Drop for ReleasesAtThreadExit {
+    fn drop(&mut self) {
+        release_drain_block(self.0, teardown_discharge);
+    }
+}
+
+thread_local! {
+    static RELEASES_AT_EXIT: std::cell::RefCell<Option<ReleasesAtThreadExit>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+// spec: design/intrinsics/ownership-and-disposal.md §4.1 — callable at thread
+// teardown: a thread-local's destructor releases a chain through the entry at
+// thread exit; every discharge runs and the thread joins
+#[test]
+fn drain_runs_during_thread_teardown() {
+    let deallocs = dealloc_count();
+    let allocs = alloc_count();
+    let root = drain_chain(1_000, 0);
+    let allocated = alloc_count() - allocs;
+    std::thread::spawn(move || {
+        RELEASES_AT_EXIT.with(|slot| *slot.borrow_mut() = Some(ReleasesAtThreadExit(root)));
+    })
+    .join()
+    .expect("the thread joins without a panic");
+    assert_eq!(TEARDOWN_DISCHARGES.load(Ordering::SeqCst), 1_000);
+    assert_eq!(dealloc_count() - deallocs, allocated);
+}
+
+// spec: design/intrinsics/ownership-and-disposal.md §4.1 — the record is an
+// ordinary Rust allocation: around a nested drain the counted ledgers move by
+// the test blocks alone
+#[test]
+fn drain_record_is_outside_the_counted_ledgers() {
+    let root = drain_chain(1_000, 1);
+    let blocks = 2_000;
+    let block_bytes = crate::alloc::bytes_allocated();
+    let allocs = alloc_count();
+    let deallocs = dealloc_count();
+    let current = crate::alloc::bytes_current();
+    release_drain_block(root, quiet_discharge);
+    assert_eq!(
+        alloc_count(),
+        allocs,
+        "the drain allocates no counted block"
+    );
+    assert_eq!(
+        dealloc_count() - deallocs,
+        blocks,
+        "only the test blocks are freed"
+    );
+    assert_eq!(
+        crate::alloc::bytes_allocated(),
+        block_bytes,
+        "no counted bytes allocated"
+    );
+    assert_eq!(
+        current - crate::alloc::bytes_current(),
+        blocks * (HeapHeader::SIZE + 32),
+        "current bytes fall by the freed blocks alone"
+    );
+}
+
+// The IO walk at depth (`design/intrinsics/ownership-and-disposal.md` §6.5)
+// -------------------------------------------------------------------------
+
+fn bare_closure() -> i64 {
+    let closure = alloc_slot(HeapClosure::payload_size(0));
+    write_field(closure, CLOSURE_DROP_GLUE_OFFSET, 0);
+    closure
+}
+
+/// Capture glue for a closure holding one `IO` node: releases the node.
+extern "C" fn release_captured_io(closure: i64) {
+    let capture = HeapClosure::capture_offset(0) as isize;
+    // SAFETY: `closure` is a live closure built by `closure_capturing`.
+    let node = unsafe { heap_access::read_i64(closure, capture) };
+    consume_io_tree(crate::handle::test_owned(node));
+}
+
+fn closure_capturing(node: i64) -> i64 {
+    let closure = alloc_slot(HeapClosure::payload_size(1));
+    write_field(
+        closure,
+        CLOSURE_DROP_GLUE_OFFSET,
+        release_captured_io as extern "C" fn(i64) as usize as i64,
+    );
+    write_field(closure, HeapClosure::capture_offset(0) as isize, node);
+    closure
+}
+
+fn make_io_bind(inner: i64, cont: i64) -> i64 {
+    let bind = alloc_slot(32); // tag + inner + cont + input disposer
+    write_field(bind, TAG_OFFSET, IO_TAG_BIND);
+    write_field(bind, FIELD0_OFFSET, inner);
+    write_field(bind, FIELD1_OFFSET, cont);
+    write_field(bind, FIELD1_OFFSET + 8, NON_OWNING_DISPOSER_SENTINEL);
+    bind
+}
+
+fn make_io_par1(branch: i64) -> i64 {
+    let par = alloc_slot(32); // tag + count + one (branch, disposer) pair
+    write_field(par, TAG_OFFSET, IO_TAG_PAR);
+    write_field(par, FIELD0_OFFSET, 1);
+    write_field(par, FIELD1_OFFSET, branch);
+    write_field(par, FIELD1_OFFSET + 8, NON_OWNING_DISPOSER_SENTINEL);
+    par
+}
+
+fn make_io_launch(sub: i64) -> i64 {
+    let launch = alloc_slot(24); // tag + sub-tree + disposer
+    write_field(launch, TAG_OFFSET, IO_TAG_LAUNCH);
+    write_field(launch, FIELD0_OFFSET, sub);
+    write_field(launch, FIELD1_OFFSET, NON_OWNING_DISPOSER_SENTINEL);
+    launch
+}
+
+fn make_io_select1(branch: i64) -> i64 {
+    let (vec, data) = make_vec_struct(1);
+    // SAFETY: the buffer has capacity one.
+    unsafe { *data = branch };
+    write_field(vec, crate::vec_runtime::LEN_OFFSET as isize, 1);
+    let select = alloc_slot(24); // tag + branch Vec + result disposer
+    write_field(select, TAG_OFFSET, IO_TAG_SELECT);
+    write_field(select, FIELD0_OFFSET, vec);
+    write_field(select, FIELD1_OFFSET, NON_OWNING_DISPOSER_SENTINEL);
+    select
+}
+
+/// Release `root` through `consume_io_tree` on a `SMALL_STACK` thread, assert
+/// it frees what `build` allocated, and return the drain's record peak.
+fn assert_deep_io_release_balances(build: impl FnOnce() -> i64) -> usize {
+    let allocs = alloc_count();
+    let deallocs = dealloc_count();
+    let root = build();
+    let allocated = alloc_count() - allocs;
+    let peak = std::thread::Builder::new()
+        .stack_size(SMALL_STACK)
+        .spawn(move || {
+            consume_io_tree(crate::handle::test_owned(root));
+            last_drain_peak()
+        })
+        .expect("spawn the small-stack release thread")
+        .join()
+        .expect("the small-stack release thread completed");
+    assert_eq!(
+        dealloc_count() - deallocs,
+        allocated,
+        "a deep release frees every node it allocated"
+    );
+    peak
+}
+
+// spec: design/intrinsics/ownership-and-disposal.md §6.5 — a bind chain deep
+// through its inner trees, released at depth 100,000 on a 256 KiB stack, with
+// a record peak of at most two pairs
+#[test]
+fn io_bind_chain_through_inner_released_at_depth() {
+    let peak = assert_deep_io_release_balances(|| {
+        (0..DEPTH).fold(make_io_pure(1), |inner, _| {
+            make_io_bind(inner, bare_closure())
+        })
+    });
+    assert!(peak <= 2, "record peak {peak} exceeds two pairs");
+}
+
+// spec: design/intrinsics/ownership-and-disposal.md §6.5 — each bind's
+// continuation is a closure whose glue releases the next node through
+// consume_io_tree
+#[test]
+fn io_closure_chain_released_at_depth() {
+    assert_deep_io_release_balances(|| {
+        (0..DEPTH).fold(make_io_pure(1), |next, _| {
+            make_io_bind(make_io_pure(2), closure_capturing(next))
+        })
+    });
+}
+
+// spec: design/intrinsics/ownership-and-disposal.md §6.5 — Par, Launch and
+// Select nesting, alternating with Bind, released at depth
+#[test]
+fn io_every_recursive_field_released_at_depth() {
+    assert_deep_io_release_balances(|| {
+        (0..DEPTH).fold(make_io_pure(1), |node, level| match level % 4 {
+            0 => make_io_par1(node),
+            1 => make_io_launch(node),
+            2 => make_io_select1(node),
+            _ => make_io_bind(node, bare_closure()),
+        })
+    });
+}
+
+// spec: design/intrinsics/ownership-and-disposal.md §6.5 — a node with count
+// two at the bottom of a deep chain survives the chain's release with count
+// one; its second release frees it and the ledger balances
+#[test]
+fn io_shared_node_survives_a_deep_release() {
+    let allocs = alloc_count();
+    let deallocs = dealloc_count();
+    let shared = make_io_pure(7);
+    write_field(shared, HeapHeader::RC_OFFSET as isize, 2);
+    let root = (0..DEPTH).fold(shared, |inner, _| make_io_bind(inner, bare_closure()));
+    let allocated = alloc_count() - allocs;
+    std::thread::Builder::new()
+        .stack_size(SMALL_STACK)
+        .spawn(move || consume_io_tree(crate::handle::test_owned(root)))
+        .expect("spawn the small-stack release thread")
+        .join()
+        .expect("the small-stack release thread completed");
+    // SAFETY: `shared` still holds the second reference.
+    let count = unsafe { heap_access::read_i64(shared, HeapHeader::RC_OFFSET as isize) };
+    assert_eq!(count, 1, "the shared node keeps its other reference");
+    assert_eq!(dealloc_count() - deallocs, allocated - 1);
+    consume_io_tree(crate::handle::test_owned(shared));
+    assert_eq!(dealloc_count() - deallocs, allocated);
+}
+
+/// Capture glue for a closure holding one closure: releases it.
+extern "C" fn release_captured_closure(closure: i64) {
+    let capture = HeapClosure::capture_offset(0) as isize;
+    // SAFETY: `closure` is a live closure built by this row's chain.
+    let inner = unsafe { heap_access::read_i64(closure, capture) };
+    consume_closure(crate::handle::test_owned(inner));
+}
+
+// spec: design/intrinsics/ownership-and-disposal.md §6.5 — closures capturing
+// closures, with no IO node between, released through consume_closure at
+// depth. The previous row's chain is also bounded by consume_io_tree's own
+// deferral, so only this row discriminates consume_closure's.
+#[test]
+fn closure_capturing_closure_chain_released_at_depth() {
+    let allocs = alloc_count();
+    let deallocs = dealloc_count();
+    let root = (0..DEPTH).fold(bare_closure(), |inner, _| {
+        let closure = alloc_slot(HeapClosure::payload_size(1));
+        write_field(
+            closure,
+            CLOSURE_DROP_GLUE_OFFSET,
+            release_captured_closure as extern "C" fn(i64) as usize as i64,
+        );
+        write_field(closure, HeapClosure::capture_offset(0) as isize, inner);
+        closure
+    });
+    let allocated = alloc_count() - allocs;
+    let peak = std::thread::Builder::new()
+        .stack_size(SMALL_STACK)
+        .spawn(move || {
+            consume_closure(crate::handle::test_owned(root));
+            last_drain_peak()
+        })
+        .expect("spawn the small-stack release thread")
+        .join()
+        .expect("the small-stack release thread completed");
+    assert_eq!(dealloc_count() - deallocs, allocated);
+    assert_eq!(peak, 1, "one closure pending at a time");
+}

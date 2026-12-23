@@ -14,7 +14,7 @@ use cranelisp_types::{
     MonoExpr, ParamFlow, ResultMode, Span, Symbol, TypeName,
 };
 
-use super::super::classify::TerminalKind;
+use super::super::classify::{CalleeKey, TerminalKind};
 use super::*;
 
 // --- test harness ---
@@ -49,14 +49,14 @@ impl TestEnv {
 }
 
 impl UniqEnv for TestEnv {
-    fn terminal_kind(&self, name: &Symbol) -> Option<TerminalKind> {
-        self.kinds.get(name).copied()
+    fn terminal_kind(&self, global: &FQSymbol) -> Option<TerminalKind> {
+        self.kinds.get(&global.symbol).copied()
     }
-    fn summary_of(&self, name: &Symbol) -> Option<ModeSummary> {
-        self.summaries.get(name).cloned()
+    fn summary_of(&self, callee: &CalleeKey) -> Option<ModeSummary> {
+        self.summaries.get(callee.symbol()).cloned()
     }
-    fn result_unique_of(&self, name: &Symbol) -> bool {
-        self.unique.get(name).copied().unwrap_or(false)
+    fn result_unique_of(&self, callee: &CalleeKey) -> bool {
+        self.unique.get(callee.symbol()).copied().unwrap_or(false)
     }
     fn layout_eligible(&self, ty: &ConcreteType) -> bool {
         // Heap ADT / String / Vec: reuse-eligible. Scalars: not.
@@ -75,7 +75,6 @@ fn adt_ty() -> ConcreteType {
 }
 fn var(n: &str) -> MonoExpr {
     MonoExpr::Var {
-        name: Symbol::from(n),
         span: sp(900),
         resolved_call: None,
         ty: adt_ty(),
@@ -335,4 +334,33 @@ fn unique_static_inline_returned_fresh_is_some_true() {
     // construction) is a proven unique root.
     let r = analyze(&[], fresh(sp(24)), &TestEnv::default());
     assert_eq!(r.unique_sites.get(&sp(24)), Some(&true));
+}
+
+fn global_m(n: &str) -> MonoExpr {
+    MonoExpr::Var {
+        span: sp(901),
+        resolved_call: None,
+        ty: adt_ty(),
+        resolution: cranelisp_types::VarRef::Global(FQSymbol {
+            module: ModuleFullPath::from("m"),
+            symbol: Symbol::from(n),
+        }),
+    }
+}
+
+// spec: design/typecheck/typecheck.md §3.10 row W3 — a variable's identity is
+// its verdict: a `Global(m/f)` use beside a tracked fresh binding `f` adds no
+// consuming use, so the binding stays a unique root.
+#[test]
+fn w3_global_use_beside_a_fresh_binding_adds_no_consuming_use() {
+    let body = let_(
+        vec![("f", fresh(sp(40)))],
+        boxed(sp(41), adt_ty(), vec![var("f"), global_m("f")]),
+    );
+    let r = analyze(&[], body, &TestEnv::default());
+    assert_eq!(
+        r.unique_sites.get(&sp(40)),
+        Some(&true),
+        "the local `f` is consumed once; m/f is another value"
+    );
 }

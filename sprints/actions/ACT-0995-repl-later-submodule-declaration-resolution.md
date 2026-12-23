@@ -19,7 +19,7 @@ refers_to:
 
 Implement the user's S125-Q10 ruling (2026-11-27): "(mod q) after (import [q])
 should be an error ambiguous import." The requirement is
-[§8.11.2.1](../../spec/08-modules.md#81121-bare-name-precedence-current-module-relative-submodule-wins),
+[§8.11.2.1](../../spec/08-modules.md#81121-module-path-ambiguity),
 "Later REPL declaration after an import".
 
 Example: root `q` defines `(defn g [] 99)` and child `user.q` defines

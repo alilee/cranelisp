@@ -172,6 +172,7 @@ fn test_compile_vec_len_inline() {
 
     let expr = Expr::Apply {
         callee: Box::new(Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("vec-len"),
             span: Span::new(1, 8),
             resolved_call: None,
@@ -264,6 +265,7 @@ fn test_compile_vec_get_inline() {
         )],
         body: Box::new(Expr::Apply {
             callee: Box::new(Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("vec-get"),
                 span: Span::new(22, 29),
                 resolved_call: None,
@@ -271,6 +273,7 @@ fn test_compile_vec_get_inline() {
             }),
             args: vec![
                 Expr::Var {
+                    scope: cranelisp_types::ReferenceScope::Enclosing,
                     name: Symbol::from("v"),
                     span: Span::new(30, 31),
                     resolved_call: None,
@@ -345,6 +348,7 @@ fn test_compile_vec_get_first_element() {
         )],
         body: Box::new(Expr::Apply {
             callee: Box::new(Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("vec-get"),
                 span: Span::new(121, 128),
                 resolved_call: None,
@@ -352,6 +356,7 @@ fn test_compile_vec_get_first_element() {
             }),
             args: vec![
                 Expr::Var {
+                    scope: cranelisp_types::ReferenceScope::Enclosing,
                     name: Symbol::from("v"),
                     span: Span::new(129, 130),
                     resolved_call: None,
@@ -431,6 +436,7 @@ fn test_compile_vec_get_last_element() {
         )],
         body: Box::new(Expr::Apply {
             callee: Box::new(Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("vec-get"),
                 span: Span::new(221, 228),
                 resolved_call: None,
@@ -438,6 +444,7 @@ fn test_compile_vec_get_last_element() {
             }),
             args: vec![
                 Expr::Var {
+                    scope: cranelisp_types::ReferenceScope::Enclosing,
                     name: Symbol::from("v"),
                     span: Span::new(229, 230),
                     resolved_call: None,
@@ -518,6 +525,7 @@ fn test_compile_vec_set_copy_path() {
         )],
         body: Box::new(Expr::Apply {
             callee: Box::new(Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("vec-set"),
                 span: Span::new(321, 328),
                 resolved_call: None,
@@ -525,6 +533,7 @@ fn test_compile_vec_set_copy_path() {
             }),
             args: vec![
                 Expr::Var {
+                    scope: cranelisp_types::ReferenceScope::Enclosing,
                     name: Symbol::from("v"),
                     span: Span::new(329, 330),
                     resolved_call: None,
@@ -599,6 +608,7 @@ fn test_compile_vec_push_copy_path() {
 
     let expr = Expr::Apply {
         callee: Box::new(Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("vec-len"),
             span: Span::new(411, 418),
             resolved_call: None,
@@ -606,6 +616,7 @@ fn test_compile_vec_push_copy_path() {
         }),
         args: vec![Expr::Apply {
             callee: Box::new(Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("vec-push"),
                 span: Span::new(416, 424),
                 resolved_call: None,
@@ -705,12 +716,14 @@ fn test_compile_vec_literal_in_let() {
         )],
         body: Box::new(Expr::Apply {
             callee: Box::new(Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("vec-len"),
                 span: Span::new(516, 523),
                 resolved_call: None,
                 inferred_type: None,
             }),
             args: vec![Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("v"),
                 span: Span::new(524, 525),
                 resolved_call: None,
@@ -766,6 +779,7 @@ fn test_compile_vec_literal_with_computed_elements() {
             },
             Expr::Apply {
                 callee: Box::new(Expr::Var {
+                    scope: cranelisp_types::ReferenceScope::Enclosing,
                     name: Symbol::from("+"),
                     span: Span::new(604, 605),
                     resolved_call: None,
@@ -919,6 +933,7 @@ fn test_compile_vec_get_verify_value() {
         )],
         body: Box::new(Expr::Apply {
             callee: Box::new(Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("vec-get"),
                 span: Span::new(822, 829),
                 resolved_call: None,
@@ -926,6 +941,7 @@ fn test_compile_vec_get_verify_value() {
             }),
             args: vec![
                 Expr::Var {
+                    scope: cranelisp_types::ReferenceScope::Enclosing,
                     name: Symbol::from("v"),
                     span: Span::new(830, 831),
                     resolved_call: None,
@@ -989,6 +1005,7 @@ fn test_compile_vec_push_on_temp() {
 
     let expr = Expr::Apply {
         callee: Box::new(Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("vec-len"),
             span: Span::new(906, 913),
             resolved_call: None,
@@ -996,6 +1013,7 @@ fn test_compile_vec_push_on_temp() {
         }),
         args: vec![Expr::Apply {
             callee: Box::new(Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("vec-push"),
                 span: Span::new(911, 919),
                 resolved_call: None,
@@ -1065,6 +1083,7 @@ fn test_compile_vec_set_on_temp() {
 
     let expr = Expr::Apply {
         callee: Box::new(Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("vec-set"),
             span: Span::new(1016, 1023),
             resolved_call: None,
@@ -1155,6 +1174,7 @@ fn vec_get(
     );
     Expr::Apply {
         callee: Box::new(Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("vec-get"),
             span: Span::new(get_span.start + 1, get_span.end - 1),
             resolved_call: None,
@@ -1215,6 +1235,7 @@ fn vec_set_copy_path_preserves_original() {
     //     (vec-get v 1)))            ; original v's index 1 still = 20
     let set_expr = Expr::Apply {
         callee: Box::new(Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("vec-set"),
             span: Span::new(2011, 2018),
             resolved_call: None,
@@ -1222,6 +1243,7 @@ fn vec_set_copy_path_preserves_original() {
         }),
         args: vec![
             Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("v"),
                 span: Span::new(2019, 2020),
                 resolved_call: None,
@@ -1244,6 +1266,7 @@ fn vec_set_copy_path_preserves_original() {
     };
     let read_original = vec_get(
         Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("v"),
             span: Span::new(2040, 2041),
             resolved_call: None,
@@ -1301,6 +1324,7 @@ fn vec_set_copy_path_is_none_out_of_range() {
     // (let [v [10 20 30]] (let [r (vec-set v 3 99)] (let [_ (vec-get v 1)] r)))
     let set_expr = Expr::Apply {
         callee: Box::new(Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("vec-set"),
             span: Span::new(2011, 2018),
             resolved_call: None,
@@ -1308,6 +1332,7 @@ fn vec_set_copy_path_is_none_out_of_range() {
         }),
         args: vec![
             Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("v"),
                 span: Span::new(2019, 2020),
                 resolved_call: None,
@@ -1330,6 +1355,7 @@ fn vec_set_copy_path_is_none_out_of_range() {
     };
     let read_original = vec_get(
         Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("v"),
             span: Span::new(2040, 2041),
             resolved_call: None,
@@ -1346,6 +1372,7 @@ fn vec_set_copy_path_is_none_out_of_range() {
             body: Box::new(Expr::Let {
                 bindings: vec![(Symbol::from("_read"), read_original)],
                 body: Box::new(Expr::Var {
+                    scope: cranelisp_types::ReferenceScope::Enclosing,
                     name: Symbol::from("r"),
                     span: Span::new(2070, 2071),
                     resolved_call: None,
@@ -1393,6 +1420,7 @@ fn vec_set_preserves_other_elements() {
     // (vec-set [10 20 30] 0 99)  →  Some [99 20 30] (index 2 untouched)
     let set_expr = Expr::Apply {
         callee: Box::new(Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("vec-set"),
             span: Span::new(2111, 2118),
             resolved_call: None,
@@ -1465,6 +1493,7 @@ fn vec_lifecycle_is_rc_balanced() {
     );
     let set_expr = Expr::Apply {
         callee: Box::new(Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("vec-set"),
             span: Span::new(2211, 2218),
             resolved_call: None,
@@ -1560,6 +1589,7 @@ fn test_compile_vec_empty_len() {
 
     let expr = Expr::Apply {
         callee: Box::new(Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("vec-len"),
             span: Span::new(1196, 1203),
             resolved_call: None,
@@ -1618,6 +1648,7 @@ fn test_compile_vec_push_empty_vec() {
 
     let expr = Expr::Apply {
         callee: Box::new(Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("vec-len"),
             span: Span::new(1301, 1308),
             resolved_call: None,
@@ -1625,6 +1656,7 @@ fn test_compile_vec_push_empty_vec() {
         }),
         args: vec![Expr::Apply {
             callee: Box::new(Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("vec-push"),
                 span: Span::new(1306, 1314),
                 resolved_call: None,
@@ -1688,6 +1720,7 @@ fn test_compile_vec_len_empty_vec() {
 
     let expr = Expr::Apply {
         callee: Box::new(Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("vec-len"),
             span: Span::new(1401, 1408),
             resolved_call: None,

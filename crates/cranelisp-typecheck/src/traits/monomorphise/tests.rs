@@ -1,8 +1,8 @@
 //! Monomorphisation signature reconstruction, instance publication and annotation guards.
 
 use cranelisp_types::{
-    Binding, Defn, DefnVariant, Expr, Life, ModuleFullPath, Span, Symbol, TemplateKind, TopLevel,
-    Type, TypeName, Visibility,
+    Defn, DefnVariant, Expr, Life, ModuleFullPath, Span, Symbol, TemplateKind, TopLevel, Type,
+    TypeName, Visibility,
 };
 
 use super::*;
@@ -89,7 +89,7 @@ fn wave0_mono_entry_registered_with_distinct_got_slot() {
                     matches!(
                         entry.callable().map(|c| &c.arm.life),
                         Some(Life::Template {
-                            kind: TemplateKind::Constrained(_),
+                            kind: TemplateKind::Constrained,
                             ..
                         })
                     ),
@@ -517,14 +517,9 @@ fn assert_lambda_constructor_control(tc: &crate::checker::TestFixture, caller_mo
         .into_iter()
         .next()
         .expect("the concrete lambda caller instance must be registered");
-    let view = tc
-        .symbol_table()
-        .get(&caller_instance)
-        .and_then(Binding::codegen_view)
-        .cloned()
-        .expect("the concrete lambda caller instance must retain a codegen view");
+    let view = crate::program::test_support::main_codegen_view_of(tc, &caller_instance);
     let mut targets = Vec::new();
-    collect_resolved_targets(&view.body, &mut targets);
+    collect_resolved_targets(&view, &mut targets);
     assert!(
         targets.iter().any(|(name, target)| {
             name == "@apply"
@@ -548,14 +543,9 @@ fn assert_bare_constructor_instance_and_carrier(
         .into_iter()
         .next()
         .expect("the concrete caller instance must be registered");
-    let view = tc
-        .symbol_table()
-        .get(&caller_instance)
-        .and_then(Binding::codegen_view)
-        .cloned()
-        .expect("the concrete caller instance must retain a codegen view");
+    let view = crate::program::test_support::main_codegen_view_of(tc, &caller_instance);
     let mut targets = Vec::new();
-    collect_resolved_targets(&view.body, &mut targets);
+    collect_resolved_targets(&view, &mut targets);
     assert!(
         targets.iter().any(|(name, target)| {
             name == "Some"
@@ -712,4 +702,172 @@ fn recheck_in_home_mints_its_overload_arm_into_the_instantiating_module() {
         "nothing is written to the home `lib`: {in_lib:?}"
     );
     assert!(!in_p.is_empty(), "the arm is minted into `p`");
+}
+
+// ---- Synthesised bodies carry their types at the instance site (typecheck §12, row R18-1) ----
+
+const R18_GENERIC: &str = "(deftype (Gs a) Gnone (Gpair [:a n :primitives/String s])) \
+     (deftype (Gp a) [:a n :primitives/String s]) \
+     (defn mk [] (Gpair 1 \"x\")) \
+     (defn rd [] (Gp.s (Gp 1 \"x\")))";
+
+fn gs_of(arg: cranelisp_types::ConcreteType) -> cranelisp_types::ConcreteType {
+    cranelisp_types::ConcreteType::ADT(
+        cranelisp_types::FQTypeName::new(ModuleFullPath::from("test"), TypeName::from("Gs")),
+        vec![arg],
+    )
+}
+
+// spec: spec/05-definitions.md §5.2; design typecheck §12 row Y3 (R18-1) — the
+// instance site's views: a generic constructor's instance at `Int` carries
+// the instantiated type on its construction and each field's own type; a
+// generic accessor's instance carries the receiver on its scrutinee, the
+// field's type on its `match` and arm, and the constructor's identity.
+#[test]
+fn y3_instance_views_carry_the_instantiated_stamps() {
+    use cranelisp_types::{ConcreteType, MonoExpr};
+    let mut tc = tc_with_prims();
+    check_src(&mut tc, R18_GENERIC);
+    let table = tc.symbol_table();
+    let view = |key: &str| {
+        table
+            .get(key)
+            .and_then(cranelisp_types::Binding::codegen_view)
+            .unwrap_or_else(|| panic!("{key} is minted"))
+            .clone()
+    };
+    let pair = view("(test/Gs.Gpair [primitives/Int primitives/String] (test/Gs primitives/Int))");
+    let MonoExpr::ConstrADT { fields, ty, .. } = &pair.body else {
+        panic!("a construction: {:?}", pair.body)
+    };
+    assert_eq!(ty.clone(), gs_of(ConcreteType::Int));
+    let field_types: Vec<_> = fields.iter().map(|field| field.ty().clone()).collect();
+    assert_eq!(field_types, vec![ConcreteType::Int, ConcreteType::String]);
+
+    let accessor = view("(test/Gp.s [(test/Gp primitives/Int)] primitives/String)");
+    let (scrutinee, matched, arm, ctor) = crate::program::test_support::accessor_stamps(&accessor);
+    let gp = cranelisp_types::FQTypeName::new(ModuleFullPath::from("test"), TypeName::from("Gp"));
+    assert_eq!(scrutinee, ConcreteType::ADT(gp, vec![ConcreteType::Int]));
+    assert_eq!(matched, ConcreteType::String);
+    assert_eq!(arm, ConcreteType::String);
+    assert_eq!(
+        ctor,
+        Some(FQSymbol {
+            module: ModuleFullPath::from("test"),
+            symbol: Symbol::from("Gp"),
+        })
+    );
+}
+
+// spec: spec/12-runtime.md §12.1; design typecheck §12 row Y4 (R18-1) — through
+// `monomorphise_synth`, the one site that stamps from a caller's types: a
+// constructor recipe with one more field than the stamped parameter types
+// leaves a node absent, and a parameter type that still holds a type variable
+// leaves a node residual. Each is a codegen error located at the demanding
+// call (the recipe's own span is synthetic) and installs nothing; the fully
+// stamped recipe is the control and is installed.
+#[test]
+fn y4_an_unstamped_or_residual_synthesised_node_is_refused_and_installs_nothing() {
+    let mut tc = tc_with_prims();
+    check_src(
+        &mut tc,
+        "(deftype (Gs a) Gnone (Gpair [:a n :primitives/String s]))",
+    );
+    let template = tc
+        .symbol_table()
+        .get("Gs.Gpair")
+        .and_then(cranelisp_types::Binding::callable)
+        .expect("Gpair is a template")
+        .clone();
+    let Life::Template {
+        body: cranelisp_types::TemplateBody::Synth(synth),
+        ..
+    } = &template.arm.life
+    else {
+        panic!("a synthesised template: {:?}", template.arm.life)
+    };
+    let owner = FQSymbol {
+        module: ModuleFullPath::from("test"),
+        symbol: Symbol::from("Gs.Gpair"),
+    };
+    let link = cranelisp_types::InstanceLink::from_type_args(
+        cranelisp_types::CallableTarget::Binding(owner),
+        vec![cranelisp_types::ConcreteType::Int],
+    );
+    let gs = |arg: Type| {
+        Type::ADT(
+            cranelisp_types::FQTypeName::new(ModuleFullPath::from("test"), TypeName::from("Gs")),
+            vec![arg],
+        )
+    };
+    let concrete_params = vec![Type::Int, Type::String];
+    let concrete_ret = gs(Type::Int);
+    let key = TypeCheckEnv::<(), ()>::realized_instance_key(
+        &link,
+        &Type::Fn(concrete_params.clone(), Box::new(concrete_ret.clone())),
+        Span::SYNTHETIC,
+    )
+    .expect("the control's key");
+    let installed =
+        |tc: &crate::checker::TestFixture| tc.symbol_table().get(key.as_ref()).is_some();
+
+    let mut absent = synth.clone();
+    let Expr::ConstrADT { fields, .. } = &mut absent.variant.body else {
+        panic!("a constructor recipe")
+    };
+    let mut extra = fields[0].clone();
+    extra.set_inferred_type(None);
+    fields.push(extra);
+    let residual_var = Type::Var(9_999);
+    let cases = [
+        (
+            "absent",
+            absent,
+            concrete_params.clone(),
+            concrete_ret.clone(),
+        ),
+        (
+            "residual",
+            synth.clone(),
+            vec![residual_var.clone(), Type::String],
+            gs(residual_var),
+        ),
+    ];
+    for (case, recipe, params, ret) in cases {
+        let mut state = crate::checker::CheckState::new(ModuleFullPath::from("test"));
+        let result = tc.env().monomorphise_synth(
+            &mut state,
+            &Symbol::from("Gs.Gpair"),
+            recipe,
+            link.clone(),
+            &key,
+            template.origin.clone(),
+            key.as_ref(),
+            &params,
+            &ret,
+            Span::new(40, 52),
+        );
+        assert!(
+            matches!(result, Err(CranelispError::CodegenError { ref message, ref location })
+                if message.contains("no codegen view") && location.span == Span::new(40, 52)),
+            "{case}: {result:?}"
+        );
+        assert!(!installed(&tc), "{case}: nothing is installed");
+    }
+
+    let mut state = crate::checker::CheckState::new(ModuleFullPath::from("test"));
+    let result = tc.env().monomorphise_synth(
+        &mut state,
+        &Symbol::from("Gs.Gpair"),
+        synth.clone(),
+        link,
+        &key,
+        template.origin.clone(),
+        key.as_ref(),
+        &concrete_params,
+        &concrete_ret,
+        Span::new(40, 52),
+    );
+    assert!(matches!(result, Ok(Some(_))), "control: {result:?}");
+    assert!(installed(&tc), "the control is installed");
 }

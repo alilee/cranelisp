@@ -183,7 +183,7 @@ impl TestFixture {
         name: &str,
     ) -> Result<Option<Scheme>, CranelispError> {
         let env = self.env();
-        env.resolve_qualified(&self.state, module_path, name)
+        env.resolve_qualified(&self.state, &ReferenceScope::Enclosing, module_path, name)
             .map_err(CranelispError::from)
             .map(|(resolved, _gap)| {
                 resolved.and_then(|resolved| env.extract_scheme_from_entry_owned(&resolved.entry))
@@ -246,23 +246,16 @@ impl TestFixture {
         // publishes its shell (row SH-1).
         let mut frame = crate::traits::ImplShellFrame::default();
         let registered = env.register_trait_impl(&mut self.state, impl_, &mut frame);
-        let registered = env.close_impl_shell_frame_with(&self.state, frame, registered);
+        let registered = env.close_impl_shell_frame_with(&mut self.state, frame, registered);
         publish_live_impl_shells(&self.modules);
         registered
-    }
-
-    /// Seed `CheckState.expr_types` at `span` (test convenience). Used to
-    /// simulate the post-inference recorded call return type that
-    /// return-type-polymorphic nullary trait-method dispatch reads.
-    pub fn seed_expr_type(&mut self, span: Span, ty: Type) {
-        self.state.expr_types.insert(span, ty);
     }
 
     /// Try resolve trait method (test convenience).
     pub fn try_resolve_trait_method_self(
         &mut self,
         name: &Symbol,
-        arg_types: &[Type],
+        callee_type: &Type,
         span: Span,
     ) -> Result<Option<cranelisp_types::ResolvedCall>, CranelispError> {
         let env = TypeCheckEnv::new(
@@ -271,16 +264,17 @@ impl TestFixture {
             &self.module_aliases,
             &self.prelude_fallback,
         );
-        env.try_resolve_trait_method(&mut self.state, name, arg_types, span)
+        env.try_resolve_trait_method(&mut self.state, name, callee_type, span)
             .map(|resolved| {
-                resolved.map(|dispatch| match dispatch {
-                    crate::checker::PendingDispatch::Builtin(builtin) => {
-                        cranelisp_types::ResolvedCall::BuiltinFn {
-                            name: builtin.jit_name,
-                        }
-                    }
-                    crate::checker::PendingDispatch::Resolved(resolution) => resolution,
-                })
+                resolved
+                    .and_then(crate::program::PendingDispatch::selected_method)
+                    .map(|method| cranelisp_types::ResolvedCall::TraitMethod {
+                        trait_name: method.trait_name,
+                        method_name: method.method_name,
+                        impl_type: method.impl_type,
+                        mangled_name: method.mangled_name,
+                        impl_module: method.impl_module,
+                    })
             })
     }
 
@@ -378,7 +372,8 @@ impl TestFixture {
         );
         // Test convenience — the no-impl `Err` (F-D2-11) is discarded; the
         // tests using this helper exercise impl-PRESENT resolvable shapes.
-        let _ = env.resolve_value_position_trait_methods(&mut self.state, expr, false);
+        let uses = env.unresolved_trait_uses(&self.state, expr);
+        let _ = env.retry_trait_uses(&mut self.state, uses);
     }
 
     /// Clear transient state (test convenience).
@@ -622,7 +617,7 @@ impl TestFixture {
                 &ModuleFullPath::from("user"),
                 Span::SYNTHETIC,
             )
-            .map_err(|failure| failure.0)
+            .map_err(|failure| failure.0.expect_resolve())
     }
 
     /// Resolve a `TypeExpr` in an arbitrary module (test convenience). Used by
@@ -641,7 +636,7 @@ impl TestFixture {
                 module,
                 Span::SYNTHETIC,
             )
-            .map_err(|failure| failure.0)
+            .map_err(|failure| failure.0.expect_resolve())
     }
 
     /// Cluster-atomic resolution of a self-qualified type ref (FIXME 0362).
@@ -722,7 +717,7 @@ impl TestFixture {
                 &t,
                 Span::SYNTHETIC,
             )
-            .map_err(|failure| failure.0)
+            .map_err(|failure| failure.0.expect_resolve())
         };
         self.state.current_module = prev;
         result
@@ -849,7 +844,7 @@ impl TestFixture {
             .filter_map(
                 |(name, entry)| match entry.callable().map(|c| &c.arm.life) {
                     Some(cranelisp_types::Life::Template {
-                        kind: cranelisp_types::TemplateKind::Constrained(_),
+                        kind: cranelisp_types::TemplateKind::Constrained,
                         ..
                     }) => Some(name.clone()),
                     _ => None,

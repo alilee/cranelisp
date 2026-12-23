@@ -23,8 +23,7 @@ Verified against `compiler/trace_codegen.rs`, `lib.rs` and `schema.rs` at
   (row B14, `4d2bd8a4`).
 - §4, the root's result (row B17, ACT-1094), is built at `3c5e41ca`.
 - §5, the S126 sequence (rows B18, TR-2, TR-1 and TR-3, with §5.1.1's
-  cache-hit loader change), is in the uncommitted S126 Phase 5 working tree
-  (read 2026-12-02). §5 supersedes §2's rule-2 mechanism and §4.1's collect
+  cache-hit loader change), is in source (`d9f9515a`). §5 supersedes §2's rule-2 mechanism and §4.1's collect
   call.
 
 **Authority:** spec §4.12.2, §4.12.3, §4.12.4 and §4.12.9; [tracing §3.3](../arch/tracing.md#33-backend-codegen) and [§3.6](../arch/tracing.md#36-the-roots-result) for the form's emitted sequence and the root's result;
@@ -534,9 +533,8 @@ End to end, T-TRACE-ROOT's nine subjects and four child controls
 
 ## 5. The S126 sequence: the form's start, typed entries, the `Io` marker
 
-**Status:** designed in S126 Phase 3; in the uncommitted Phase 5 working
-tree, including row TR-3's change to §5.1 and §5.1.1's loader change (read
-2026-12-02: the swap takes `originals`, the form emits no buffer store, the
+**Status:** in source (`d9f9515a`), including row TR-3's change to §5.1 and
+§5.1.1's loader change (read 2026-12-02: the swap takes `originals`, the form emits no buffer store, the
 wrapper fences before its load, and `Linker::load_object` applies data
 relocations outside the GOT atoms). Rows
 [B18](../arch/interfaces.md#the-typed-intrinsics-batch-row-b18) part 2,
@@ -783,10 +781,10 @@ does not state it again.
 ### 5.6 Cache
 
 The emitted sequence and the imported symbols change, and cached objects hold
-both, so `CACHE_SCHEMA_VERSION` +1, from 38 to 39 in the uncommitted cascade.
-One bump serves rows B18, TR-2, TR-1 and TR-3 and
-[compile-to-module](compile-to-module.md) §18 when one backend change-set carries
-them (architecture review risk 7). §5.1.1's loader change alters no persisted
+both, so `CACHE_SCHEMA_VERSION` stepped with them.
+One bump served rows B18, TR-2, TR-1 and TR-3 and
+[compile-to-module](compile-to-module.md) §18, which one backend change-set
+carried (architecture review risk 7). §5.1.1's loader change alters no persisted
 shape and needs no bump of its own.
 
 ### 5.7 Evidence

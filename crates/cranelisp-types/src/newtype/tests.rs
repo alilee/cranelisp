@@ -84,11 +84,12 @@ fn fq_names_render_module_slash_name() {
 // cell; Some (qualified) prints `module/name`. Both arms pinned.
 #[test]
 fn trait_ref_display_both_arms() {
-    let unqualified = TraitRef::new(None, TraitName::from("Display"));
+    let unqualified = TraitRef::new(None, TraitName::from("Display"), ReferenceScope::Enclosing);
     assert_eq!(unqualified.to_string(), "Display");
     let qualified = TraitRef::new(
         Some(ModuleFullPath::from("fmt")),
         TraitName::from("Display"),
+        ReferenceScope::Enclosing,
     );
     assert_eq!(qualified.to_string(), "fmt/Display");
 }
@@ -96,11 +97,12 @@ fn trait_ref_display_both_arms() {
 // spec: newtype.rs rustdoc — SymbolRef Display: both arms.
 #[test]
 fn symbol_ref_display_both_arms() {
-    let unqualified = SymbolRef::new(None, Symbol::from("Some"));
+    let unqualified = SymbolRef::new(None, Symbol::from("Some"), ReferenceScope::Enclosing);
     assert_eq!(unqualified.to_string(), "Some");
     let qualified = SymbolRef::new(
         Some(ModuleFullPath::from("core.option")),
         Symbol::from("Some"),
+        ReferenceScope::Enclosing,
     );
     assert_eq!(qualified.to_string(), "core.option/Some");
 }
@@ -108,11 +110,12 @@ fn symbol_ref_display_both_arms() {
 // spec: newtype.rs rustdoc — TypeRef Display: both arms.
 #[test]
 fn type_ref_display_both_arms() {
-    let unqualified = TypeRef::new(None, TypeName::from("Option"));
+    let unqualified = TypeRef::new(None, TypeName::from("Option"), ReferenceScope::Enclosing);
     assert_eq!(unqualified.to_string(), "Option");
     let qualified = TypeRef::new(
         Some(ModuleFullPath::from("option")),
         TypeName::from("Option"),
+        ReferenceScope::Enclosing,
     );
     assert_eq!(qualified.to_string(), "option/Option");
 }
@@ -121,11 +124,44 @@ fn type_ref_display_both_arms() {
 // (round-trips through the public fields).
 #[test]
 fn syntactic_ref_new_stores_fields() {
-    let r = SymbolRef::new(Some(ModuleFullPath::from("m")), Symbol::from("x"));
+    let scope = ReferenceScope::Module(ModuleFullPath::from("lib"));
+    let r = SymbolRef::new(
+        Some(ModuleFullPath::from("m")),
+        Symbol::from("x"),
+        scope.clone(),
+    );
     assert_eq!(r.module.as_deref(), Some("m"));
     assert_eq!(r.name, "x");
-    let none = TypeRef::new(None, TypeName::from("T"));
+    assert_eq!(r.scope, scope);
+    let none = TypeRef::new(None, TypeName::from("T"), ReferenceScope::Enclosing);
     assert!(none.module.is_none());
+    assert_eq!(none.scope, ReferenceScope::Enclosing);
+    let bound = TraitRef::new(None, TraitName::from("Display"), scope.clone());
+    assert_eq!(bound.scope, scope);
+}
+
+// Row MH-1: the scope is part of a reference's identity and of its persisted
+// form, and is no part of its spelling.
+#[test]
+fn a_reference_scope_distinguishes_references_and_round_trips() {
+    assert_eq!(ReferenceScope::default(), ReferenceScope::Enclosing);
+    let enclosing = SymbolRef::new(None, Symbol::from("f"), ReferenceScope::Enclosing);
+    let scoped = SymbolRef::new(
+        None,
+        Symbol::from("f"),
+        ReferenceScope::Module(ModuleFullPath::from("lib")),
+    );
+    assert_ne!(enclosing, scoped);
+    assert_eq!(enclosing.to_string(), scoped.to_string());
+    for reference in [&enclosing, &scoped] {
+        let decoded: SymbolRef =
+            serde_json::from_value(serde_json::to_value(reference).unwrap()).unwrap();
+        assert_eq!(&decoded, reference);
+    }
+    // No default on decode: a reference persisted without its scope is refused.
+    let mut without = serde_json::to_value(&scoped).unwrap();
+    without.as_object_mut().unwrap().remove("scope").unwrap();
+    assert!(serde_json::from_value::<SymbolRef>(without).is_err());
 }
 
 // --- ModuleFullPath::is_in_subtree_of -------------------------------------

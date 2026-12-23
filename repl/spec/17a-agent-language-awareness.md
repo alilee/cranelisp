@@ -382,7 +382,7 @@ user> /search show
 :(Fn [:Display a] primitives/String) show ; defn - Format as string
   in text.display   — already in scope — no import needed
 :(Fn [primitives/Trace] primitives/String) trace-show ; defn
-  in core.trace   — (import [core.trace [trace-show]])
+  in core.tracing   — (import [core.tracing [trace-show]])
 
 user> /search "greatest common"
 :(Fn [primitives/Int primitives/Int] primitives/Int) gcd ; defn

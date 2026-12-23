@@ -286,11 +286,25 @@ pub enum Decl<C: crate::CodeStore = ()> {
 }
 
 /// Unslotted declaration metadata for one method named by a trait.
+///
+/// The scheme and the receiver together are the method's type: a scheme may
+/// bound several variables by the method's own trait (spec §3.9.2), so the
+/// scheme alone does not say which stands for the implementing type.
+///
+/// A record's receiver is a variable its scheme quantifies and bounds by
+/// `trait_name`. [`TraitMethodRecord::new`] and deserialisation, which goes
+/// through it, are the only constructions. A holder of an owned record that
+/// assigns `scheme` or `trait_name` afterwards can break the rule; no
+/// production site does, and the table hands out shared references only.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "TraitMethodRecordShape")]
 #[non_exhaustive]
 pub struct TraitMethodRecord {
     /// Method type scheme instantiated by type inference at each reference.
     pub scheme: Scheme,
+    /// The variable of `scheme` that stands for the implementing type, or for
+    /// the constructor under a constructor head.
+    receiver: crate::TypeId,
     /// Method parameter names in declaration order.
     pub param_names: Vec<Symbol>,
     /// Optional user-authored method documentation.
@@ -299,20 +313,75 @@ pub struct TraitMethodRecord {
     pub trait_name: FQTraitName,
 }
 
+/// The persisted fields of a [`TraitMethodRecord`], decoded before the
+/// receiver rule is checked.
+#[derive(Deserialize)]
+struct TraitMethodRecordShape {
+    scheme: Scheme,
+    receiver: crate::TypeId,
+    param_names: Vec<Symbol>,
+    docstring: Option<String>,
+    trait_name: FQTraitName,
+}
+
+impl TryFrom<TraitMethodRecordShape> for TraitMethodRecord {
+    type Error = String;
+
+    fn try_from(shape: TraitMethodRecordShape) -> Result<Self, Self::Error> {
+        let receiver = shape.receiver;
+        let trait_name = shape.trait_name.clone();
+        TraitMethodRecord::new(
+            shape.scheme,
+            receiver,
+            shape.param_names,
+            shape.docstring,
+            shape.trait_name,
+        )
+        .ok_or_else(|| {
+            format!(
+                "trait-method record of `{trait_name}`: receiver variable {receiver} is not \
+                 quantified and bounded by that trait in its scheme"
+            )
+        })
+    }
+}
+
 impl TraitMethodRecord {
     /// Construct an unslotted trait-method dispatch declaration.
+    ///
+    /// `receiver` is the variable of `scheme` that stands for the
+    /// implementing type. Returns `None` unless `scheme` quantifies it and
+    /// bounds it by `trait_name`; the receiver given is kept, never searched
+    /// for among the bounds.
     pub fn new(
         scheme: Scheme,
+        receiver: crate::TypeId,
         param_names: Vec<Symbol>,
         docstring: Option<String>,
         trait_name: FQTraitName,
-    ) -> Self {
-        Self {
+    ) -> Option<Self> {
+        let quantified = scheme.type_vars.contains(&receiver);
+        let bounded = scheme
+            .constraints
+            .get(&receiver)
+            .is_some_and(|bounds| bounds.iter().any(|bound| bound.trait_name == trait_name));
+        (quantified && bounded).then_some(Self {
             scheme,
+            receiver,
             param_names,
             docstring,
             trait_name,
-        }
+        })
+    }
+
+    /// The variable of the method's scheme that stands for the implementing
+    /// type, or for the constructor under a
+    /// [`TraitHead::Constructor`](crate::TraitHead::Constructor) head.
+    ///
+    /// Registration sets it once; dispatch reads it and derives nothing from
+    /// the bounds.
+    pub fn receiver(&self) -> crate::TypeId {
+        self.receiver
     }
 }
 
@@ -851,27 +920,14 @@ impl SynthSpec {
 }
 
 /// Specialization class of a non-concrete callable template.
+///
+/// It carries no copy of the scheme's bounds: a reader reads the scheme.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum TemplateKind {
     /// Type variables are pinned by trait obligations.
-    Constrained(Box<ConstrainedMeta>),
+    Constrained,
     /// Type variables are specialized directly without trait dictionaries.
     Parametric,
-}
-
-/// Trait obligations attached to a constrained template.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[non_exhaustive]
-pub struct ConstrainedMeta {
-    /// Trait obligations indexed by the constrained type variable.
-    pub constraints: std::collections::HashMap<crate::TypeId, Vec<FQTraitName>>,
-}
-
-impl ConstrainedMeta {
-    /// Construct constrained-template metadata from its settled obligations.
-    pub fn new(constraints: std::collections::HashMap<crate::TypeId, Vec<FQTraitName>>) -> Self {
-        Self { constraints }
-    }
 }
 
 /// Stable declaration provenance, independent of lifecycle state.

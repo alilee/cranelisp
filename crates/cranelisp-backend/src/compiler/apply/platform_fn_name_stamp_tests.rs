@@ -77,6 +77,7 @@ fn platform_return_probe_in(
             params: vec![],
             body: Expr::Apply {
                 callee: Box::new(Expr::Var {
+                    scope: cranelisp_types::ReferenceScope::Enclosing,
                     name: Symbol::from("probe"),
                     span: call_span,
                     resolved_call: None,

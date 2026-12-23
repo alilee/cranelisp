@@ -33,8 +33,10 @@ resolver ([Principle 24](principles/24-resolve-once.md)).
 
 - `WrittenTraitImpl { trait_name, impl_type, impl_module, methods, visibility,
   authored_label }` records the canonical trait and type, the writer module,
-  the local (unmangled) method names, the implementation's visibility and the
-  head's authored label (§2.1).
+  each method's local (unmangled) name with whether the `impl` wrote it or
+  inherits the trait's default (`ImplMethod`, `ImplMethodSource`), the
+  implementation's visibility and the head's authored label (§2.1). The
+  discovery shell lists the names alone; a method's source is no part of it.
 - It is carried as `SymbolTable.written_trait_impls`, in registration order,
   which keeps sidecars reproducible.
 - **The field has no `#[serde(default)]`.** A sidecar without it is a hard

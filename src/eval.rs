@@ -21,8 +21,24 @@ use crate::session_v4::{
     CompilerSession, EvalResult, Introspection, intrinsic_type_from_name, is_comment_only,
     set_test_runner_state,
 };
+use crate::source_text::SourceText;
 use crate::worker::ModuleCompiler;
 use std::collections::BTreeSet;
+
+/// How a part of a turn was refused: at its save, before its unit ran, or by
+/// its unit.
+enum Refused {
+    Save(CranelispError),
+    Unit(CranelispError),
+}
+
+impl Refused {
+    fn error(self) -> CranelispError {
+        match self {
+            Refused::Save(error) | Refused::Unit(error) => error,
+        }
+    }
+}
 
 /// A dependency load that failed: its error and the modules the failure reset
 /// (`design/int/repl-lifecycle.md` §1.3.1, A failed load's record).
@@ -39,47 +55,36 @@ impl From<FailedLoad> for CranelispError {
     }
 }
 
-/// Record the turn's verbatim source text on the defined symbol's
-/// introspection record — for GENUINE definition turns only (Matrix E
-/// recording rule; FIXME 0486, `design/int/s102-defect-wave.md` §7.3).
+/// Record each definition the turn `installed` with its own text out of the
+/// turn's input `src`, whatever the turn answered: a value, an error after it,
+/// or a definition (`design/int/s130-src-defects.md` §22.3, *The typed text
+/// must be recorded on every answer*). A lookup installs nothing, so it never
+/// touches a record (FIXME 0486).
 ///
-/// A bare-symbol lookup (`EvalResult::Candidates`) MUST NOT touch the record:
-/// the lookup text (`"solo"`) would clobber the authored `(defn …)` form that
-/// `/info`/`/source` serve (introspection-first precedence in
-/// `info_definition_source`). For real definition turns the write is
-/// load-bearing: it records the authored text that §4.2's source-first
-/// regeneration emits — coordinate any change with that seam (same authorship
-/// invariant).
-///
-/// A definition's record keeps its own authored entry's text: a member of a
-/// `begin` turn records its own slice of the turn, not the whole `begin`
-/// (`design/int/s125-binary-clean.md` §4.2). `turn_start` is the offset of
-/// `src` in the input its forms' spans count from; a record whose form does
-/// not slice consistently out of `src` takes the whole turn.
+/// A member of a `begin` records its own slice of the turn, not the whole
+/// `begin` (`design/int/s125-binary-clean.md` §4.2). `turn_start` is the
+/// offset of `src` in the input its forms' spans count from. A record whose
+/// form does not slice consistently out of `src` keeps no text, so a save
+/// renders its form and never takes it for typed.
 ///
 /// `introspection` is `Some` only under `RunMode::Repl` (D1b ctor gate) —
 /// `None` in batch, no second discriminator to drift.
 pub(crate) fn record_defining_turn_source(
     introspection: Option<&dashmap::DashMap<FQSymbol, Introspection>>,
-    result: &EvalResult,
+    installed: &[FQSymbol],
     src: &str,
     turn_start: u32,
 ) {
-    let EvalResult::Definitions { symbols, .. } = result else {
-        return;
-    };
     if let Some(m) = introspection {
-        for symbol in symbols {
-            let fq = FQSymbol {
-                module: symbol.module.clone(),
-                symbol: symbol.symbol.clone(),
+        for symbol in installed {
+            let Some(mut record) = m.get_mut(symbol) else {
+                continue;
             };
-            let mut record = m.entry(fq).or_default();
             let own = record
                 .sexp
                 .as_ref()
                 .and_then(|form| entry_text(form, src, turn_start));
-            record.source = Some(own.unwrap_or_else(|| src.to_string()));
+            record.source = own;
         }
     }
 }
@@ -171,21 +176,28 @@ impl CompilerSession {
         result.map_err(|e| self.reset_failed_load(held, CranelispError::from(e)))
     }
 
-    /// Reset what a failed load left `Failed` — every `Failed` module outside
-    /// `held` — and purge each reset table that never compiled
-    /// (`design/int/repl-lifecycle.md` §1.3.1, A failed load's record, steps 1
-    /// and 4). A dependency can fail before the wait, when its file cannot be
+    /// Wait until no load is in flight, then reset what a failed load left
+    /// `Failed` — every `Failed` module outside `held` — and purge each reset
+    /// table that never compiled (`design/int/repl-lifecycle.md` §1.3.1, A
+    /// failed load's record, steps 1 and 4). The load can fail while other
+    /// workers still compile what it reached: their passes end before anything
+    /// is removed, and what they registered is there for the caller to discard
+    /// (`design/int/s130-src-defects.md` §40). `error`, the first failure,
+    /// stays the one that is shown. A dependency can fail before the wait, when its file cannot be
     /// read or parsed, so every failed load runs this, not only a failed wait.
     pub(crate) fn reset_failed_load(
         &self,
         held: &BTreeSet<ModuleFullPath>,
         error: CranelispError,
     ) -> FailedLoad {
-        let reset = self.shared.scheduler.reset_failed_modules(held);
-        let error = match self.purge_never_compiled(&reset, None) {
-            Ok(()) => error,
-            Err(purge_error) => purge_error,
-        };
+        #[cfg(test)]
+        crate::session_v4::nice_worker::hooks::reach(
+            &crate::session_v4::nice_worker::hooks::FAILED_LOAD_WAITS,
+            &self.current_module_path(),
+        );
+        self.shared.scheduler.wait_no_load_in_flight();
+        let (reset, dropped) = self.reset_failed(held, None);
+        let error = dropped.err().unwrap_or(error);
         FailedLoad { error, reset }
     }
 
@@ -199,9 +211,10 @@ impl CompilerSession {
         loaded_before: &std::collections::HashSet<ModuleFullPath>,
         error: CranelispError,
     ) -> CranelispError {
-        let load_failed = !self.shared.scheduler.failed_modules().is_subset(held);
         let failed = self.reset_failed_load(held, error);
-        if load_failed {
+        // Read from what the reset took, so a module that failed only while it
+        // waited counts (`design/int/s130-src-defects.md` §40).
+        if !failed.reset.is_empty() {
             self.discard_turn_loads(loaded_before);
         }
         failed.into()
@@ -236,21 +249,208 @@ impl CompilerSession {
     /// path with Additive strategy, and returns the result for display.
     /// On error, the TypeChecker is restored to its pre-input snapshot.
     pub fn eval(&mut self, source: &str) -> Result<Option<EvalResult>, CranelispError> {
-        let answer = self.eval_turn(source);
+        debug_assert_eq!(
+            self.save_error, None,
+            "internal: a save error was not shown after its turn"
+        );
+        // A typed `mod` with a body, or that changes a visibility, is a save at
+        // its place in the turn: the forms before it are entered and saved,
+        // then it, then the rest (§35, Order within a mixed turn).
+        let module = self.current_module_path();
+        match self.split_at_save(&module, source) {
+            Some(parts) => self.eval_parts(parts),
+            None => self.eval_part(source).map_err(Refused::error),
+        }
+    }
+
+    fn split_at_save(&self, module: &ModuleFullPath, text: &str) -> Option<[String; 3]> {
+        let changes = |form: &Sexp| self.visibility_changed_by(form).is_some();
+        crate::inline_mod::split_at_save(module, text, &changes)
+    }
+
+    /// Enter `source`, a turn or a part of one with no form that is a save
+    /// beside other forms.
+    fn eval_part(&mut self, source: &str) -> Result<Option<EvalResult>, Refused> {
+        self.turn_record = crate::session_v4::TurnRecord::default();
+        self.typed_children.clear();
+        // A typed form admitted while locked is a save of its children's
+        // files: the module's table need not be its file's text.
+        let locked = self.is_locked();
+        let typed = SourceText::of_input(source);
+        let saved = self
+            .save_typed_inline_mods(source)
+            .map_err(|error| Refused::Save(typed.located(error)))?;
+        let input = match &saved {
+            Some(text) => SourceText::of_input(text),
+            None => typed,
+        };
+        self.turn_text = std::sync::Arc::clone(&input);
+        // The file's forms the turn may replace are recorded first, so the
+        // form it replaces is known to the save (§22.3, *The superseded form*).
+        self.record_file_forms(&self.current_module_path());
+        let answer = self.eval_turn(&input).map_err(|error| input.located(error));
+        record_defining_turn_source(
+            self.shared.introspection.as_ref(),
+            self.turn_record.installed(),
+            input.as_str(),
+            0,
+        );
         // The turn has published or been refused, and this thread holds no
         // table guard: a rollback deferred during it, or before it, takes
         // its table now (row SH-1; s117 §2.4.1, drain site 3).
         crate::worker::drain_pending_rollbacks(&self.shared);
-        answer
+        // The session decides persistence once, from what the turn installed,
+        // whatever its answer (`design/int/session-persistence.md` §1.1).
+        // A re-entry refused by §9.6.1 writes nothing, and the records the
+        // turn changed are the file's again (§22.4, rule 3).
+        if locked && saved.is_some() {
+            self.declare_typed_children();
+        } else if answer
+            .as_ref()
+            .is_err_and(crate::process_form::is_reentry_refusal)
+        {
+            let module = self.current_module_path();
+            self.refill_file_forms(&module, self.turn_record.installed());
+        } else if self.turn_record.installed_anything() {
+            self.owe_turn();
+        }
+        // What is owed to a file is written after every turn (§32).
+        self.settle_files();
+        // A new child that failed is recorded once its parent's file is
+        // saved (evidence §13.153 PP3).
+        let mut failed = std::mem::take(&mut self.typed_failed_loads);
+        if !failed.is_empty() {
+            let notices = self.stand_failed_load(&mut failed);
+            self.turn_notices.extend(notices);
+        }
+        // After the unit, which may declare the child, and its save.
+        let askers = self.typed_children_askers();
+        if !askers.is_empty() {
+            let notices = self.reload_roots(askers);
+            self.turn_notices.extend(notices);
+        }
+        answer.map_err(Refused::Unit)
     }
 
-    fn eval_turn(&mut self, source: &str) -> Result<Option<EvalResult>, CranelispError> {
+    /// Enter `parts` of one turn in order, as one turn (§35, One turn): each
+    /// part's save error is kept, and the definitions of every part are
+    /// confirmed before the turn's value. A child's file that cannot be written
+    /// refuses its form alone (cell p8). Any other error abandons the rest of
+    /// the turn, whose files are not written (REPL §17.1); from a form that
+    /// locks the session, each later form is named once with the lock's
+    /// refusal (row 6d). Answers the first refusal, else the last value.
+    fn eval_parts(&mut self, parts: [String; 3]) -> Result<Option<EvalResult>, CranelispError> {
+        let module = self.current_module_path();
+        let mut parts: std::collections::VecDeque<String> = parts.into();
+        let mut answer: Result<Option<EvalResult>, CranelispError> = Ok(None);
+        let mut record = crate::session_v4::TurnRecord::default();
+        let (mut warnings, mut save_errors, mut refused) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut ended, mut lock) = (false, None);
+        while let Some(part) = parts.pop_front() {
+            if let Some(pieces) = self.split_at_save(&module, &part) {
+                pieces
+                    .into_iter()
+                    .rev()
+                    .for_each(|piece| parts.push_front(piece));
+                continue;
+            }
+            if part.trim().is_empty() || ended {
+                refused.extend(lock.is_some().then(|| crate::inline_mod::form_names(&part)));
+                continue;
+            }
+            let next = match self.eval_part(&part) {
+                Ok(Some(EvalResult::Definitions { warnings: more, .. })) => {
+                    warnings.extend(more);
+                    None
+                }
+                Ok(result) => result.map(Ok),
+                Err(Refused::Save(error)) => Some(Err(error)),
+                Err(Refused::Unit(error)) => {
+                    ended = true;
+                    Some(Err(error))
+                }
+            };
+            save_errors.extend(self.take_save_error());
+            record.merge(std::mem::take(&mut self.turn_record));
+            match (&mut answer, next) {
+                (_, None) | (Err(_), Some(Err(_))) => {}
+                (Err(_), Some(Ok(mut result))) => result.release_program_result(),
+                (Ok(previous), Some(next)) => {
+                    if let Some(previous) = previous {
+                        previous.release_program_result();
+                    }
+                    answer = next.map(Some);
+                }
+            }
+            if self.is_locked() && lock.is_none() {
+                (ended, lock) = (true, self.session_lock_refusal());
+            }
+        }
+        if let (false, Some(lock)) = (refused.is_empty(), lock) {
+            let names = refused.concat().join(", ");
+            self.turn_notices
+                .push(format!("Not entered: {names}. {lock}"));
+        }
+        self.save_error = (!save_errors.is_empty()).then(|| save_errors.join("\n"));
+        self.turn_record = record;
+        let symbols = self.turn_record.installed().to_vec();
+        match answer {
+            Ok(None) if !symbols.is_empty() => {
+                Ok(Some(EvalResult::Definitions { symbols, warnings }))
+            }
+            answer => answer,
+        }
+    }
+
+    /// A typed inline `mod` is a save of its child's file
+    /// (`design/int/s130-src-defects.md` §35, *A typed form*; Q-0087): each
+    /// child's file at every depth is written with its body, whatever it held,
+    /// and the loaded ones are reloaded with their dependents now. A form that
+    /// changes a child's visibility, with a body or without, is a save of the
+    /// parent's file too, and the child is reloaded whatever its text. Answers
+    /// the turn's text with each body cut out, or `None` when it saves nothing.
+    fn save_typed_inline_mods(&mut self, source: &str) -> Result<Option<String>, CranelispError> {
+        if !source.contains("mod") {
+            return Ok(None);
+        }
+        let module = self.current_module_path();
+        let extracted = match crate::inline_mod::extract_inline(&module, source) {
+            Ok(extracted) => extracted,
+            Err(duplicate) => return Err(duplicate.error(None)),
+        };
+        let change = self.changed_visibility(source)?;
+        if extracted.is_none() && change.is_none() {
+            return Ok(None);
+        }
+        let file = self.backing_file_path_for(&module);
+        let parent = change.as_ref().and_then(|change| change.parent.as_ref());
+        let settled =
+            self.shared
+                .settle_typed_inline_mods(&module, &file, source.to_string(), parent)?;
+        let children = extracted.into_iter().flat_map(|e| e.children);
+        self.typed_children = children.map(|(child, _)| child).collect();
+        let mut roots = settled.loaded;
+        // Before the reload, which compiles the dependents against it.
+        if let Some(change) = change {
+            roots.extend(self.record_visibility(change));
+        }
+        let notices = self.reload_roots(roots);
+        self.turn_notices.extend(notices);
+        Ok(Some(settled.text))
+    }
+
+    fn eval_turn(
+        &mut self,
+        input: &std::sync::Arc<SourceText>,
+    ) -> Result<Option<EvalResult>, CranelispError> {
+        let source = input.as_str();
         let trimmed = source.trim();
         if trimmed.is_empty() || is_comment_only(trimmed) {
             return Ok(None);
         }
 
-        let sexps = cranelisp_frontend::parse(source)?;
+        let read = std::sync::Arc::clone(input).read()?;
+        let sexps = read.forms();
         if sexps.is_empty() {
             return Ok(None);
         }
@@ -276,12 +476,6 @@ impl CompilerSession {
                 i + 1
             };
             let cluster = &sexps[i..cluster_end];
-            // The span used for `/source` capture covers the whole cluster.
-            let cluster_span = {
-                let start = cluster[0].span().start;
-                let end = cluster[cluster.len() - 1].span().end;
-                Span::new(start, end)
-            };
             i = cluster_end;
 
             let outcome = if cluster.len() == 1 {
@@ -291,24 +485,6 @@ impl CompilerSession {
             };
             match outcome {
                 Ok(Some(result)) => {
-                    // Store source text for /source command — extract from
-                    // original input using the cluster's span.
-                    {
-                        let span = cluster_span;
-                        let (src, turn_start) =
-                            if span.start < span.end && (span.end as usize) <= source.len() {
-                                (&source[span.start as usize..span.end as usize], span.start)
-                            } else {
-                                (source.trim(), 0)
-                            };
-                        // D1b: the store is REPL-only; absent in batch.
-                        record_defining_turn_source(
-                            self.shared.introspection.as_ref(),
-                            &result,
-                            src,
-                            turn_start,
-                        );
-                    }
                     all_warnings.extend(result.warnings().iter().cloned());
                     last_result = Some(result);
                 }
@@ -384,7 +560,7 @@ impl CompilerSession {
         if let [sexp] = cluster
             && cranelisp_frontend::is_begin(sexp)
         {
-            let members = crate::process_form::begin_members(&self.current_module_path(), sexp)?;
+            let members = crate::process_form::begin_members(sexp)?;
             if !members.is_empty() {
                 return self.process_begin(members);
             }
@@ -404,13 +580,56 @@ impl CompilerSession {
     /// runs. The answer is the last expression's.
     fn process_begin(&mut self, members: Vec<Sexp>) -> Result<Option<EvalResult>, CranelispError> {
         let mut definitions = crate::session_v4::TurnDefinitions::default();
-        let expansion = self.walk_begin(&members, &mut definitions)?;
-        let refusal = match expansion.refused {
-            Some((crate::process_form::RefusalKind::Cluster, error)) => return Err(error),
-            Some((crate::process_form::RefusalKind::Member, error)) => Some(error),
-            None => None,
+        let expansion = self.walk_begin(&members, &mut definitions);
+        let checkpoints = definitions.take_checkpoints();
+        let expansion = match expansion {
+            Ok(expansion) => expansion,
+            Err(error) => {
+                self.turn_record.absorb(&definitions);
+                return Err(error);
+            }
         };
-        let partition = crate::process_form::partition_expanded(expansion.forms);
+        let mut forms = expansion.forms;
+        // A walk refusal of either rule stands at the end of the kept forms
+        // and takes part in the one stop (§11.2).
+        let walk_stop = expansion
+            .refused
+            .map(|(kind, error)| crate::process_form::BeginStop {
+                position: forms.len(),
+                kind,
+                error,
+            });
+        // One stop, decided before anything non-macro publishes
+        // (`design/int/s130-src-defects.md` §11.2): a refusal found by
+        // preparing is earlier than the walk's.
+        let prepared = self.prepare_begin(&forms)?;
+        // A stop found by preparing discards every load made from its
+        // member's entry on, once what precedes it has committed (§11.8).
+        let discard_to = prepared
+            .as_ref()
+            .and_then(|stop| expansion.entries.at(stop.member_entry(&forms)))
+            .cloned();
+        let refusal =
+            match crate::process_form::BeginStop::first(prepared.into_iter().chain(walk_stop)) {
+                None => None,
+                Some(stop) => {
+                    // Each checkpoint after the stop is withdrawn before
+                    // anything commits or unloads (§11.3, §11.8 step 1).
+                    let failure = self.withdraw_after(stop.position, checkpoints, &mut definitions);
+                    let standing = stop.standing(&forms);
+                    let error = reported_after(&self.turn_text, stop.error, failure);
+                    if stop.kind == crate::process_form::RefusalKind::Cluster {
+                        self.turn_record.absorb(&definitions);
+                        if let Some(reference) = &discard_to {
+                            self.discard_turn_loads(reference);
+                        }
+                        return Err(error);
+                    }
+                    forms.truncate(standing);
+                    Some(error)
+                }
+            };
+        let partition = crate::process_form::partition_expanded(forms);
         let unit = |forms: Vec<crate::scheduler::OriginatedForm>| {
             // Each form carries its own macro-head modules (§2.3 item 2).
             crate::scheduler::SourceContinuation::resumed(
@@ -421,7 +640,31 @@ impl CompilerSession {
                 crate::scheduler::SourceProvenance::Increment,
             )
         };
+        let committed = self.commit_begin(partition, definitions, unit);
+        // The discard runs whatever the commit answered (§11.8).
+        if let Some(reference) = &discard_to {
+            self.discard_turn_loads(reference);
+        }
+        match (refusal, committed) {
+            // The stop's error first, then the prefix's refusal (§11.2).
+            (Some(error), Err(refused)) => {
+                Err(reported_after(&self.turn_text, error, Some(refused)))
+            }
+            (Some(error), Ok(_)) => Err(error),
+            (None, committed) => committed,
+        }
+    }
+
+    /// Commit what stands of a `begin`: its definitions as one cluster, then
+    /// each expression in source order. A refusal ends the commit.
+    fn commit_begin(
+        &mut self,
+        partition: crate::process_form::BeginPartition,
+        definitions: crate::session_v4::TurnDefinitions,
+        unit: impl Fn(Vec<crate::scheduler::OriginatedForm>) -> crate::scheduler::SourceContinuation,
+    ) -> Result<Option<EvalResult>, CranelispError> {
         let mut last = if partition.definitions.is_empty() {
+            self.turn_record.absorb(&definitions);
             let symbols = definitions.published_symbols();
             (!symbols.is_empty()).then_some(EvalResult::Definitions {
                 symbols,
@@ -436,10 +679,64 @@ impl CompilerSession {
                 crate::session_v4::TurnDefinitions::default(),
             )?;
         }
-        match refusal {
-            Some(error) => Err(error),
-            None => Ok(last),
+        Ok(last)
+    }
+
+    /// Prepare a `begin`'s kept `forms` without publishing them: the cluster
+    /// of every definition, then each expression with that cluster, in
+    /// source order. Answers the first refusal, located among `forms`
+    /// (`design/int/s130-src-defects.md` §11.2).
+    fn prepare_begin(
+        &mut self,
+        forms: &[crate::scheduler::OriginatedForm],
+    ) -> Result<Option<crate::process_form::BeginStop>, CranelispError> {
+        use crate::process_form::{BeginStop, RefusalKind};
+        let (definitions, expressions) = crate::process_form::definition_positions(forms);
+        let cluster: Vec<_> = definitions.iter().map(|&at| forms[at].clone()).collect();
+        if !cluster.is_empty()
+            && let Err(error) = self.prepare_unit(cluster.clone())?
+        {
+            let position = crate::process_form::locate_cluster_refusal(forms, &definitions, &error);
+            return Ok(Some(BeginStop {
+                position,
+                kind: RefusalKind::Cluster,
+                error,
+            }));
         }
+        for position in expressions {
+            let mut unit = cluster.clone();
+            unit.push(forms[position].clone());
+            if let Err(error) = self.prepare_unit(unit)? {
+                return Ok(Some(BeginStop {
+                    position,
+                    kind: RefusalKind::Member,
+                    error,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Prepare `forms` as one unit of the turn, publishing nothing: answers
+    /// the unit's refusal.
+    fn prepare_unit(
+        &mut self,
+        forms: Vec<crate::scheduler::OriginatedForm>,
+    ) -> Result<Result<(), CranelispError>, CranelispError> {
+        let pending = crate::scheduler::SourceContinuation::resumed(
+            forms,
+            Vec::new(),
+            None,
+            BTreeSet::new(),
+            crate::scheduler::SourceProvenance::Increment,
+        );
+        let module = self.current_module_path();
+        let parts = self.eval_compiler_parts();
+        on_compile_thread(|| {
+            parts.drive(&module, |ctx| {
+                crate::process_form::prepare_cluster(ctx, &module, &pending)
+            })
+        })
     }
 
     /// A `begin`'s walk (`design/int/s127-module-load-drive.md` §2.3, *The
@@ -453,7 +750,7 @@ impl CompilerSession {
     ) -> Result<ExpandedBegin, CranelispError> {
         let held = self.shared.scheduler.failed_modules();
         let module = self.current_module_path();
-        cranelisp_types::ensure_module_exists(&self.shared.symbol_tables, &module);
+        crate::worker::debug_assert_has_table(&self.shared.symbol_tables, &module);
         let loaded_before = self.loaded_modules();
         let parts = self.eval_compiler_parts();
         let outcome = on_compile_thread(|| {
@@ -493,6 +790,7 @@ impl CompilerSession {
         Ok(ExpandedBegin {
             forms: outcome.forms,
             refused,
+            entries: outcome.entries,
         })
     }
 
@@ -501,8 +799,72 @@ impl CompilerSession {
     /// of the same turn recorded.
     fn process_cluster_unit(
         &mut self,
-        mut pending: crate::scheduler::SourceContinuation,
+        pending: crate::scheduler::SourceContinuation,
         mut turn_definitions: crate::session_v4::TurnDefinitions,
+    ) -> Result<Option<EvalResult>, CranelispError> {
+        let answer = self.process_cluster_unit_recording(pending, &mut turn_definitions);
+        // A unit whose walk completed and whose check refused withdraws each
+        // checkpoint after the refused form (`design/int/s130-src-defects.md`
+        // §11.4), as a `begin` does.
+        let checkpoints = turn_definitions.take_checkpoints();
+        let answer = match (answer, turn_definitions.check_refused_at()) {
+            (Err(error), Some(stop)) => {
+                let failure = self.withdraw_after(stop, checkpoints, &mut turn_definitions);
+                Err(reported_after(&self.turn_text, error, failure))
+            }
+            (answer, _) => answer,
+        };
+        // A refused form leaves the declarations as they were before it (§33).
+        let answer = answer.inspect_err(|_| {
+            crate::process_form::withdraw_refused_children(
+                &self.shared.symbol_tables,
+                &self.current_module_path(),
+                turn_definitions.take_refused_children(),
+            );
+        });
+        // Whatever the unit answered, what it published belongs to the turn.
+        self.turn_record.absorb(&turn_definitions);
+        answer
+    }
+
+    /// Withdraw each of `checkpoints` published after kept position `stop`
+    /// (`design/int/s130-src-defects.md` §11.3), in reverse publication
+    /// order, and drop its row from `definitions`: the turn did not install
+    /// it. Answers a withdrawal that failed.
+    fn withdraw_after(
+        &mut self,
+        stop: usize,
+        checkpoints: Vec<crate::process_form::RecordedCheckpoint>,
+        definitions: &mut crate::session_v4::TurnDefinitions,
+    ) -> Option<CranelispError> {
+        let plan = crate::process_form::withdrawal_plan(checkpoints, stop);
+        if plan.is_empty() {
+            return None;
+        }
+        let module = self.current_module_path();
+        let parts = self.eval_compiler_parts();
+        let outcome = on_compile_thread(|| {
+            parts.drive(&module, |ctx| {
+                crate::process_form::withdraw_checkpoints(ctx, plan)
+            })
+        });
+        match outcome {
+            // Only what was withdrawn leaves the record; a macro whose
+            // withdrawal failed stays installed (§11.3, Principle 26).
+            Ok(outcome) => {
+                for name in &outcome.withdrawn {
+                    definitions.forget(name);
+                }
+                outcome.failure
+            }
+            Err(error) => Some(error),
+        }
+    }
+
+    fn process_cluster_unit_recording(
+        &mut self,
+        mut pending: crate::scheduler::SourceContinuation,
+        turn_definitions: &mut crate::session_v4::TurnDefinitions,
     ) -> Result<Option<EvalResult>, CranelispError> {
         use crate::process_form;
         use crate::worker::ClusterOnce;
@@ -524,6 +886,12 @@ impl CompilerSession {
         // settle the next (`design/int/s127-module-load-drive.md` §2.3): a
         // refusal discards every module registered since the last.
         let mut loaded_before = self.loaded_modules();
+        // A child the turn wrote that its save left failed is declared.
+        for child in &self.typed_children {
+            if self.failed_modules.contains_key(child) {
+                turn_definitions.accept_failed_child(child.clone());
+            }
+        }
 
         for retry in 0..MAX_DEP_RETRIES {
             // 0571 D2: a bare QUALIFIED symbol (`mathx/gcount`) is introspectable
@@ -540,7 +908,7 @@ impl CompilerSession {
 
             let module = self.current_module_path();
 
-            cranelisp_types::ensure_module_exists(&self.shared.symbol_tables, &module);
+            crate::worker::debug_assert_has_table(&self.shared.symbol_tables, &module);
             let parts = self.eval_compiler_parts();
             let result = on_compile_thread(|| {
                 parts.drive(&module, |wctx| {
@@ -550,7 +918,7 @@ impl CompilerSession {
                         &pending,
                         ModuleStrategy::Additive,
                         generation_started,
-                        Some(&mut turn_definitions),
+                        Some(&mut *turn_definitions),
                     )
                 })
             })
@@ -594,14 +962,15 @@ impl CompilerSession {
                         warnings: cluster_warnings,
                         display: None,
                         // 0611 carrier — the eval driver consults these at the
-                        // `__expr` eval-result boundary (class (b)) so a bare
+                        // `(expression)` eval-result boundary (class (b)) so a bare
                         // `(zed)` dies with the §3.11 ambiguity instead of
-                        // leaking the backend `__expr`-has-no-GOT-slot error.
+                        // leaking the backend `(expression)`-has-no-GOT-slot error.
                         unresolved_dispatch: processed.unresolved_dispatch().to_vec(),
+                        undecided_value: processed.undecided_value,
                     };
                     // §3.11.2 / REPL §1.5.1: a bare polymorphic value is a
                     // display-only result. Publication correctly leaves its
-                    // synthetic `__expr` as a slot-less Template; carry the
+                    // synthetic `(expression)` as a slot-less Template; carry the
                     // authored value form and inferred result type to the
                     // formatter instead of pretending that a runtime word was
                     // produced. Keep this deliberately narrow: calls (including
@@ -631,12 +1000,17 @@ impl CompilerSession {
                     // The settle at the turn's dependency wait (§2.3): a
                     // module the wait or an ancestor load left failed refuses
                     // the turn as that input only.
-                    if let Err(failed) = self
+                    if let Err(mut failed) = self
                         .register_dep_for_eval(&dep, &held, DependencyReadiness::Declaration)
                         .and_then(|()| self.settle_loads(&held))
                     {
-                        self.discard_turn_loads(&loaded_before);
-                        return Err(failed.into());
+                        if !self.typed_children.contains(&dep) {
+                            self.discard_turn_loads(&loaded_before);
+                            return Err(failed.into());
+                        }
+                        // A new child the turn wrote fails as its save would.
+                        self.typed_failed_loads.append(&mut failed.reset);
+                        turn_definitions.accept_failed_child(dep.clone());
                     }
                     loaded_before = self.loaded_modules();
                     pending = continuation;
@@ -662,7 +1036,7 @@ impl CompilerSession {
 
     /// Build the non-runtime carrier for the two bare polymorphic value forms
     /// governed by §3.11.2 / REPL §1.5.1. The lifecycle check is authoritative:
-    /// a concrete `__expr` must execute normally, while a template has neither
+    /// a concrete `(expression)` must execute normally, while a template has neither
     /// a GOT slot nor a runtime value to own.
     fn display_only_polymorphic_value(
         &self,
@@ -671,15 +1045,13 @@ impl CompilerSession {
         warnings: Vec<Warning>,
     ) -> Option<EvalResult> {
         match form {
-            Sexp::Symbol(_, _) => {}
+            Sexp::Symbol(_, _, _) => {}
             Sexp::Bracket(items, _) if items.is_empty() => {}
             _ => return None,
         }
 
         let table = self.shared.symbol_tables.get(module)?;
-        let callable = table
-            .get(crate::worker::SYNTHETIC_EXPR_WRAPPER)?
-            .callable()?;
+        let callable = table.get(cranelisp_types::EXPRESSION_WRAPPER)?.callable()?;
         if !matches!(callable.arm.life, cranelisp_types::Life::Template { .. }) {
             return None;
         }
@@ -710,20 +1082,20 @@ impl CompilerSession {
 
         // 0611 class-(b) leg (Principle 19): typecheck records the
         // unresolved-return-poly-dispatch signal but never rejects the synthetic
-        // `__expr` eval wrapper (which may legitimately hold a poly VALUE for
-        // introspection display, §3.11.2). When the REPL must EVALUATE `__expr`
+        // `(expression)` eval wrapper (which may legitimately hold a poly VALUE for
+        // introspection display, §3.11.2). When the REPL must EVALUATE `(expression)`
         // to produce a value and its body carries an unresolved return dispatch
         // (`(zed)`, `:Zeroable (zed)`), that is the §3.11 ambiguity — emit it
-        // here, BEFORE codegen, instead of leaking `__expr entry has no GOT
-        // slot`. Filtered to `__expr`'s own body span (a sibling poly defn in
+        // here, BEFORE codegen, instead of leaking `the compiled expression has no GOT
+        // slot`. Filtered to `(expression)`'s own body span (a sibling poly defn in
         // the same program is legitimate and untouched).
         if !check.unresolved_dispatch.is_empty()
             && let Some(eval_body_span) = program.iter().find_map(|t| match t {
                 // The evaluated top-level expression — a bare `TopLevel::Expr`
-                // OR the synthetic `__expr` wrapper defn (whichever form the
+                // OR the synthetic `(expression)` wrapper defn (whichever form the
                 // upstream peel produced).
                 TopLevel::Expr(e) => Some(e.span()),
-                TopLevel::Defn(d) if d.name.as_ref() == crate::worker::SYNTHETIC_EXPR_WRAPPER => {
+                TopLevel::Defn(d) if d.name.as_ref() == cranelisp_types::EXPRESSION_WRAPPER => {
                     d.variants.first().map(|v| v.body.span())
                 }
                 _ => None,
@@ -746,11 +1118,11 @@ impl CompilerSession {
             // S76 W-Collapse: REPL expression eval flows through the SAME
             // unified `compile_to_module` path as every other defn —
             // `inline_jit_codegen_for_module` (called above) already compiled
-            // the synthetic `__expr` defn into the module's symbol table with
+            // the synthetic `(expression)` defn into the module's symbol table with
             // a populated GOT slot + `Code::Jit` lifecycle owner. We read the
             // GOT address and call it directly; no second hand-rolled JIT.
             // (`pipeline::compile_and_execute_expr` + its trace twin are
-            // deleted.) The `Arc<Jit>` retention lives on the `__expr` entry's
+            // deleted.) The `Arc<Jit>` retention lives on the `(expression)` entry's
             // `Code::Jit`, so the code stays mapped for the duration of the
             // call + the IO trampoline below.
             // The turn runs only once no load is in flight, so no priority
@@ -831,7 +1203,7 @@ impl CompilerSession {
     /// inaccessible member falls through to the same mode-uniform error.
     pub(crate) fn check_bare_symbol_introspection(&self, sexp: &Sexp) -> Option<EvalResult> {
         let name = match sexp {
-            Sexp::Symbol(name, _) => name.as_str(),
+            Sexp::Symbol(name, _, _) => name.as_str(),
             _ => return None,
         };
 
@@ -928,13 +1300,425 @@ fn lists_at_lookup(entry: &Binding<Code>, candidates: usize) -> bool {
 // Unit tests — the Matrix E recording rule at the writer seam (FIXME 0486)
 // ---------------------------------------------------------------------------
 
+/// The stop's `error`, with a withdrawal that failed reported after it
+/// (`design/int/s130-src-defects.md` §11.3, *A restore that fails*).
+/// Both are of the turn whose input is `turn`, so each is fixed against it
+/// before they are joined. The joined error's location states the first's
+/// position, and the text states the second's.
+fn reported_after(
+    turn: &SourceText,
+    error: CranelispError,
+    failure: Option<CranelispError>,
+) -> CranelispError {
+    let Some(failure) = failure else {
+        return error;
+    };
+    let (error, failure) = (turn.located(error), turn.located(failure));
+    CranelispError::ModuleError {
+        message: format!("{}\n{failure}", crate::scheduler::wrapped_message(&error)),
+        location: error.location().clone(),
+    }
+}
+
 #[cfg(test)]
 mod execution_wait_tests;
 
 #[cfg(test)]
+mod undecided_value_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    // design/int/s130-src-defects.md §11.5 item 6 — a prepared unit is dropped
+    // unpublished: the live table is as before, so its definition is
+    // undefined afterwards and the same definition then publishes as new;
+    // a refused unit answers its refusal.
+    #[test]
+    fn a_prepared_unit_publishes_nothing() {
+        use crate::session_v4::{CodegenBehaviour, RunMode, SessionSettings};
+        let root = tempfile::tempdir().unwrap();
+        let mut s = CompilerSession::new(
+            SessionSettings {
+                no_color: true,
+                no_cache: true,
+                codegen_behaviour: CodegenBehaviour::InMemoryAndObject,
+                priority_workers: 1,
+                nice_workers: 0,
+                run_mode: RunMode::Repl,
+            },
+            root.path().to_path_buf(),
+            "user",
+        )
+        .expect("test session bootstrap");
+        s.set_lib_dirs(Vec::new());
+        let unit = |source: &str| {
+            cranelisp_frontend::parse(source)
+                .unwrap()
+                .into_iter()
+                .map(|form| crate::scheduler::OriginatedForm {
+                    authored: form.clone(),
+                    form,
+                    expansion: None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let table = |s: &CompilerSession| {
+            s.shared
+                .symbol_tables
+                .get(&ModuleFullPath::from("user"))
+                .map(|table| format!("{table:?}"))
+        };
+        let before = table(&s);
+        assert!(s.prepare_unit(unit("(defn pz [] 1)")).unwrap().is_ok());
+        assert_eq!(table(&s), before, "preparing changed the live table");
+        assert!(s.eval("(pz)").is_err(), "a prepared definition is live");
+        assert!(
+            s.prepare_unit(unit("(defn bad [] (primitives/add-i64 true 1))"))
+                .unwrap()
+                .is_err()
+        );
+        assert!(matches!(
+            s.eval("(defn pz [] 2)"),
+            Ok(Some(EvalResult::Definitions { .. }))
+        ));
+        s.shutdown();
+    }
     use crate::session_v4::Introspection;
+
+    fn repl_session(root: &std::path::Path) -> CompilerSession {
+        use crate::session_v4::{CodegenBehaviour, RunMode, SessionSettings};
+        let mut s = CompilerSession::new(
+            SessionSettings {
+                no_color: true,
+                no_cache: true,
+                codegen_behaviour: CodegenBehaviour::InMemoryAndObject,
+                priority_workers: 1,
+                nice_workers: 0,
+                run_mode: RunMode::Repl,
+            },
+            root.to_path_buf(),
+            "user",
+        )
+        .expect("test session bootstrap");
+        s.set_lib_dirs(Vec::new());
+        s
+    }
+
+    fn answer(s: &mut CompilerSession, source: &str) -> Option<i64> {
+        match s.eval(source) {
+            Ok(Some(result @ EvalResult::Val { .. })) => Some(result.value()),
+            _ => None,
+        }
+    }
+
+    fn binding_text(s: &CompilerSession, name: &str) -> Option<String> {
+        s.shared
+            .symbol_tables
+            .get(&ModuleFullPath::from("user"))
+            .and_then(|table| table.get(name).map(|binding| format!("{binding:?}")))
+    }
+
+    // design/int/s130-src-defects.md §11.5 item 4 — retiring a macro the turn
+    // published: no binding, written origin or introspection entry at its
+    // name, its slots tombstoned, its owners in the retention pool, and the
+    // turn's row dropped. Every other binding, a `defn` and a macro, is
+    // unchanged and still answers.
+    #[test]
+    fn a_retired_checkpoint_leaves_nothing_at_its_name() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = repl_session(root.path());
+        let user = ModuleFullPath::from("user");
+        let gone = fq("user", "gone");
+        for source in [
+            "(defn other [] 3)",
+            "(defmacro keep [] (macros/SexpInt 1))",
+            "(defmacro gone [] (macros/SexpInt 2))",
+        ] {
+            assert!(s.eval(source).is_ok(), "{source}");
+        }
+        let introspected = |s: &CompilerSession| {
+            s.shared
+                .introspection
+                .as_ref()
+                .is_some_and(|map| map.contains_key(&gone))
+        };
+        let retired = |s: &CompilerSession| {
+            s.shared
+                .symbol_tables
+                .get(&user)
+                .unwrap()
+                .retired_slots()
+                .len()
+        };
+        let retained = |s: &CompilerSession| s.shared.retained_code.lock().unwrap().len();
+        assert!(introspected(&s), "the fixture's macro has an entry");
+        let (keep, other) = (binding_text(&s, "keep"), binding_text(&s, "other"));
+        let (retired_before, retained_before) = (retired(&s), retained(&s));
+        let mut definitions = crate::session_v4::TurnDefinitions::default();
+        definitions.record(crate::session_v4::BuiltIdentity::Keyed(gone.clone()), true);
+        let checkpoint = crate::process_form::RecordedCheckpoint::new(
+            1,
+            gone.clone(),
+            crate::process_form::PriorMacro::Absent,
+        );
+        let failure = s.withdraw_after(0, vec![checkpoint], &mut definitions);
+        assert!(failure.is_none(), "{failure:?}");
+        assert_eq!(binding_text(&s, "gone"), None);
+        assert_eq!(
+            s.shared
+                .symbol_tables
+                .get(&user)
+                .unwrap()
+                .written_origin(&gone.symbol),
+            None
+        );
+        assert!(!introspected(&s), "the introspection entry stays");
+        assert!(retired(&s) > retired_before, "no slot was tombstoned");
+        assert!(retained(&s) > retained_before, "no owner was retained");
+        assert!(definitions.published_symbols().is_empty());
+        assert_eq!(binding_text(&s, "keep"), keep);
+        assert_eq!(binding_text(&s, "other"), other);
+        assert_eq!(answer(&mut s, "(keep)"), Some(1));
+        assert_eq!(answer(&mut s, "(other)"), Some(3));
+        assert_eq!(answer(&mut s, "(gone)"), None);
+        s.shutdown();
+    }
+
+    // design/int/s130-src-defects.md §11.5 item 5 — restoring a redefined
+    // macro: its form, clause count, declaration order and introspection
+    // entry equal the prior's, and it expands as the prior did.
+    #[test]
+    fn a_restored_checkpoint_equals_its_prior() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = repl_session(root.path());
+        let user = ModuleFullPath::from("user");
+        let m = fq("user", "m");
+        assert!(s.eval("(defmacro m [] (macros/SexpInt 1))").is_ok());
+        assert!(s.eval("(defn later [] 4)").is_ok());
+        let state = |s: &CompilerSession| {
+            let table = s.shared.symbol_tables.get(&user).unwrap();
+            let Some(cranelisp_types::Decl::Macro(declaration)) =
+                table.get("m").map(|binding| &binding.declaration)
+            else {
+                panic!("m is not a macro");
+            };
+            (
+                declaration.macro_sexp.format_flat(),
+                declaration.clauses.len(),
+                declaration.seq,
+                s.shared
+                    .introspection
+                    .as_ref()
+                    .and_then(|map| map.get(&m).map(|entry| format!("{:?}", *entry))),
+            )
+        };
+        let before = state(&s);
+        let prior = s
+            .eval_compiler_parts()
+            .drive(&user, |ctx| crate::process_form::PriorMacro::of(ctx, &m));
+        assert!(s.eval("(defmacro m [] (macros/SexpInt 2))").is_ok());
+        assert_ne!(state(&s), before, "the redefinition changed nothing");
+        assert_eq!(answer(&mut s, "(m)"), Some(2));
+        let mut definitions = crate::session_v4::TurnDefinitions::default();
+        let checkpoint = crate::process_form::RecordedCheckpoint::new(1, m.clone(), prior);
+        let failure = s.withdraw_after(0, vec![checkpoint], &mut definitions);
+        assert!(failure.is_none(), "{failure:?}");
+        assert_eq!(state(&s), before);
+        assert_eq!(answer(&mut s, "(m)"), Some(1));
+        s.shutdown();
+    }
+
+    // design/int/s130-src-defects.md §11.2 — a walk's cluster refusal takes
+    // part in the one stop: an expression refused by preparing before it is
+    // the stop, so a checkpoint between them is withdrawn.
+    #[test]
+    fn a_walk_cluster_refusal_yields_to_an_earlier_prepared_stop() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = repl_session(root.path());
+        let error = s
+            .eval(
+                "(begin (primitives/add-i64 true 1) (defmacro m [] (macros/SexpInt 2)) \
+                 (defmacro bad [] (primitives/add-i64 true 1)))",
+            )
+            .err()
+            .expect("the begin stops");
+        assert!(error.to_string().contains("Bool"), "{error}");
+        assert_eq!(answer(&mut s, "(m)"), None, "m follows the stop");
+        s.shutdown();
+    }
+
+    // design/int/s130-src-defects.md §11.2, §11.8 — when the prefix cluster
+    // is refused, the stop's error is reported first and the loads made from
+    // the stopped member on are still discarded.
+    #[test]
+    fn a_refused_prefix_reports_the_stop_first_and_discards_later_loads() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("extra.cl"), "(defn value [] 5)\n").unwrap();
+        let mut s = repl_session(root.path());
+        let extra = ModuleFullPath::from("extra");
+        let error = s
+            .eval(
+                "(begin (defn f [] (g)) (primitives/add-i64 true 1) (defn g [] 1) \
+                 (extra/value))",
+            )
+            .err()
+            .expect("the begin stops");
+        let text = error.to_string();
+        let stop = text.find("Bool").expect("the stop's error is reported");
+        if let Some(prefix) = text.find("undefined") {
+            assert!(stop < prefix, "the stop's error comes first: {text}");
+        }
+        assert!(
+            !s.loaded_modules().contains(&extra),
+            "a module loaded after the stop stays loaded: {text}"
+        );
+        s.shutdown();
+    }
+
+    // spec: repl/spec/05-error-presentation.md §5.1 — two errors of one turn
+    // joined in one report each show their own scalars of the turn's input, once
+    // (`design/int/s130-src-defects.md` §17.3, §17.9 row 3).
+    #[test]
+    fn joined_errors_of_one_turn_each_show_scalars() {
+        let turn = SourceText::of_input("(begin \"é\" (one) (two))");
+        let at = |start, end, message: &str| CranelispError::TypeError {
+            message: message.to_string(),
+            location: ErrorLocation::from_span(Span::new(start, end)),
+        };
+        let joined = reported_after(&turn, at(12, 17, "first"), Some(at(18, 23, "second")));
+        assert_eq!(
+            joined.to_string(),
+            "module error at 11..16: type error: first\ntype error at 17..22: second"
+        );
+    }
+
+    // design/int/s130-src-defects.md §11.3, *A restore that fails* — the new
+    // macro stays, and the turn still records it as installed.
+    #[test]
+    fn a_failed_restore_keeps_the_new_macro_recorded() {
+        let root = tempfile::tempdir().unwrap();
+        let mut s = repl_session(root.path());
+        let m = fq("user", "m");
+        assert!(s.eval("(defmacro m [] (macros/SexpInt 2))").is_ok());
+        let mut definitions = crate::session_v4::TurnDefinitions::default();
+        definitions.record(crate::session_v4::BuiltIdentity::Keyed(m.clone()), true);
+        let prior =
+            crate::process_form::PriorMacro::Bound(Box::new(crate::process_form::BoundMacro {
+                form: cranelisp_frontend::parse("(defmacro m [] (no-such-fn))")
+                    .unwrap()
+                    .remove(0),
+                written_origin: None,
+                seq: 0,
+                introspection: None,
+            }));
+        let checkpoint = crate::process_form::RecordedCheckpoint::new(1, m.clone(), prior);
+        let failure = s.withdraw_after(0, vec![checkpoint], &mut definitions);
+        assert!(failure.is_some(), "the restore compiled");
+        assert_eq!(definitions.published_symbols(), [m]);
+        assert_eq!(answer(&mut s, "(m)"), Some(2));
+        s.shutdown();
+    }
+
+    /// Releases a table holder's guard, and waits for it, when dropped.
+    struct HeldTable {
+        release: Option<std::sync::mpsc::Sender<()>>,
+        holder: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for HeldTable {
+        fn drop(&mut self) {
+            if let Some(release) = self.release.take() {
+                let _ = release.send(());
+            }
+            if let Some(holder) = self.holder.take() {
+                holder.join().unwrap();
+            }
+        }
+    }
+
+    /// Hold `module`'s table, and so its shard, on another thread.
+    fn hold_table(
+        shared: std::sync::Arc<crate::session_v4::SharedState>,
+        module: ModuleFullPath,
+    ) -> HeldTable {
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let guard = shared.symbol_tables.get_mut(&module).unwrap();
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            drop(guard);
+        });
+        held_rx.recv().unwrap();
+        HeldTable {
+            release: Some(release_tx),
+            holder: Some(holder),
+        }
+    }
+
+    // spec: design/int/s117-conformance-recovery.md §2.4.1 (row SH-2, the
+    // begin-stop row); design/int/s130-src-defects.md §11.2 — a `begin`
+    // prepares its definitions and drops that preparation while another
+    // thread holds the trait home's shard; the home is released before the
+    // units are prepared. The `begin` publishes its `impl`, the home holds
+    // one shell for the key, and no refusal is reported.
+    #[test]
+    fn a_begin_restages_an_impl_whose_prepared_rollback_was_parked() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("h.cl"),
+            "(deftrait Size (size [self] primitives/Int))\n",
+        )
+        .unwrap();
+        let mut s = repl_session(root.path());
+        let h = ModuleFullPath::from("h");
+        assert!(s.eval("(import [h [Size]])").is_ok());
+        assert!(s.shared.symbol_tables.contains_key(&h), "h is loaded");
+        let held = with_holder(&s, &h);
+        let answer = s.eval("(begin (deftype B MkB) (impl Size B (defn size [x] 4)) (h/size MkB))");
+        assert!(
+            held.load(std::sync::atomic::Ordering::SeqCst),
+            "the hold ran"
+        );
+        let answer = match answer {
+            Ok(Some(result)) => result.value(),
+            Ok(None) => panic!("the begin answered nothing"),
+            Err(error) => panic!("the begin was refused: {error}"),
+        };
+        assert_eq!(answer, 4);
+        let shells = s
+            .shared
+            .symbol_tables
+            .get(&h)
+            .unwrap()
+            .all_symbols()
+            .filter(|(_, binding)| {
+                matches!(binding.declaration, cranelisp_types::Decl::ImplShell(_))
+            })
+            .count();
+        assert_eq!(shells, 1, "one shell for the key");
+        s.shutdown();
+    }
+
+    /// Arm the one-shot hold of `module`'s table around the next prepared
+    /// generation's drop; the flag records that it ran.
+    fn with_holder(
+        s: &CompilerSession,
+        module: &ModuleFullPath,
+    ) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (shared, module, flag) = (
+            std::sync::Arc::clone(&s.shared),
+            module.clone(),
+            std::sync::Arc::clone(&ran),
+        );
+        *crate::process_form::PREPARED_DROP_HOLD.lock().unwrap() = Some(Box::new(move || {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Box::new(hold_table(shared, module)) as Box<dyn std::any::Any>
+        }));
+        ran
+    }
 
     fn fq(module: &str, name: &str) -> FQSymbol {
         FQSymbol {
@@ -943,63 +1727,34 @@ mod tests {
         }
     }
 
-    fn defining_turn(module: &str, name: &str) -> EvalResult {
-        EvalResult::Definitions {
-            symbols: vec![fq(module, name)],
-            warnings: Vec::new(),
-        }
-    }
-
-    fn lookup_turn(module: &str, name: &str) -> EvalResult {
-        EvalResult::Candidates {
-            symbols: vec![fq(module, name)],
-            warnings: Vec::new(),
-        }
-    }
-
-    fn store_with(fq_key: &FQSymbol, source: &str) -> dashmap::DashMap<FQSymbol, Introspection> {
+    /// A store whose record of `name` holds the form of `text`.
+    fn store_with_form(name: &str, text: &str) -> dashmap::DashMap<FQSymbol, Introspection> {
         let m: dashmap::DashMap<FQSymbol, Introspection> = dashmap::DashMap::new();
-        m.entry(fq_key.clone()).or_default().source = Some(source.to_string());
+        m.entry(fq("user", name)).or_default().sexp =
+            Some(cranelisp_frontend::parse(text).unwrap().remove(0));
         m
     }
 
-    // spec: repl/spec.md §3.6 (FIXME 0486) / design/int/s102-defect-wave.md
-    // §7.3 Matrix E — a GENUINE definition turn records the turn's authored
-    // text: creates the record on first definition, updates it on
-    // redefinition (the load-bearing half §4.2's source-first regeneration
-    // reads).
+    // spec: repl/spec.md §3.6 (FIXME 0486); design/int/s130-src-defects.md
+    // §22.3 — a definition the turn installed records its own text out of the
+    // turn, and a redefinition replaces it.
     #[test]
     fn defining_turn_creates_and_updates_source_record() {
         let solo = fq("user", "solo");
-        let m: dashmap::DashMap<FQSymbol, Introspection> = dashmap::DashMap::new();
-        record_defining_turn_source(
-            Some(&m),
-            &defining_turn("user", "solo"),
+        for text in [
             "(defn solo [x] (mul-i64 x 3))",
-            0,
-        );
-        assert_eq!(
-            m.get(&solo).unwrap().source.as_deref(),
-            Some("(defn solo [x] (mul-i64 x 3))"),
-            "definition turn creates the record"
-        );
-        record_defining_turn_source(
-            Some(&m),
-            &defining_turn("user", "solo"),
-            "(defn solo [x] (mul-i64 x 4))",
-            0,
-        );
-        assert_eq!(
-            m.get(&solo).unwrap().source.as_deref(),
-            Some("(defn solo [x] (mul-i64 x 4))"),
-            "redefinition turn updates the record"
-        );
+            "(defn solo [x]\n  ; why\n  (mul-i64 x 4))",
+        ] {
+            let m = store_with_form("solo", text);
+            record_defining_turn_source(Some(&m), std::slice::from_ref(&solo), text, 0);
+            assert_eq!(m.get(&solo).unwrap().source.as_deref(), Some(text));
+        }
     }
 
     // spec: repl/spec/15-session-persistence.md §15.4 rule 1;
     // design/int/s125-binary-clean.md §4.2 — a `begin` turn's members each keep
     // their own slice of the turn, wherever the turn starts in its input; a
-    // record whose form does not slice out of the turn takes the whole turn.
+    // record whose form does not slice out of the turn keeps no text.
     #[test]
     fn a_begin_turn_records_each_members_own_text() {
         let input = "  (begin (defn f [] 1)  (defn g [] 10))";
@@ -1008,64 +1763,46 @@ mod tests {
         let m: dashmap::DashMap<FQSymbol, Introspection> = dashmap::DashMap::new();
         m.entry(fq("user", "f")).or_default().sexp = Some(members[0].clone());
         m.entry(fq("user", "g")).or_default().sexp = Some(members[1].clone());
-        m.entry(fq("user", "h")).or_default().sexp = Some(
+        let mut h = m.entry(fq("user", "h")).or_default();
+        h.sexp = Some(
             cranelisp_frontend::parse("(defn h [] 3)")
                 .unwrap()
                 .remove(0),
         );
-        let turn = EvalResult::Definitions {
-            symbols: vec![fq("user", "f"), fq("user", "g"), fq("user", "h")],
-            warnings: Vec::new(),
-        };
+        h.source = Some("(defn h [] 3)".to_string());
+        drop(h);
+        let installed = [fq("user", "f"), fq("user", "g"), fq("user", "h")];
         let start = begin.span().start;
         let src = &input[start as usize..];
-        record_defining_turn_source(Some(&m), &turn, src, start);
+        record_defining_turn_source(Some(&m), &installed, src, start);
         let source = |name: &str| m.get(&fq("user", name)).unwrap().source.clone();
         assert_eq!(source("f").as_deref(), Some("(defn f [] 1)"));
         assert_eq!(source("g").as_deref(), Some("(defn g [] 10)"));
-        assert_eq!(source("h").as_deref(), Some(src), "no consistent slice");
+        assert_eq!(source("h"), None, "no consistent slice");
     }
 
     // spec: repl/spec.md §3.6 + §18.4 (FIXME 0486) — Matrix E negative cells:
-    // a bare lookup (a candidate listing, healthy or broken alike) MUST NOT
-    // touch an existing record and MUST NOT create one; an expression turn
-    // (`Val`) never writes.
+    // a turn that installed nothing, a lookup or an expression, touches no
+    // record and creates none; batch mode (no store) is a no-op.
     #[test]
     fn bare_lookup_neg_never_touches_or_creates_source_record() {
         let solo = fq("user", "solo");
-        let m = store_with(&solo, "(defn solo [x] (mul-i64 x 3))");
-        // The corrupting shape: the bare-lookup turn's text is the bare name.
-        record_defining_turn_source(Some(&m), &lookup_turn("user", "solo"), "solo", 0);
+        let m = store_with_form("solo", "(defn solo [x] (mul-i64 x 3))");
+        m.get_mut(&solo).unwrap().source = Some("(defn solo [x] (mul-i64 x 3))".to_string());
+        record_defining_turn_source(Some(&m), &[], "solo", 0);
         assert_eq!(
             m.get(&solo).unwrap().source.as_deref(),
             Some("(defn solo [x] (mul-i64 x 3))"),
             "a lookup turn must NOT overwrite the authored source"
         );
-        // No record → no creation either (e.g. bare lookup of a prelude name
-        // must not seed a bogus record under the resolved primitive's FQ).
-        record_defining_turn_source(
-            Some(&m),
-            &lookup_turn("primitives", "add-i64"),
-            "add-i64",
-            0,
-        );
+        // A symbol with no record gets none.
+        record_defining_turn_source(Some(&m), &[fq("primitives", "add-i64")], "add-i64", 0);
         assert!(
             !m.contains_key(&fq("primitives", "add-i64")),
-            "a lookup turn must NOT create a record"
+            "no record is created"
         );
-        // Expression turns never write.
-        record_defining_turn_source(
-            Some(&m),
-            &EvalResult::Val {
-                result: crate::result_owner::OwnedProgramResult::inert(1, Type::Int),
-                warnings: Vec::new(),
-            },
-            "(solo 2)",
-            0,
-        );
-        assert_eq!(m.len(), 1, "Val results never write");
-        // Batch mode (store absent): a defining result is a silent no-op.
-        record_defining_turn_source(None, &defining_turn("user", "solo"), "(defn solo [x] x)", 0);
+        assert_eq!(m.len(), 1);
+        record_defining_turn_source(None, std::slice::from_ref(&solo), "(defn solo [x] x)", 0);
     }
 
     // -----------------------------------------------------------------------
@@ -1186,7 +1923,11 @@ mod tests {
     fn concrete_nullary_ctor_routes_to_introspection() {
         let s = d2_session();
         install_in_user(&s, "Red", "Color", Vec::new());
-        let out = s.check_bare_symbol_introspection(&Sexp::Symbol("Red".into(), Span::SYNTHETIC));
+        let out = s.check_bare_symbol_introspection(&Sexp::Symbol(
+            "Red".into(),
+            Span::SYNTHETIC,
+            cranelisp_types::ReferenceScope::Enclosing,
+        ));
         match out {
             Some(EvalResult::Candidates { symbols, .. }) => {
                 assert_eq!(
@@ -1209,7 +1950,11 @@ mod tests {
     fn non_concrete_nullary_ctor_falls_through_to_value_path() {
         let s = d2_session();
         install_in_user(&s, "Nada", "Opt", vec![Type::Var(0)]);
-        let out = s.check_bare_symbol_introspection(&Sexp::Symbol("Nada".into(), Span::SYNTHETIC));
+        let out = s.check_bare_symbol_introspection(&Sexp::Symbol(
+            "Nada".into(),
+            Span::SYNTHETIC,
+            cranelisp_types::ReferenceScope::Enclosing,
+        ));
         assert!(
             out.is_none(),
             "non-concrete nullary ctor `Nada` MUST NOT introspect (falls to §1.5.1 \
@@ -1228,8 +1973,12 @@ mod tests {
         let s = d2_session();
         install_in_user(&s, "Nada", "Opt", vec![Type::Var(0)]);
         assert!(
-            s.check_bare_symbol_introspection(&Sexp::Symbol("Nada".into(), Span::SYNTHETIC))
-                .is_none(),
+            s.check_bare_symbol_introspection(&Sexp::Symbol(
+                "Nada".into(),
+                Span::SYNTHETIC,
+                cranelisp_types::ReferenceScope::Enclosing
+            ))
+            .is_none(),
             "sole candidate: the non-concrete nullary ctor still takes the value path"
         );
 
@@ -1245,7 +1994,11 @@ mod tests {
         s.shared.symbol_tables.insert(n, table);
         crate::repl::test_support::expose_import(&s, "Nada", "n", "Nada");
 
-        match s.check_bare_symbol_introspection(&Sexp::Symbol("Nada".into(), Span::SYNTHETIC)) {
+        match s.check_bare_symbol_introspection(&Sexp::Symbol(
+            "Nada".into(),
+            Span::SYNTHETIC,
+            cranelisp_types::ReferenceScope::Enclosing,
+        )) {
             Some(EvalResult::Candidates { symbols, .. }) => assert_eq!(
                 symbols.iter().map(FQSymbol::to_string).collect::<Vec<_>>(),
                 vec!["n/Nada".to_string(), "user/Nada".to_string()],
@@ -1336,6 +2089,7 @@ mod tests {
 struct ExpandedBegin {
     forms: Vec<crate::scheduler::OriginatedForm>,
     refused: Option<(crate::process_form::RefusalKind, CranelispError)>,
+    entries: crate::process_form::FormEntries,
 }
 
 /// Run `work`, a REPL turn's compile walk, on a scoped compile thread of
@@ -1351,6 +2105,10 @@ pub(crate) fn on_compile_thread<R: Send>(
         message: what,
         location: ErrorLocation::from_span(Span::SYNTHETIC),
     };
+    #[cfg(test)]
+    let carried = crate::source_file::hook::Carried::from_here();
+    #[cfg(test)]
+    let work = || carried.over(work);
     std::thread::scope(|scope| {
         crate::session_v4::compile_thread("repl-turn-compile".to_string())
             .spawn_scoped(scope, work)

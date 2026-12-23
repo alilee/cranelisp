@@ -20,6 +20,7 @@ fn builtin_partial_defn(builtin: &str) -> Defn {
             params: vec![],
             body: Expr::Apply {
                 callee: Box::new(Expr::Var {
+                    scope: cranelisp_types::ReferenceScope::Enclosing,
                     name: Symbol::from(builtin),
                     span: Span::new(101, 104),
                     resolved_call: None,

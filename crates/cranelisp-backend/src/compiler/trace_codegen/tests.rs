@@ -384,7 +384,6 @@ fn insert_instance_of_at(
             },
             None,
             vec![],
-            Visibility::Private,
         )
         .expect("install instance fixture");
     installed
@@ -599,9 +598,7 @@ fn discovery_skips_constrained_poly_base_and_overloaded() {
         0,
         CallableOrigin::Plain,
         TemplateBody::Ast(template_variant()),
-        TemplateKind::Constrained(Box::new(cranelisp_types::ConstrainedMeta::new(
-            HashMap::new(),
-        ))),
+        TemplateKind::Constrained,
         vec![],
         Visibility::Public,
     )
@@ -1017,6 +1014,7 @@ fn trace_form_spark_site_emits_the_create_gate() {
     let probe = Symbol::from("trace_spark_probe");
     let call = |at: u32| Expr::Apply {
         callee: Box::new(Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: probe.clone(),
             span: Span::new(at, at + 1),
             resolved_call: None,
@@ -1227,6 +1225,7 @@ fn defn(name: &str, params: &[&str], body: Expr) -> cranelisp_types::Defn {
 fn ident_42() -> Expr {
     Expr::Apply {
         callee: Box::new(Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("ident"),
             span: Span::new(1, 6),
             resolved_call: None,
@@ -1318,6 +1317,7 @@ fn trace_unit_tables(
         "ident",
         &["x"],
         Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from("x"),
             span: Span::SYNTHETIC,
             resolved_call: None,
@@ -1947,6 +1947,7 @@ fn trace_ty() -> Type {
 
 fn var(name: &str, ty: Type) -> Expr {
     Expr::Var {
+        scope: cranelisp_types::ReferenceScope::Enclosing,
         name: Symbol::from(name),
         span: Span::SYNTHETIC,
         resolved_call: None,
@@ -1964,6 +1965,7 @@ fn call(callee: &str, callee_ty: Type, args: Vec<Expr>, span: Span) -> Expr {
     Expr::Apply {
         inferred_type: Some(result.clone()),
         callee: Box::new(Expr::Var {
+            scope: cranelisp_types::ReferenceScope::Enclosing,
             name: Symbol::from(callee),
             span: Span::new(span.start + 1, span.start + 2),
             resolved_call: None,
@@ -2368,7 +2370,7 @@ fn child_runs_a_cache_restored_form() {
 
     let user = ModuleFullPath::from("user");
     let (_, table) = tables.remove(&user).expect("the user table");
-    let got = table.got.clone();
+    let (got_symbol, got) = (table.got_data_symbol(), table.got.clone());
     let ident_slot = table
         .all_symbols()
         .find(|(name, _)| name.as_ref() == "ident")
@@ -2384,7 +2386,7 @@ fn child_runs_a_cache_restored_form() {
     for entry in cranelisp_intrinsics::intrinsics_table() {
         linker.register_symbol(entry.name, entry.ptr);
     }
-    linker.register_symbol("__cranelisp_got_user", got.base_ptr());
+    linker.register_symbol(got_symbol.as_ref(), got.base_ptr());
     let addrs = crate::cache::load_cached_object(&mut linker, &cached).expect("the form restores");
     let target = |name: &str| crate::test_support::binding_target(&user, &Symbol::from(name));
     got.store_slot(ident_slot, addrs[&target("ident")]);

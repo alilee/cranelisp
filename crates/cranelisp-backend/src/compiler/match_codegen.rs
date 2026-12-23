@@ -417,6 +417,7 @@ mod tests {
         let some_span = Span::new(0, 10);
         let expr = Expr::Apply {
             callee: Box::new(Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("Some"),
                 span: Span::new(1, 5),
                 resolved_call: None,
@@ -472,6 +473,7 @@ mod tests {
         let match_span = Span::new(0, 50);
         let scrutinee = Expr::Apply {
             callee: Box::new(Expr::Var {
+                scope: cranelisp_types::ReferenceScope::Enclosing,
                 name: Symbol::from("Some"),
                 span: Span::new(11, 15),
                 resolved_call: None,
@@ -492,11 +494,16 @@ mod tests {
             arms: vec![
                 MatchArm {
                     pattern: Pattern::Constructor {
-                        name: cranelisp_types::SymbolRef::new(None, Symbol::from("Some")),
+                        name: cranelisp_types::SymbolRef::new(
+                            None,
+                            Symbol::from("Some"),
+                            cranelisp_types::ReferenceScope::Enclosing,
+                        ),
                         bindings: vec![Symbol::from("x")],
                         span: Span::new(22, 30),
                     },
                     body: Expr::Var {
+                        scope: cranelisp_types::ReferenceScope::Enclosing,
                         name: Symbol::from("x"),
                         span: Span::new(31, 32),
                         resolved_call: None,
@@ -506,7 +513,11 @@ mod tests {
                 },
                 MatchArm {
                     pattern: Pattern::Constructor {
-                        name: cranelisp_types::SymbolRef::new(None, Symbol::from("None")),
+                        name: cranelisp_types::SymbolRef::new(
+                            None,
+                            Symbol::from("None"),
+                            cranelisp_types::ReferenceScope::Enclosing,
+                        ),
                         bindings: vec![],
                         span: Span::new(34, 40),
                     },

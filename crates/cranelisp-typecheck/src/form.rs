@@ -178,23 +178,19 @@ where
         }
     };
 
-    // Advance `next_id` past any type variable IDs already used in stored
-    // schemes for the current module. Without this, fresh vars allocated by
-    // this `check_forms` call (which constructs a function-local AtomicU32
-    // starting at 0) collide with quantified vars from schemes registered by
-    // a previous `check_forms` call. The collision manifests inside
+    // Advance `next_id` past any type variable IDs already used in the
+    // stored schemes of every module this cluster can read. Without this,
+    // fresh vars allocated by this `check_forms` call (which constructs a
+    // function-local AtomicU32 starting at 0) collide with vars of schemes
+    // registered by a previous `check_forms` call, of this module or one it
+    // imports. The collision manifests inside
     // `instantiate_scheme`: `inst_subst.insert(N, fresh_var())` may bind
     // `Var(N)` to `Var(N)`, and `apply(inst_subst, Var(N))` then recurses
     // forever on `Var(N) → Var(N)`. Pre-S66 the typecheck environment owned
     // a session-spanning AtomicU32 (carried via `TypeCheckEnv` from the
     // session); the S66 facade construction reset it per call, exposing
     // this collision in the cross-call constrained/parametric poly case.
-    {
-        let table = symbol_tables.get(&current_module);
-        if let Some(guard) = table {
-            crate::checker::advance_next_id_past_table(&next_id, &*guard);
-        }
-    }
+    crate::checker::advance_next_id_past_tables(&next_id, symbol_tables);
 
     let mut state = CheckState::new(current_module.clone());
     let mut accumulator = ModuleCheckAccumulator::new();
@@ -222,63 +218,7 @@ where
     // populate `overloads` (only the key set is consulted, via the
     // `contains_key` gate — the `(internal_name, arity)` values are never
     // read downstream of registration).
-    {
-        let table = symbol_tables.get(&current_module);
-        if let Some(guard) = table {
-            for (name, entry) in guard.all_symbols() {
-                if let cranelisp_types::Decl::Overloaded(declaration) = &entry.declaration
-                    && !declaration.arms.is_empty()
-                {
-                    let resolved: Vec<(
-                        Vec<cranelisp_types::Type>,
-                        cranelisp_types::Type,
-                        cranelisp_types::Symbol,
-                    )> = declaration
-                        .arms
-                        .iter()
-                        .filter_map(|arm| {
-                            let cranelisp_types::Type::Fn(params, ret) = &arm.callable.scheme.ty
-                            else {
-                                return None;
-                            };
-                            Some((
-                                params.clone(),
-                                (**ret).clone(),
-                                cranelisp_types::Symbol::from(format!(
-                                    "{}__arm{}",
-                                    name,
-                                    arm.id.ordinal()
-                                )),
-                            ))
-                        })
-                        .collect();
-                    let overload_keys: Vec<(cranelisp_types::Symbol, usize)> = declaration
-                        .arms
-                        .iter()
-                        .filter_map(|arm| {
-                            let cranelisp_types::Type::Fn(params, _) = &arm.callable.scheme.ty
-                            else {
-                                return None;
-                            };
-                            Some((
-                                cranelisp_types::Symbol::from(format!(
-                                    "{}__arm{}",
-                                    name,
-                                    arm.id.ordinal()
-                                )),
-                                params.len(),
-                            ))
-                        })
-                        .collect();
-                    state.overloads.entry(name.clone()).or_insert(overload_keys);
-                    state
-                        .resolved_overloads
-                        .entry(name.clone())
-                        .or_insert(resolved);
-                }
-            }
-        }
-    }
+    env.rehydrate_live_overloads(&mut state);
 
     // Convert the `ParsedEntry` list into the `TopLevel` shapes the existing
     // per-form dispatcher consumes. `Macro` and `Constructor` variants don't
@@ -294,63 +234,90 @@ where
     // rolls the shells back on any `Err`, a gap included.
     let mut frame = crate::traits::ImplShellFrame::default();
     let outcome = (|| -> Result<CheckResult, CheckError> {
-        // Pass 1: register the cluster's declarations and stage every
-        // implementation's shell. The accumulator captures body
-        // signature/scope records for Pass 2.
-        let pending = env
-            .register_cluster(&mut state, &working_program, &mut accumulator, &mut frame)
-            .map_err(|e| lift_error(e, &state))?;
-
-        // Pass 2: bodies in dependency order (spec §3.5.2, condition 54;
-        // `design/typecheck/typecheck.md` §5.4). A helper is checked and
-        // generalised before its users, wherever it is written; a recursive
-        // group is one binding group, generalised together after its last
-        // member; an implementation is a node of the order, checked first in
-        // its group (`program::body_check_groups`). The accumulator carries
-        // Pass 1's exact registered-body records into Pass 2.
-        env.check_cluster_bodies(
+        let result = check_cluster(
+            &env,
             &mut state,
-            &working_program,
-            pending,
             &mut accumulator,
+            &working_program,
             &mut frame,
-        )
-        .map_err(|e| lift_error(e, &state))?;
-
-        // Finalize: run post-passes (Phase 2 generalize, Phase 3 re-resolve,
-        // Pass 2.5 multi-sig overloads, Pass 3 detect constrained, Pass 4 mono,
-        // Pass 5 auto-curry, cross-defn AST annotation refinement). This writes
-        // per-symbol Pass-2 side products onto staging `ModuleEntry::Def` fields
-        // per invariant 3a. The returned `CheckResult` carries diagnostics
-        // (warnings + display info); FIXME 0365 surfaces its `warnings` out of
-        // this function on the `Ok` path (the warning channel) so int can render
-        // them in the REPL. The `display` half is still not part of the contract
-        // and is dropped.
-        //
-        // `ModuleStrategy::Additive` matches the cluster-atomic flow: the
-        // staging table accumulates new entries beside whatever exists in live;
-        // Replace strategy is a session-level concern handled outside
-        // `check_forms`.
-        let result = env
-            .finalize_check_result(
-                &current_module,
-                &mut state,
-                &mut accumulator,
-                &working_program,
-                ModuleStrategy::Additive,
-            )
-            .map_err(|e| lift_error(e, &state))?;
-
+        )?;
+        // A re-entered trait leaves every live inheritor able to inherit its
+        // defaults (traits §3.10): judged once the cluster's helpers and
+        // instances are complete, before the shell frame closes.
+        env.check_live_inheritors(&state, &working_program)?;
         env.record_lookup_dependencies();
         Ok(result)
     })();
     let outcome = env
-        .close_impl_shell_frame(&state, frame, outcome.is_ok())
+        .close_impl_shell_frame(&mut state, frame, outcome.is_ok())
         .map_err(|e| lift_error(e, &state))
         .and(outcome);
     // The one exit: a diagnostic inside an inherited default's copy, error or
     // warning, is reported where the default is written (traits.md §4.2).
     crate::traits::relocate_check_outcome(&state, outcome)
+}
+
+/// One cluster's checking, from registration to the finalised result
+/// (passes 1 and 2 and the finalise passes): the body of [`check_forms`]
+/// between its setup and its one exit. A trial of an inherited default runs
+/// it too (traits §3.10).
+pub(crate) fn check_cluster<C, L>(
+    env: &TypeCheckEnv<'_, C, L>,
+    state: &mut CheckState,
+    accumulator: &mut ModuleCheckAccumulator,
+    working_program: &[TopLevel],
+    frame: &mut crate::traits::ImplShellFrame<C>,
+) -> Result<CheckResult, CheckError>
+where
+    C: CodeStore,
+    L: LinkerStore,
+{
+    // Pass 1: register the cluster's declarations and stage every
+    // implementation's shell. The accumulator captures body
+    // signature/scope records for Pass 2.
+    let pending = env
+        .register_cluster(state, working_program, accumulator, frame)
+        .map_err(|e| lift_error(e, state))?;
+
+    // Pass 2: bodies in dependency order (spec §3.5.2, condition 54;
+    // `design/typecheck/typecheck.md` §5.4). A helper is checked and
+    // generalised before its users, wherever it is written; a recursive
+    // group is one binding group, generalised together after its last
+    // member; an implementation is a node of the order, checked first in
+    // its group (`program::body_check_groups`). The accumulator carries
+    // Pass 1's exact registered-body records into Pass 2.
+    env.check_cluster_bodies(state, working_program, pending, accumulator, frame)
+        .map_err(|e| lift_error(e, state))?;
+
+    // Finalize: run post-passes (Phase 2 generalize, Phase 3 re-resolve,
+    // Pass 2.5 multi-sig overloads, Pass 3 detect constrained, Pass 4 mono,
+    // Pass 5 auto-curry, cross-defn AST annotation refinement). This writes
+    // per-symbol Pass-2 side products onto staging `ModuleEntry::Def` fields
+    // per invariant 3a. The returned `CheckResult` carries diagnostics
+    // (warnings + display info); FIXME 0365 surfaces its `warnings` out of
+    // this function on the `Ok` path (the warning channel) so int can render
+    // them in the REPL. The `display` half is still not part of the contract
+    // and is dropped.
+    //
+    // `ModuleStrategy::Additive` matches the cluster-atomic flow: the
+    // staging table accumulates new entries beside whatever exists in live;
+    // Replace strategy is a session-level concern handled outside
+    // `check_forms`.
+    let result = env
+        .finalize_check_result(
+            &state.current_module.clone(),
+            state,
+            accumulator,
+            working_program,
+            ModuleStrategy::Additive,
+        )
+        .map_err(|e| lift_error(e, state))?;
+
+    // FD1's invariant 1, over every fixture that checks a cluster.
+    #[cfg(test)]
+    env.assert_stored_callees_exist(&state.current_module.clone());
+
+    Ok(result)
 }
 
 /// Re-instantiate concrete template demands when a REPL turn redefines a
@@ -423,18 +390,11 @@ where
         }
     };
 
-    if let Some(table) = symbol_tables.get(&current_module) {
-        crate::checker::advance_next_id_past_table(&next_id, &table);
-    }
-    for demand in &demands {
-        if let Some(owner) = callable_target_owner(&demand.template)
-            && let Some(table) = symbol_tables.get(&owner.module)
-        {
-            crate::checker::advance_next_id_past_table(&next_id, &table);
-        }
-    }
+    crate::checker::advance_next_id_past_tables(&next_id, symbol_tables);
 
+    // The demanding module's families, as its cluster reads them (§3.8.7).
     let mut state = CheckState::new(current_module);
+    env.rehydrate_live_overloads(&mut state);
     let result = env
         .instantiate_demand_roots(&mut state, demands)
         .map_err(|error| lift_error(error, &state))?;
@@ -498,13 +458,11 @@ where
         env.ensure_module_exists(current_module);
     }
 
-    // Advance `next_id` past type-var IDs already used in the module's stored
+    // Advance `next_id` past type-var IDs already used in every module's stored
     // schemes so the fresh vars allocated for this sig's `:a` names cannot
     // collide with quantified vars from registered entries (same hazard
     // `check_forms` guards against).
-    if let Some(guard) = symbol_tables.get(current_module) {
-        crate::checker::advance_next_id_past_table(&next_id, &guard);
-    }
+    crate::checker::advance_next_id_past_tables(&next_id, symbol_tables);
 
     // Build the working env, staging-aware in cluster mode (the same
     // local-`RefCell`-reborrow dance `check_forms` uses).
@@ -544,8 +502,14 @@ where
         std::collections::HashMap::new();
 
     let ty = env
-        .resolve_annotation_type_expr_in_module(expr, &mut var_map, current_module, span)
-        .map_err(|failure| CheckError::from(failure.into_error_outside_gap_loop()))?;
+        .resolve_annotation_type_expr_with_bounds(
+            expr,
+            &mut var_map,
+            current_module,
+            crate::resolve::BoundPolicy::Refused(crate::resolve::RefusedBoundPosition::TypeOnly),
+            span,
+        )
+        .map_err(|failure| map_cranelisp_error(failure.into_error_outside_gap_loop()))?;
     env.record_lookup_dependencies();
     Ok(ty)
 }
@@ -647,21 +611,25 @@ fn parsed_to_top_level(parsed: ParsedEntry) -> Option<TopLevel> {
 /// other variants are wrapped with a synthetic span (the pre-S66 inner
 /// path produces only `TypeError` shapes in practice, but we degrade
 /// gracefully for forward compatibility).
-fn map_cranelisp_error(e: cranelisp_types::CranelispError) -> CheckError {
+pub(crate) fn map_cranelisp_error(e: cranelisp_types::CranelispError) -> CheckError {
     match e {
         cranelisp_types::CranelispError::TypeError { message, location } => {
             CheckError::TypeError { message, location }
         }
-        // A `CodegenError` raised by a Pass (CS-2: GOT-slot exhaustion via
-        // `result::got_exhausted_error`) reaches the `check_forms` boundary here.
-        // Preserve its diagnosed message + location verbatim (I-1) rather than
-        // Debug-dumping the variant through the catch-all below — the exhaustion
-        // must render as its clean self-explanatory message (the module + GOT
-        // capacity it already carries), NOT `typecheck error: CodegenError {…}`.
-        // `CheckError` has no codegen arm (Gap/TypeError only), so it lands on
-        // `TypeError`, whose `Display` is the plain located message.
+        // A `CodegenError` raised by a Pass (a violated symbol-table invariant
+        // through `result::lifecycle_error`) reaches the `check_forms` boundary
+        // here. Preserve its message + location verbatim (I-1) rather than
+        // Debug-dumping the variant through the catch-all below. `CheckError`
+        // has no codegen arm, so it lands on `TypeError`, whose `Display` is
+        // the plain located message.
         cranelisp_types::CranelispError::CodegenError { message, location } => {
             CheckError::TypeError { message, location }
+        }
+        // A full slot table keeps its kind and drops the synthetic location:
+        // the caller locates it from the definition whose mint failed
+        // (typecheck §8.4, row MC-1).
+        cranelisp_types::CranelispError::ModuleCapacity { exhausted, .. } => {
+            CheckError::ModuleCapacity(exhausted)
         }
         // A `ModuleError` raised inside the cluster (the impl-coherence refusal
         // of `stage_trait_impl_shell`, which `stage_trait_impl` locates at the

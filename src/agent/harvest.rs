@@ -221,7 +221,7 @@ impl CompilerSession {
         //    D1 overloaded read-follow), a same-shard recursive read that can
         //    deadlock a queued writer under `--features agent` if the `cur` guard
         //    is still held. Collect-then-render closes the window. Skip internal
-        //    generated entries, the synthetic `__expr` wrapper, and special forms
+        //    generated entries, the synthetic `(expression)` wrapper, and special forms
         //    (the `/list` filter, shared `is_internal_listing_entry`).
         let own: Vec<(String, cranelisp_types::Binding<crate::code::Code>)> =
             if let Some(table) = self.shared.symbol_tables.get(cur) {
@@ -390,7 +390,7 @@ impl CompilerSession {
                     )
                 })
                 // Exclude internal compiler artifacts ($-mangled names + the
-                // synthetic `__expr` wrapper) from the harvested module source.
+                // synthetic `(expression)` wrapper) from the harvested module source.
                 .filter(|(s, entry)| !crate::worker::is_internal_listing_entry(s.as_ref(), entry))
                 .map(|(s, _)| s.as_ref().to_string())
                 .collect();

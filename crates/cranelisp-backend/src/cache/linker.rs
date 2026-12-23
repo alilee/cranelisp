@@ -101,8 +101,9 @@ pub struct Linker {
     /// Cranelift emits a GOT_LOAD_PAGE21+PAGEOFF12 pair for an
     /// `Linkage::Import` data symbol (`__cranelisp_got_{M}`), the relocations
     /// resolve against the slot's address — code does ADRP+LDR off the slot
-    /// to fetch the symbol value. One slot per unique symbol; reused across
-    /// loaded `.o` files. Backed by `got_pool` for lifetime.
+    /// to fetch the symbol value. One slot per symbol that is not bound
+    /// locally, reused across loaded `.o` files; a locally bound symbol's
+    /// slot is its object's own. Backed by `got_pool` for lifetime.
     got_slots: HashMap<String, usize>,
     /// Backing storage for `got_slots` — each entry is an mmap'd page-sized
     /// region holding one or more 8-byte GOT entries. Kept alive so the slot
@@ -138,6 +139,20 @@ struct DataRegion {
     got_ranges: Vec<(usize, usize)>,
 }
 
+/// The symbols one loaded object binds locally, by name. A locally bound
+/// symbol is visible only inside its object, so two objects may each define
+/// one under the same name; each object's are kept here, never in the map
+/// the linker shares.
+#[derive(Debug, Default)]
+pub(crate) struct ObjectSymbols(HashMap<String, usize>);
+
+impl ObjectSymbols {
+    /// The address this object binds `name` to locally.
+    pub(crate) fn get(&self, name: &str) -> Option<*const u8> {
+        self.0.get(name).map(|&addr| addr as *const u8)
+    }
+}
+
 impl Linker {
     /// Create a new linker.
     pub fn new() -> Result<Self, CranelispError> {
@@ -153,9 +168,12 @@ impl Linker {
     }
 
     /// Look up (or allocate) the in-process GOT slot for `target_name` and
-    /// return the slot's address. Initialises the slot with the registered
-    /// symbol's address on first call. Subsequent calls for the same symbol
-    /// return the cached slot address.
+    /// return the slot's address. A new slot is initialised with
+    /// `symbol_addr`; later calls for the same symbol return the same slot.
+    /// A symbol the loading object binds locally takes its slot from
+    /// `local_slots`, that object's own map, since another object may bind
+    /// the same name (compile-to-module §7.1); every other symbol shares one
+    /// slot across the linker.
     ///
     /// Used by `ARM64_RELOC_GOT_LOAD_*` relocation handling: the relocation
     /// patches code to ADRP+LDR the slot address (not the symbol address);
@@ -165,11 +183,24 @@ impl Linker {
         &mut self,
         target_name: &str,
         symbol_addr: usize,
+        local_slots: Option<&mut HashMap<String, usize>>,
     ) -> Result<usize, CranelispError> {
-        if let Some(&addr) = self.got_slots.get(target_name) {
+        let cached = match &local_slots {
+            Some(slots) => slots.get(target_name),
+            None => self.got_slots.get(target_name),
+        };
+        if let Some(&addr) = cached {
             return Ok(addr);
         }
+        let slot_addr = self.allocate_got_slot(symbol_addr)?;
+        local_slots
+            .unwrap_or(&mut self.got_slots)
+            .insert(target_name.to_string(), slot_addr);
+        Ok(slot_addr)
+    }
 
+    /// A fresh 8-byte GOT slot holding `symbol_addr`.
+    fn allocate_got_slot(&mut self, symbol_addr: usize) -> Result<usize, CranelispError> {
         // Allocate a fresh page for slots if the current page is full or none
         // exists. 4096 bytes / 8 bytes per slot = 512 slots per page; far more
         // than the per-process module count.
@@ -197,7 +228,6 @@ impl Linker {
         page[slot_byte_offset..slot_byte_offset + SLOT_SIZE]
             .copy_from_slice(&(symbol_addr as u64).to_le_bytes());
         self.got_pool_used += 1;
-        self.got_slots.insert(target_name.to_string(), slot_addr);
         Ok(slot_addr)
     }
 
@@ -224,14 +254,16 @@ impl Linker {
     }
 
     /// Load an object file: parse sections, copy code to executable memory,
-    /// resolve relocations, and register defined symbols.
+    /// resolve relocations, and register defined symbols. Returns the symbols
+    /// the object binds locally; every other defined text symbol joins the
+    /// map the linker shares.
     ///
     /// `pub(crate)`: the public cache-hit entry is `cache::load_cached_object`.
     pub(crate) fn load_object(
         &mut self,
         module_name: &str,
         bytes: &[u8],
-    ) -> Result<(), CranelispError> {
+    ) -> Result<ObjectSymbols, CranelispError> {
         use object::{Object, ObjectSection, ObjectSymbol, RelocationFlags, SymbolKind};
 
         let obj = object::File::parse(bytes).map_err(|e| CranelispError::CodegenError {
@@ -259,7 +291,7 @@ impl Linker {
         let text_size = text_data.len();
 
         if text_size == 0 {
-            return Ok(());
+            return Ok(ObjectSymbols::default());
         }
 
         // Allocate RW memory, copy code
@@ -298,13 +330,15 @@ impl Linker {
                 let clean_name = canonical_symbol_name(obj_format, name);
                 let offset_in_text = (sym.address() - text_section_addr) as usize;
                 let addr = base_addr + offset_in_text;
-                // Local symbols (.Lfn*) go into a per-object map to avoid
-                // cross-module name collisions.
-                if clean_name.starts_with(".L") {
+                // A locally bound symbol, a reserved target label or an
+                // anonymous `.Lfn*`, goes into this object's own map: another
+                // object may bind the same name (compile-to-module §7.1).
+                if sym.is_local() || clean_name.starts_with(".L") {
                     local_symbols.insert(clean_name.to_string(), addr);
                 } else {
                     self.defined_symbols.insert(clean_name.to_string(), addr);
-
+                }
+                if !clean_name.starts_with(".L") {
                     // FIXME 0099 — emit a `LinkerWrite` GOT event for each
                     // user-defined text symbol resolved from the cached .o.
                     // The slot index is NOT known to the linker (the
@@ -337,10 +371,13 @@ impl Linker {
         // data relocations follow the text symbols' registration.
         self.relocate_data_sections(&obj, first_data_region, &local_symbols)?;
 
-        // Resolve relocations
+        // Resolve relocations. A locally bound target's GOT slot is this
+        // object's, as its address is.
+        let mut local_got_slots: HashMap<String, usize> = HashMap::new();
         for (offset, reloc) in text_section.relocations() {
             let target_name = relocation_target_name(&obj, &reloc)?;
             let raw_target_addr = self.resolve_target(&local_symbols, &target_name)?;
+            let is_local = local_symbols.contains_key(&target_name);
 
             let patch_addr = base_addr + offset as usize;
             let addend = reloc.addend();
@@ -359,7 +396,11 @@ impl Linker {
                     if r_type == macho_arm64::ARM64_RELOC_GOT_LOAD_PAGE21
                         || r_type == macho_arm64::ARM64_RELOC_GOT_LOAD_PAGEOFF12 =>
                 {
-                    self.ensure_got_slot(&target_name, raw_target_addr)?
+                    self.ensure_got_slot(
+                        &target_name,
+                        raw_target_addr,
+                        is_local.then_some(&mut local_got_slots),
+                    )?
                 }
                 // ELF GOT-load relocations (the analogue of the Mach-O arm
                 // above): resolve against an in-process indirection slot so the
@@ -368,7 +409,11 @@ impl Linker {
                     if r_type == elf_aarch64::R_AARCH64_ADR_GOT_PAGE
                         || r_type == elf_aarch64::R_AARCH64_LD64_GOT_LO12_NC =>
                 {
-                    self.ensure_got_slot(&target_name, raw_target_addr)?
+                    self.ensure_got_slot(
+                        &target_name,
+                        raw_target_addr,
+                        is_local.then_some(&mut local_got_slots),
+                    )?
                 }
                 _ => raw_target_addr,
             };
@@ -431,7 +476,7 @@ impl Linker {
             size: text_size,
         });
 
-        Ok(())
+        Ok(ObjectSymbols(local_symbols))
     }
 
     /// Load data sections from an object file and register their symbols.

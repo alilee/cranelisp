@@ -493,7 +493,8 @@ classify them.
 - **The test suite's fixtures are not in the census.** They exercise these
   rules on purpose. The suite run under each built rule is their census.
 - **The use log sees the resolver's seam only.** Candidate reads in
-  `src/expander/qualify.rs`, `crates/cranelisp-typecheck/src/builtins.rs` and
+  the expander's qualification rewrite of that time (removed in S130),
+  `crates/cranelisp-typecheck/src/builtins.rs` and
   `src/process_form/dependency.rs` bypass it. That can only affect the
   usage classes. The two `unused` pairs were also confirmed by reading
   `exemplar/web.cl`.
@@ -1825,7 +1826,10 @@ cells are written now and stay red.
 - **Fixture, shared, with no library:** `Lookup` as declared in §7.1;
   `IntBox` and `StrBox` with impls whose bodies determine `Int` and
   `String`; `(Wrap t)` with an impl whose binding is `t`;
-  `(defn has-zero? [:Lookup s] (contains? 0 s))`.
+  `(defn has-zero? [:Lookup s] (contains? 0 s))`. A bare bound on a trait
+  declared with a parameter is refused since the ruling of 2026-12-16; the
+  fixture is restated in the
+  [S130 delta](s130-evidence-delta.md#139-the-bare-bound-is-refused-q-0014-a-q-0005-a).
 - **Fixture rule for a negative cell:** it first obtains a value through an
   accepted declaration and impl in the same session or file. A negative
   cell that could pass because the declaration itself is refused is not
@@ -6431,7 +6435,9 @@ owed first.**
   the overlap; the module row does.
 - **The rows are in the tree and pass in run 56:**
   `a_rebuild_holds_its_registration_against_the_parents_drive`,
-  `an_edit_whose_regeneration_declines_ends_the_object_wait_unwritten`,
+  `an_edit_whose_save_fails_ends_the_object_wait_unwritten` (renamed in
+  S130 from `an_edit_whose_regeneration_declines_…`, when the save
+  replaced the regeneration),
   `a_restore_published_after_a_re_registration_dispatches_its_source`,
   the two record rows, and the row that panics on a table displaced
   under a closed generation.

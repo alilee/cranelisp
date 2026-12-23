@@ -1,16 +1,12 @@
 //! S97 — the lenient apply-argument spark pre-pass MUST exclude the inline IO
-//! combinators (`bind` / `select` / `race` / `sleep` / `pure`).
+//! combinators (`bind` / `select` / `sleep` / `pure`).
 //!
-//! Pins the seam of the `race`-with-inline-`bind`-lambda-branch lambda-name
-//! collision (`tests/regression.rs::
-//! race_with_inline_bind_lambda_branch_compiles_under_lenient`). `(race a b)`
-//! has two sparkable IO-sub-tree args; without the exclusion the spark pre-pass
-//! wraps each in a Phase-1 thunk, then `compile_race` RECOMPILES the same args
-//! via `compile_vec_lit` (which does not consult `sparked_args`), re-emitting the
-//! inner `(fn …)` at the same source span → two `__lambda_<span>__` declarations
-//! with incompatible signatures (`{1 param}` thunk vs `{2 param}` closure). These
-//! combinators compile their own arguments as IO sub-trees, so they must never
-//! enter the value-sparking pre-pass.
+//! These combinators compile their own arguments as IO sub-trees the trampoline
+//! runs, so they must never enter the value-sparking pre-pass: a sparked
+//! argument wrapped in a Phase-1 thunk and then recompiled by the combinator's
+//! lowering re-emits an inner `(fn …)` at the same span, two
+//! `__lambda_<span>__` declarations with incompatible signatures (the S97
+//! `race`-with-inline-`bind`-lambda collision, when `race` was a combinator).
 
 use super::IoCombinator;
 use cranelisp_types::{ResolvedCall, Symbol};
@@ -29,12 +25,12 @@ fn is_io_combinator_call(resolved_call: Option<&ResolvedCall>) -> bool {
 
 #[test]
 fn io_combinators_are_excluded_from_the_spark_pre_pass() {
-    for name in ["bind", "select", "race", "sleep", "pure"] {
+    for name in ["bind", "select", "sleep", "pure"] {
         assert!(
             is_io_combinator_call(Some(&builtin(name))),
             "`{name}` compiles its own IO-sub-tree args and MUST be excluded from \
-             the lenient apply-argument spark pre-pass (else the race/compile_vec_lit \
-             recompilation collides on the `__lambda_<span>__` symbol)"
+             the lenient apply-argument spark pre-pass (else a recompiled argument \
+             collides on the `__lambda_<span>__` symbol)"
         );
     }
 }
@@ -43,7 +39,8 @@ fn io_combinators_are_excluded_from_the_spark_pre_pass() {
 fn non_combinator_builtins_and_other_calls_are_not_excluded() {
     // An ordinary builtin (a genuine value-arg apply) still goes through the
     // spark pre-pass — the exclusion must be narrow.
-    for name in ["add-i64", "vec-get", "foo", "str-len"] {
+    // `race` is a library definition over `select` (ACT-1112), not a combinator.
+    for name in ["add-i64", "vec-get", "foo", "str-len", "race"] {
         assert!(
             !is_io_combinator_call(Some(&builtin(name))),
             "`{name}` is not an inline IO combinator — it must NOT be excluded"

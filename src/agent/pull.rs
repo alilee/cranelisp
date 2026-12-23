@@ -20,6 +20,7 @@ use std::io::Write;
 use crate::agent::types::{
     AgentRequest, ConsentReader, ModelResponse, ToolCallRequest, ToolCallResult, ToolDef,
 };
+use crate::save::document_edit::DocumentEdit;
 use crate::session_v4::{CommandResult, CompilerSession};
 
 /// The Build write tool (`design/int/agent.md §15.1`, S89 Cluster B). The ONE
@@ -40,11 +41,9 @@ pub(crate) const SUBMIT_TOOL: &str = "submit";
 /// documentation (the Document CONSULTATIVE gate) — distinct wording, same `--yes`
 /// blanket auto-accept (§20.2).
 ///
-/// PERSISTENCE (FIXME 0430, RATIFIED S94 — `session-persistence.md §11.3a`): a
-/// `set-doc` docstring is now durable across restart. `apply_docstring_edit` sets
-/// the live `ModuleEntry::Def.docstring` (authoritative), and the docstring-aware
-/// `save::render_decl_sexp` re-emits it into the §5.12 slot on regen — the same
-/// "regen reads the live field" shape `set-preamble` uses for the module preamble.
+/// Both write the module's file before its table, and change only their own
+/// block of it (`design/int/s130-src-defects.md` §22.2). The table's field is
+/// what a later save writes (`session-persistence.md §11.3a`).
 pub(crate) const SET_PREAMBLE_TOOL: &str = "set-preamble";
 pub(crate) const SET_DOC_TOOL: &str = "set-doc";
 
@@ -125,8 +124,8 @@ pub fn tool_defs() -> Vec<ToolDef> {
     // preamble / a definition docstring) into the source itself.
     defs.push(ToolDef {
         name: SET_PREAMBLE_TOOL.to_string(),
-        description: "Record a module's preamble — durable documentation written \
-                      into the source (consultative-gated write): \
+        description: "Record the current module's preamble — durable documentation \
+                      written into the source (consultative-gated write): \
                       set-preamble <module> <text>"
             .to_string(),
     });
@@ -480,21 +479,15 @@ impl CompilerSession {
         result_id: &str,
         stdout: &mut impl Write,
     ) -> ToolCallResult {
-        match self.process_commands(clean, stdout) {
+        let mut answer = match self.process_commands(clean, stdout) {
             CommandResult::Compile(src) => match self.eval(&src) {
                 Ok(Some(mut result)) => {
-                    let text = self.format_eval_result(&result);
+                    let text = self.format_turn_answer(&result);
                     // Display complete — release the owning result exactly
                     // once (`design/int/result-owner.md` §4.2). The agent's
                     // submit path is a display boundary like the prompt's.
                     result.release_program_result();
                     let _ = writeln!(stdout, "{text}");
-                    // Genuine definitions only (F6) — the P8 mirror of the
-                    // main.rs regen gate: a display-only bare-lookup Def must
-                    // not rewrite the backing file.
-                    if result.is_defining() {
-                        self.regenerate_backing_file();
-                    }
                     // The turn "produced something": a committed submit suppresses
                     // the end-of-turn give-up line (Phase-6, S89), even if an
                     // EARLIER submit this turn gave up.
@@ -546,7 +539,13 @@ impl CompilerSession {
                 command: format!("submit {clean}"),
                 output: "(submitted)".to_string(),
             },
+        };
+        // The user and the model are both told of a save that failed.
+        if let Some(error) = self.take_save_error() {
+            let _ = writeln!(stdout, "{}", crate::style::error_line(&error));
+            answer.output.push_str(&format!("\nError: {error}"));
         }
+        answer
     }
 
     /// The consultative-gated Document write arm (`design/int/agent.md §17.2`,
@@ -560,10 +559,9 @@ impl CompilerSession {
     ///      docstring (set-doc) — always shown, even under `--yes` (§17.15.2a).
     ///   3. **Capture consent**: `--yes` auto-accepts (§20.2, blanket — the same
     ///      once-notice as Build); else the consultative `[y/N]` line-read.
-    ///   4. **On confirm**, apply: `set-preamble` → `save::apply_preamble_edit`
-    ///      (field set) + byte-stable section-0 regen; `set-doc` → set the
-    ///      symbol's live docstring + regen (docstring-aware `render_decl_sexp`
-    ///      persists it, FIXME 0430). **On decline**, write nothing.
+    ///   4. **On confirm**, change that block of the module's file, then the
+    ///      session's table (`save_document_edit`). **On decline**, write
+    ///      nothing.
     fn run_document_edit(
         &mut self,
         call: &ToolCallRequest,
@@ -591,20 +589,28 @@ impl CompilerSession {
                 output: msg,
             };
         }
-        // A document edit regenerates a file, which the session lock and an
+        // A document edit writes a file, which the session lock and an
         // ancestor hold keep as saved, and bypasses turn admission; refuse
         // before asking consent.
-        if let Some(refusal) = self
+        let admitted = match self
             .session_lock_refusal()
             .or_else(|| self.ancestor_held_refusal())
         {
-            let _ = writeln!(stdout, "{refusal}");
-            return ToolCallResult {
-                id: call.id.clone(),
-                command: format!("({tool} refused)"),
-                output: refusal,
-            };
-        }
+            Some(refusal) => Err(refusal),
+            None if is_preamble => self.preamble_target(&target),
+            None => Ok(self.current_module_path()),
+        };
+        let module = match admitted {
+            Ok(module) => module,
+            Err(refusal) => {
+                let _ = writeln!(stdout, "{refusal}");
+                return ToolCallResult {
+                    id: call.id.clone(),
+                    command: format!("({tool} refused)"),
+                    output: refusal,
+                };
+            }
+        };
 
         // (2) Render the EXACT proposed documentation — the canonical `;;` block
         // for a preamble (via the shared `generate_preamble` emitter, §17.2), the
@@ -651,13 +657,11 @@ impl CompilerSession {
             };
         }
 
-        // (4) Confirm — apply the durable, byte-stable edit + regen. A docstring
-        // edit can fail HONESTLY (no such definition / non-persisting target):
-        // surface the error and DO NOT claim "recorded" (the embedded agent would
-        // otherwise believe it persisted a docstring that silently vanished).
+        // (4) Confirm — make the edit in the file and then in the session. `Ok`
+        // follows only a write that succeeded, and is the one way to
+        // "recorded"; a refusal is shown and fed back as it is.
         let outcome = if is_preamble {
-            self.apply_preamble_edit(&target, &text);
-            Ok(())
+            self.apply_preamble_edit(&module, &text)
         } else {
             self.apply_docstring_edit(&target, &text)
         };
@@ -681,145 +685,84 @@ impl CompilerSession {
         }
     }
 
-    /// Apply a Document-mode preamble edit (`design/int/agent.md §17.1`): set the
-    /// module's `module_preamble` field to the stripped prose + regenerate the
-    /// backing file byte-stably (the §8.16.5 section-0 round-trip). The TARGET is
-    /// a module name; it resolves to a full path (the current-module short name,
-    /// or a literal full path). The edit is on the named module's table; regen
-    /// runs against the current module's backing file (the named module is the
-    /// current module in the MVP shape — §17.1).
-    ///
-    /// The edit takes the bracket and records the module as diverged from its
-    /// file before it closes, so no `.meta.json` holds the edit until a
-    /// regeneration writes the file that does (`design/int/int.md` §7.7,
-    /// *Edits of persisted fields take the bracket*).
-    pub(crate) fn apply_preamble_edit(&mut self, module: &str, text: &str) {
-        let module_path = self.resolve_document_module(module);
-        let open = self.shared.scheduler.open_object_generation(&module_path);
-        debug_assert!(
-            self.shared.scheduler.holds(&open),
-            "a preamble edited under a closed generation"
-        );
-        crate::save::apply_preamble_edit(&self.shared.symbol_tables, &open, text);
-        self.shared.cache.record_divergence(&module_path);
-        open.close(&self.shared.scheduler);
-        self.regenerate_backing_file();
-    }
-
-    /// Apply a Document-mode docstring edit (`design/int/agent.md §17.2`, FIXME
-    /// 0430): set the named plain callable's live docstring
-    /// (`set_plain_callable_docstring`) + regenerate. The live field is the
-    /// AUTHORITATIVE docstring (§11.3a); the docstring-aware
-    /// `save::render_decl_sexp` re-emits it into the §5.12 slot on regen so the
-    /// edit survives a session restart (read back by `/doc <symbol>`).
-    ///
-    /// HONESTY GUARDS (`/review` S94; `repl/spec` §17.15.4): only a plain
-    /// function body defined in the current module persists its docstring across
-    /// restart, so this refuses anything else rather than printing a false
-    /// "recorded" — returning `Err(message)`:
-    ///   - face 1, a spelling with no current-module definition (undefined, an
-    ///     import-only candidate, or a qualified `mod/sym` that matches no local
-    ///     spelling) ⇒ `no such definition`;
-    ///   - face 2, a spelling that resolves to a current-module definition that is
-    ///     not a plain function body (an extern, or a constructor — a sum ctor is
-    ///     keyed `Type.Ctor` and reached through its bare-spelling candidate) ⇒
-    ///     refused, because regeneration threads docstrings only for plain
-    ///     function bodies, so the field would show via `/doc` in-session yet
-    ///     VANISH on restart. On any refusal the backing file is NOT regenerated.
-    ///
-    /// A docstring is serialised, so the edit takes the bracket and records
-    /// the module as diverged before it closes; a refused edit restores it
-    /// (`design/int/int.md` §7.7).
-    pub(crate) fn apply_docstring_edit(&mut self, symbol: &str, text: &str) -> Result<(), String> {
-        let module = self.current_module_path();
-        let open = self.shared.scheduler.open_object_generation(&module);
-        debug_assert!(
-            self.shared.scheduler.holds(&open),
-            "a docstring edited under a closed generation"
-        );
-        match self.edit_docstring(&open, symbol, text) {
-            Ok(()) => {
-                self.shared.cache.record_divergence(&module);
-                open.close(&self.shared.scheduler);
-                self.regenerate_backing_file();
-                Ok(())
-            }
-            Err(refusal) => {
-                open.restore(&self.shared.scheduler);
-                Err(refusal)
-            }
-        }
-    }
-
-    /// Set the docstring of the plain callable `symbol` spells in the module
-    /// `open` names, or refuse with the reason.
-    fn edit_docstring(
-        &self,
-        open: &crate::scheduler::OpenGeneration,
-        symbol: &str,
+    /// Record `text` as `module`'s preamble, the prose without comment
+    /// markers, in its file and then in its table
+    /// (`design/int/s130-src-defects.md` §22.2).
+    pub(crate) fn apply_preamble_edit(
+        &mut self,
+        module: &cranelisp_types::ModuleFullPath,
         text: &str,
     ) -> Result<(), String> {
-        let module = open.module().clone();
-        let spelling = cranelisp_types::Symbol::from(symbol);
-        {
-            let Some(mut table) = self.shared.symbol_tables.get_mut(&module) else {
-                return Err(format!("no such definition: {symbol}"));
-            };
-            // The spelling's own binding, else the current-module terminal
-            // candidate it exposes. Candidates homed elsewhere are imports.
-            let sym = if table.get(spelling.as_ref()).is_some() {
-                spelling
-            } else {
-                table
-                    .name_candidates(&spelling)
-                    .into_iter()
-                    .find(|candidate| candidate.source.module == module)
-                    .map(|candidate| candidate.source.symbol)
-                    .ok_or_else(|| format!("no such definition: {symbol}"))?
-            };
-            let Some(binding) = table.get(sym.as_ref()) else {
-                return Err(format!("no such definition: {symbol}"));
-            };
-            let is_plain_body = binding.callable().is_some_and(|callable| {
-                matches!(callable.origin, cranelisp_types::CallableOrigin::Plain)
-                    && matches!(
-                        callable.arm.life,
-                        cranelisp_types::Life::Concrete {
-                            realization: cranelisp_types::Realization::Body { .. },
-                            ..
-                        }
-                    )
-            });
-            if !is_plain_body {
-                return Err(format!(
-                    "cannot record a docstring on '{symbol}': only function \
-                     definitions persist a docstring across restart"
-                ));
-            }
-            table
-                .set_plain_callable_docstring(&sym, text.to_string())
-                .map_err(|error| format!("cannot record docstring on '{symbol}': {error}"))?;
-        }
-        Ok(())
+        self.save_document_edit(module, &DocumentEdit::Preamble(Some(text.to_string())))
+            .map_err(|reason| format!("{module}'s preamble was not recorded: {reason}"))
     }
 
-    /// Resolve a Document-edit module TARGET to a full path. A bare short name
-    /// that equals the current module's short name maps to the current module;
-    /// otherwise it is treated as a literal full path (the harvester reads back
-    /// by the same key, §17.3).
+    /// Record `text` as the docstring of the function `symbol` spells, in the
+    /// current module's file and then in its table
+    /// (`design/int/s130-src-defects.md` §22.2).
     ///
-    /// MVP LIMITATION: only the CURRENT module's preamble persists across restart
-    /// — `regenerate_backing_file` regenerates the current module's backing file
-    /// only, so a preamble written onto a NON-current target table is live this
-    /// session but is not written to disk. A multi-module Document edit is a future
-    /// increment.
-    fn resolve_document_module(&self, module: &str) -> cranelisp_types::ModuleFullPath {
+    /// Only a function the module's file holds keeps its docstring across a
+    /// restart, so any other target is refused (`repl/spec` §17.15.4): a
+    /// spelling with no current-module definition, and one whose definition a
+    /// save does not write as a function, an extern or a constructor. A
+    /// function with no form of its own in the file is refused by the save.
+    pub(crate) fn apply_docstring_edit(&mut self, symbol: &str, text: &str) -> Result<(), String> {
+        let module = self.current_module_path();
+        let edit = DocumentEdit::Docstring {
+            symbol: self.docstring_target(&module, symbol)?,
+            text: text.to_string(),
+        };
+        self.save_document_edit(&module, &edit)
+            .map_err(|reason| format!("{symbol}'s docstring was not recorded: {reason}"))
+    }
+
+    /// The function of `module` that `symbol` spells, or why its docstring
+    /// cannot be recorded.
+    fn docstring_target(
+        &self,
+        module: &cranelisp_types::ModuleFullPath,
+        symbol: &str,
+    ) -> Result<cranelisp_types::Symbol, String> {
+        let spelling = cranelisp_types::Symbol::from(symbol);
+        let missing = || format!("no such definition: {symbol}");
+        let table = self.shared.symbol_tables.get(module).ok_or_else(missing)?;
+        // The spelling's own binding, else the current-module terminal
+        // candidate it exposes. Candidates homed elsewhere are imports.
+        let sym = if table.get(spelling.as_ref()).is_some() {
+            spelling
+        } else {
+            table
+                .name_candidates(&spelling)
+                .into_iter()
+                .find(|candidate| candidate.source.module == *module)
+                .map(|candidate| candidate.source.symbol)
+                .ok_or_else(missing)?
+        };
+        let binding = table.get(sym.as_ref()).ok_or_else(missing)?;
+        if !crate::save::is_written_function(sym.as_ref(), binding) {
+            return Err(format!(
+                "cannot record a docstring on '{symbol}': only function \
+                 definitions persist a docstring across restart"
+            ));
+        }
+        Ok(sym)
+    }
+
+    /// The module a preamble edit of `module` records in, or why it records
+    /// nothing. Only the current module's preamble can be recorded: the edit
+    /// writes the current module's file, so any other would be reported as
+    /// recorded and lost (`repl/spec/17-embedded-agent.md` §17.5.2,
+    /// Current-module target; `sprints/actions/ACT-1147` gives the agent
+    /// `/mod`, the way to reach another module).
+    fn preamble_target(&self, module: &str) -> Result<cranelisp_types::ModuleFullPath, String> {
         let current = self.current_module_path();
         if current.as_ref() == module {
-            current
-        } else {
-            cranelisp_types::ModuleFullPath::from(module)
+            return Ok(current);
         }
+        Err(format!(
+            "cannot record `{module}`'s preamble: only the current module's can be recorded, \
+             and that is `{current}`; enter `{module}` with /mod first"
+        ))
     }
 
     /// The silent pre-flight validator + repair loop (`design/int/agent.md §16.2`,
@@ -993,11 +936,14 @@ impl CompilerSession {
     fn validate_one_form(&self, form: &str) -> Result<(), String> {
         // Parse + macro-expand (the frontend half — a parse/expand failure is an
         // Err here, surfacing "parse OR type" uniformly, §16.1).
-        let sexps = cranelisp_frontend::parse(form).map_err(|e| e.to_string())?;
+        let input = crate::source_text::SourceText::of_input(form);
+        let refused = |error| input.located(error).to_string();
+        let read = std::sync::Arc::clone(&input).read().map_err(refused)?;
+        let sexps = read.forms();
         if sexps.is_empty() {
             return Ok(());
         }
-        let program = crate::worker::build_program_compat(&sexps).map_err(|e| e.to_string())?;
+        let program = crate::worker::build_program_compat(sexps).map_err(refused)?;
         let module = self.current_module_path();
         crate::worker::validate_forms_dry_run(
             &self.shared.symbol_tables,
@@ -1006,7 +952,7 @@ impl CompilerSession {
             &module,
             &program,
         )
-        .map_err(|e| e.to_string())
+        .map_err(refused)
     }
 
     /// Run one repair completion and extract the proposed form from the model's
@@ -1440,6 +1386,72 @@ mod tests {
         );
     }
 
+    // spec: repl/spec/15-session-persistence.md §15.1 — a confirmed submission
+    // whose save fails tells the user and the model, and the definition stays;
+    // one whose save works tells neither (s130-src-defects.md §28, row 4).
+    #[test]
+    fn a_submission_whose_save_fails_tells_the_user_and_the_model() {
+        for fails in [true, false] {
+            let mut s = repl_session();
+            session_with_agent(&mut s, vec![], true);
+            let root = tempfile::tempdir().unwrap();
+            let file = root.path().join("user.cl");
+            let user = cranelisp_types::ModuleFullPath::from("user");
+            crate::worker::ensure_typecheck_product(&s.shared.typecheck_products, &user);
+            s.shared
+                .typecheck_products
+                .get_mut(&user)
+                .unwrap()
+                .file_path = Some(file.clone());
+            if fails {
+                crate::source_file::hook::fail_writes_of("user.cl");
+            }
+            let mut sink: Vec<u8> = Vec::new();
+            let result = s.run_pull(
+                &submit_call("(defn k [] 7)"),
+                &mut sink,
+                &mut ScriptedConsent::new(&[]),
+            );
+            let shown = String::from_utf8(sink).unwrap();
+            let error = format!(
+                "Error: failed to save {}: No space left on device (os error 28); the definition is not \
+                 saved; until saved, a reload from an existing backing file or a restart loses it.",
+                file.display()
+            );
+            let answer = ":(Fn [] primitives/Int) user/k";
+            for told in [&shown, &result.output] {
+                assert!(told.contains(answer), "fails={fails}: {told}");
+                assert_eq!(
+                    told.trim_end().ends_with(&format!("\n{error}")),
+                    fails,
+                    "fails={fails}: {told}"
+                );
+                assert_eq!(told.contains("failed to save"), fails, "{told}");
+            }
+            assert!(s.lookup_with_prelude_fallback("k").is_some());
+            assert_eq!(s.take_save_error(), None);
+            crate::source_file::hook::clear();
+        }
+    }
+
+    // spec: spec/08-modules.md §8.2 — a submitted `mod` that is refused leaves
+    // nothing, so the next submission answers (s130-src-defects.md §33, row 7).
+    #[test]
+    fn a_refused_mod_submission_leaves_the_next_one_to_answer() {
+        let mut s = repl_session();
+        session_with_agent(&mut s, vec![], true);
+        let mut submit = |form: &str| {
+            let mut sink: Vec<u8> = Vec::new();
+            let consent = &mut ScriptedConsent::new(&[]);
+            s.run_pull(&submit_call(form), &mut sink, consent).output
+        };
+        let refused = submit("(mod nofile)");
+        assert!(refused.contains("nofile"), "{refused}");
+        let next = submit("(defn k [] 7)");
+        assert!(next.contains(":(Fn [] primitives/Int) user/k"), "{next}");
+        assert!(!next.contains("nofile"), "{next}");
+    }
+
     // §16.1 — the validator dry-run DISCARDS: a clean form validated does NOT
     // leak into live state (only a real submit binds).
     #[test]
@@ -1749,27 +1761,6 @@ mod tests {
         );
     }
 
-    // §17.2 — a `set-doc` tool-call routes to the Document arm and asks the
-    // docstring-flavoured consultative question (NOT the preamble wording), and
-    // on confirm sets the symbol's live docstring field.
-    /// Install an undocumented plain `defn` named `name` (the docstring-persisting
-    /// kind) into the current module — the shape `set-doc` may durably document
-    /// (§11.3a).
-    fn insert_userfn(s: &CompilerSession, name: &str) {
-        let module = s.current_module_path();
-        let mut table = s
-            .shared
-            .symbol_tables
-            .get_mut(&module)
-            .expect("current module table exists");
-        crate::repl::test_support::install_userfn(
-            &mut table,
-            name,
-            None,
-            cranelisp_types::Visibility::Public,
-        );
-    }
-
     /// The live docstring on callable `name` in `module`, if any.
     fn live_docstring(
         s: &CompilerSession,
@@ -1783,14 +1774,18 @@ mod tests {
             .and_then(|callable| callable.docstring.clone())
     }
 
+    // §17.2 — a `set-doc` tool-call routes to the Document arm and asks the
+    // docstring-flavoured consultative question (NOT the preamble wording), and
+    // on confirm sets the symbol's live docstring field.
     #[test]
     fn set_doc_consultative_gate_sets_docstring() {
         let mut s = repl_session();
         session_with_agent(&mut s, vec![], false);
         let module = s.current_module_path();
-        // A `UserFn` Def — the docstring-persisting kind (the path set-doc may
-        // honestly record; a non-UserFn is now refused, see the +neg test below).
-        insert_userfn(&s, "solve");
+        // A function — the docstring-persisting kind; any other is refused (the
+        // +neg test below).
+        s.eval("(defn solve [:primitives/Int x] x)")
+            .expect("setup: the function is defined");
         let mut sink: Vec<u8> = Vec::new();
         let mut consent = ScriptedConsent::new(&["y"]);
         let call = ToolCallRequest {
@@ -1818,7 +1813,7 @@ mod tests {
     }
 
     // S1 (honesty) — `set-doc` on a symbol absent from the current module must
-    // NOT claim "recorded": `apply_docstring_edit` returns `no such definition`
+    // NOT claim "recorded": `apply_docstring_edit` answers `no such definition`
     // and `run_document_edit` surfaces it instead of a false success. (A qualified
     // `mod/sym` and a re-exported `Import` both land here — neither is a local
     // `Def` key.)
@@ -2092,7 +2087,8 @@ mod tests {
         let mut s = repl_session();
         session_with_agent(&mut s, vec![], false);
         let module = s.current_module_path();
-        insert_userfn(&s, "double");
+        s.eval("(defn double [:primitives/Int x] x)")
+            .expect("setup: the function is defined");
         assert!(
             s.apply_docstring_edit("double", "doubles its argument")
                 .is_ok()

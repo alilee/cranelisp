@@ -1,7 +1,7 @@
 //! `defmacro` parsing and body synthesis — macro-resolver helpers.
 //!
 //! Parses `defmacro` forms from Sexp, extracts name/docstring/clauses,
-//! and synthesizes function Sexps for each clause with argument
+//! and synthesizes a function for each clause, with argument
 //! destructuring via nested match expressions. Also provides shape
 //! recognisers ([`is_defmacro`], [`is_begin`]) and the
 //! [`flatten_begin`] orchestration helper.
@@ -16,7 +16,9 @@
 //! Phase 2 close" plan was withdrawn by S76 W-Macro, which DELETED `expand`
 //! rather than migrating it — the conditioning event never happens.
 
-use cranelisp_types::{CranelispError, ErrorLocation, MacroParam, Sexp, Span, Symbol};
+use cranelisp_types::{CranelispError, Defn, ErrorLocation, MacroParam, Sexp, Span, Symbol};
+
+use std::collections::HashSet;
 
 use crate::synth;
 
@@ -44,7 +46,7 @@ pub use cranelisp_types::{DefmacroInfo, ParsedMacroClause as MacroClause};
 /// list here would mis-route real dispatch, not just tests (Principle 7).
 pub fn is_defmacro(sexp: &Sexp) -> bool {
     if let Sexp::List(children, _) = sexp
-        && let Some(Sexp::Symbol(head, _)) = children.first()
+        && let Some(Sexp::Symbol(head, _, _)) = children.first()
     {
         return matches!(
             crate::ast_builder::classify_head(head),
@@ -64,7 +66,7 @@ pub fn is_defmacro(sexp: &Sexp) -> bool {
 /// `begin` arm cannot drift from `build_form`'s must-be-flattened reject.
 pub fn is_begin(sexp: &Sexp) -> bool {
     if let Sexp::List(children, _) = sexp
-        && let Some(Sexp::Symbol(head, _)) = children.first()
+        && let Some(Sexp::Symbol(head, _, _)) = children.first()
     {
         return matches!(
             crate::ast_builder::classify_head(head),
@@ -123,7 +125,7 @@ fn parse_param_sequence<T>(
 ) -> Result<(Vec<T>, Option<Symbol>), CranelispError> {
     let mut fixed = Vec::new();
     for (i, item) in items.iter().enumerate() {
-        if let Sexp::Symbol(s, span) = item
+        if let Sexp::Symbol(s, span, _) = item
             && let Some(rest_name) = s.strip_prefix('&')
             && !rest_name.is_empty()
         {
@@ -151,7 +153,7 @@ fn parse_param_sequence<T>(
 /// A fixed parameter name, checked as a binder.
 fn parse_param_name(item: &Sexp, not_a_symbol: &str) -> Result<Symbol, CranelispError> {
     match item {
-        Sexp::Symbol(pname, span) => {
+        Sexp::Symbol(pname, span, _) => {
             crate::ast_builder::reject_reserved_binder_name(pname, *span)?;
             crate::ast_builder::reject_qualified_binder_head(pname, *span)?;
             Ok(pname.as_str().into())
@@ -200,15 +202,15 @@ pub fn parse_defmacro(sexp: &Sexp) -> Result<DefmacroInfo, CranelispError> {
     }
 
     // Detect visibility from head form.
-    let is_private = matches!(&children[0], Sexp::Symbol(head, _) if head == "defmacro-");
+    let is_private = matches!(&children[0], Sexp::Symbol(head, _, _) if head == "defmacro-");
 
     // Extract name.
     let name: Symbol = match &children[1] {
-        Sexp::Symbol(n, n_span) => {
+        Sexp::Symbol(n, n_span, _) => {
             crate::ast_builder::reject_reserved_binder_name(n, *n_span)?;
             // A `defmacro`/`defmacro-` head is a binder (spec §5; S4) — reject a
             // qualified spelling.
-            crate::ast_builder::reject_qualified_binder_head(n, *n_span)?;
+            crate::ast_builder::reject_invalid_definition_name(n, *n_span)?;
             n.as_str().into()
         }
         _ => {
@@ -316,104 +318,200 @@ fn parse_single_clause(sexp: &Sexp) -> Result<MacroClause, CranelispError> {
 // Macro clause defn synthesis
 // ---------------------------------------------------------------------------
 
-/// Synthesize a Sexp representing a function definition for a single
-/// macro clause.
+/// The name at the head of every clause's form, replaced on the built function:
+/// a definition's head refuses the clause's own key (spec §1.4.9).
+const MACRO_CLAUSE_HEAD: &str = "macro-clause";
+
+/// A local the synthesised clause binds beside the program's own names. The
+/// number tells apart the locals of one role within a clause.
 ///
-/// Internal-but-exposed (per the crate-root preamble §"Macro-resolver
-/// helpers"): pub at the crate root so `int` can build per-clause `Defn`s
-/// for the backend per Decision 21 without rebuilding the shape-checking
-/// logic outside the frontend. A settled part of the surface (`frontend.md`
-/// §2.2: no "narrow back").
+/// [`ClauseLocals::name`] is the one place these are spelled
+/// (`design/frontend/defmacro-synthesis.md` §2.4).
+#[derive(Debug, Clone, Copy)]
+enum ClauseLocal {
+    /// The first parameter, the list of arguments.
+    Args,
+    /// The second parameter, the identity of the macro call.
+    Call,
+    /// The arguments after a fixed parameter.
+    Tail(usize),
+    /// The argument that a bracket pattern opens.
+    Bracket(usize),
+    /// The items of that bracket.
+    Items(usize),
+    /// The items after a fixed name inside a bracket pattern.
+    InnerTail(usize),
+}
+
+/// The prefix of one clause's locals, `clause<n>-`, with the smallest `n` for
+/// which no symbol of the clause's parameters and body starts so. The locals
+/// then meet no name the clause holds, written or built by a macro, and depend
+/// on the clause's text alone.
+struct ClauseLocals {
+    prefix: String,
+}
+
+impl ClauseLocals {
+    fn for_clause(clause: &MacroClause) -> Self {
+        let mut held = HashSet::new();
+        let mut note = |name: &str| {
+            if name.starts_with("clause") {
+                held.insert(name.to_string());
+            }
+        };
+        for param in &clause.fixed_params {
+            match param {
+                MacroParam::Name(name) => note(name),
+                MacroParam::Bracket { fixed, rest } => {
+                    fixed.iter().chain(rest).for_each(|n| note(n))
+                }
+            }
+        }
+        clause.rest_param.iter().for_each(|n| note(n));
+        note_symbols(&clause.body_sexp, &mut note);
+        let prefix = (0..)
+            .map(|n| format!("clause{n}-"))
+            .find(|prefix| !held.iter().any(|name| name.starts_with(prefix.as_str())))
+            .unwrap_or_default();
+        ClauseLocals { prefix }
+    }
+
+    fn name(&self, local: ClauseLocal) -> String {
+        let prefix = &self.prefix;
+        match local {
+            ClauseLocal::Args => format!("{prefix}args"),
+            ClauseLocal::Call => format!("{prefix}call"),
+            ClauseLocal::Tail(n) => format!("{prefix}tail-{n}"),
+            ClauseLocal::Bracket(n) => format!("{prefix}bracket-{n}"),
+            ClauseLocal::Items(n) => format!("{prefix}items-{n}"),
+            ClauseLocal::InnerTail(n) => format!("{prefix}inner-tail-{n}"),
+        }
+    }
+}
+
+/// Calls `note` with every symbol in `sexp`, quoted data included.
+fn note_symbols(sexp: &Sexp, note: &mut impl FnMut(&str)) {
+    match sexp {
+        Sexp::Symbol(name, _, _) => note(name),
+        Sexp::List(items, _) | Sexp::Bracket(items, _) => {
+            items.iter().for_each(|item| note_symbols(item, note));
+        }
+        Sexp::Annotated {
+            annotation,
+            subject,
+            ..
+        } => {
+            note_symbols(annotation, note);
+            note_symbols(subject, note);
+        }
+        Sexp::Int(..) | Sexp::Float(..) | Sexp::Bool(..) | Sexp::Str(..) | Sexp::Comment(..) => {}
+    }
+}
+
+/// Synthesise the function that runs one clause of a macro, and give it `name`.
 ///
-/// Takes a `&MacroClause` parameter — the type comes from
-/// `cranelisp_types::parsed::MacroClause` (re-exported at crate root for
-/// ergonomics per Principle 15's narrow exception).
+/// The function takes the macro's arguments as a list and the identity of the
+/// macro call, and returns the expansion. Its type is
+/// `(Fn [(macros/SList macros/Sexp) primitives/String] macros/Sexp)`, for every
+/// clause, whether or not the clause holds an `x#`. It owns both arguments.
 ///
-/// # Output shape
+/// `name` is the caller's key for the clause
+/// ([`cranelisp_types::macro_clause_name`]), which no definition written in
+/// source can have.
 ///
-/// The returned Sexp is:
+/// `clause` must hold its body as written, as [`parse_defmacro`] and
+/// [`crate::build_form`] give it. `span` is the `defmacro` form's.
+///
+/// # The identity of a macro call
+///
+/// Each `x#` in the clause gives the name `x__auto_<n>_<identity>`, where `n` is
+/// the template's place in the clause. The caller passes one identity at each
+/// invocation, such that:
+///
+/// - it is not empty, holds only characters that may stand inside a symbol, and
+///   starts with a letter or a digit;
+/// - it never holds `__auto_`, so a name reads back to one stem, one template
+///   and one call;
+/// - it differs between two invocations made for one written form, and between
+///   different written calls;
+/// - it is the same when one written call is expanded again.
+///
+/// # Errors
+///
+/// What the clause's body is refused for, located in the `defmacro` form: a body
+/// that does not build, or an `x#` in a template inside a `fn`.
+pub fn synthesize_macro_clause_defn(
+    name: Symbol,
+    clause: &MacroClause,
+    span: Span,
+) -> Result<Defn, CranelispError> {
+    let lowered = ClauseForm::of(clause, span).lowered()?;
+    let mut defn = crate::ast_builder::build_lowered_defn(&lowered)?;
+    defn.name = name;
+    Ok(defn)
+}
+
+/// The function of one clause, as a form.
+///
 /// ```text
-/// (defn __macro_{name}_clause_{idx} [:(SList Sexp) __args__]
-///   (match __args__
-///     [(macros/SCons param1 __t1__)
-///       (match __t1__
-///         [(macros/SCons param2 __t0__)
+/// (defn- macro-clause
+///   [:(macros/SList macros/Sexp) ARGS :primitives/String CALL]
+///   (match ARGS
+///     [(macros/SCons param1 TAIL1)
+///       (match TAIL1
+///         [(macros/SCons param2 TAIL0)
 ///           :macros/Sexp <body>]
 ///         [_ (macros/SexpInt 0)])]
 ///     [_ (macros/SexpInt 0)]))
 /// ```
 ///
-/// The body is annotated `macros/Sexp` in every clause shape, including a
-/// clause with no parameters (no match chain), so a body of another type is
-/// a type error located at the body.
-///
-/// Type names in annotations are module-qualified (`macros/SList`,
-/// `macros/Sexp`) because Sprint 66 Wave 3a-α tightened typecheck to
-/// current-module-only short-name resolution per Principle 17 — a
-/// synthesized defn that lands in the user's module cannot resolve bare
-/// `SList` without an explicit `(import [macros [...]])` in scope.
-/// Constructor names in match patterns remain module-qualified (the
-/// typechecker resolves them through the module system).
-///
-/// Each match on `SList` includes a wildcard dead arm for exhaustiveness
-/// — the typechecker requires all constructors to be covered but macro
-/// arity is validated before invocation.
-///
-/// For bracket destructure parameters, an additional inner match peels
-/// the `SexpBracket` and destructures its inner `SList`.
-///
-/// # Downstream
-///
-/// The caller (the cluster orchestrator's macro-compilation path) will
-/// process this Sexp through quasiquote expansion, AST building,
-/// typechecking, and compilation. The resulting `Def { kind: UserFn, … }`
-/// lives under the mangled name `{macro-name}$clause-{N}` and is
-/// reachable through the parent `Def { kind: Macro { clauses_meta }, … }`
-/// entry's GOT-dispatch path (see `design/arch/symbol-table-lifecycle.md`).
-pub fn synthesize_macro_clause_defn(
-    name: &str,
-    clause_idx: usize,
-    clause: &MacroClause,
-    span: Span,
-) -> Sexp {
-    let fn_name = format!("__macro_{name}_clause_{clause_idx}");
-    let args_name = "__args__";
+/// - `ARGS`, `CALL` and `TAILn` are the clause's own locals ([`ClauseLocals`]).
+/// - Names of types and constructors are qualified, because the function lands in
+///   the user's module, which need not import `macros` (Principle 17).
+/// - The wildcard arms never run, since arity is checked before invocation; the
+///   type checker requires them.
+pub(crate) struct ClauseForm {
+    pub(crate) form: Sexp,
+    /// The parameter that holds the identity of the call.
+    call: String,
+}
 
-    let body = build_macro_param_chain(
-        args_name,
-        &clause.fixed_params,
-        &clause.rest_param,
-        constrain_to_sexp(&clause.body_sexp),
-    );
+impl ClauseForm {
+    pub(crate) fn of(clause: &MacroClause, span: Span) -> ClauseForm {
+        let locals = ClauseLocals::for_clause(clause);
+        let args = locals.name(ClauseLocal::Args);
+        let call = locals.name(ClauseLocal::Call);
+        let body = build_macro_param_chain(
+            &locals,
+            &args,
+            &clause.fixed_params,
+            &clause.rest_param,
+            constrain_to_sexp(&clause.body_sexp),
+        );
+        let args_type = synth::list(vec![
+            synth::reference("macros", "SList"),
+            synth::reference("macros", "Sexp"),
+        ]);
+        let params = synth::bracket(vec![
+            synth::annotated(args_type, synth::sym(&args)),
+            synth::annotated(synth::reference("primitives", "String"), synth::sym(&call)),
+        ]);
+        let form = Sexp::List(
+            vec![
+                synth::sym("defn-"),
+                synth::sym(MACRO_CLAUSE_HEAD),
+                params,
+                body,
+            ],
+            span,
+        );
+        ClauseForm { form, call }
+    }
 
-    // Build: (defn __macro_name_clause_N [: (macros/SList macros/Sexp) __args__] <body>)
-    // Synthetic trees bypass the reader's annotation fold, so construct the
-    // same structural `Annotated` node that parsed `: type name` source yields.
-    //
-    // Type names must be FQ (`macros/SList`, `macros/Sexp`). Sprint 66 Wave 3a-α
-    // tightened typecheck to current-module-only short-name resolution per
-    // Principle 17 — a synthesized defn that lands in the user's module cannot
-    // resolve bare `SList` without an explicit `(import [macros [...]])` in scope.
-    // Emitting the FQ form lets the resolver bypass short-name lookup entirely.
-    // (Pre-Wave-3a-α this code emitted unqualified `SList`/`Sexp`; the typechecker's
-    // known_types registry used to be flat, but is no longer.)
-    let type_expr = synth::list(vec![synth::sym("macros/SList"), synth::sym("macros/Sexp")]);
-
-    let param_bracket = synth::bracket(vec![synth::annotated(type_expr, synth::sym(args_name))]);
-
-    // Outer list span carries the user-source span of the originating
-    // clause — the underscore in the parameter was a "not yet wired"
-    // marker; the value now feeds the synthesised defn so downstream
-    // errors trace back to the source clause.
-    Sexp::List(
-        vec![
-            synth::sym("defn-"),
-            synth::sym(&fn_name),
-            param_bracket,
-            body,
-        ],
-        span,
-    )
+    /// The form with its templates lowered.
+    pub(crate) fn lowered(&self) -> Result<Sexp, CranelispError> {
+        crate::quasiquote::expand_clause(&self.form, &self.call)
+    }
 }
 
 /// `:macros/Sexp <body>`, carrying the body's own source span.
@@ -425,7 +523,7 @@ pub fn synthesize_macro_clause_defn(
 /// spans and agree with it.
 fn constrain_to_sexp(body: &Sexp) -> Sexp {
     Sexp::Annotated {
-        annotation: Box::new(synth::sym("macros/Sexp")),
+        annotation: Box::new(synth::reference("macros", "Sexp")),
         subject: Box::new(body.clone()),
         span: body.span(),
     }
@@ -440,6 +538,7 @@ fn constrain_to_sexp(body: &Sexp) -> Sexp {
 /// Each fixed param peels one `(macros/SCons param tail)` from the list.
 /// A rest param binds the remaining tail directly.
 fn build_macro_param_chain(
+    locals: &ClauseLocals,
     scrutinee_name: &str,
     params: &[MacroParam],
     rest_param: &Option<Symbol>,
@@ -458,27 +557,27 @@ fn build_macro_param_chain(
 
     match param {
         MacroParam::Name(pname) => {
-            let tail_binding = compute_tail_binding(is_last, rest_param, params.len());
+            let tail_binding = compute_tail_binding(locals, is_last, rest_param, params.len());
             let inner = if is_last && rest_param.is_some() {
                 body
             } else {
-                build_macro_param_chain(&tail_binding, &params[1..], rest_param, body)
+                build_macro_param_chain(locals, &tail_binding, &params[1..], rest_param, body)
             };
             make_scons_match(scrutinee_name, pname, &tail_binding, inner)
         }
         MacroParam::Bracket { fixed, rest } => {
-            let tail_binding = compute_tail_binding(is_last, rest_param, params.len());
-            let bracket_temp = format!("__bracket_{}__", params.len());
+            let tail_binding = compute_tail_binding(locals, is_last, rest_param, params.len());
+            let bracket = params.len();
             let continuation = if is_last && rest_param.is_some() {
                 body
             } else {
-                build_macro_param_chain(&tail_binding, &params[1..], rest_param, body)
+                build_macro_param_chain(locals, &tail_binding, &params[1..], rest_param, body)
             };
             let bracket_inner =
-                build_bracket_destructure_sexp(&bracket_temp, fixed, rest, continuation);
+                build_bracket_destructure_sexp(locals, bracket, fixed, rest, continuation);
             make_scons_match(
                 scrutinee_name,
-                &bracket_temp.as_str().into(),
+                &locals.name(ClauseLocal::Bracket(bracket)).into(),
                 &tail_binding,
                 bracket_inner,
             )
@@ -487,14 +586,19 @@ fn build_macro_param_chain(
 }
 
 /// Compute the tail binding name for a param chain step.
-fn compute_tail_binding(is_last: bool, rest_param: &Option<Symbol>, remaining: usize) -> String {
+fn compute_tail_binding(
+    locals: &ClauseLocals,
+    is_last: bool,
+    rest_param: &Option<Symbol>,
+    remaining: usize,
+) -> String {
     if is_last {
         if let Some(rest_name) = rest_param {
             return rest_name.to_string();
         }
-        format!("__t{}__", 0)
+        locals.name(ClauseLocal::Tail(0))
     } else {
-        format!("__t{}__", remaining - 1)
+        locals.name(ClauseLocal::Tail(remaining - 1))
     }
 }
 
@@ -533,7 +637,7 @@ fn make_match_sexp(scrutinee_name: &str, pattern: Sexp, body: Sexp) -> Sexp {
 /// with all pattern-body pairs in a single bracket.
 fn make_match_sexp_exhaustive(scrutinee_name: &str, pattern: Sexp, body: Sexp) -> Sexp {
     // Dead arm body: (macros/SexpInt 0)
-    let dead_body = synth::list(vec![synth::sym("macros/SexpInt"), synth::int(0)]);
+    let dead_body = synth::list(vec![synth::reference("macros", "SexpInt"), synth::int(0)]);
 
     // All arms in a single bracket: [pattern body _ dead_body]
     let arms = synth::bracket(vec![pattern, body, synth::sym("_"), dead_body]);
@@ -550,41 +654,45 @@ fn make_var_pattern(name: &Symbol) -> Sexp {
 ///
 /// Generates:
 /// ```text
-/// (match <scrutinee>
-///   [(macros/SexpBracket __inner__)
-///     (match __inner__
-///       [(macros/SCons x (macros/SCons y __inner_t0__))
-///         <continuation>])])
+/// (match BRACKET
+///   [(macros/SexpBracket ITEMS)
+///     (match ITEMS
+///       [(macros/SCons x INNER-TAIL1)
+///         (match INNER-TAIL1
+///           [(macros/SCons y INNER-TAIL0) <continuation>])])])
 /// ```
 ///
-/// Inner tail bindings use `__inner_t{N}__` prefix to avoid shadowing outer
-/// `__t{N}__` bindings.
+/// The inner tails have a role of their own: with the outer tails' names they
+/// would shadow a tail the chain has still to open.
 fn build_bracket_destructure_sexp(
-    scrutinee_name: &str,
+    locals: &ClauseLocals,
+    bracket: usize,
     fixed: &[Symbol],
     rest: &Option<Symbol>,
     continuation: Sexp,
 ) -> Sexp {
-    let inner_name = format!("{scrutinee_name}_items__");
+    let inner_name = locals.name(ClauseLocal::Items(bracket));
 
     // Build the inner destructuring of the SList.
-    let inner_body = build_inner_slist_chain(&inner_name, fixed, rest, continuation);
+    let inner_body = build_inner_slist_chain(locals, &inner_name, fixed, rest, continuation);
 
-    // Outer match: (match scrutinee [(macros/SexpBracket __inner__) <inner_body>] [_ ...])
+    // Outer match: (match BRACKET [(macros/SexpBracket ITEMS) <inner_body>] [_ ...])
     // Wildcard arm needed for exhaustiveness — Sexp has 7 constructors.
     let bracket_pattern = synth::list(vec![
-        synth::sym("macros/SexpBracket"),
+        synth::reference("macros", "SexpBracket"),
         synth::sym(&inner_name),
     ]);
 
-    make_match_sexp_exhaustive(scrutinee_name, bracket_pattern, inner_body)
+    make_match_sexp_exhaustive(
+        &locals.name(ClauseLocal::Bracket(bracket)),
+        bracket_pattern,
+        inner_body,
+    )
 }
 
 /// Build nested SCons match chain for bracket destructuring inner elements.
-///
-/// Uses `__inner_t{N}__` prefix for tail bindings to avoid collisions with
-/// the outer param chain's `__t{N}__` bindings.
 fn build_inner_slist_chain(
+    locals: &ClauseLocals,
     scrutinee_name: &str,
     fixed: &[Symbol],
     rest: &Option<Symbol>,
@@ -603,16 +711,16 @@ fn build_inner_slist_chain(
         if let Some(rest_name) = rest {
             rest_name.to_string()
         } else {
-            format!("__inner_t{}__", 0)
+            locals.name(ClauseLocal::InnerTail(0))
         }
     } else {
-        format!("__inner_t{}__", fixed.len() - 1)
+        locals.name(ClauseLocal::InnerTail(fixed.len() - 1))
     };
 
     let inner = if is_last && rest.is_some() {
         body
     } else {
-        build_inner_slist_chain(&tail_binding, &fixed[1..], rest, body)
+        build_inner_slist_chain(locals, &tail_binding, &fixed[1..], rest, body)
     };
 
     make_scons_match(scrutinee_name, head, &tail_binding, inner)

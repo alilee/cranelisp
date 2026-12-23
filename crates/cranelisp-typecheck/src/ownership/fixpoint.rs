@@ -36,7 +36,7 @@ use cranelisp_types::{
 
 use crate::checker::{CheckState, TypeCheckEnv};
 
-use super::classify::{CopyClassifier, TerminalKind};
+use super::classify::{CalleeKey, CopyClassifier, TerminalKind};
 use super::confinement::confine;
 use super::transfer::{SiteFacts, TransferEnv, transfer};
 
@@ -124,41 +124,98 @@ struct ClusterEnv<'e, 'a, C: cranelisp_types::CodeStore, L: cranelisp_types::Lin
 impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> TransferEnv
     for ClusterEnv<'_, '_, C, L>
 {
-    fn terminal_kind(&self, name: &Symbol) -> Option<TerminalKind> {
-        if self.members.contains(name) {
-            return Some(TerminalKind::UserFnConcrete);
+    fn terminal_kind(&self, global: &FQSymbol) -> Option<TerminalKind> {
+        match read_global(self.env, &self.current_module, self.members, global) {
+            GlobalRead::Member => Some(TerminalKind::UserFnConcrete),
+            GlobalRead::Entry(entry) => kind_of_entry(&entry),
+            GlobalRead::Absent => None,
         }
-        let (entry, _home) = self
-            .env
-            .resolve_terminal_entry_and_home_scoped(&self.current_module, name.as_ref())?;
-        kind_of_entry(&entry)
     }
 
-    fn summary_of(&self, name: &Symbol) -> Option<(FQSymbol, ModeSummary)> {
-        if let Some(s) = self.working.get(name) {
-            return Some((
-                FQSymbol {
-                    module: self.current_module.clone(),
-                    symbol: name.clone(),
-                },
-                s.clone(),
-            ));
+    fn summary_of(&self, callee: &CalleeKey) -> Option<(FQSymbol, ModeSummary)> {
+        let (identity, read) = match callee {
+            CalleeKey::Global(global) => (
+                global.clone(),
+                read_global(self.env, &self.current_module, self.members, global),
+            ),
+            CalleeKey::Resolved(name) => {
+                read_resolved(self.env, &self.current_module, self.members, name)
+            }
+        };
+        match read {
+            GlobalRead::Member => self
+                .working
+                .get(&identity.symbol)
+                .map(|summary| (identity, summary.clone())),
+            GlobalRead::Entry(entry) => entry
+                .mode_summary()
+                .map(|summary| (identity, summary.clone())),
+            GlobalRead::Absent => None,
         }
-        if self.members.contains(name) {
-            return None;
-        }
-        let (entry, home) = self
-            .env
-            .resolve_terminal_entry_and_home_scoped(&self.current_module, name.as_ref())?;
-        entry.mode_summary().map(|s| {
-            (
-                FQSymbol {
-                    module: home,
-                    symbol: name.clone(),
-                },
-                s.clone(),
-            )
-        })
+    }
+}
+
+/// What a callee identity reads in a cluster (row MH-1b).
+enum GlobalRead<C: cranelisp_types::CodeStore> {
+    /// A member of this cluster's universe: its facts are this compile's
+    /// working ones, never a summary a previous compile persisted (§19.6).
+    Member,
+    /// Any other callable: its own entry.
+    Entry(Box<Binding<C>>),
+    Absent,
+}
+
+/// A global's read: a member when it is in the current module and its symbol
+/// is a member; otherwise its own module's entry. Nothing re-resolves a
+/// spelling, so a global answers the same in every walker.
+fn read_global<C, L>(
+    env: &TypeCheckEnv<'_, C, L>,
+    current_module: &ModuleFullPath,
+    members: &HashSet<Symbol>,
+    global: &FQSymbol,
+) -> GlobalRead<C>
+where
+    C: cranelisp_types::CodeStore,
+    L: cranelisp_types::LinkerStore,
+{
+    if global.module == *current_module && members.contains(&global.symbol) {
+        return GlobalRead::Member;
+    }
+    match env.probe_module_entry_owned(&global.module, global.symbol.as_ref()) {
+        Some(entry) => GlobalRead::Entry(Box::new(entry)),
+        None => GlobalRead::Absent,
+    }
+}
+
+/// A resolution product's key (a mangled instance name, a builtin), read as
+/// before row MH-1b: a member by its key, otherwise its terminal from the
+/// current module. It is never a variable's spelling.
+fn read_resolved<C, L>(
+    env: &TypeCheckEnv<'_, C, L>,
+    current_module: &ModuleFullPath,
+    members: &HashSet<Symbol>,
+    name: &Symbol,
+) -> (FQSymbol, GlobalRead<C>)
+where
+    C: cranelisp_types::CodeStore,
+    L: cranelisp_types::LinkerStore,
+{
+    let member = FQSymbol {
+        module: current_module.clone(),
+        symbol: name.clone(),
+    };
+    if members.contains(name) {
+        return (member, GlobalRead::Member);
+    }
+    match env.resolve_terminal_entry_and_home_scoped(current_module, name.as_ref()) {
+        Some((entry, home)) => (
+            FQSymbol {
+                module: home,
+                symbol: name.clone(),
+            },
+            GlobalRead::Entry(Box::new(entry)),
+        ),
+        None => (member, GlobalRead::Absent),
     }
 }
 
@@ -248,14 +305,13 @@ where
         };
         let Life::Concrete {
             ast: Some(ast_variant),
+            minted_from,
             ..
         } = &callable.arm.life
         else {
             continue;
         };
-        // Pre-flip universe pin: only a STRICT-TYPE-concrete body participates
-        // (see the fn rustdoc above; the probe is the types-side single source).
-        if !cranelisp_types::is_strict_type_concrete(&ast_variant.body) {
+        if !in_universe(&callable.origin, minted_from.as_ref(), &ast_variant.body) {
             continue;
         }
         let (params, residual_params) = param_types(&cv.params, Some(&callable.arm.scheme.ty));
@@ -266,7 +322,29 @@ where
             body: cv.body.clone(),
         });
     }
+    // One order, whatever the table's: the worklist is seeded from it.
+    out.sort_by(|left, right| left.key.cmp(&right.key));
     out
+}
+
+/// Universe membership (ownership inference §1.2; typecheck §12, row R18-1).
+/// A declaration's own synthesised constructor or accessor body — origin
+/// `Ctor` or `Accessor` with no `minted_from` link — is not a member, though
+/// its body is stamped and strictly concrete: admitting it would change every
+/// caller's summary without a ruling. Every other body is decided by
+/// [`cranelisp_types::is_strict_type_concrete`], so an instance of a generic
+/// constructor or accessor is a member exactly as before, and a
+/// lenient-fallback definition stays out.
+pub(super) fn in_universe(
+    origin: &CallableOrigin,
+    minted_from: Option<&cranelisp_types::InstanceLink>,
+    body: &cranelisp_types::Expr,
+) -> bool {
+    let declaration_synthesis = matches!(
+        origin,
+        CallableOrigin::Ctor { .. } | CallableOrigin::Accessor { .. }
+    ) && minted_from.is_none();
+    !declaration_synthesis && cranelisp_types::is_strict_type_concrete(body)
 }
 
 /// Derive `(name, ConcreteType)` per formal from the callable scheme's `Fn`
@@ -397,7 +475,8 @@ where
     let mut walked: HashMap<Symbol, ModeSummary> = HashMap::new();
 
     let mut facts: HashMap<Symbol, SiteFacts> = HashMap::new();
-    let mut deps: HashMap<Symbol, HashSet<FQSymbol>> = HashMap::new();
+    // Ordered, so callers re-enter in one order (traits §7.0.11).
+    let mut deps: std::collections::BTreeMap<Symbol, HashSet<FQSymbol>> = Default::default();
     let mut value_used: HashSet<Symbol> = HashSet::new();
 
     // Worklist — BFS, dedup via an in-queue set.
@@ -428,7 +507,14 @@ where
 
         deps.insert(key.clone(), r.deps.clone());
         facts.insert(key.clone(), r.facts);
-        value_used.extend(r.value_uses);
+        // Publication is module-local: only this module's callables take a
+        // value-use mark.
+        value_used.extend(
+            r.value_uses
+                .into_iter()
+                .filter(|global| global.module == *current_module)
+                .map(|global| global.symbol),
+        );
 
         let changed = working.get(&key) != Some(&r.summary);
         #[cfg(test)]
@@ -560,6 +646,20 @@ where
     }
 }
 
+impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> UniqClusterEnv<'_, '_, C, L> {
+    fn read(&self, callee: &CalleeKey) -> (FQSymbol, GlobalRead<C>) {
+        match callee {
+            CalleeKey::Global(global) => (
+                global.clone(),
+                read_global(self.env, &self.current_module, self.members, global),
+            ),
+            CalleeKey::Resolved(name) => {
+                read_resolved(self.env, &self.current_module, self.members, name)
+            }
+        }
+    }
+}
+
 /// The uniqueness-stratum callee-fact env: converged modes summaries + the
 /// WORKING (mid-fixpoint) `result_unique` map + layout eligibility via
 /// `value_layout`.
@@ -577,44 +677,38 @@ struct UniqClusterEnv<'e, 'a, C: cranelisp_types::CodeStore, L: cranelisp_types:
 impl<C: cranelisp_types::CodeStore, L: cranelisp_types::LinkerStore> super::uniqueness::UniqEnv
     for UniqClusterEnv<'_, '_, C, L>
 {
-    fn terminal_kind(&self, name: &Symbol) -> Option<TerminalKind> {
-        if self.members.contains(name) {
-            return Some(TerminalKind::UserFnConcrete);
+    fn terminal_kind(&self, global: &FQSymbol) -> Option<TerminalKind> {
+        match read_global(self.env, &self.current_module, self.members, global) {
+            GlobalRead::Member => Some(TerminalKind::UserFnConcrete),
+            GlobalRead::Entry(entry) => kind_of_entry(&entry),
+            GlobalRead::Absent => None,
         }
-        let (entry, _home) = self
-            .env
-            .resolve_terminal_entry_and_home_scoped(&self.current_module, name.as_ref())?;
-        kind_of_entry(&entry)
     }
 
-    fn summary_of(&self, name: &Symbol) -> Option<ModeSummary> {
-        if let Some(s) = self.summaries.get(name) {
-            return Some(s.clone());
+    fn summary_of(&self, callee: &CalleeKey) -> Option<ModeSummary> {
+        let (identity, read) = self.read(callee);
+        match read {
+            GlobalRead::Member => self.summaries.get(&identity.symbol).cloned(),
+            GlobalRead::Entry(entry) => entry.mode_summary().cloned(),
+            GlobalRead::Absent => None,
         }
-        if self.members.contains(name) {
-            return None;
-        }
-        let (entry, _home) = self
-            .env
-            .resolve_terminal_entry_and_home_scoped(&self.current_module, name.as_ref())?;
-        entry.mode_summary().cloned()
     }
 
-    fn result_unique_of(&self, name: &Symbol) -> bool {
+    fn result_unique_of(&self, callee: &CalleeKey) -> bool {
         // In-cluster callee: read the WORKING map (mid-fixpoint chaining). An
         // import / declared leaf: its persisted summary bit (false by default).
-        if let Some(v) = self.working_unique.get(name) {
-            return *v;
+        // A cluster member with no working bit is a frame this compile never
+        // walked (§19.6) — the conservative point, not a stale persisted one.
+        let (identity, read) = self.read(callee);
+        match read {
+            GlobalRead::Member => self
+                .working_unique
+                .get(&identity.symbol)
+                .copied()
+                .unwrap_or(false),
+            GlobalRead::Entry(entry) => entry.mode_summary().is_some_and(|s| s.result_unique),
+            GlobalRead::Absent => false,
         }
-        if self.members.contains(name) {
-            // A cluster member with no working bit is a frame this compile never
-            // walked (§19.6) — the conservative point, not a stale persisted one.
-            return false;
-        }
-        self.env
-            .resolve_terminal_entry_and_home_scoped(&self.current_module, name.as_ref())
-            .and_then(|(entry, _)| entry.mode_summary().map(|s| s.result_unique))
-            .unwrap_or(false)
     }
 
     fn layout_eligible(&self, ty: &ConcreteType) -> bool {
@@ -641,7 +735,7 @@ fn run_uniqueness_stratum<C, L>(
     universe: &[&Callable],
     members: &HashSet<Symbol>,
     by_key: &HashMap<&Symbol, &Callable>,
-    deps: &HashMap<Symbol, HashSet<FQSymbol>>,
+    deps: &std::collections::BTreeMap<Symbol, HashSet<FQSymbol>>,
     summaries: &mut HashMap<Symbol, ModeSummary>,
     facts: &mut HashMap<Symbol, SiteFacts>,
     cap: usize,

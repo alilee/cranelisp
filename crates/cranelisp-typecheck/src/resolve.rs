@@ -12,11 +12,12 @@
 //! `TypeRecord::Intrinsic`. Keeping resolve.rs on the boundary type `Binding`
 //! (rather than the checker's internals) preserves its decoupling.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use cranelisp_types::{
-    Binding, CodeStore, Decl, FQSymbol, FQTypeName, ResolveError, Span, Symbol, Type, TypeExpr,
-    TypeId, TypeRecord, TypeRef,
+    Binding, BoundRef, CodeStore, Decl, FQSymbol, FQTypeName, ModuleFullPath, ReferenceScope,
+    ResolveError, Span, Symbol, Type, TypeExpr, TypeId, TypeRecord, TypeRef,
 };
 
 use crate::checker::{is_type_candidate, type_def_view_of};
@@ -37,6 +38,14 @@ pub(crate) struct TypeExprCtx<'a, C: CodeStore> {
     /// resolver filters to type declarations before applying cardinality.
     pub resolve_candidates:
         &'a dyn Fn(&TypeRef) -> Result<Vec<(Binding<C>, FQSymbol)>, ResolveError>,
+    /// The module whose scope `resolve_candidates` searches. A refusal of an
+    /// unqualified spelling names it.
+    pub module: &'a ModuleFullPath,
+    /// The module a qualified spelling names, by the walk, when it is not the
+    /// module being checked; `None` for a bare or own-module spelling. A
+    /// member that module lacks is [`TypeExprError::MemberAbsent`]
+    /// (typecheck §7.3.1).
+    pub qualified_home: &'a dyn Fn(&TypeRef) -> Option<ModuleFullPath>,
     /// Mint a fresh unification var for a `TypeVar` name that misses `var_map`.
     /// `Some` in annotation / trait-sig / HKT-sig contexts; `None` in the
     /// `deftype`-field / platform-sig contexts (a free-var miss there is
@@ -54,6 +63,122 @@ pub(crate) struct TypeExprCtx<'a, C: CodeStore> {
     pub self_params: &'a [Symbol],
     /// HKT constructor-variable interception; `None` outside HKT contexts.
     pub con_vars: ConVars<'a>,
+    /// What a bound type variable (`TypeExpr::BoundedVar`) means at the site
+    /// (traits §3.3.4). Every entry states it; a site that admits no bound
+    /// refuses, so no caller drops one silently.
+    pub bounds: BoundPolicy<'a>,
+}
+
+/// The positions where a bound inside a type is refused, for its diagnostic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RefusedBoundPosition {
+    /// A `deftype` field: a type definition declares no constraint.
+    TypeDefinitionField,
+    /// `check_type_expr`: a platform signature or a REPL search pattern,
+    /// whose `Type` holds no bound.
+    TypeOnly,
+    /// A site that has not been given a meaning for a bound.
+    Unadmitted,
+}
+
+impl std::fmt::Display for RefusedBoundPosition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::TypeDefinitionField => "a type definition's field",
+            Self::TypeOnly => "a type that carries no bound",
+            Self::Unadmitted => "this position",
+        })
+    }
+}
+
+/// A bound written on a type variable inside a type, with its subject.
+#[derive(Clone, Debug)]
+pub(crate) struct WrittenTypeBound {
+    pub bound: BoundRef,
+    pub subject_var: TypeId,
+}
+
+/// A site's policy for a bound type variable (traits §3.3.4).
+pub(crate) enum BoundPolicy<'a> {
+    /// The bound has no meaning here and is refused at the site.
+    Refused(RefusedBoundPosition),
+    /// The bound is handed to the site, which resolves it through the one
+    /// bound resolver and gives it the site's meaning (declared or checked).
+    Admitted(&'a RefCell<Vec<WrittenTypeBound>>),
+    /// The subject is read for its name and the bound is discarded: an
+    /// instance's written scope (monomorphisation §3.7.1), whose recheck
+    /// judges the bound at the site's own policy.
+    NameOnly,
+}
+
+/// The one resolver's failure: a resolution refusal, or a bound written where
+/// the site refuses one.
+#[derive(Debug)]
+pub(crate) enum TypeExprError {
+    Resolve(ResolveError),
+    BoundRefused(Box<RefusedBound>),
+    /// A qualified type that another module, present in the session, lacks:
+    /// the form's failure records `gap`, which the binary decides from the
+    /// module's live state (spec §8.5.4 edges 1 and 4; typecheck §7.3.1).
+    /// `error` is the located refusal outside a gap loop.
+    MemberAbsent(Box<MemberAbsent>),
+}
+
+/// The gap and located refusal of [`TypeExprError::MemberAbsent`].
+#[derive(Debug)]
+pub(crate) struct MemberAbsent {
+    pub(crate) gap: cranelisp_types::FQTypeName,
+    pub(crate) error: ResolveError,
+}
+
+/// A bound written where the site refuses one, with its subject.
+#[derive(Debug)]
+pub(crate) struct RefusedBound {
+    bound: BoundRef,
+    subject: Symbol,
+    position: RefusedBoundPosition,
+    span: Span,
+}
+
+impl From<ResolveError> for TypeExprError {
+    fn from(error: ResolveError) -> Self {
+        Self::Resolve(error)
+    }
+}
+
+impl TypeExprError {
+    /// The resolution refusal of a test that writes no bound.
+    #[cfg(test)]
+    pub(crate) fn expect_resolve(self) -> ResolveError {
+        match self {
+            Self::Resolve(error) => error,
+            Self::MemberAbsent(absent) => absent.error,
+            Self::BoundRefused(_) => panic!("unexpected bound refusal: {self:?}"),
+        }
+    }
+
+    /// The located error for the user.
+    pub(crate) fn into_cranelisp_error(self) -> cranelisp_types::CranelispError {
+        match self {
+            Self::Resolve(error) => error.into(),
+            Self::MemberAbsent(absent) => absent.error.into(),
+            Self::BoundRefused(refused) => {
+                let RefusedBound {
+                    bound,
+                    subject,
+                    position,
+                    span,
+                } = *refused;
+                cranelisp_types::CranelispError::TypeError {
+                    message: format!(
+                        "the bound `:{}` on type variable `{subject}` is not allowed in {position}",
+                        bound.trait_ref
+                    ),
+                    location: cranelisp_types::ErrorLocation::from_span(span),
+                }
+            }
+        }
+    }
 }
 
 /// The three HKT constructor-variable regimes (Principle 20 — the "no con-vars"
@@ -122,9 +247,9 @@ pub(crate) fn resolve_type_expr<C: CodeStore>(
     var_map: &mut HashMap<Symbol, TypeId>,
     ctx: &TypeExprCtx<C>,
     span: Span,
-) -> Result<Type, ResolveError> {
+) -> Result<Type, TypeExprError> {
     match texpr {
-        TypeExpr::Named(name) => resolve_named(name, ctx, span),
+        TypeExpr::Named(name) => Ok(resolve_named(name, ctx, span)?),
 
         TypeExpr::FnType(params, ret) => {
             let mut param_types = Vec::with_capacity(params.len());
@@ -135,19 +260,50 @@ pub(crate) fn resolve_type_expr<C: CodeStore>(
             Ok(Type::Fn(param_types, Box::new(ret_type)))
         }
 
-        TypeExpr::TypeVar(name) => resolve_type_var(name, var_map, ctx, span),
+        TypeExpr::TypeVar(name) => Ok(resolve_type_var(name, var_map, ctx, span)?),
 
-        // `Self` substitutes `ctx.self_type` in a trait/impl-method sig context;
-        // everywhere else it is the existing `TypeNotFound("Self")` error. The
-        // `None` arm is byte-behaviour identical to the pre-convergence
-        // canonical resolver — zero regression on deftype/annotation/platform.
+        // A bound attaches to its subject variable, not to a place in the
+        // type (spec §3.4): the subject resolves as that variable in the
+        // site's scope, and each bound goes to the site's policy.
+        TypeExpr::BoundedVar(bounds, subject) => {
+            let ty = resolve_type_var(subject, var_map, ctx, span)?;
+            match &ctx.bounds {
+                BoundPolicy::Refused(position) => {
+                    Err(TypeExprError::BoundRefused(Box::new(RefusedBound {
+                        bound: bounds
+                            .first()
+                            .cloned()
+                            .expect("a bound type variable has a bound"),
+                        subject: subject.clone(),
+                        position: *position,
+                        span,
+                    })))
+                }
+                BoundPolicy::Admitted(sink) => {
+                    if let Type::Var(subject_var) = ty {
+                        sink.borrow_mut()
+                            .extend(bounds.iter().map(|bound| WrittenTypeBound {
+                                bound: bound.clone(),
+                                subject_var,
+                            }));
+                    }
+                    Ok(ty)
+                }
+                BoundPolicy::NameOnly => Ok(ty),
+            }
+        }
+
+        // `self` substitutes `ctx.self_type` in a trait/impl-method signature;
+        // anywhere else it is an unknown type under the spelling written
+        // (spec §2.4.3: there is no `Self`).
         TypeExpr::SelfType => match &ctx.self_type {
             Some(t) => Ok(t.clone()),
             None => Err(ResolveError::TypeNotFound {
-                name: cranelisp_types::TypeName::from("Self"),
-                from_module: cranelisp_types::ModuleFullPath::from(""),
+                name: cranelisp_types::TypeName::from("self"),
+                from_module: ctx.module.clone(),
                 span,
-            }),
+            }
+            .into()),
         },
 
         TypeExpr::Applied(name, args) => resolve_applied(name, args, var_map, ctx, span),
@@ -165,20 +321,45 @@ pub(crate) fn resolve_type_expr<C: CodeStore>(
         // bug; surface it rather than silently fabricating a concrete type.
         TypeExpr::Bounds(_) => Err(ResolveError::TypeNotFound {
             name: cranelisp_types::TypeName::from("<trait-bounds>"),
-            from_module: cranelisp_types::ModuleFullPath::from(""),
+            from_module: ctx.module.clone(),
             span,
-        }),
+        }
+        .into()),
     }
 }
 
-fn type_not_found(name: &TypeRef, span: Span) -> ResolveError {
+/// The module a refusal of `name` names: its written qualifier, else the
+/// module whose scope was searched — a template's module for a reference the
+/// template wrote, the context's otherwise.
+fn searched_module<C: CodeStore>(name: &TypeRef, ctx: &TypeExprCtx<C>) -> ModuleFullPath {
+    match (&name.module, &name.scope) {
+        (Some(module), _) => module.clone(),
+        (None, ReferenceScope::Module(module)) => module.clone(),
+        (None, ReferenceScope::Enclosing) => ctx.module.clone(),
+    }
+}
+
+fn type_not_found<C: CodeStore>(name: &TypeRef, ctx: &TypeExprCtx<C>, span: Span) -> ResolveError {
     ResolveError::TypeNotFound {
         name: name.name.clone(),
-        from_module: name
-            .module
-            .clone()
-            .unwrap_or_else(|| cranelisp_types::ModuleFullPath::from("")),
+        from_module: searched_module(name, ctx),
         span,
+    }
+}
+
+/// A not-found refusal of `name`: [`TypeExprError::MemberAbsent`] when the
+/// spelling names another module, else the plain refusal.
+fn not_found<C: CodeStore>(
+    name: &TypeRef,
+    ctx: &TypeExprCtx<C>,
+    error: ResolveError,
+) -> TypeExprError {
+    match (ctx.qualified_home)(name) {
+        Some(module) => TypeExprError::MemberAbsent(Box::new(MemberAbsent {
+            gap: cranelisp_types::FQTypeName::new(module, name.name.clone()),
+            error,
+        })),
+        None => error.into(),
     }
 }
 
@@ -186,8 +367,16 @@ fn resolve_type_candidate<C: CodeStore>(
     name: &TypeRef,
     ctx: &TypeExprCtx<C>,
     span: Span,
-) -> Result<Binding<C>, ResolveError> {
-    let candidates = (ctx.resolve_candidates)(name)?;
+) -> Result<Binding<C>, TypeExprError> {
+    let candidates = match (ctx.resolve_candidates)(name) {
+        Ok(candidates) => candidates,
+        Err(
+            error @ (ResolveError::TypeNotFound { .. }
+            | ResolveError::TraitNotFound { .. }
+            | ResolveError::ConstructorNotFound { .. }),
+        ) => return Err(not_found(name, ctx, error)),
+        Err(error) => return Err(error.into()),
+    };
     let mut type_candidates = candidates
         .into_iter()
         .filter(|(entry, _)| is_type_candidate(entry))
@@ -195,20 +384,18 @@ fn resolve_type_candidate<C: CodeStore>(
     type_candidates.sort_by_key(|(_, canonical)| canonical.to_string());
     type_candidates.dedup_by(|(_, left), (_, right)| left == right);
     match type_candidates.len() {
-        0 => Err(type_not_found(name, span)),
+        0 => Err(not_found(name, ctx, type_not_found(name, ctx, span))),
         1 => Ok(type_candidates.pop().expect("one candidate").0),
         _ => Err(ResolveError::Ambiguous {
             name: Symbol::from(name.name.as_ref()),
-            from_module: name
-                .module
-                .clone()
-                .unwrap_or_else(|| cranelisp_types::ModuleFullPath::from("")),
+            from_module: searched_module(name, ctx),
             candidates: type_candidates
                 .into_iter()
                 .map(|(_, canonical)| canonical)
                 .collect(),
             span,
-        }),
+        }
+        .into()),
     }
 }
 
@@ -255,7 +442,7 @@ fn resolve_type_var<C: CodeStore>(
     }
     Err(ResolveError::TypeNotFound {
         name: cranelisp_types::TypeName::from(name.as_ref()),
-        from_module: cranelisp_types::ModuleFullPath::from(""),
+        from_module: ctx.module.clone(),
         span,
     })
 }
@@ -274,7 +461,7 @@ fn resolve_named<C: CodeStore>(
     name: &TypeRef,
     ctx: &TypeExprCtx<C>,
     span: Span,
-) -> Result<Type, ResolveError> {
+) -> Result<Type, TypeExprError> {
     match resolve_type_candidate(name, ctx, span) {
         Ok(Binding {
             declaration: Decl::Type(TypeRecord::Intrinsic { ty, .. }),
@@ -282,7 +469,7 @@ fn resolve_named<C: CodeStore>(
         }) => Ok(ty),
         Ok(entry) => match type_def_view_of(&entry) {
             Some(info) => Ok(Type::ADT(info.name.clone(), vec![])),
-            None => Err(type_not_found(name, span)),
+            None => Err(type_not_found(name, ctx, span).into()),
         },
         Err(error) => Err(error),
     }
@@ -298,7 +485,7 @@ fn resolve_applied<C: CodeStore>(
     var_map: &mut HashMap<Symbol, TypeId>,
     ctx: &TypeExprCtx<C>,
     span: Span,
-) -> Result<Type, ResolveError> {
+) -> Result<Type, TypeExprError> {
     // HKT constructor-variable interception precedes the symbol-table
     // resolution: a con-var head is never an ordinary ADT application. Args
     // recurse through the ONE resolver so nested con-vars are intercepted too.
@@ -337,14 +524,7 @@ fn resolve_applied<C: CodeStore>(
             Some(info) => {
                 let expected_arity = info.type_params.len();
                 if args.len() != expected_arity {
-                    return Err(ResolveError::TypeNotFound {
-                        name: name.name.clone(),
-                        from_module: name
-                            .module
-                            .clone()
-                            .unwrap_or_else(|| cranelisp_types::ModuleFullPath::from("")),
-                        span,
-                    });
+                    return Err(type_not_found(name, ctx, span).into());
                 }
                 let mut resolved_args = Vec::with_capacity(args.len());
                 for a in args {
@@ -352,7 +532,7 @@ fn resolve_applied<C: CodeStore>(
                 }
                 Ok(Type::ADT(info.name.clone(), resolved_args))
             }
-            None => Err(type_not_found(name, span)),
+            None => Err(type_not_found(name, ctx, span).into()),
         },
         Err(error) => Err(error),
     }

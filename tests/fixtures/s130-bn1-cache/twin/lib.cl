@@ -1,0 +1,5 @@
+(deftype (Box a) (Bx [:a v]))
+(deftrait E (ee [self] primitives/Int))
+(impl E (Box primitives/Int) (defn ee [x] 8))
+(defn g [:E x] 5)
+(defn bad [] (g (Bx 3)))

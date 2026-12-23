@@ -9,7 +9,7 @@ use std::path::Path;
 use cranelisp_types::{CranelispError, ErrorLocation, ModuleFullPath, Span};
 
 use crate::code::SessionSymbolTable;
-use crate::imports::{DeclaredChildren, declared_child_path, names_load};
+use crate::imports::{SpecResolver, declared_child_path, names_load};
 use crate::session_v4::TypecheckProduct;
 
 /// A module's class for test selection (§0.2.2).
@@ -98,17 +98,17 @@ impl SelectionInputs<'_> {
                 .tables
                 .get(module)
                 .ok_or_else(|| missing_table(module))?;
-            let children = DeclaredChildren::of(module, &table.submodules);
+            let children = SpecResolver::of(&table.submodules, &table.imports, &table.exports);
             let imports = table
                 .imports
                 .iter()
                 .filter(|spec| names_load(&spec.names))
-                .map(|spec| children.resolve(&spec.module_path));
+                .map(|spec| children.resolve_import(spec).module().clone());
             let exports = table
                 .exports
                 .iter()
                 .filter(|spec| names_load(&spec.names))
-                .map(|spec| children.resolve(&spec.module_path));
+                .map(|spec| children.resolve_export(spec).module().clone());
             let declared = table
                 .submodules
                 .iter()

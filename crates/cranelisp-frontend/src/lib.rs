@@ -9,7 +9,7 @@
 //! shape. Post-S76 (the W-Macro re-architecture) the frontend performs
 //! **no macro recognition and no macro execution**: recognition is a
 //! `cranelisp-types` query (`ResolutionScope::resolve_macro_head`) driven by
-//! the binary; execution is the binary's, behind `cranelisp_types::MacroExpander`.
+//! the binary; execution is the binary's own.
 //! The frontend's only remaining macro-adjacent role is quasiquote
 //! desugaring, which is syntactic.
 //! This narrows the contract the rest of the pipeline depends on: every
@@ -49,7 +49,10 @@
 //! their first step — the whole reader-quote family (`quote`/`quasiquote`/
 //! `unquote`/`unquote-splicing`) is a fixpoint after one pass, so no caller
 //! can bypass it and re-desugaring is a no-op. This makes quote/quasiquote
-//! legal wherever an expression is legal (spec §9.4.4). Macro expansion is
+//! legal wherever an expression is legal (spec §9.4.4). An auto-gensym symbol
+//! (`x#`) in a template is the exception: it is legal only directly in the body
+//! of a `defmacro`, outside any `fn`, and is a located error in any other
+//! template (spec §9.8.1). Macro expansion is
 //! performed by int/typecheck before the expanded forms reach the fold (so
 //! macros receive raw `(quote …)`/`(quasiquote …)` argument sexps), and int's
 //! Pass-1 quote shield holds quoted data out of expansion. Any surviving
@@ -123,7 +126,7 @@
 //! | [`module_extract`] | [`extract_module_declarations`], [`ExtractedDeclarations`] — structural-decl peeling | yes |
 //! | [`preamble`] | [`capture_module_preamble`] — leading comment-block module preamble (spec §8.16) | yes |
 //! | [`defmacro`] | [`parse_defmacro`], [`is_defmacro`], [`is_begin`], [`flatten_begin`], [`synthesize_macro_clause_defn`] plus the [`DefmacroInfo`] / [`MacroClause`] re-exports from `cranelisp-types` | yes |
-//! | [`quasiquote`] | [`expand_quasiquotes`], [`next_synthetic_span`] | yes |
+//! | [`quasiquote`] | [`next_synthetic_span`] | yes |
 //!
 //! The qualified `module::` paths are the canonical homes; the crate-root
 //! re-exports exist so the boundary entry point reads as
@@ -147,16 +150,14 @@
 //! compilation:
 //! [`parse_defmacro`], [`is_defmacro`], [`is_begin`], [`flatten_begin`],
 //! [`synthesize_macro_clause_defn`] (in [`defmacro`]);
-//! [`expand_quasiquotes`] and [`next_synthetic_span`] (in [`quasiquote`]).
+//! [`next_synthetic_span`] (in [`quasiquote`]).
 //!
 //! These are pub at the crate root (and from `defmacro::` / `quasiquote::`
 //! respectively). They are **internal-but-exposed** — not part of the
 //! form-by-form surface. The defmacro-shape helpers are *syntactic shape
 //! recognition + synthesis*, not recognition-of-a-macro-head against the
 //! symbol table; `int::process_cluster` consumes them to build per-clause
-//! `Defn`s (Decision 21). The quasiquote trio is the standing public
-//! quasiquote API (used by user-authored macros at expansion time and by
-//! REPL `/expand`). Post-S76 there is no in-crate macro-invocation path,
+//! `Defn`s (Decision 21). Post-S76 there is no in-crate macro-invocation path,
 //! so there is no "narrow back to `pub(crate)` after invocation migrates"
 //! framing — these helpers stand on their int consumers alone.
 //!
@@ -192,7 +193,7 @@
 //!    need both names. The type lives in
 //!    `cranelisp_types::parsed::DefmacroInfo`.
 //! 2. **[`MacroClause`] re-exported (per FIXME 0156).**
-//!    [`synthesize_macro_clause_defn`] takes a `&MacroClause` parameter;
+//!    [`synthesize_macro_clause_defn`] takes a `&MacroClause`;
 //!    same one-import argument as [`DefmacroInfo`]. Lives in
 //!    `cranelisp_types::parsed::MacroClause`.
 //!
@@ -264,16 +265,17 @@
 //!    W-Macro the frontend also performs no macro *recognition* or
 //!    *execution* — it neither looks up macro entries nor calls JIT'd
 //!    clause code. The binary drives recognition through the types query
-//!    `ResolutionScope::resolve_macro_head` and executes macros behind
-//!    `cranelisp_types::MacroExpander`. That split is exactly what
+//!    `ResolutionScope::resolve_macro_head` and executes macros
+//!    itself. That split is exactly what
 //!    removed the former FIXME 0175 inconsistency — the frontend dep
 //!    rule and the (former) `expand` contract no longer conflict
 //!    because frontend no longer owns the conflicting capability.
 //! 3. **`super` resolved at frontend.** Per
-//!    `design/arch/super-import-arbitration.md`:
-//!    no `ImportSpec` or `ExportSpec` module path contains the literal
-//!    `"super"` past [`extract_module_declarations`]. All `super`-resolution
-//!    happens at parse time against the parsing module's own path.
+//!    `design/arch/bounded-contexts.md` §1 invariant 3: each specifier is
+//!    read through `ModuleReference::read` against the parsing module's own
+//!    path, so past [`extract_module_declarations`] a spec's `module` is
+//!    `Parent` of the resolved parent path or `Path` as written, and no
+//!    `ImportSpec` or `ExportSpec` holds the spelling `super`.
 //! 4. **Synthetic spans are unique.** [`next_synthetic_span`] issues
 //!    monotonically increasing spans for compiler-generated forms. No
 //!    two synthetic spans collide within a session.
@@ -285,8 +287,8 @@
 //! 7. **`#[non_exhaustive]` DTOs.** Frontend's public DTO types remain
 //!    `#[non_exhaustive]` so adding variants/fields is non-breaking.
 //!    ([`ExtractedDeclarations`] is the one such DTO; `ExpansionError`
-//!    retired with `expand` — the macro-execution error shape is now
-//!    `cranelisp_types::MacroInvokeError`, also `#[non_exhaustive]`.)
+//!    retired with `expand`; the error of a macro's execution is the
+//!    binary's own.)
 //! 8. **Form-by-form, not pre-pass; defmacro-before-use.** There is NO
 //!    defmacro pre-pass extraction. A macro must be defined before it is
 //!    used, in source order (defmacro-before-use is normative —
@@ -326,10 +328,6 @@
 //! - `design/frontend/ast-builder.md` §2 — the per-form boundary
 //! - `crates/cranelisp-frontend/public-api.txt` — authoritative surface enumeration
 
-// `CranelispError` is the shared, intentionally rich compiler diagnostic
-// carrier; boxing it here would change every published frontend signature.
-#![allow(clippy::result_large_err)]
-
 pub mod ast_builder;
 pub mod defmacro;
 pub mod module_extract;
@@ -363,7 +361,7 @@ pub use defmacro::{
     synthesize_macro_clause_defn,
 };
 pub use preamble::capture_module_preamble;
-pub use quasiquote::{expand_quasiquotes, next_synthetic_span};
+pub use quasiquote::next_synthetic_span;
 
 /// The compilation nesting limit (spec appendix C §C.7): the deepest level a
 /// form may nest, counted as the frontend counts it.

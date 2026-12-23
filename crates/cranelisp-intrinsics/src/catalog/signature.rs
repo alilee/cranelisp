@@ -23,7 +23,7 @@ pub(crate) trait AbiParam {
 macro_rules! word {
     ($($ty:ty),*) => { $(impl AbiParam for $ty { const CLASS: AbiClass = AbiClass::Word; })* };
 }
-word!(i64, usize, extern "C" fn(i64) -> i64);
+word!(i64, usize, extern "C" fn(i64) -> i64, extern "C" fn(i64));
 impl<T> AbiParam for *const T {
     const CLASS: AbiClass = AbiClass::Word;
 }

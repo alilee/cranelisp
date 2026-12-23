@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use cranelisp_types::{
     Binding, CodeStore, CranelispError, ErrorLocation, FQSymbol, FQTypeName, LinkerStore,
-    ModuleFullPath, PrimitiveNaming, Scheme, Span, Subst, Symbol, SymbolTables, TopLevel, Type,
-    TypeId, VarNaming, apply, free_vars, member_key, render_type,
+    ModuleFullPath, Scheme, Span, Subst, Symbol, SymbolTables, TopLevel, Type, TypeId, apply,
+    free_vars, member_key,
 };
 
 use crate::candidate_selection::ValueDeclaration;
@@ -29,25 +29,188 @@ pub(crate) fn overlapping_constituents<'a>(
 }
 
 fn signatures_unify(left: &Scheme, right: &Scheme) -> bool {
-    let mut taken: HashSet<TypeId> = free_vars(&left.ty);
-    taken.extend(free_vars(&right.ty));
-    taken.extend(left.type_vars.iter().copied());
-    taken.extend(right.type_vars.iter().copied());
+    unify_renamed_apart(
+        std::slice::from_ref(&left.ty),
+        std::slice::from_ref(&right.ty),
+    )
+}
+
+/// Whether two parameter tuples unify as wholes once each tuple's variables
+/// are renamed apart from the other's: the overlap of two same-arity clauses
+/// (monomorphisation §11.3.3) and the selection of a clause for a call's
+/// arguments (§11.4). A variable written twice in one tuple stays one type.
+/// Reads no inference state; no variable is rigid and no bound is discharged.
+pub(crate) fn parameter_tuples_unify(left: &[Type], right: &[Type]) -> bool {
+    left.len() == right.len() && unify_renamed_apart(left, right)
+}
+
+fn unify_renamed_apart(left: &[Type], right: &[Type]) -> bool {
+    let mut taken: HashSet<TypeId> = left.iter().chain(right).flat_map(free_vars).collect();
     let mut next = TypeId::MAX;
-    let mut rename_apart = |ty: &Type| {
+    let mut rename_apart = |tuple: &[Type]| {
         let mut renaming = Subst::new();
-        for var in free_vars(ty) {
+        for var in tuple.iter().flat_map(free_vars) {
+            if renaming.contains_key(&var) {
+                continue;
+            }
             while taken.contains(&next) {
                 next -= 1;
             }
             taken.insert(next);
             renaming.insert(var, Type::Var(next));
         }
-        apply(&renaming, ty)
+        tuple
+            .iter()
+            .map(|ty| apply(&renaming, ty))
+            .collect::<Vec<_>>()
     };
-    let left = rename_apart(&left.ty);
-    let right = rename_apart(&right.ty);
-    crate::unify::unify_with_rigid(&mut Subst::new(), &HashSet::new(), &left, &right).is_ok()
+    let left = rename_apart(left);
+    let right = rename_apart(right);
+    let mut scratch = crate::unify::ClusterSubst::new();
+    left.iter()
+        .zip(&right)
+        .all(|(l, r)| crate::unify::unify_with_rigid(&mut scratch, &HashSet::new(), l, r).is_ok())
+}
+
+/// Whether two bindings of one trait's impl-fixed variable, for one
+/// (trait, type) pair, agree (traits §3.3.2, "Agreement with the committed
+/// implementation of the pair"; spec §7.3.6, REPL §18.7). The two
+/// target-argument lists are renamed apart and unified on a scratch
+/// substitution: targets that share no type impose nothing, and otherwise the
+/// unifier must make the bindings identical. Reads no inference state.
+pub(crate) fn impl_bindings_agree(
+    prior: &cranelisp_types::ImplBinding,
+    candidate: &cranelisp_types::ImplBinding,
+) -> bool {
+    if prior.target_args().len() != candidate.target_args().len() {
+        return true;
+    }
+    let mut taken: HashSet<TypeId> = prior
+        .target_args()
+        .iter()
+        .chain(std::iter::once(prior.binding()))
+        .chain(candidate.target_args())
+        .chain(std::iter::once(candidate.binding()))
+        .flat_map(free_vars)
+        .collect();
+    let mut next = TypeId::MAX;
+    let mut renaming = Subst::new();
+    for var in candidate
+        .target_args()
+        .iter()
+        .chain(std::iter::once(candidate.binding()))
+        .flat_map(free_vars)
+    {
+        if renaming.contains_key(&var) {
+            continue;
+        }
+        while taken.contains(&next) {
+            next -= 1;
+        }
+        taken.insert(next);
+        renaming.insert(var, Type::Var(next));
+    }
+    let mut unifier = crate::unify::ClusterSubst::new();
+    let no_rigid = HashSet::new();
+    for (left, right) in prior.target_args().iter().zip(candidate.target_args()) {
+        let right = apply(&renaming, right);
+        if crate::unify::unify_with_rigid(&mut unifier, &no_rigid, left, &right).is_err() {
+            return true;
+        }
+    }
+    apply(&unifier, prior.binding()) == apply(&unifier, &apply(&renaming, candidate.binding()))
+}
+
+/// A trait method's type with what decides it at one use: its implementing
+/// type and, for an impl-fixed trait, the binding. Each is a part of the type,
+/// not a claim about it.
+#[derive(Clone, Debug)]
+pub(crate) struct AnchoredType {
+    pub(crate) receiver: Type,
+    pub(crate) binding: Option<Type>,
+    pub(crate) params: Vec<Type>,
+    pub(crate) result: Type,
+}
+
+impl AnchoredType {
+    pub(crate) fn map(self, part: impl Fn(&Type) -> Type) -> Self {
+        Self {
+            receiver: part(&self.receiver),
+            binding: self.binding.as_ref().map(&part),
+            params: self.params.iter().map(&part).collect(),
+            result: part(&self.result),
+        }
+    }
+
+    /// The type's anchors: everything but its result.
+    fn anchors(&self) -> impl Iterator<Item = &Type> {
+        std::iter::once(&self.receiver)
+            .chain(&self.binding)
+            .chain(&self.params)
+    }
+
+    pub(crate) fn free_vars(&self) -> HashSet<TypeId> {
+        self.anchors()
+            .chain(std::iter::once(&self.result))
+            .flat_map(free_vars)
+            .collect()
+    }
+
+    fn held_anchors(&self) -> Held {
+        Held {
+            vars: self.anchors().flat_map(free_vars).collect(),
+            name: Symbol::from("_"),
+        }
+    }
+}
+
+/// Variables no unification binds or merges.
+struct Held {
+    vars: HashSet<TypeId>,
+    name: Symbol,
+}
+
+impl crate::unify::RigidVars for Held {
+    fn is_rigid(&self, id: TypeId) -> bool {
+        self.vars.contains(&id)
+    }
+
+    fn held(&self, id: TypeId) -> Option<&Symbol> {
+        self.vars.contains(&id).then_some(&self.name)
+    }
+}
+
+/// The result `default` fixes at the anchors of `at` (traits §3.6, step 1):
+/// its implementing type, binder and written variables replaced by those of
+/// `at`. The default's type is closed, so its result depends on nothing else;
+/// a written parameter whose type `at` does not have replaces nothing. The
+/// two share no variable.
+pub(crate) fn default_result_at(default: &AnchoredType, at: &AnchoredType) -> Type {
+    let mut fixed = crate::unify::ClusterSubst::new();
+    let held = at.held_anchors();
+    let anchors = std::iter::once((&default.receiver, &at.receiver))
+        .chain(default.binding.iter().zip(&at.binding))
+        .chain(default.params.iter().zip(&at.params));
+    for (own, met) in anchors {
+        let mut trial = fixed.clone();
+        if crate::unify::unify_in(&mut trial, &held, own, met).is_ok() {
+            fixed = trial;
+        }
+    }
+    apply(&fixed, &default.result)
+}
+
+/// Whether `method` has the result `default` fixes at its anchors (traits
+/// §3.6, step 2). An open part of the default matches anything, and a method
+/// more general in its result alone conforms. The two share no variable.
+pub(crate) fn method_conforms(default: &AnchoredType, method: &AnchoredType) -> bool {
+    crate::unify::unify_in(
+        &mut crate::unify::ClusterSubst::new(),
+        &method.held_anchors(),
+        &default_result_at(default, method),
+        &method.result,
+    )
+    .is_ok()
 }
 
 /// One value declaration's constituent signatures.
@@ -217,8 +380,11 @@ fn overlap_of(a: &Constituents, b: &Constituents) -> Option<(String, String, Str
     let left: Vec<&Scheme> = a.schemes.iter().collect();
     let right: Vec<&Scheme> = b.schemes.iter().collect();
     let (left_scheme, right_scheme) = overlapping_constituents(&left, &right)?;
-    let render =
-        |scheme: &Scheme| render_type(&scheme.ty, PrimitiveNaming::Qualified, VarNaming::Numbered);
+    // One letter map each: the two declarations share no variable.
+    let render = |scheme: &Scheme| {
+        let [ty] = crate::message_types::message_types([&scheme.ty]);
+        ty
+    };
     let mut pair = [
         (a.terminal.to_string(), render(left_scheme)),
         (b.terminal.to_string(), render(right_scheme)),
@@ -230,10 +396,10 @@ fn overlap_of(a: &Constituents, b: &Constituents) -> Option<(String, String, Str
 
 /// A value declaration a cluster registers, under one spelling the module
 /// holds it, located at its defining form.
-struct ClusterDeclaration {
+pub(crate) struct ClusterDeclaration {
     spelling: Symbol,
-    terminal: FQSymbol,
-    span: Span,
+    pub(crate) terminal: FQSymbol,
+    pub(crate) span: Span,
 }
 
 impl<C: CodeStore, L: LinkerStore> TypeCheckEnv<'_, C, L> {
@@ -318,7 +484,7 @@ impl<C: CodeStore, L: LinkerStore> TypeCheckEnv<'_, C, L> {
                 let schemes = clauses
                     .iter()
                     .map(|(params, ret, _)| {
-                        self.generalize(state, &Type::Fn(params.clone(), Box::new(ret.clone())))
+                        self.settled_scheme(state, &Type::Fn(params.clone(), Box::new(ret.clone())))
                     })
                     .collect();
                 let terminal = FQSymbol {
@@ -333,7 +499,7 @@ impl<C: CodeStore, L: LinkerStore> TypeCheckEnv<'_, C, L> {
     /// The value declarations `program` registers, in source order: each
     /// definition under its name, a type's constructors and accessors under
     /// their bare spellings, and a trait's methods under theirs.
-    fn cluster_declarations(
+    pub(crate) fn cluster_declarations(
         &self,
         state: &CheckState,
         program: &[TopLevel],

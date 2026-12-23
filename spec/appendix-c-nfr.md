@@ -332,3 +332,31 @@ in macro-expanded code, including code never seen by the reader. [Tested+Neg tes
 The numerical limit is implementation-defined; `arch` sets its value from
 measured stack headroom. This is distinct from the macro expansion iteration
 limit (§9.3.3) and trait instantiation depth limit (§3.10).
+
+## C.8 Implementation Limits
+
+A conforming implementation MUST support at least 1,024 callables per module,
+counted as callable slots rather than source names or definitions. Each concrete
+arity, macro clause, constructor, accessor, impl method and monomorphised
+instance counts separately. A generic template takes no slot until instantiated;
+each instance counts in the module using it. [S130 — cell allocated, probed green: condition 82 (S130 evidence delta §6.11)]
+
+Each implementation MUST publish a statement of its limits, declaring its
+per-module callable-slot capacity against this minimum. [S130 — no cell: the statement of §C.8.1 is read, not run; residual with a falsifier (S130 evidence delta §6.11)]
+
+### C.8.1 Reference Implementation Limit Statement
+
+**Non-normative implementation status, 2026-12-13.** The reference
+implementation's fixed table of 1,024 callable slots per module
+(`GOT_TABLE_SIZE`) conforms to §C.8's capacity floor. The
+[architecture review §2.2](../sprints/s130-architecture-review.md#22-act-1128-the-module-definition-cap)
+records the measured counting table, including generated callables and the
+REPL expression wrapper's one reused slot.
+
+**Accepted residual.** Inside one REPL session, a type-changing redefinition
+or macro clause-count change spends a slot until save or restart; tracking
+holders and recompiling to reclaim slots during the session is deferred.
+Retired slots currently survive a restart. Sprint 130 is building row TS-1
+(retired slots are not persisted), so restart returns capacity as save does.
+The [user's capacity decisions](../sprints/SPRINT.md#user-decisions-on-the-capacity-floor-2026-12-13-verbatim)
+authorize this counting rule, residual and scheduled correction.

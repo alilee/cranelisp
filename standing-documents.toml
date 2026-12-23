@@ -283,6 +283,21 @@ purpose = "Current sprint coordination, delivery method and roadmap documents un
 established_by = "AGENTS.md"
 disposition = "established"
 
+[[document]]
+path = "sprints/questions/AGENTS.md"
+kind = "memory"
+owner = "sprint"
+purpose = "How to write a question for the user: structure, plain-language standard and lifecycle."
+established_by = "AGENTS.md"
+
+[[document_class]]
+name = "user-questions"
+patterns = ["sprints/questions/*/Q-*.md", "sprints/questions/TEMPLATE.md"]
+owner = "sprint"
+purpose = "Open decisions for the user, one per file, each written so the user can accept a solution or choose another."
+established_by = "sprints/questions/AGENTS.md"
+disposition = "established"
+
 [[document_class]]
 name = "delivery-actions"
 patterns = ["sprints/actions/ACT-*.md"]
@@ -402,7 +417,7 @@ disposition = "established"
 
 [[document_class]]
 name = "frontend-designs"
-patterns = ["design/frontend/ast-builder.md", "design/frontend/binder-head-reject.md", "design/frontend/defmacro-synthesis.md", "design/frontend/enforcement-matrices.md", "design/frontend/frontend.md", "design/frontend/module-preamble.md", "design/frontend/modules.md", "design/frontend/quasiquote-fold.md", "design/frontend/reader.md", "design/frontend/annotation-and-declaration-shape.md", "design/frontend/trait-impl-head-parse.md"]
+patterns = ["design/frontend/ast-builder.md", "design/frontend/binder-head-reject.md", "design/frontend/defmacro-synthesis.md", "design/frontend/enforcement-matrices.md", "design/frontend/frontend.md", "design/frontend/module-preamble.md", "design/frontend/modules.md", "design/frontend/quasiquote-fold.md", "design/frontend/reader.md", "design/frontend/annotation-and-declaration-shape.md", "design/frontend/trait-impl-head-parse.md", "design/frontend/reference-scope.md"]
 owner = "design"
 purpose = "Frontend interior designs."
 established_by = "design/frontend/AGENTS.md"
@@ -410,7 +425,7 @@ disposition = "established"
 
 [[document_class]]
 name = "int-current-designs"
-patterns = ["design/int/environment.md", "design/int/agent.md", "design/int/bind-chain-analysis.md", "design/int/concurrency-architecture.md", "design/int/cranelisp-toml.md", "design/int/expansion-qualification-scope.md", "design/int/index-worker-isolation.md", "design/int/int.md", "design/int/io-integration.md", "design/int/macro-diagnostic-reanchoring.md", "design/int/macro-turn-ownership.md", "design/int/multi-sig-introspection.md", "design/int/observability.md", "design/int/repl-lifecycle.md", "design/int/result-owner.md", "design/int/s117-conformance-recovery.md", "design/int/s122-closure.md", "design/int/s125-binary-clean.md", "design/int/s127-module-load-drive.md", "design/int/session-persistence.md", "design/int/session-transaction.md", "design/int/signature-body-prepass.md", "design/int/step9-error-cascade.md", "design/int/sum-type-words.md", "design/int/terminal-styling.md", "design/int/test-runner.md", "design/int/persistent-workers.md", "design/int/concurrency/README.md"]
+patterns = ["design/int/environment.md", "design/int/agent.md", "design/int/bind-chain-analysis.md", "design/int/concurrency-architecture.md", "design/int/cranelisp-toml.md", "design/int/expansion-qualification-scope.md", "design/int/index-worker-isolation.md", "design/int/int.md", "design/int/io-integration.md", "design/int/macro-diagnostic-reanchoring.md", "design/int/macro-turn-ownership.md", "design/int/multi-sig-introspection.md", "design/int/observability.md", "design/int/repl-lifecycle.md", "design/int/result-owner.md", "design/int/s117-conformance-recovery.md", "design/int/s122-closure.md", "design/int/s125-binary-clean.md", "design/int/s127-module-load-drive.md", "design/int/s130-src-defects.md", "design/int/session-persistence.md", "design/int/session-transaction.md", "design/int/signature-body-prepass.md", "design/int/step9-error-cascade.md", "design/int/sum-type-words.md", "design/int/terminal-styling.md", "design/int/test-runner.md", "design/int/persistent-workers.md", "design/int/concurrency/README.md"]
 owner = "design"
 purpose = "The master, subsystem and active feature designs for pipeline orchestration, compiler-internal scheduling, REPL/session, persistence, macro execution, host integration and observability."
 established_by = "design/int/AGENTS.md"
@@ -496,7 +511,7 @@ disposition = "established"
 
 [[document_class]]
 name = "qa-support-documents"
-patterns = ["tests/plan/0488-isolation.md", "tests/plan/agent-context-tuning.md", "tests/plan/agent-testing-strategy.md", "tests/plan/helpers.md", "tests/plan/helpers-api.md", "tests/plan/memory-safety-coverage.md", "tests/plan/risks.md", "tests/plan/s122-evidence-delta.md", "tests/plan/s123-carry-triage.md", "tests/plan/s123-evidence-delta.md", "tests/plan/s124-evidence-delta.md", "tests/plan/s125-evidence-delta.md", "tests/plan/s126-evidence-delta.md", "tests/plan/s127-evidence-delta.md", "tests/plan/s128-evidence-delta.md", "tests/plan/s129-evidence-delta.md", "tests/plan/s122-document-checker-reconciliation/README.md"]
+patterns = ["tests/plan/0488-isolation.md", "tests/plan/agent-context-tuning.md", "tests/plan/agent-testing-strategy.md", "tests/plan/helpers.md", "tests/plan/helpers-api.md", "tests/plan/memory-safety-coverage.md", "tests/plan/risks.md", "tests/plan/s122-evidence-delta.md", "tests/plan/s123-carry-triage.md", "tests/plan/s123-evidence-delta.md", "tests/plan/s124-evidence-delta.md", "tests/plan/s125-evidence-delta.md", "tests/plan/s126-evidence-delta.md", "tests/plan/s127-evidence-delta.md", "tests/plan/s128-evidence-delta.md", "tests/plan/s129-evidence-delta.md", "tests/plan/s130-evidence-delta.md", "tests/plan/s122-document-checker-reconciliation/README.md"]
 owner = "qa"
 purpose = "Current QA support contracts, active evidence and retained checker reconciliation."
 established_by = "tests/AGENTS.md"
@@ -535,44 +550,44 @@ established_by = "examples/AGENTS.md"
 # The active sprint plan exists only while a sprint is open. These exceptions
 # cover the gap between sprints; comment them out while a sprint is open,
 # because a present SPRINT.md makes them stale.
-[[reference_exception]]
-source = "AGENTS.md"
-target = "sprints/SPRINT.md"
-rule = "source-path"
-reason = "Generic pointer to the active sprint plan, which is absent between sprints by design."
+# [[reference_exception]]
+# source = "AGENTS.md"
+# target = "sprints/SPRINT.md"
+# rule = "source-path"
+# reason = "Generic pointer to the active sprint plan, which is absent between sprints by design."
 
-[[reference_exception]]
-source = "AGENTS.md"
-target = "sprints/SPRINT.md"
-rule = "document-reference"
-reason = "Generic pointer to the active sprint plan, which is absent between sprints by design."
+# [[reference_exception]]
+# source = "AGENTS.md"
+# target = "sprints/SPRINT.md"
+# rule = "document-reference"
+# reason = "Generic pointer to the active sprint plan, which is absent between sprints by design."
 
-[[reference_exception]]
-source = "sprints/METHOD.md"
-target = "sprints/SPRINT.md"
-rule = "source-path"
-reason = "Generic pointer to the active sprint plan, which is absent between sprints by design."
+# [[reference_exception]]
+# source = "sprints/METHOD.md"
+# target = "sprints/SPRINT.md"
+# rule = "source-path"
+# reason = "Generic pointer to the active sprint plan, which is absent between sprints by design."
 
-[[reference_exception]]
-source = "sprints/METHOD.md"
-target = "sprints/SPRINT.md"
-rule = "document-reference"
-reason = "Generic pointer to the active sprint plan, which is absent between sprints by design."
+# [[reference_exception]]
+# source = "sprints/METHOD.md"
+# target = "sprints/SPRINT.md"
+# rule = "document-reference"
+# reason = "Generic pointer to the active sprint plan, which is absent between sprints by design."
 
-[[reference_exception]]
-source = "sprints/ROADMAP.md"
-target = "sprints/SPRINT.md"
-rule = "document-reference"
-reason = "Generic pointer to the active sprint plan, which is absent between sprints by design."
+# [[reference_exception]]
+# source = "sprints/ROADMAP.md"
+# target = "sprints/SPRINT.md"
+# rule = "document-reference"
+# reason = "Generic pointer to the active sprint plan, which is absent between sprints by design."
 
-[[reference_exception]]
-source = "tests/plan/PLAN.md"
-target = "sprints/SPRINT.md"
-rule = "document-reference"
-reason = "Generic pointer to the active sprint plan, which is absent between sprints by design."
+# [[reference_exception]]
+# source = "tests/plan/PLAN.md"
+# target = "sprints/SPRINT.md"
+# rule = "document-reference"
+# reason = "Generic pointer to the active sprint plan, which is absent between sprints by design."
 
-[[reference_exception]]
-source = "standing-documents.toml"
-target = "sprints/SPRINT.md"
-rule = "source-path"
-reason = "The sprint-delivery document class pattern names the active sprint plan, which is absent between sprints by design."
+# [[reference_exception]]
+# source = "standing-documents.toml"
+# target = "sprints/SPRINT.md"
+# rule = "source-path"
+# reason = "The sprint-delivery document class pattern names the active sprint plan, which is absent between sprints by design."

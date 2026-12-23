@@ -6,19 +6,13 @@ sequence and the root's result), §4 (the runtime family, its stack and the
 trace role), §6 (nested trace) and §7 (strict evaluation within the trace
 extent).
 
-**Status:** the S126 design for rows
+**Status:** built. The governing rows are
 [B18](../arch/interfaces.md#the-typed-intrinsics-batch-row-b18) (the trace
 family),
-[TR-1](../arch/interfaces.md#display-markers-in-a-trace-row-tr-1) and
+[TR-1](../arch/interfaces.md#display-markers-in-a-trace-row-tr-1),
 [TR-2](../arch/interfaces.md#the-forms-start-row-tr-2) and
-[TR-3](../arch/interfaces.md#the-swap-owns-the-sites-buffers-row-tr-3), and for
-ACT-1110 (resolved in S126; Git history is the record).
-Rows B18 (the trace family), TR-1, TR-2 and TR-3 are in the uncommitted tree
-(read 2026-12-01): the bracket, the wrapper and collect entries, the markers,
-§2, and the six-parameter swap of §7.3 that fills `originals` for a recording
-form only, with the backend's emitted sequence passing it the site's buffers.
-§5 lists the rows. §9 is the S129 design for rows SR-5 and SR-6, not in
-source.
+[TR-3](../arch/interfaces.md#the-swap-owns-the-sites-buffers-row-tr-3), and
+SR-5 and SR-6 for §9.
 
 **Authority:** spec §4.12.2, §4.12.3, §4.12.5 and §4.12.6, and §12.9.1 for the
 markers; tracing §6 and §7 rules 1–4;
@@ -49,6 +43,7 @@ runtime once; the runtime formats it only on the recording thread.
 | 6 | Public surface and documented contracts |
 | 7 | The form bracket, the stack and the root |
 | 8 | Display markers |
+| 9 | The case in the descriptor and the trace's lists |
 
 ---
 
@@ -157,20 +152,18 @@ wrapper.
 
 ## 5. Evidence
 
-The module rows `dev` writes with the change, in
-`crates/cranelisp-intrinsics/src/trace/tests.rs` and
-`crates/cranelisp-intrinsics/src/trace_format/tests.rs`, all in the uncommitted
-tree. Of row TR-3's three swap rows, the fill and empty-slot rows were written
-first and seen to fail against the five-parameter swap. The write-nothing row
-cannot fail against that swap, which had no `originals` to write; its proof is
-the planted mutation below (filling `originals` for an unrecorded form).
-`qa` allocates the
-end-to-end cells, and adds none for row TR-3
-([S126 evidence delta](../../tests/plan/s126-evidence-delta.md) §12.4).
+The module rows are in `crates/cranelisp-intrinsics/src/trace/tests.rs` and
+`crates/cranelisp-intrinsics/src/trace_format/tests.rs`. Of row TR-3's three
+swap rows, the fill and empty-slot rows were written first and seen to fail
+against the five-parameter swap. The write-nothing row cannot fail against
+that swap, which had no `originals` to write; its proof is the planted
+mutation below (filling `originals` for an unrecorded form). `qa` allocates
+the end-to-end cells, and adds none for row TR-3 ([S126 evidence
+delta](../../tests/plan/s126-evidence-delta.md) §12.4).
 
 | Seam | Positive | Negative and control |
 |---|---|---|
-| Spark admission (in source) | On the recording thread it declines, the in-flight count is unchanged, and `trace_declines` advances under stats | The same call on a thread that does not record, with budget available, reserves |
+| Spark admission | On the recording thread it declines, the in-flight count is unchanged, and `trace_declines` advances under stats | The same call on a thread that does not record, with budget available, reserves |
 | `begin`, free role | Returns a recording form; the predicate holds; the stack holds one `::trace::` root | — |
 | `begin`, role held elsewhere | Returns an unrecorded form; the foreign owner keeps the role; the stack depth is unchanged | — |
 | `begin` on the recording thread | A second `begin` returns an unrecorded form; the role and the stack are unchanged | Its collect returns `::untraced::`; the outer form's collect then returns `::trace::` with the frames recorded between |
@@ -185,7 +178,7 @@ end-to-end cells, and adds none for row TR-3
 | Markers | An `Io` descriptor renders `#io`; a `Fn` descriptor renders `#closure` | An ADT descriptor still renders its constructor |
 
 - Recorded rows take the role through the public `begin` path on a GOT the
-  test owns, as `RecordingRole` does today; foreign-owner rows install the
+  test owns, as `RecordingRole` does; foreign-owner rows install the
   owner on a second thread.
 - **Detection proofs.** Dropping the unrecorded-depth check flips the
   S124-Q18 row; deciding the kind from the predicate in collect flips the
@@ -359,9 +352,8 @@ recording form's swap runs. The reading side is the backend's emitted wrapper.
   The backend bakes it for any `IO` type, so the walk never treats an IO node
   as an ADT.
 - **`DescriptorKind::Fn`** renders `#closure`.
-- Row TR-1 did not change the descriptor layout; row SR-5 does (§9). The kind
-  is listed at `trace::` and `trace_format::`, the two paths the enum already
-  has.
+- The kind is listed at `trace::` and `trace_format::`, the two paths the enum
+  already has.
 - The REPL's display shares the format, not the code (tracing §3.4).
 
 ## 9. The case in the descriptor and the trace's lists (rows SR-5, SR-6)
@@ -370,12 +362,11 @@ The trace runtime reads and builds sum-type words only as their type's case
 says ([ownership and disposal §2.1](ownership-and-disposal.md#21-the-tag-or-block-test)).
 
 **The descriptor carries the case.** An ADT descriptor's constructor table
-gains one `i32` after `single_match`: the type's `SumRepr::code()`, written by
-the backend from `sum_repr` (row SR-4). The table becomes
-`[n_ctors | single_match | case | CtorEntry[n_ctors]]`, and the entries move
-one word on. The layout is stated on `DisplayDescriptor`'s rustdoc, the
-cross-crate ABI the backend writes against; the backend's
-`CACHE_SCHEMA_VERSION` step covers cached descriptors.
+holds one `i32` after `single_match`: the type's `SumRepr::code()`, written by
+the backend from `sum_repr` (row SR-4). The table is
+`[n_ctors | single_match | case | CtorEntry[n_ctors]]`. The layout is stated
+on `DisplayDescriptor`'s rustdoc, the cross-crate ABI the backend writes
+against; the backend's `CACHE_SCHEMA_VERSION` step covers cached descriptors.
 
 **The ADT arm decides from it.**
 
@@ -392,8 +383,7 @@ cross-crate ABI the backend writes against; the backend's
   is a `Tags` type, whose every value is a tag with no bound.
 
 **The `String` and `Vec` arms test nothing.** The descriptor's kind says the
-value is a block, so the `<invalid-string:N>` and empty-`Vec` renderings of a
-small word are removed with the test.
+value is a block, so no rendering exists for a small word.
 
 **The trace's lists ask `SLIST_REPR`.** A `TraceCall`'s `params` and
 `children` are `SList`s:
@@ -411,7 +401,7 @@ small word are removed with the test.
 - a `TraceCall` has one constructor with fields, so `consume_trace_call` tests
   no word.
 
-**Evidence.** Module rows with the change, in `trace_format/tests.rs`: one
+**Evidence.** Module rows in `trace_format/tests.rs`: one
 ADT descriptor under each case code, including a `Blocks` type's field-less
 constructor built as a block, which renders its name; an unknown code, which
 renders the refusal and reads nothing (a descriptor over a word that is not a

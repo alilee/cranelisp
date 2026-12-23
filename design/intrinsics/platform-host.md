@@ -59,7 +59,9 @@ holds three things at that boundary, each once, in one public module,
 
 None in this interior. The map takes a key, an address and an owner from the
 backend's release entry, `compile_platform_releases` (row HR-1c), and depends
-on nothing else about it.
+on nothing else about it. §4 hands the retention to the release drain as a
+Rust-path caller
+([ownership and disposal §4.1](ownership-and-disposal.md#41-the-release-drain-row-dg-1)).
 
 ## 2. Entering a platform: `load_platform_manifest`
 
@@ -220,8 +222,36 @@ valid for the call only.
    header's count word at the offset `cranelisp_types::HeapHeader` defines.
 3. Call the canonical release with the base. It decrements 1 → 0, fences,
    releases each field and frees the block through the allocator's counted
-   `dealloc`, exactly as for a value emitted code releases.
-4. Drop the retention clone after the release returns.
+   `dealloc`, in place or through the thread's drain, exactly as for a value
+   emitted code releases.
+4. Drop the retention clone after the release's work is done: once the drain
+   has taken every pair the release recorded (below).
+
+**Steps 3 and 4 run through the release drain**
+([ownership and disposal §4.1](ownership-and-disposal.md#41-the-release-drain-row-dg-1)).
+The canonical release of a type whose fields own values hands its block to
+the thread's drain. When a drain is already active on the thread, as when a
+platform thunk's captures are dropped inside a discharge, the release records
+the block and returns at once, and a clone dropped then would leave the
+block's discharge pending with nothing keeping its code mapped while the
+binary may replace it on another thread. So steps 3 and 4 run as one pair:
+
+- The callback boxes the base, the release's address and the retention clone,
+  and calls `runtime/drain_discharge` with the box and a private discharge.
+- That discharge always runs inside a drain. It first records the box again
+  with a second private discharge that drops the clone and frees the box, then
+  calls the release with the base.
+- The release's own pair is recorded after the retention's, so it and
+  everything it records are taken first, and the clone is dropped last.
+
+One path serves both cases: on a thread with no active drain the callback's
+call is the outermost drain and is complete when it returns. The
+cost is one Rust allocation for each release the callback serves, outside the
+counted heap. The box is not a heap block; the drain reads nothing of the
+words it carries, and its guarantees are stated over pairs, so they hold for
+this pair as for an emitted one
+([ownership and disposal §4.1](ownership-and-disposal.md#41-the-release-drain-row-dg-1)).
+The hand-off exists only because generated glue defers.
 
 **Entry at zero.** The canonical release decrements first
 ([transitive drop glue §1](../backend/transitive-drop-glue.md#1-binding-outcome)),
@@ -369,6 +399,12 @@ The cells this design needs, for `qa` to allocate. Each names what discriminates
    is, and a later Rust registration of the same key replaces it.
 8. **The layout-hash reader.** The existing compare and abort cells read a
    NUL-terminated `linked`; an empty hash matches an empty `expected`.
+9. **In-flight retention under a drain** (§4's hand-off). A test
+   discharge, running inside a drain, calls the callback for a registered key
+   whose release records a further pair through the drain; the owner records
+   its drop. The owner's drop is observed after the recorded pair has run, and
+   the ledger balances. *Detection proof:* a plant that drops the clone when
+   the release returns, seen red.
 
 **End to end:** the two parent-with-heap-child cells of
 `tests/s127_platform_adt_boundary.rs` and their controls, in every mode, with
@@ -383,7 +419,8 @@ and the macro-clause residual's cell (review §11.4.1) are `qa`'s.
 - Entry at zero: *measured*, by cell 1's control and the end-to-end cells.
 - A registered address cannot outlive its owner: *structural*, by holding the
   address and its retention in one value and cloning the retention across the
-  call; cell 4 measures the in-flight case. No public value registers a JIT
+  call; cell 4 measures the in-flight case, and cell 9 the case where a
+  drain defers the release. No public value registers a JIT
   address without an owner: *structural*, by the shape of §3.2.
 - Registration precedes use: *structural* for the three driver paths, by the
   readiness step (io integration §2.7). For a macro clause, *asserted, with a
@@ -396,9 +433,9 @@ and the macro-clause residual's cell (review §11.4.1) are `qa`'s.
 
 - The host calls the canonical `drop<T>` for the key's concrete type with the
   block's base and a count of one. The backend generates no at-zero variant,
-  and the canonical release's current shape (decrement, then release fields and
-  free on the last reference) is what this design relies on. A change to that
-  shape returns here.
+  and the canonical release's shape (decrement, then on the last reference
+  release the fields and free, in place or through the drain) is what this
+  design relies on. A change to that shape returns here.
 - The registered release must be callable as `extern "C" fn(i64)` and must stay
   mapped while its owner lives.
 - The key text the backend gives with each release must be byte-equal to the

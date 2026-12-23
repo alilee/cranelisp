@@ -12,7 +12,7 @@
 //! (both types-owned) and returns an entry. By Principle 15 (behaviour lives
 //! with the type it operates on) and Principle 7 (single source of truth) it
 //! belongs here, extending the precedent set by [`crate::ensure_module_exists`],
-//! [`crate::got_data_symbol_name`], and the chain-follow family
+//! [`crate::SymbolTable::got_data_symbol`], and the chain-follow family
 //! ([`crate::resolve_terminal_entry_and_home`] et al.).
 //!
 //! It has two callers: the binary's macro-head recognition, before a macro
@@ -53,7 +53,7 @@
 use crate::ast::Visibility;
 use crate::error::{CranelispError, ErrorLocation};
 use crate::module::{
-    CHAIN_FOLLOW_DEPTH_LIMIT, CodeStore, LinkerStore, ModuleAliases, SymbolTables,
+    CHAIN_FOLLOW_DEPTH_LIMIT, CodeStore, LinkerStore, ModuleAliases, ModuleReference, SymbolTables,
 };
 use crate::newtype::{FQSymbol, ModuleFullPath, Symbol, TraitName, TypeName};
 use crate::span::Span;
@@ -156,8 +156,11 @@ impl<'a, C: CodeStore, L: LinkerStore> ResolutionScope<'a, C, L> {
     /// `name`, succeed with `Some(fq)` only if the canonical entry is a macro
     /// ([`Decl::Macro`]); a resolved non-macro entry or a not-found-class miss
     /// yields `Ok(None)` (a bare forward reference is not yet known to be a
-    /// macro); a hard failure (private, unknown qualified module) surfaces as
-    /// `Err`. The prelude fallback is intrinsic (same as [`Self::resolve`]),
+    /// macro); a hard failure (private, unknown qualified module, `super` with
+    /// no parent) surfaces as `Err`. A head `(super/m …)` in a top-level
+    /// module is refused here and not answered as not-a-macro: it cannot yet
+    /// prove to be a macro, and its arguments would otherwise be read as
+    /// expressions first. The prelude fallback is intrinsic (same as [`Self::resolve`]),
     /// replacing int's hand-rolled `recognize_macro_head` retry.
     pub fn resolve_macro_head(
         &self,
@@ -190,6 +193,7 @@ impl<'a, C: CodeStore, L: LinkerStore> ResolutionScope<'a, C, L> {
             Err(e @ ResolveError::PrivateInaccessible { .. })
             | Err(e @ ResolveError::PrivateSubmodule { .. })
             | Err(e @ ResolveError::QualifiedModuleUnknown { .. })
+            | Err(e @ ResolveError::NoParentModule { .. })
             | Err(e @ ResolveError::Ambiguous { .. }) => Err(e),
         }
     }
@@ -279,6 +283,17 @@ pub enum ResolveError {
         /// The reference the refusal is attributed to.
         span: Span,
     },
+    /// `super` written as a qualifier in a top-level module (spec §8.3.8).
+    ///
+    /// Apart from [`Self::QualifiedModuleUnknown`], which is the signal to
+    /// load the named module: nothing is to be loaded here.
+    NoParentModule {
+        /// The top-level module the reference is read in.
+        from_module: ModuleFullPath,
+        /// The name written after `super/`.
+        name: Symbol,
+        span: Span,
+    },
 }
 
 impl std::fmt::Display for ResolveError {
@@ -299,7 +314,8 @@ impl ResolveError {
             | ResolveError::ConstructorNotFound { span, .. }
             | ResolveError::QualifiedModuleUnknown { span, .. }
             | ResolveError::PrivateInaccessible { span, .. }
-            | ResolveError::PrivateSubmodule { span, .. } => *span,
+            | ResolveError::PrivateSubmodule { span, .. }
+            | ResolveError::NoParentModule { span, .. } => *span,
         }
     }
 
@@ -355,6 +371,11 @@ impl ResolveError {
                 ..
             } => format!(
                 "module `{module}` is a private submodule of `{declared_in}` (declared with `mod-`); not accessible from `{from_module}`"
+            ),
+            ResolveError::NoParentModule {
+                from_module, name, ..
+            } => format!(
+                "'super' in `super/{name}` used in top-level module '{from_module}' (no parent)"
             ),
         }
     }
@@ -594,7 +615,13 @@ where
     C: CodeStore,
     L: LinkerStore,
 {
-    let module = substitute_module_alias(module_aliases, current_module, module_part);
+    let Some(module) = substitute_module_alias(module_aliases, current_module, module_part) else {
+        return Err(ResolveError::NoParentModule {
+            from_module: current_module.clone(),
+            name: Symbol::from(symbol_part),
+            span,
+        });
+    };
     if module == *current_module {
         let own_answer = |name: &Symbol| -> Vec<Resolved<C>> {
             let (own_home, exposures): (Vec<_>, Vec<_>) = first_hop
@@ -865,15 +892,11 @@ fn split_qualified(name: &str) -> Option<(ModuleFullPath, String)> {
 
 /// Mint the owner-scoped key used for one module-alias segment.
 ///
-/// **Public surface (Principle 7 — single source of truth).** The int
-/// FQ-autoload boundary (`SymbolTableMacroResolver::recognize`,
-/// `src/process_form.rs`) computes the dependency module to load from a raw
-/// `mod/sym` reference *before* typecheck runs, so it must apply the same
-/// §8.6.6 alias resolution typecheck would (otherwise a bare submodule
-/// reference like `util/...` after `(mod util)` would try to load a module
-/// literally named `util`). It calls this primitive and keeps no copy of the
-/// scoped keyed walk. The qualified resolver applies it internally, so all
-/// qualified-reference resolution sites share one implementation.
+/// The one key mint for [`ModuleAliases`](crate::ModuleAliases): an import
+/// alias or an export mount named `alias`, declared by `owner`, is stored and
+/// probed under this key. [`substitute_module_alias`] is the reader; a
+/// consumer that writes an alias mints its key here and keeps no copy of the
+/// key grammar (Principle 7).
 pub fn module_alias_key(owner: &ModuleFullPath, alias: &str) -> ModuleFullPath {
     if owner.as_ref().is_empty() {
         ModuleFullPath::from(alias)
@@ -882,14 +905,43 @@ pub fn module_alias_key(owner: &ModuleFullPath, alias: &str) -> ModuleFullPath {
     }
 }
 
-/// Resolve `module_path` through aliases visible from `referring_module`.
+/// The module a written `module_path` names from `referring_module`: the one
+/// reading of a written qualifier.
 ///
-/// The first segment is looked up in the referring module's private namespace.
-/// Each later segment is looked up under the path resolved so far and may only
-/// traverse a public mount. This is a keyed walk: resolution never scans the
-/// alias map and therefore cannot accidentally borrow another module's local
-/// alias by matching its textual suffix.
+/// `None` when `module_path` is `super` and `referring_module` is a
+/// top-level module: the path names no module (spec §8.3.8). A caller then
+/// has no path in hand, so it cannot look up or load a module named `super`.
+///
+/// `module_path` is first read through [`ModuleReference::read`]:
+///
+/// - `super` in a module that has a parent answers the parent, with no alias
+///   applied;
+/// - any other path is walked through the aliases visible from
+///   `referring_module`.
+///
+/// In the walk, the first segment is looked up in the referring module's
+/// private namespace. Each later segment is looked up under the path resolved
+/// so far and may only traverse a public mount, for every reader: a module's
+/// own import alias is a first segment and has no claim on a later one, so
+/// its full path followed by the alias's name is its child of that name
+/// (spec §8.11.2.1). This is a keyed walk:
+/// resolution never scans the alias map and therefore cannot accidentally
+/// borrow another module's local alias by matching its textual suffix. A path
+/// whose alias chain passes the depth limit is answered unchanged.
 pub fn substitute_module_alias(
+    module_aliases: &ModuleAliases,
+    referring_module: &ModuleFullPath,
+    module_path: &ModuleFullPath,
+) -> Option<ModuleFullPath> {
+    match ModuleReference::read(referring_module, module_path.as_ref())? {
+        ModuleReference::Parent(parent) => Some(parent),
+        ModuleReference::Path(path) => {
+            Some(walk_module_aliases(module_aliases, referring_module, &path))
+        }
+    }
+}
+
+fn walk_module_aliases(
     module_aliases: &ModuleAliases,
     referring_module: &ModuleFullPath,
     module_path: &ModuleFullPath,
@@ -909,8 +961,7 @@ pub fn substitute_module_alias(
     for segment in segments {
         let key = module_alias_key(&resolved, segment);
         let target = module_aliases.get(&key).and_then(|entry| {
-            (resolved == *referring_module || entry.visibility == Visibility::Public)
-                .then(|| entry.target.clone())
+            (entry.visibility == Visibility::Public).then(|| entry.target.clone())
         });
         if let Some(target) = target {
             traversed += 1;
@@ -923,6 +974,39 @@ pub fn substitute_module_alias(
         }
     }
     resolved
+}
+
+/// The table key of the function that wraps an expression entered at the
+/// prompt.
+///
+/// The compiler makes this function and finds it again by this key. The text
+/// is a list to the reader, so no definition written in source has it
+/// (language §1.4.9).
+pub const EXPRESSION_WRAPPER: &str = "(expression)";
+
+/// Mint the table key of clause `index` of the macro `macro_name`, for
+/// example `(macro m 0)`.
+///
+/// The one mint of a clause's key: the binary names each built clause with it
+/// and every reader recognises one through [`is_macro_clause_name`]. Like
+/// [`EXPRESSION_WRAPPER`], the text is a list to the reader, so no definition
+/// written in source has it.
+pub fn macro_clause_name(macro_name: &str, index: usize) -> Symbol {
+    Symbol::from(format!("(macro {macro_name} {index})"))
+}
+
+/// Whether `name` is a key [`macro_clause_name`] mints: true exactly for the
+/// text that mint gives for some macro name and index.
+pub fn is_macro_clause_name(name: &str) -> bool {
+    name.strip_prefix("(macro ")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .and_then(|rest| rest.rsplit_once(' '))
+        .is_some_and(|(macro_name, index)| {
+            !macro_name.is_empty()
+                && index
+                    .parse::<usize>()
+                    .is_ok_and(|parsed| macro_clause_name(macro_name, parsed).as_ref() == name)
+        })
 }
 
 /// Mint the canonical `Parent.member` symbol-table key for a type- or
@@ -956,10 +1040,15 @@ pub fn member_key(parent_name: &str, member: &str) -> Symbol {
 /// fresh registration (`cranelisp-typecheck::traits::impl_check`), dispatch's
 /// home probe (`traits::dispatch`), and cache-restore enrolment
 /// (`crate::enrol_written_trait_impl`) all route here.
-/// Injective by construction over canonical FQ inputs (both halves
-/// render with their module qualifier and `$` never occurs inside an FQ
-/// rendering), which discharges the safety-register R4 census obligation for
-/// the `impl$` family.
+/// Injective by construction over canonical FQ inputs, which discharges the
+/// safety-register R4 census obligation for the `impl$` family. Both halves
+/// render as `module/Name`. A module path holds no `/`, and a type or trait
+/// name holds neither `/` nor `$` (language §1.4.9: a definition's name is one
+/// source can spell), so the text after `impl$` has exactly two
+/// `/`: the first ends the type's module, the next `$` ends the type, and the
+/// second `/` ends the trait's module. A module path may itself hold `$`
+/// (an entry file `a$b.cl` is module `a$b`); the division does not need
+/// otherwise.
 pub fn trait_impl_key(impl_type: &crate::FQTypeName, trait_name: &crate::FQTraitName) -> Symbol {
     Symbol::from(format!("impl${impl_type}${trait_name}").as_str())
 }

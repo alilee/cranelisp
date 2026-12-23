@@ -53,7 +53,7 @@ cargo build --bin cranelisp
 bash tests/scripts/build-link-prereqs.sh
 (
   repo=$PWD
-  scratch=$(mktemp -d /tmp/cranelisp-training-XXXXXX)
+  scratch=$(mkdir -p "$repo/tmp" && mktemp -d "$repo/tmp/cranelisp-training-XXXXXX")
   trap 'rm -rf "$scratch"' EXIT
   tar -C examples --exclude=.cranelisp-cache -cf - . | tar -C "$scratch" -xf -
   for name in ${!CRANELISP_@}; do unset "$name"; done

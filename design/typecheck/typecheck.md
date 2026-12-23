@@ -69,7 +69,9 @@ is a map, not a second contract.
   through the same monomorphisation worklist after a redefinition
   (`monomorphisation.md` §3.8). It is not a second instantiation engine.
 - `check_type_expr` — standalone `TypeExpr → Type` resolution for annotation and
-  platform-signature contexts.
+  platform-signature contexts. It refuses a bound type variable,
+  naming the trait: a `Type` holds no bound
+  ([traits §3.3.4](traits.md#334-bounds-with-a-binding-inference-and-settlement)).
 - `signature_matches_exact` / `signature_matches_partial` — the importable-symbol
   search predicates (`signature-match.md`).
 - Scaffolding exposed for tests and direct drivers: `CheckState`,
@@ -226,11 +228,11 @@ are the §3.5 routes):
 
 | Reference kind | Route | Recorded by |
 |---|---|---|
-| Value, value-position constructor, qualified dotted member `m/T.x` | `lookup`: the full spelling first (the alias target — `<current>.q` for a `(mod q)` child — or the absolute module), then the §3.5 walk over that same one module (§3.6), which supplies the gap. Reference recording resolves the full spelling by the first probe's chain. Every probe goes through the seam | Seam |
+| Value, value-position constructor, qualified dotted member `m/T.x` | `lookup`: the full spelling first (an explicit alias's target, or the module as written from the top level), then the §3.5 walk over that same one module (§3.6), which supplies the gap. Reference recording resolves the full spelling by the first probe's chain. Every probe goes through the seam | Seam |
 | Type positions: annotations, `deftype` fields, aliases, trait and HKT signatures, HKT impl signatures | The type-expression resolver, through the candidate seam | Seam |
 | Impl target head | The type lookups, qualifier kept (§7.3.1) | Seam |
-| Trait: impl trait slot, pairing head, constraint slot, type-or-trait step R (§7.3.2) | `resolve_trait` and the impl trait resolver | Seam |
-| Trait in a stacked bound, `:Eq :m/Tr a` | `resolve_trait` as written, the step R resolution (§3.5) | Seam |
+| Trait: impl trait slot, pairing head, constraint slot, type-or-trait step R (§7.3.2) | `resolve_trait_as_written` and the impl trait resolver | Seam |
+| Trait in a stacked bound, `:Eq :m/Tr a` | `resolve_trait_as_written` as written, the step R resolution (§3.5) | Seam |
 | Qualified pattern constructor `m/C` or `m/T.C` | The qualified walk alone (§3.5) | Seam |
 | Bare dotted member `T.x`, value or pattern | Head resolved bare; member read by key in the parent type's or trait's home | Nothing: the home is reached through the closure |
 | Keyed reads at a resolved home: impl discovery, trait declarations, method-to-trait, ownership facts, the reach of a monomorphisation re-check to its generic body | Not spelled references | Nothing: the home is reached through the closure |
@@ -251,10 +253,10 @@ are the §3.5 routes):
 - *An unrecorded miss cannot change a cached answer*: **asserted with a named
   falsifier.** A qualified spelling reads one module, its written module after
   alias substitution ([§3.6](#36-one-reading-of-a-qualified-module)), and that
-  module's absence is the form's gap. `(mod q)` installs the private alias
-  `q → <current>.q`, so every reading, value or pattern, reaches the declared
-  child and never consults absolute `q`; the `mod` declaration is already the
-  declared edge. An undeclared registered child is never consulted. Falsifier:
+  module's absence is the form's gap. A declared child installs no alias
+  (§3.8), so `q` reads top-level `q` in every position, value or pattern,
+  unless an explicit alias rewrites it. No registered child, declared or
+  not, is consulted for `q`. Falsifier:
   a cached module resolves `q/x` to one module while a fresh compile of the
   same sources resolves it to another.
 
@@ -265,8 +267,8 @@ are the §3.5 routes):
   qualifier reaches the seam — value, type resolution, step R, the stacked
   bound and patterns; and the value and pattern "undeclared child" rows, which
   seed a registered `<current>.q` the module never declared and require
-  exactly `q` recorded (§3.6). A declared child reaches the seam through its
-  alias.
+  exactly `q` recorded (§3.6). A declared child is in the same position
+  under ruling "D": with no alias, `q` reaches top-level `q`.
 - Negative cells: `lookup_dependency_census_bare_and_self_qualified_record_nothing`,
   `lookup_dependency_rejected_cluster_writes_nothing_neg` and
   `lookup_dependency_live_mode_records_nothing`.
@@ -282,7 +284,7 @@ qualified walk, so existing semantics decide. The public surface does not change
 
 **Stacked trait bound** (`[:Ts :m/Tr x]`, spec §3.9.2):
 
-- Every trait in the stack resolves as written through `resolve_trait`, the
+- Every trait in the stack resolves as written through `resolve_trait_as_written`, the
   §7.3.2 step R resolution. It applies alias substitution (§9.8) and the
   existence, visibility and kind checks, and returns the canonical home. No
   arm takes the spelled qualifier as the home, so bare and qualified members
@@ -352,8 +354,8 @@ qualified walk, so existing semantics decide. The public surface does not change
 - Quasiquote templates lower to `macros/SCons` and `macros/SNil` in both
   positions (`crates/cranelisp-frontend/src/synth.rs`). A pattern template
   therefore resolves as its value-position template does, including through
-  an import alias or a `(mod macros)` spelled `macros` (review A-4, a `qa`
-  candidate hygiene lead).
+  an import alias spelled `macros` (review A-4, a `qa` candidate hygiene
+  lead).
 
 **Lookup dependencies.** Both routes reach tables only through the seam, so
 §3.4 records them there; neither records a module itself.
@@ -407,25 +409,21 @@ defect R1-V
 
 **Requirement.**
 
-- Spec §8.6.6 step 3 resolves a qualifier in "a child module of the current
-  module".
-- §8.11.2 item 1 defines that child as one registered by `(mod name)` in the
-  current module.
-- §8.5.4 edge 2 confines child-of-current resolution to registered
-  submodules and aliases.
-- §8.11.2.1 forbids a bare module name reaching the submodule in one position
-  and the root module in another.
-- A recorded refuter would read §8.1.1 into step 3. Adopting it would change
-  only R1-V's value leg.
+- Spec §8.6.6 step 3 resolves a written module path from the top level,
+  subject to an explicit alias (steps 1 and 2) or `super`.
+- §8.5.4 edge 2 resolves a qualified name's module path as absolute.
+- §8.11.2.1: a child declaration installs no implicit short alias, so a
+  child is reached by its full path or by an alias its writer declares
+  (§3.8).
 
 **Design.**
 
-- A declared child already has exactly one reading. `(mod q)` installs the
-  private alias `q → <current>.q`, which `int` restores on a cache hit, so
-  §8.6.6 step 1 reaches the child in every position.
-- A synthesised `<current>.q` candidate would therefore add nothing for a
-  declared child and a non-conforming reading for an undeclared one, so none
-  exists.
+- A qualifier has one reading. Written inside `cur`, `q` names top-level
+  `q` unless an explicit alias rewrites it; the child `cur.q` is reached as
+  `cur.q` or through an alias its writer declares. A declared child installs
+  no alias entry (§3.8).
+- A synthesised `<current>.q` candidate would be a non-conforming reading for
+  any child, declared or not, so none exists.
 - A qualified `module/name` names exactly one module: the written module path
   after alias substitution (§9.8). The one candidate source,
   `checker.rs::qualified_candidate_module`, yields that module and no child.
@@ -454,22 +452,23 @@ defect R1-V
 **structural**, because the crate has one candidate source and it yields one
 module. Falsifier: a second qualified candidate source in the crate.
 
-**Outside this crate.** `int`'s bare-name import and export resolution uses
-declared children rather than registered modules or backing files
-([int §6.9](../int/int.md#69-bare-module-names-in-import-and-export)).
-This is IR-1's correction of the same undeclared-child capture in import and
-export positions; its evidence and status belong to that surface.
+**Outside this crate.** How import and export positions resolve a module
+name is `int`'s
+([int §6.9](../int/int.md#69-bare-module-names-in-import-and-export));
+its evidence and status belong to that surface.
 
 **Evidence.**
 
 - E2E: R1-V (`tests/spec_08_modules.rs::qualified_name_to_undeclared_registered_child_resolves_to_root_module`),
-  GREEN on all six legs.
+  GREEN on all six legs. Its declared-child legs assert the withdrawn
+  child-wins reading until `test` re-points them to ruling "D" (spec
+  §8.11.2.1's coverage note).
 - Unit cells:
   - `crates/cranelisp-typecheck/src/form/tests.rs`:
     - `qualified_value_and_pattern_name_one_module`: with an undeclared
       registered child and absolute `q`, the value's scheme, its recorded
-      callee and the pattern all name `q`; with `(mod q)`'s alias installed,
-      all three name the child;
+      callee and the pattern all name `q`; with an explicit alias
+      `q → <current>.q` installed, all three name the child;
     - `qualified_name_does_not_fall_back_to_undeclared_child_neg`: a member
       only the undeclared child exports is `q`'s member gap, in value and
       pattern position, and records nothing;
@@ -601,7 +600,11 @@ typecheck keeps none.
 
 - Type and impl-target positions have their own self-qualified collapse in the
   type-expression resolver (§7.3.1); this section governs value and call
-  positions.
+  positions. The collapse strips a qualifier written as the current module
+  without §8.6.5 rule 1's own-home selection, so a bare candidate an import
+  supplies can answer it. Removing it, so the own-module arm of types'
+  qualified resolution answers type position too, would change which
+  programs type position accepts. The trigger is a failing cell in which `cur/T` reaches an imported `T`.
 
 **Grade.** *An own-module spelling in value or call position never resolves to
 a binder other than the recursion binding*: **structural** within
@@ -619,6 +622,11 @@ the change-set:
 
 *An own-module spelling is decided at one point*: asserted with a named
 falsifier, a second site in this crate that strips a current-module qualifier.
+The decision is one reading of the walk, which the dependency order also
+asks (§5.5). The type-expression collapse above is a known second site: it
+compares the written qualifier, so an alias that names the current module
+does not reach it, and it also requires the walk to answer the current
+module (§3.9).
 
 **Evidence.**
 
@@ -655,6 +663,371 @@ falsifier, a second site in this crate that strips a current-module qualifier.
     qualified chain;
   - `s126_own_home_*_shadow_*` for binder capture, with renamed-binder
     controls.
+
+### 3.8 A colliding module path (row MP-1)
+
+Status: **current design; typecheck has no change for it.** The rule is spec
+[§8.11.2.1](../../spec/08-modules.md#81121-module-path-ambiguity), under the
+user's ruling "D" (2026-12-14), which replaces "Q51 C". A declaration
+`(mod q)` or `(mod- q)` in `M` establishes the child `M.q` and installs no
+implicit short alias `q`, and every written module path starts at the top
+level unless an explicit alias or `super` rewrites it (§8.6.6 step 3).
+`arch`'s [row MP-1](../arch/interfaces.md#module-path-ambiguity-row-mp-1)
+has the binary stop writing a declared child's entry into the alias map.
+`substitute_module_alias`, `ModuleAliasEntry` and `ResolveError` keep their
+shapes, and no public line changes.
+
+**What typecheck meets.**
+
+- **No child alias entry.** Every entry typecheck reads through
+  `substitute_module_alias` is an import alias or a public mount (§9.8).
+- **A full path starts at the top level.** Inside `M`, `M.q.r/h` names the
+  child's subtree and `q.r/h` names top-level `q.r`. The two spellings are
+  different paths, so no spelling has two readings and nothing reaches
+  typecheck to refuse. Typecheck's one candidate source already yields only
+  the written module after alias substitution and never synthesises a child
+  (§3.6).
+- **The type-expression collapse** (§3.7, §7.3.1) cannot meet a child
+  reading: with no child alias, a qualifier written as the current module's
+  name can only be that module. §3.7's separate edge, that the collapse lacks
+  own-home selection, is unaffected.
+
+**Considered and rejected.** Two earlier designs were withdrawn before
+source, both on earlier readings of the rule:
+
+- a use-site refusal inside typecheck, with a contest carried in the alias
+  map and a fallible walk;
+- typecheck relying on the binary refusing a child declaration that a
+  top-level module also names.
+
+Under "D" a child and a top-level module never share a spelling, so typecheck
+has nothing to refuse or rely on.
+
+**Grade.** *A qualified path never reaches a child through an implicit
+alias.* Within typecheck this is **structural**: the crate's one candidate
+source never synthesises a child, so a child reading can only arrive through
+an alias entry (§3.6). At the crate's boundary it is **asserted with a named
+falsifier**: an alias-map entry that typecheck reads, keyed by a declared
+child's bare name, that no import alias or mount declared. A cell that
+observes it would show `q/x`, written inside a module that declares
+`(mod q)` with no alias, resolving to `M.q`. The binary writes the alias map,
+and `qa`'s condition 96 holds the evidence
+([S130 evidence delta §6.19](../../tests/plan/s130-evidence-delta.md#619-condition-96-c-module-path-collision-refused-and-condition-76-extended)).
+Typecheck holds no cell of its own for it.
+
+### 3.9 A parent reference with no parent (row MP-1d)
+
+Status: **in source (S130).** Spec §8.3.8 and §8.6.6 step 3
+admit `super` as a qualifier: inside `a.b`, `super/f` names `a/f`. In a
+top-level module `super/f` is an error, and a top-level `super.cl` does not
+supply the missing parent. `arch`'s
+[row MP-1d](../arch/interfaces.md#super-in-a-qualified-reference-row-mp-1d)
+is the fallible walk: `substitute_module_alias` answers
+`Option<ModuleFullPath>`, `None` for `super` in a top-level module, and
+`cranelisp-types`' qualified resolution answers that case with
+`ResolveError::NoParentModule`. Typecheck's public surface does not change.
+
+**What typecheck owes.** A `None` carries no path, so typecheck cannot look
+up or load a module named `super`. Its obligation is that the refusal reaches
+the user as the reference's located error in every position. It is never
+relabelled as "undefined" or "unknown", never dropped as a miss, and never
+lifted to a gap.
+
+**The two walk readers.**
+
+| Reader | On `None` |
+|---|---|
+| The own-module decision, `normalize_self_qualified` (§3.7) | `Written`, with the spelling unchanged. The spelling then goes through resolution, which refuses it |
+| The member-absent gap in `resolve_qualified` (§7.3) | No gap. The arm is unreachable in practice, because the scope resolve just walked the same path from the same module and refused first; the `Option` keeps it total with no `unwrap` |
+
+With a parent, both readers are unchanged: `super/f` inside `a.b` is
+`Written`, and a member-absent gap names `a`, never `super`.
+
+**Every projection passes the refusal through.** `NoParentModule` stands
+beside the walk's other refusals, a private name and a private submodule, wherever a
+projection lists them:
+
+- `resolve_qualified`'s hard-error arm serves value position's fallback and
+  the qualified constructor pattern (§3.5). Without it the variant falls to
+  the `#[non_exhaustive]` catch-all, and the pattern reads "unknown
+  constructor in pattern".
+- `project_not_found` serves `resolve_type`, `type_head_identity`,
+  `resolve_trait_as_written`, `resolve_constructor` and, through `resolve_trait_as_written`, the
+  §3.5 stacked bound and §7.3.2 step R. Without it the catch-all relabels the
+  refusal as an unknown type, trait or constructor.
+- `traits/impl_check.rs::resolve_impl_trait_ref` would otherwise read it as
+  "unknown trait".
+
+These paths pass the refusal through without naming it:
+`classify_free_value` (its `Refused` arm), the type-expression resolver
+(`?`), and `TypePositionFailure::into_form_error`, which records a gap only
+for `QualifiedModuleUnknown`.
+
+**Location.** Value position already locates a refusal at the `Var`'s span
+(`infer.rs::located`, in `infer_var` and `classify_free_value`), and the type
+and trait resolvers pass a real span to the scope resolve.
+`resolve_qualified` resolves with `Span::SYNTHETIC`, so a refusal that
+reaches `check_constructor_pattern` through `resolve_constructor_entry`
+carries no location. `check_constructor_pattern` therefore locates the
+refusal at the pattern's span, as value position does at the `Var`. This
+covers the private-name refusal too: a private constructor in a qualified
+pattern is reported at the pattern, not at the enclosing definition.
+
+**The type-expression collapse asks the walk.** The collapse in
+`resolve_type_expr_ctx` (§3.7) compares the written qualifier with the
+current module. In a top-level module named `super`, `:super/T` would
+therefore read as bare `T` and be accepted, although the walk refuses it.
+The collapse is taken only when the written qualifier is the current module
+**and** the walk answers the current module. The written-module condition
+leaves unchanged the behaviour for an alias that names the current module (§3.7's
+open edge). Whether a module may be named `super` at all is `spec`'s open
+lead on the row; the guard is correct either way.
+
+**Readers that do not report the refusal.**
+
+- The dependency order reads the walk (§5.5), so a `None` adds no edge.
+- The default-body name check (`traits/default_names.rs`) reports only
+  undefined names and gaps. It skips a refusal, which inference reports when
+  the default body is checked for an implementation, as it does a private
+  name.
+- `body_order`, `free_value_terminals`, reference recording and the pattern
+  candidate count are probes that discard a resolve failure. In each form a
+  reporting reader of the same spelling refuses it.
+
+**Grades.**
+
+- *Typecheck never looks up or loads `super`.* **Structural**: `None`
+  carries no path, and no typecheck reader has a written-spelling route to
+  a table except the collapse, which the walk now gates.
+- *The refusal is a located error in every typecheck position.* **Measured**
+  by the module rows below, one for each position. A position they do not
+  list is **asserted with a named falsifier**: a cell in that position that
+  reads "undefined" or "unknown". The residual is that a
+  `#[non_exhaustive]` catch-all still defaults a future `ResolveError`
+  variant to not-found.
+- *The refusal is never a gap.* **Asserted with a named falsifier**: a cell
+  in which it arrives as `CheckError::Gap`. No reader turns `None` into a
+  gap, and `into_form_error` gaps only `QualifiedModuleUnknown`.
+
+**Module rows, in source.** The fixture has a top-level
+module `t`, the current module, and a child `a.b` whose parent `a` holds a
+value `f`, a constructor `C` of a type `T`, and a trait `Tr`. The control
+checks the same text inside `a.b`. The walk's own rows are in
+`cranelisp-types`.
+
+| Row | Home | Observes |
+|---|---|---|
+| P1 | `program/register/tests.rs` | `normalize_self_qualified` gives `Written("super/f")` in `t` and in `a.b` |
+| P2 | `checker/tests.rs` | `resolve_qualified` for `super` from `t` is `Err(NoParentModule)`, not a gap and not `Ok((None, None))`. From `a.b`, with `a` absent from the tables, the gap names `a` |
+| P3 | `form/tests.rs` | `(super/f)` and the callee `(super/f 1)` in `t` each give a `CheckError::TypeError` with the variant's message, located at the `Var`'s span, not a `Gap`. In `a.b` both resolve to `a/f`, which is recorded as `VarRef::Global` |
+| P4 | `form/tests.rs` | A pattern `(super/C v)` in `t` gives the refusal located at the pattern's span, not "unknown constructor". A private constructor's refusal in a qualified pattern is located there too. In `a.b` the pattern resolves to `a`'s `C` |
+| P5 | `form/tests.rs` | The annotation `:super/T`, the stacked bound `:super/Tr` and `(impl super/Tr …)` in `t` each give the refusal's text, not "unknown type" or "unknown trait". Each resolves in `a.b` |
+| P6 | `form/tests.rs` | In a top-level module named `super` with a staged `T`, `:super/T` is refused. In `t`, `:t/T` still resolves the in-cluster staged `T` |
+| P7 | `checker/tests.rs` | `project_not_found` returns `NoParentModule` unchanged |
+
+Detection proofs:
+
+- With the variant removed from the hard-error arm, P4 reads "unknown
+  constructor".
+- With it removed from `project_not_found`, P5 reads "unknown type" and
+  P7 fails.
+- With the pattern's relocation removed, P4's location check fails.
+- With the collapse ungated, P6 accepts.
+
+### 3.10 A reference read at a named module (row MH-1)
+
+Status: **in source (S130)**, with one residual at the deferred dispatch
+pass, below. Names a macro's author writes in a template bind where the macro
+is defined ([spec §9.8](../../spec/09-macros.md#98-hygiene)). `arch`'s
+[row MH-1](../arch/interfaces.md#a-macro-templates-references-row-mh-1) puts
+`ReferenceScope { Enclosing, Module(m) }` on `Expr::Var`, `SymbolRef`,
+`TypeRef` and `TraitRef`. The binary writes `Module` when it reads a macro
+clause's result back (`src/marshal.rs::take_clause_result`); typecheck only
+reads it, and its public surface does not change.
+
+**The rule typecheck implements.** For a reference whose scope is
+`Module(m)`:
+
+- no local binding binds it;
+- it is resolved as written at `m`'s top level, with `m` as the referring
+  module: a bare name, an alias-led path and `super` alike;
+- access to the answer is judged from the module whose source is being
+  checked (spec §9.3.4), by `exposed_terminals` at the answer's home;
+- a miss is the resolver's error at the reference, and the current module is
+  not tried;
+- a module to load is the one the walk answers from `m`.
+
+`Enclosing` is read at the module being checked, as an ordinary reference.
+
+**The readers.** Every name read from a reference node passes through the
+scope seam, and nothing after resolution reads a variable's name against the
+current module again. A resolution wrapper that takes only a `CheckState`
+resolves at `state.current_module`, so a reader that hands it a raw name is a
+second reader. The readers, and what each reads:
+
+| Reader | Where | Reads |
+|---|---|---|
+| The own-module decision and binder test | `normalize_self_qualified`, `ValueSpelling::is_local` | The spelling with its scope. A scoped spelling is never local |
+| Free-value classification, lookup and reference recording | `classify_free_value`, `classify_scoped_value`, `record_reference_target` | The `ValueSpelling`, resolved at its referring module |
+| The overload gate and family key | `overload_key`, `is_overload_family` | The `ValueSpelling`; a scoped one by its family's canonical key |
+| Call-position trait dispatch | `infer_apply`, through `try_resolve_callee_trait_method` | The callee's recorded carrier; with none, the spelling, unless it is scoped |
+| The auto-curry constructor probe | `infer_apply`, through `callee_constructor_probe` | As call-position dispatch |
+| Deferred and value-position trait calls | `try_resolve_trait_method_from_carrier` | The carrier; with none, the spelling at the current module (residual, below) |
+| Constructor patterns | `check_constructor_pattern`, `classify_pattern_constructor`, `scrutinee_constructor` | The pattern's `SymbolRef` at its scope |
+| Type and trait references | `resolve_type_expr_ctx`, `resolve_trait_as_written`, `resolve_impl_trait_ref` | The `TypeRef` or `TraitRef` at its scope |
+| The dependency order and the default-body check | `program/order.rs::free_references`, `traits/default_names.rs` | The spelling with its scope; no binder captures a scoped one. The order's member reading is §5.5's |
+| Monomorphisation's self-call split | `traits/monomorphise.rs::collect_self_apply_calls`, `collect_apply_var_calls` | The callee's carrier, through `program/support.rs::callee_identity` |
+| The function-value rewrite | `program/support.rs::rename_var_at_span` | Nothing: it writes a current-module storage name and sets the scope to `Enclosing` |
+| Ownership inference | `ownership/` | `MonoExpr::Var`'s verdict; the view has no name ([row MH-1b](../arch/interfaces.md#a-resolved-variable-has-no-second-name-row-mh-1b)) |
+| The ambiguity diagnostic | `program/finalize/ambiguity.rs` | The spelling of an `Enclosing` `Var`, to name an unpinned binder; text only |
+
+**As-built narrower than designed** (2026-12-16). The deferred pass's `None`
+arm in `try_resolve_trait_method_from_carrier` reads the spelling at the
+current module, not through the `Var`'s scope. A successfully typed `Var`
+always has a carrier (the `Apply` and `Var` totality of
+[AST annotation §2.1](ast-annotation.md#21-recording-the-resolution-verdicts)),
+so no checked program is expected to reach the arm; only unit seams that skip
+inference do. *Asserted with a named falsifier:* a scoped `Var` that reaches
+the arm with no carrier. Close it by refusing a scoped `Var` there, as
+`try_resolve_callee_trait_method` does, or by deleting the arm once a census
+shows it dead.
+
+**Design.**
+
+- **One reading per reference.** A scoped reference is the
+  `ValueSpelling::Scoped` arm, and `normalize_self_qualified` takes the scope
+  with the name. A
+  `Module(m)` spelling is never `Recursion` and never local, and its
+  own-module test is §5.5's reading with `m` as the referring module: it is
+  own-module when the walk from `m` answers the current module. The resolution
+  wrappers a reader reaches resolve at the spelling's referring module.
+  A type or trait reference's scope is read the same way, from the
+  `TypeRef` or `TraitRef`; a pattern's from its `SymbolRef`.
+- **The scope seam.** Resolution at `m` goes through `with_scope` with `m`,
+  through `scope_resolve_at` and `scope_resolve_candidates_at`, staging-aware
+  when `m` is the cluster's module. There is no second construction of a
+  `ResolutionScope`, so lookup-dependency recording (§3.4) holds: an answer read
+  at `m` is recorded against the module that answered.
+- **Access.** When the referring module is not the module being checked,
+  each answer is judged by `exposed_terminals` from the module being checked,
+  at the answer's home. That module is `state.current_module`: under a
+  resolution-scope switch for a cross-module recheck or an inherited default
+  body, it is the home the body was written in, which is where a template
+  reference in it was compiled. A refused answer is the walk's
+  `PrivateInaccessible`, located at the reference. Among several candidates,
+  the refused ones are dropped before types' filter. This sits in the
+  wrappers, once (`checker.rs::admit_from_module`), not in each reader.
+- **Misses and gaps.** A bare miss at `m` is the resolver's error. `m` is
+  loaded, since its macro ran, so no gap is raised for it. For a qualified
+  scoped reference, the gap arm of `resolve_qualified` (§7.3) walks from
+  the referring module, so the gap names the module `m`'s reading reaches.
+  `super` is read against `m` (§3.9).
+- **After resolution, the carrier.** Everything after `infer_var` reads the
+  recorded `VarRef`: call-position and deferred dispatch dispatch from the
+  callee's `VarRef::Global` (`try_resolve_selected_trait_method`), and
+  monomorphisation tells a self-call by the callee's carrier equalling the
+  enclosing definition's identity, not by spelling.
+- **Ownership reads the verdict** (row MH-1b; below).
+- **The dependency order.** `free_references` does not let a binder capture
+  a `Module(m)` reference, and the U1 member reading uses its scope. The
+  default-body check reads the same.
+- **The binder check** (§3.7) also refuses a `Module(m)` reference whose
+  recorded verdict is `VarRef::Local`.
+- **The ambiguity diagnostic** names a binder only for an `Enclosing` `Var`.
+
+**Ownership after row MH-1b.** The walkers read `MonoExpr::Var`'s
+`resolution`:
+
+| Reader | Reads |
+|---|---|
+| `classify.rs`, the callee of an unresolved-at-node call | `Global(fq)`: the terminal kind of `fq`. `Local`: a closure-valued binding, Decision 24. A `Var` callee is `Summarised` by its `FQSymbol` |
+| `transfer.rs`, `walk_var` | `Local`: the binder map. `Global(fq)`: a value use of `fq`, never a param use |
+| `transfer.rs`, `collect_free` (the capture set) | Only a `Local` verdict that no inner binder binds is a capture; a global is never one |
+| `uniqueness.rs`, consuming-use count and fresh-root test | Only a `Local` verdict counts against a tracked or fresh binding |
+| `confinement.rs`, the two argument tests | Only a `Local` verdict can be a parameter of the walked body |
+
+- **Global identity.** `terminal_kind` and `summary_of` take an `FQSymbol`.
+  A cluster member is `fq` in the current module whose symbol is a member;
+  any other `fq` is read from its own module's entry. Nothing re-resolves a
+  spelling at the current module, so a global answers the same in every
+  walker. `value_uses` is a set of `FQSymbol`s.
+- **Calls from a resolution product.** A `Summarised` key
+  taken from `resolved_call` (a trait instance's mangled name, a builtin) is
+  not a variable's spelling and never meets a binder map. It is
+  `CalleeKey::Resolved`, beside `CalleeKey::Global` for a variable's verdict.
+- **Binder maps are keyed by the verdict's binder spelling.** A walker
+  consults a binder map only for a `Local` verdict, so a global can no longer
+  take a binder's facts. Shadowing among locals stays with each walker's
+  lexical scoping. Considered and declined: keying by the
+  binder and its binding form's span, which would also close a walker whose
+  scoping disagrees with typecheck's for two locals of one spelling. It needs
+  the binding form's span at every binder the view carries, and row MH-1
+  does not change shadowing among locals.
+
+**Safety register.** The ownership walkers fall under
+[R1](../arch/safety-invariants.md) (ownership-summary truth: a global given
+a binder's facts, or a binder given a global's summary, can elide an
+operation the value needs), R8 (RC balance) and R10 (resolve-once: no
+consumer re-derives an identity typecheck recorded). They also fall under
+its row for a variable's identity after typecheck, which is its verdict.
+Call-position dispatch and the self-call split fall under R10: a re-derived callee can select another implementation, or drop a
+demand that a keyed read then misses. The dependency order falls under no
+register row; a wrong order refuses or generalises differently, and is a
+language-conformance fault.
+
+**Grades.**
+
+- *After typecheck, a global is never read as a binder.* **Structural**:
+  `MonoExpr::Var` has no name, and a binder map is reached only from a
+  `Local` verdict. Residual, **asserted with a named falsifier**: a walker
+  whose lexical scoping disagrees with typecheck's binder identity for two
+  locals of one spelling. Row MH-1 does not change that exposure.
+- *A scoped reference is resolved at its module, in every typecheck
+  position.* **Structural** for the readers that take a `ValueSpelling` or
+  a reference type carrying the scope. **Measured** by rows S1–S9. The
+  residual is the deferred pass's `None` arm, above.
+- *Before the view, nothing after resolution reads a variable's name
+  again.* **Asserted with a named falsifier**, held by rows S3, S9 and S10:
+  a reader that passes an `Expr::Var`'s or a reference type's `name` to a
+  resolver or a binder map. The name fields are public, so the crate cannot
+  forbid the read.
+- *Access is judged from the module being checked.* **Structural** within
+  the wrappers. Measured by S4.
+
+**Module rows, in source.** Typecheck rows S1–S10 and S12 are built by hand
+with scoped nodes. The current module is `c`. The template's module `m`
+defines `f`, a private `g`, a type `T` with constructor `C`, a trait `Tr`
+with method `tm` and an implementation, an overload family `ov`, and
+`seven`. `c` defines its own `f`, `T`, `C` and `seven`, and binds `f` locally
+where a row says so. Each row has an `Enclosing` control. Ownership rows W1–W5 build `MonoExpr` nodes with verdicts, in
+which a global `m/f` and a local binder `f` share a spelling.
+
+| Row | Home | Observes |
+|---|---|---|
+| S1 | `form/tests.rs` | A `Module(m)` `f` under a caller binder `f` resolves to `m/f`, records `VarRef::Global(m/f)`, and adds `m/f` to `callees` |
+| S2 | `form/tests.rs` | The callee `(f 1)` and `(ov 1)`, scoped, select `m`'s definition and family; an under-applied scoped `C` is refused as a constructor of `m`'s `T` |
+| S3 | `form/tests.rs` | A scoped `tm` dispatches to `m`'s `Tr` in call position, deferred, and as a value, while `c` has a value named `tm` |
+| S4 | `form/tests.rs` | A scoped `g` is refused as private from `c`, located at the `Var`; a public one is accepted. Under a recheck switch to `m`, `g` is accepted |
+| S5 | `form/tests.rs` | A scoped `nope` is undefined at the `Var`, although `c` defines `nope`; no gap |
+| S6 | `checker/tests.rs` | A scoped `q/h`, where `m` aliases `q` to an unloaded `n`, gaps on `n`. A scoped `super/h` with `m` = `a.b` reads `a` |
+| S7 | `form/tests.rs` | A scoped pattern `(C v)` resolves `m`'s `C` |
+| S8 | `form/tests.rs` | A scoped `TypeRef` `T`, and a scoped `TraitRef` `Tr` in a stacked bound and an impl's trait slot, resolve `m`'s |
+| S9 | `program/order/tests.rs`, `form/tests.rs` | A scoped `f` under a caller binder `f` is a free reference for the order and the default-body check; a scoped `seven` inside `c`'s `seven` adds no edge |
+| S10 | `program/mono_collect/tests.rs` | A scoped `seven` called inside `c`'s `seven` is not a self-call, and demands `m/seven` |
+| S12 | `checker/tests.rs` | A planted `VarRef::Local` under a scoped reference is the binder check's located error |
+| W1 | `ownership/classify` tests | A `Global(m/f)` callee is `Summarised` by `m/f`; a `Local` callee `f` is Decision 24 |
+| W2 | `ownership/transfer` tests | A `Global(m/f)` value use beside a parameter `f` is a value use of `m/f` and widens no parameter; the capture set of a lambda using it holds no `f` |
+| W3 | `ownership/uniqueness` tests | A `Global(m/f)` use beside a tracked fresh binding `f` adds no consuming use, so the binding stays a unique root |
+| W4 | `ownership/confinement` tests | A `Global(m/f)` argument beside a parameter `f` sets no spark operation on the parameter |
+| W5 | `ownership/fixpoint` tests | `terminal_kind` and `summary_of` answer `c/seven` (a cluster member) and `m/seven` differently |
+
+Detection proofs: with each pre-view reader restored to the spelling, its row
+fails (S3 for dispatch, S9 for the order, S10 for the self-call); with the
+wrappers' access step removed, S4's refusal leg accepts. For W1–W5, a planted
+walker that maps `Global(fq)` to `fq.symbol` and consults the binder map with
+it fails each row.
+
+
 
 ---
 
@@ -781,8 +1154,7 @@ performs the same wrapping for in-crate tests.
 3. **One `CheckState` per cluster.** All bodies share one substitution, so a call
    in one body constrains the callee's registration variables until the callee
    is generalised. Each binding group (§5.4) starts from the trait constraints
-   Pass 1 left, and definitions already generalised are re-settled before each
-   body (`monomorphisation.md` §5.1).
+   Pass 1 left.
 4. **Settlement follows all bodies.** A binding group's schemes are generalised
    and written back when the group closes, so later groups instantiate them
    ([§5.4](#54-dependency-order-and-binding-groups-condition-54)); that writeback neither settles nor publishes. Final generalisation,
@@ -992,9 +1364,9 @@ pair, and the two askers keep it out.
 **Not in this design.**
 
 - The definition/export restriction (condition 48) stays the binary's gate.
-- Row IV-1 is carried. The comparison reads a trait method's scheme as
-  published, so when IV-1 changes what a scheme states, the comparison reads
-  the new one.
+- An impl-fixed binding does not bear on overlap. The comparison reads a
+  trait method's scheme as published and disregards its bounds, their bindings
+  included.
 - `qa`'s count of refusals in `stdlib/`, `examples/` and `exemplar/` bears on
   wave planning, not on this design.
 
@@ -1006,13 +1378,15 @@ monomorphic inside (§3.10). So `(defn g [x] x)` written after two users at `Int
 and `Float` is accepted, as it is when written first.
 
 **The order.** `program/order.rs::body_check_groups` returns Pass 2's binding
-groups. `check_forms` and the test driver both iterate them.
+groups. `program/register.rs::check_cluster_bodies` iterates them, for
+`check_forms` and the test driver alike.
 
-- **Nodes** are the cluster's definitions, single- and multi-signature.
-  Forms that are not definitions come first, one per group; Pass 2 does
-  nothing for them.
+- **Nodes** are the cluster's definitions, single- and multi-signature, and
+  its `impl` forms (below). Every other form comes first, one per group;
+  Pass 2 does nothing for them.
 - **An edge** runs from a definition to each cluster definition its bodies
-  reference *free*, bare or qualified with the own module. A parameter, a
+  reference *free*, bare or qualified by a path that names the own module
+  (§5.5). A parameter, a
   `let` or `ParBind` binding (in sequence), a lambda parameter and a match-arm
   binder are locals in their scope and add no edge. The graph is syntactic,
   read from the expanded forms before inference; a spelling that names a
@@ -1036,12 +1410,9 @@ groups. `check_forms` and the test driver both iterate them.
   the group is open, so every reference among members is monomorphic.
   `close_binding_group` generalises every member after the last is checked,
   writes each scheme back, and reports the constrained members.
-- **The re-settle stays.** `resettle_polymorphic_schemes` still runs before
-  each body and skips members of the open group. Dependency order removes the
-  helper-last shape it could not repair; `dev` reports that a recursive group
-  still depends on it. Grade: asserted. Falsifier: with the call removed, the
-  crate's module tests and the e2e cells of condition 54 stay green, and then
-  it is retired.
+- **Nothing is re-settled before a later body.** A scheme that names a variable the
+  drain decides is generalised again at its release
+  ([traits §7.0.7](traits.md#707-what-the-drain-discharges-and-when-it-mints)).
 
 **Implementations are nodes of the order.** Each `impl` form is one node; its
 method bodies, written and inherited, are checked together in its
@@ -1051,18 +1422,24 @@ method bodies, written and inherited, are checked together in its
   definitions and to trait methods, counted as for a definition. An inherited
   default body counts with the implementation that inherits it.
 - **Edges into an implementation:** from every node, definition or
-  implementation, whose bodies spell free a method name of the
-  implementation's trait, bare or qualified. Dispatch cannot be resolved
+  implementation, whose bodies spell free a name that resolves to a method of
+  the implementation's trait. The resolution is the checker's own, so a
+  renamed import or a dotted member reaches the method it names; an inherited
+  default is read in the trait's home. Dispatch cannot be resolved
   syntactically, so the edge goes to every cluster implementation of that
-  trait. It is needed because `infer_apply`'s post-dispatch refinement
-  (`infer.rs`, after `settle_dispatch`) unifies a call's result with the
+  trait. It is needed because `settle_dispatch` unifies a use's type with the
   selected implementation method's checked scheme. That scheme exists only
   once the implementation's body is checked, and a method whose result the
   trait leaves unannotated (`(deftrait Defaults (value [self] 17))`) has no
   other source for it, so its caller would be left ambiguous.
+- **Inside an implementation,** bodies are checked callee first, and what no edge
+  orders keeps declaration order ([traits §7.0.2](traits.md#702-every-dispatch-is-refined-where-it-settles)).
 - **Inside a group,** implementations are checked first, in form order, then
   definitions in form order, and the group closes as before. A group with no
-  implementation is unchanged. Each implementation still starts from the
+  implementation is unchanged. What the definitions share with the implementations'
+  bodies is undecided until the group closes
+  ([traits §7.0.11](traits.md#7011-what-a-binding-group-shares-stays-undecided-while-it-is-open),
+  built). Each implementation still starts from the
   Pass-1 constraint snapshot.
 - **The cost is conservative grouping.** An implementation body that calls a
   definition which names the trait's method closes a cycle even when the call
@@ -1081,16 +1458,12 @@ method bodies, written and inherited, are checked together in its
   drain (defect 1074). The SH-1 frame holds staged shells from Pass 1 to the
   implementation's group, and an error anywhere between abandons every
   implementation not yet checked, as a Pass-1 failure does.
-- **What `dev` changes from the current build (typecheck).**
-  `program/order.rs::body_check_groups` takes `TopLevel::TraitImpl` forms as
-  nodes, with the edges above; an implementation's out-edges read its written
-  method bodies and the default bodies of the trait methods it does not
-  write. The group loop in `check_forms` and in `program/test_driver.rs`
-  checks a group's implementations first, through `check_pending_trait_impls`
-  over just those staged implementations, then its definitions. The
-  after-the-groups sweep is removed. The checked method definitions are still
-  registered once, after the last group, and the error exits still abandon
-  the unchecked pending set.
+- **Realisation.** `order.rs::ImplOrderNode` holds each staged
+  implementation's ordinal, its trait's methods and the defaults it inherits.
+  `check_cluster_bodies` checks a group's implementations first, through
+  `check_pending_trait_impls` over just those, then its definitions. The
+  checked method definitions are registered once, after the last group, and
+  the error exits abandon the unchecked pending set.
 - **Falsifier.** A definition whose result depends on a same-cluster
   implementation checked after it, which shows as an `ambiguous type` at a
   caller of an unannotated trait method. Measured by the three `spec_07_traits`
@@ -1100,11 +1473,12 @@ method bodies, written and inherited, are checked together in its
   written override with unannotated results, called from `main`, are
   accepted; annotating the trait's result or the caller is the control. The six §19.29 cells
   ([S127 evidence §19.29](../../tests/plan/s127-evidence-delta.md#1929-two-predictions-from-designtypecheck-as-probes))
-  stay green. `dev` adds module tests in `program/order/tests.rs` for the
-  in-edge (a definition naming a trait method follows that trait's cluster
-  implementations) and for a cycle through dispatch, and in
-  `program/body/tests.rs` for an unannotated inherited result used by a
-  definition, each seen red against the current build.
+  stay green. Module tests:
+  `a_definition_naming_a_trait_method_follows_the_traits_implementations` and
+  `a_cycle_through_dispatch_is_one_group_implementations_first`
+  (`program/order/tests.rs`), and
+  `unannotated_inherited_result_is_settled_before_its_caller`
+  (`program/body/tests.rs`).
 
 **Evidence.** `program/order/tests.rs` (callees first, a group in form order,
 locals add no edge), and in `program/body/tests.rs`
@@ -1112,6 +1486,154 @@ locals add no edge), and in `program/body/tests.rs`
 `recursive_group_generalises_only_after_every_member_is_checked` and
 `a_local_named_like_a_definition_adds_no_dependency`. The e2e
 cells are in [S127 evidence §19.23](../../tests/plan/s127-evidence-delta.md#1923-acceptance-of-1922-two-attributions-and-cells-for-three-review-findings).
+
+#### A contested name waits for an implementation, and joins no group
+
+Designed S130, with [traits §3.11](traits.md#311-a-bound-is-satisfied-only-where-the-implementation-applies);
+in source, not yet accepted. A contested name is settled at the end of the body that holds it. Where an
+implementation of the cluster decides a candidate's bound by its binding, or by a bound its
+body adds, that body must come first, and nothing in the references says so.
+
+**Waiting edges,** beside the reference edges above:
+
+- from a node whose body spells free a name with several value candidates, to each implementation
+  in the cluster of a trait that bounds a candidate. The candidates' schemes are read after Pass 1;
+- from an implementation, to each implementation in the cluster of a trait that bounds its target.
+
+**A waiting edge orders and never groups.**
+
+1. Take the strongly connected components over both kinds of edge, callees first.
+2. Inside a component of more than one node, drop every waiting edge that joins two of its members,
+   and take the components of the reference edges alone.
+
+So the groups are exactly those of the reference edges. What is generalised, and where, does not
+change, and a cluster without a waiting edge keeps its present order. Which edges are dropped
+depends on the edges alone and not on the order of the forms.
+
+**A choice uses only what the order guarantees.** While a body is checked, a candidate's bound reads an
+implementation's binding and its body-added bounds only if that implementation is reachable from the
+body by kept edges and is in an earlier group. Otherwise they count as undecided and remove no
+candidate, even when that implementation happens to have been checked. Its target and written bounds are known
+from Pass 1 and are always read. So each verdict is the same for every order of the forms.
+
+| Case | Verdict, in every order of the forms |
+|---|---|
+| The body waits for the implementation | The one candidate left is chosen |
+| **The implementation calls the body,** directly or through others | The waiting edge is dropped and the body goes first, as a callee does. If only the binding or a body-added bound would decide, the name is ambiguous, and a qualified name cures it. Deciding it would need the implementation's body, which needs the body's type |
+| Two bodies and two implementations, each waiting for the one that calls the other | Likewise: the waiting edges in the component are all dropped |
+| **The implementation's method ends in a call of a several-clause function,** and only the binding would decide | Ambiguous. The call's clause is selected in the drain, after every body, so the binding is still a variable when the choice is made. It is undecided, though the body came first. The cure is a qualified name, or a type on the call or on what hands its result on: `(defn ee [x] :primitives/Int (u2 x))` |
+| A candidate defined in this cluster, whose bound is inferred and not written | Pass 1 does not show the bound, so there may be no edge. If the implementation is reachable by reference edges, it is read; if not, ambiguous |
+
+*Not chosen: ordinary edges.* They close a cycle where an implementation calls the body, and the
+group makes that body monomorphic. `(defn u [y] (let [k (pk true)] y))` with `(u true)` and `(u 1)` in an
+implementation's method is accepted today, and would be refused. *Not chosen: ambiguous when the
+`impl` is below the use:* the meaning would depend on the order of the forms.
+
+*Not chosen: settle the several-clause call before the choice.* Either each group settles
+as it closes, which rebuilds finalize and was declined in
+[traits §7.0.7](traits.md#707-what-the-drain-discharges-and-when-it-mints), or the choice looks ahead at
+the queued call, which is a second reader of an undecided type and can need a chain of them. Neither is small, and
+what is gained is a program that one annotation cures. Language §8.6.5 says that filtering *may* be
+revisited and does not require it. The verdict is the same in every order, and as it was before.
+
+**What can change for an existing program.** Only one with a waiting edge: the body moves after an implementation it
+did not name. When two errors exist, the one reported first may be another. No group changes.
+
+*Grade.* Groups unchanged: **structural,** since they come from the reference edges alone. One verdict in
+every order: **measured.** Falsifier: a cluster whose verdict or value changes when its forms are
+permuted.
+
+The groups, and WE6, are in `program/order/tests.rs`; WE1 is BS7's own leg in `traits/target/tests.rs`; the
+others are in `traits/target/tests/waiting.rs`.
+
+| Row | Observes |
+|---|---|
+| WE1 | BS7 with the `impl` above and below the use, by a binding and by a body-added bound: one answer |
+| WE2 | An implementation that calls the body, at two types: accepted as today, with the groups unchanged. Where only its binding would decide: ambiguous, in both orders |
+| WE3 | The two-body, two-implementation cycle, in every order of the four forms: one verdict |
+| WE4 | A target's bound on a trait whose implementation, below, decides by its binding: one answer |
+| WE5 | An implementation's own method body holds the contested name: ambiguous in both orders where its own binding would decide. The same where the form replaces a live implementation: the earlier binding is not read either, since a first turn has none |
+| WE6 | A cluster with no waiting edge: the order is as before |
+| WE7 | A candidate of this cluster with a written bound, and one with an inferred bound: one verdict in both orders |
+| WE8, **to write**; accepted as the rule (S130 evidence delta §13.113) | WE3's "no cycle" with the method's body ending in the call, `(defn ee [x] (u2 x))`: ambiguous in every order. The refusal lists both candidates. With a type on that call, on `u2`'s body or on the `pk` call, or a qualified `pk`: the answer, in every order; one wrongly typed twin refused |
+
+*Detection proof,* each alone: no waiting edge (WE1); waiting edges grouped (WE2); a dropped edge's
+implementation read when it happens to be checked (WE3, WE5); the edge between implementations
+left out (WE4); edges added for a name with one candidate (WE6).
+
+### 5.5 A qualifier that names the cluster's own module (U1)
+
+Status: **in source (S130).** It corrects defect U1
+([S130 evidence delta §3.22](../../tests/plan/s130-evidence-delta.md#322-a-definition-reached-through-an-alias-of-its-own-module));
+its acceptance is condition 98, cell U1
+([§6.21](../../tests/plan/s130-evidence-delta.md#621-condition-98-c-self-alias-order-cell-u1)).
+
+**Requirement.** Spec §3.5.2 generalises a definition before its callers,
+and §8.6.6 step 1 makes an alias of a module name that module. A reference to
+a cluster definition therefore has one dependency edge whether it is written
+bare, with the module's own name, or through an alias of the module.
+
+**Why the walk and not the written prefix.** Stripping `<module>/` from the
+spelling misses an alias. Inside `m`, with the import alias `t` for `m`, `t/k`
+would add no edge, `w` would be checked before `k`, and two uses of `t/k` at
+different types would refuse a valid program.
+
+**Design.** Whether a spelling names a member of the current module is one
+crate-private reading, `checker.rs::own_member`, and both the own-module
+decision (§3.7) and the order ask it:
+
+- a spelling with no module qualifier, including a Principle-16 literal
+  name, is its own member when its referring module is the current module;
+- a qualified spelling names the member after its `/` when the walk
+  (`substitute_module_alias`, from the reference's referring module: the
+  current module, or `m` for a `Module(m)` reference, §3.10) answers the
+  current module;
+- otherwise it names no member of the current module.
+
+`normalize_self_qualified` takes its first test from this reading, so the two
+cannot drift. `body_order` gives `body_check_groups` the reading as a closure
+beside `methods_named`, the checker's method resolution (Principle 24). For a
+body spelled in the cluster's own module, or a reference scoped to a module, a
+definition edge goes to the definition the reading answers. The graph stays
+syntactic in every other respect: binder
+scoping, and an edge for a spelling that names a cluster definition whatever
+inference later resolves it to (§5.4).
+
+**With row MP-1d's fallible walk** (§3.9). The reading treats a walk that
+answers `None` as naming no member, so `super/k` in a top-level module adds
+no edge, and inference refuses it at the use. Inside a child, `super/k`
+answers the parent, which is not the cluster's module, so it adds no edge to
+a same-named cluster definition.
+
+**The edge also places the diagnostic.** With it, `id` is generalised before
+its user, so `(primitives/add-i64 (t/id "s") 1)` is refused at the use. Without
+it, `w` would bind the ungeneralised `id` and the conflict would surface at
+`id`'s definition. Row O6 pins the location; no requirement places it.
+
+**Grade.** *A reference to a cluster definition has one dependency edge
+however its qualifier is written*: **structural** within the crate, because
+the order and the own-module decision read one function, and the walk is the
+crate's one reading of a qualifier. **Measured** by the rows below and by
+cell U1. Falsifier: a site in the crate that compares a written qualifier
+with the current module to decide an edge or an own-module spelling. The
+type-expression collapse still compares the written qualifier, for a
+different question, staging visibility (§3.7, §3.9).
+
+**Module rows, in source.** The cluster is in module `m`, with an import alias
+`t` for `m` and a second module `n` that defines its own `k`, aliased `u`.
+
+| Row | Home | Observes |
+|---|---|---|
+| O1 | `program/order/tests.rs` | `body_order` on `w` calling `k` before `k` is defined gives the same groups, `k`'s before `w`'s, for the spellings `k`, `m/k` and `t/k` |
+| O2 | `program/order/tests.rs` | `f` calling `t/g` and `g` calling `t/f` are one group |
+| O3 | `program/order/tests.rs` | `u/k` adds no edge to the cluster's `k`; a parameter named `k` still adds none |
+| O4 | `program/order/tests.rs` | `super/k` adds no edge in a top-level module, nor, inside a child, to the child's own `k` |
+| O5 | `checker/tests.rs` | The reading: `k` and `/` are their own members; `m/k` and `t/k` answer `k`; `u/k` and `n/k` answer none |
+| O6 | `form/tests.rs` | §3.22's program checks under `t/`, `m/` and no qualifier, and `w` returns 5. The negative `(primitives/add-i64 (t/id "s") 1)` is refused at the use's span under all three spellings |
+
+Detection proof: with a written-prefix strip in place of the reading, O1's
+`t/k` leg, O2 and O6 fail; with the reading answering by written equality,
+O5's alias row fails.
 
 ---
 
@@ -1182,7 +1704,7 @@ nor waits on them.
 | Gap | Raised when | `int` response |
 |---|---|---|
 | `ResolutionGap::SymbolTypechecked(fq)` | A qualified value, constructor or pattern reference names a module absent from the session tables, or a member absent from a present module other than the current one (§3.7). | Typecheck that module, then retry the whole cluster; a member still absent from a terminal module is `int`'s "no member" error. |
-| `ResolutionGap::Type(fqt)` | A qualified name in a type position or a stacked trait bound (§3.5) names a module absent from the session tables. | As above. |
+| `ResolutionGap::Type(fqt)` | A qualified name in a type position or a stacked trait bound (§3.5) names a module absent from the session tables, or a qualified type position names a member absent from a present module other than the current one (§7.3.1). | As above. |
 
 **The gap names the module resolution probed** (S127, defect 1082; the approved
 [gap-module row](../arch/interfaces.md#resolution-gaps)). That is the written
@@ -1263,10 +1785,61 @@ when the form fails with a type error.
     constructor is kind-checked against a same-named local type, or not at
     all. Both are discarding probes: they record no gap. A cell needs `sprint`
     scheduling.
-- **Unchanged.** The carrier, the lift and the public surface are unchanged;
-  this produces the gap that `lib.rs` already documents. A missing member of a
-  present module stays a located "unknown type" error. That result does not
-  depend on load order, because both orders resolve against the loaded module.
+- **A member absent from another module is a gap too** (current design,
+  built S130 as row RG-1; ruled 2026-12-16, on `qa`'s grade D for `:(primitives/Result primitives/Int primitives/String)`).
+  Spec §8.5.4 edge 1 puts types in the load-on-reference obligation, and edge 4
+  fixes the outcome for a loaded module without the member: "module *X* has no
+  member *Y*", independent of load history. The value path already meets both
+  (§7.3: a member-absent gap the binary turns into edge 4's message or a park).
+  Type position now follows it:
+  - when a qualified type reference names, after alias substitution (§9.8), a
+    module other than the current one, and that module is present but lacks the
+    member, resolution fails with a crate-private type-expression error that
+    carries the walked module and the member. The type-expression context
+    answers which module a qualified reference names, by the walk, so the
+    resolver does not re-derive it. The impl-target lookups raise the same
+    failure;
+  - the one projection (above) records `Type(module/name)` for it, as for an
+    absent module, at the same recording point, so a discarding probe still
+    records nothing;
+  - the binary then decides from the module's live state, as for a value: a
+    terminal module gives edge 4's message, a module still loading parks and
+    retries. That makes the outcome independent of load order, which the
+    earlier "unknown type" was not for a module mid-load (§11's former item);
+  - a bare spelling, a self-qualified one, and a qualifier the walk answers
+    with the current module raise no gap: their miss stays a located "unknown
+    type", as a value's own-module miss stays `undefined variable` (§3.7).
+
+  *Gate.* Recording `ResolutionGap::Type` for a loaded module changes the
+  meaning of a published variant, whose rustdoc said the module "is not
+  loaded". `arch` approved it as row RG-1, public API +0, with the rustdoc
+  updated in `cranelisp-types`. The binary needs no change: it already treats
+  a `Type` gap and a `SymbolTypechecked` gap alike, authoring edge 4's message
+  for a terminal module and parking for one still loading (`design`(int),
+  2026-12-16). Considered: recording `SymbolTypechecked` instead. Not chosen:
+  its rustdoc names value, constructor and pattern references, so it would be
+  a change of meaning too, and it would drop the kind the `Type` gap carries.
+- **Unchanged.** The carrier, the lift and the recording point are unchanged.
+
+**Rows for the member-absent gap** (`dev`, in `form/tests.rs` unless named):
+
+| Row | Observes |
+|---|---|
+| T1 | `:m/Absent`, with `m` present and terminal, returns `CheckError::Gap(Type(m/Absent))`. This is `no_type_gap_when_module_present_but_type_absent_neg` with its expectation reversed, written red first and renamed to say what it now pins |
+| T2 | the same through an alias `q` of `m`: the gap names `m` |
+| T3 | the same at an impl target, `(impl Tr m/Absent …)` |
+| T4 | control: `m` absent gives the `Type` gap, as `gap_on_missing_module_plain` already pins |
+| T5 | control: bare `:Absent`, self-qualified `:cur/Absent`, and `:t/Absent` with `t` an alias of the current module each give "unknown type" and no gap |
+| T6 | control: a type-or-trait annotation `:m/Tr x` where `m` has the trait `Tr` and no type `Tr` resolves as the trait and records no gap |
+
+Detection proof: with the member-absent failure removed, T1 to
+T3 report "unknown type"; with the projection recording a gap for every
+failure, T5 fails. T6 stays green under that plant, because the trait arm
+discards the type failure before the projection runs: it guards the recording
+point, which a plant that recorded the gap where resolution fails would turn
+red. The e2e cell is `qa`'s: the `Result` annotation
+reports "module primitives has no member Result" in every mode and either
+load order.
 
 **Evidence.** Reported by `dev` on 2026-09-25 and not re-executed here:
 
@@ -1304,7 +1877,7 @@ routes decide the reading in the same three steps:
 - **Step T — type first.** The annotation resolves through the
   type-expression entry. Success is the type reading.
 - **Step R — trait reading as written.** If the type attempt fails, a single
-  named reference is resolved as a trait through `resolve_trait`, spelled as
+  named reference is resolved as a trait through `resolve_trait_as_written`, spelled as
   written (`module/name` when qualified). An impl's constraint slot and an HK
   pairing head already resolve a trait reference this way
   (`traits/impl_check.rs`). That resolution applies alias substitution, the
@@ -1344,12 +1917,11 @@ routes decide the reading in the same three steps:
   its projection. Also unchanged: the impl constraint slot and the
   satisfaction-check rules
   ([inference §4.5](inference.md#45-value-position-annotations)).
-- **The identity is the declaration's, never the spelling's.** `resolve_trait`
+- **The identity is the declaration's, never the spelling's.** `resolve_trait_as_written`
   returns an `FQTraitName` built from the resolved terminal's canonical module and
   its `TraitRecord`'s own name, as the impl head does
   ([qualified trait impl §2](qualified-trait-impl.md#2-resolve-once-at-the-impl-seam));
-  `resolve_trait_as_written`, every stacked-bound member (§3.5) and the impl
-  constraint slot consume it. No reader pairs a home with a spelling (Principle 24).
+  every stacked-bound member (§3.5) and the impl constraint slot consume it. No reader pairs a home with a spelling (Principle 24).
   Pairing them would turn a renamed import (`(import [lib [(Size Sz)]])`, spec
   §8.3.5) into `lib/Sz`, an identity that does not exist, and the constraint's impl
   lookup at the home would miss. A qualified name is the declaration's own, so the
@@ -1372,7 +1944,7 @@ routes decide the reading in the same three steps:
   | U3 | Parameter | Seeded module `b` declares trait `Tr` and is not imported; `[:b/Tr x]` | Accepted; the parameter's constraint is `b/Tr` | RED: type error |
   | U4 | Value | Alias `bb` names `b`; `b` declares `Tr` with an impl for `Int`; `:bb/Tr 5` | Accepted | RED: rejected, because the home is `bb` |
   | U5 | Parameter | As U4; `[:bb/Tr x]` | Accepted; the constraint is `b/Tr` | RED: type error |
-  | U6 | Value | Seeded `b` has no `X` of either kind; `:b/X t` | Located `TypeError`, no gap | RED: accepted. The unresolved home also accepted a present module's missing member |
+  | U6 | Value | Seeded `b` has no `X` of either kind; `:b/X t` | `Gap(Type(b/X))`, which the binary reports as "module b has no member X" (§7.3.1; reversed from a located `TypeError` when RG-1 landed, and renamed `…_is_type_gap`) | RED: accepted. The unresolved home also accepted a present module's missing member |
 
 ### 7.4 Rollback
 
@@ -1418,13 +1990,55 @@ inline snippet. Warnings follow the same policy.
 
 [REPL error presentation §5.3](../../repl/spec/05-error-presentation.md#53-type-error-quality-tested)
 requires a type error to name the expected and actual types fully qualified.
-Every type rendered into a typecheck message goes through the shared
-`render_type` walk with `PrimitiveNaming::Qualified` (mismatch, rigid-variable
-escape and occurs-check messages in `unify.rs`); "no impl" messages name the
+Every type rendered into a typecheck message goes through `message_types.rs`, which
+calls the shared `render_type` walk with `PrimitiveNaming::Qualified` and letters for
+variables; its sites, and the three still to convert, are
+[traits §3.3.10](traits.md#3310-types-in-messages). "No impl" messages name the
 canonical trait and the fully qualified impl type. The walk and its naming
 conventions are `arch`'s
 ([bounded contexts §7 "Type rendering"](../arch/bounded-contexts.md#7-cross-crate-types-cratescranelisp-types));
 do not add a local type printer.
+
+### 8.4 Module capacity keeps its kind (row MC-1)
+
+Status: **in source (S130).** The cross-crate shape is
+[arch review §3.8](../../sprints/s130-architecture-review.md#38-row-mc-1-the-module-capacity-diagnostic);
+typecheck's part is a kind that survives from the mint to `check_forms`' caller.
+
+- **One mapping site.** `result::lifecycle_error` maps
+  `LifecycleError::SlotMint(SlotMintError::Exhausted(e))` to
+  `CranelispError::ModuleCapacity { exhausted: e, location }` at a synthetic
+  location, and every other lifecycle refusal to its own error. Every
+  allocating caller routes through it.
+- **The arm.** `form.rs::map_cranelisp_error` maps that variant to
+  `CheckError::ModuleCapacity(GotExhausted)` and drops the location: typecheck
+  does not locate the refusal, so no synthetic location crosses the boundary.
+  The binary locates it from `GotExhausted.definition`
+  ([int s130 §5](../int/s130-src-defects.md#5-the-module-capacity-diagnostic)).
+- **Display.** `CheckError`'s `Display` for the arm prints `GotExhausted`'s
+  rendering, which `cranelisp-types` words. It names no position and no
+  "type error". Typecheck adds no wording of its own.
+- **Never a gap.** `lift_error` lifts only a `TypeError` to `Gap`, so a capacity
+  refusal cannot be retried as a resolution gap. That is structural.
+- **Evidence.** `crates/cranelisp-typecheck/src/form/tests.rs::module_capacity_reaches_check_forms_caller_with_the_refused_definition`:
+  a real exhaustion reaches `check_forms`' caller as
+  `CheckError::ModuleCapacity` with the key whose mint failed, and the arm's
+  `Display` names no position. The fixture fills a module's table to
+  `GOT_TABLE_SIZE` in process, with no codegen. `result.rs`'s own unit test
+  pins the mapping.
+
+### 8.5 Error size (row EL-1)
+
+Status: **in source (S130).** `CranelispError`'s size is held at its owner,
+`cranelisp-types`
+([arch review §3.2](../../sprints/s130-architecture-review.md#32-row-el-1-the-error-location)).
+Typecheck carries no `#[allow(clippy::result_large_err)]`, and writes a
+location's identity through its setter (`traits/monomorphise.rs`'s
+instantiation-depth refusal).
+
+`cargo clippy -p cranelisp-typecheck` reporting no `result_large_err` is the
+evidence and the falsifier ([S130 evidence delta §7](../../tests/plan/s130-evidence-delta.md#7-module-evidence-for-dev-and-arch)).
+No field of `ErrorLocation` is read elsewhere in the crate's production source.
 
 ---
 
@@ -1509,7 +2123,7 @@ the probe:
 | Route | Site | Unchanged |
 |---|---|---|
 | Call-site dispatch | `traits/dispatch.rs`, method resolution | Deferral on a non-nominal head; the no-impl diagnostic |
-| The shared satisfaction step (§9.2.1) | `traits/dispatch.rs::trait_satisfaction` | Its head classification. Its callers, the declared-bound check and `verify_constraints`, need no change |
+| The shared satisfaction step (§9.2.1) | `traits/target.rs::bound_satisfaction` | Its head classification. Its callers, the declared-bound check and `verify_constraints`, need no change |
 | Candidate trials | `candidate_selection.rs` | A non-nominal head stays viable ([candidate trials](use-site-candidate-selection.md#53-isolated-candidate-trials)) |
 | Value-position trait annotation | `infer.rs::infer_annotate` | Its function-head and variable-head arms and messages (§11) |
 
@@ -1646,23 +2260,32 @@ delivered.** It corrects the confirmed defect DB-1
   (`RegisteredBody.declared_bounds`). It writes them from the same resolution
   that seeds the active constraint (§3.5, §7.3.2). The trait-impl fast path
   records none (see Grade).
+- A bound written on a `fn` parameter is found during body inference, not at
+  registration, so `infer_lambda` records it on a cluster-lived list in
+  `CheckState`, and the check reads that list after the ledger's registrations
+  ([inference §4.6](inference.md#46-a-fn-parameters-annotation)).
 - The check reads that record, not `CheckState`'s active constraints. Those
   are reset to the Pass-1 snapshot before each body, and at finalize they
   still hold the last body's instantiation residue, so their content depends
   on processing order.
 
 **Shared satisfaction step.** One crate-private step,
-`TypeCheckEnv::trait_satisfaction` (`traits/dispatch.rs`), judges whether a
-settled type satisfies a trait, by the type's head:
+`TypeCheckEnv::bound_satisfaction` (`traits/target.rs`), judges whether a
+settled type satisfies a trait. It begins with the type's head:
 
-- A nominal head, a scalar or an ADT, satisfies the trait if and only if the
+- A nominal head, a scalar or an ADT, satisfies the trait only if the
   trait's home holds an impl shell keyed by that head's identity (§9.1.1).
-  Every shell is written to the trait's home.
+  Every shell is written to the trait's home. For a type with arguments, the
+  implementation's target must also cover it, and the target's bounds hold there
+  ([traits §3.11](traits.md#311-a-bound-is-satisfied-only-where-the-implementation-applies)).
 - A function head never satisfies a trait, whatever its arguments: the
   impl-target grammar (spec §7.3) admits no function type.
 - A variable or constructor-variable head is undetermined.
 
-The declared-bound check and `verify_constraints` both call this step.
+The declared-bound check and `verify_constraints` both judge a bound through
+this step. One condition more: an
+impl-fixed bound is satisfied only when the impl's binding at that receiver
+equals the bound's binding ([traits §3.3.4](traits.md#334-bounds-with-a-binding-inference-and-settlement)).
 
 - In the declared-bound check, a still-variable parameter is undetermined and
   is skipped. Generalisation lifts its bound into the scheme, and the mint
@@ -1675,7 +2298,7 @@ The declared-bound check and `verify_constraints` both call this step.
 
 - The error is the located no-impl error, extended with the declaration:
   ``no impl of trait <FQ trait> for type <type> (declared bound of parameter
-  `x` of `f`)`` (§8.3). The settled type renders through `render_type`, so a
+  `x` of `f`)`` (§8.3). The settled type renders through `message_types`, so a
   parametric ADT shows its arguments.
 - It is located at the declaring registration's span. A multi-signature
   clause's registration span is the clause's own. Its error names the authored
@@ -1698,8 +2321,12 @@ The declared-bound check and `verify_constraints` both call this step.
   satisfaction check (see §11). Both use the same keyed impl probe (§9.1.1),
   but neither uses this step's head classification.
 
+**Judged by the head alone, which is not enough:** an implementation for `(Box primitives/Int)`
+satisfies a bound at `(Box primitives/Bool)`. The repair is designed, not built:
+[traits §3.11](traits.md#311-a-bound-is-satisfied-only-where-the-implementation-applies).
+
 **Grade.** *A declared parameter bound holds at every concrete type the program
-gives the parameter*: **measured**. The pinning routes are measured by this
+gives the parameter*: **measured** for the type's head, and false for its arguments until then. The pinning routes are measured by this
 check, through the multi-signature cells and their detection proof; the
 instantiating routes, same-cluster and cross-cluster, by the mint
 verification. Falsifier: a
@@ -1817,7 +2444,13 @@ under the carve-outs and corollary of [Principle 24](../arch/principles/24-resol
 Typecheck follows `ModuleAliases`; it never populates them. Qualified-name
 normalisation passes the referring module to `substitute_module_alias`; typecheck
 never walks alias segments or spells an alias key itself, fixtures included
-(`design/arch/module-alias-scoped-lookup.md`).
+(`design/arch/module-alias-scoped-lookup.md`). Every entry it meets is an
+import alias or a public mount; a declared child writes none
+([§3.8](#38-a-colliding-module-path-row-mp-1)).
+
+**`super` as a qualifier.** The walk reads `super` as the referring
+module's parent and answers no module where there is none
+([§3.9](#39-a-parent-reference-with-no-parent-row-mp-1d)).
 
 ---
 
@@ -1834,7 +2467,7 @@ never walks alias segments or spells an alias key itself, fixtures included
 | Higher-kinded traits | `hkt.md` | Current |
 | Monomorphisation, demand replay, ambiguity backstop, multi-signature back-flow | `monomorphisation.md` | Current |
 | Complete-substitution specialization identity | `result-context-specialization.md` | Implemented |
-| Non-concrete producer obligations | `non-concrete-producer-obligations.md` | Current: the funnel, one instance identity, accessor re-synthesis and residual-parameter defaulting; §5 is the S124 census scope |
+| Non-concrete producer obligations | `non-concrete-producer-obligations.md` | Current: the funnel, one instance identity, accessor re-synthesis, synthesised bodies' types and residual-parameter defaulting; §5 is the S124 census scope |
 | Return-polymorphic dispatch signal | `return-poly-dispatch-signal.md` | Implemented (`CheckResult.unresolved_dispatch`) |
 | `TypeExpr` resolver convergence | `type-expr-resolver-convergence.md` | Implemented |
 | ADT typing | `adt.md` | Current |
@@ -1855,26 +2488,23 @@ are listed in `design/typecheck/AGENTS.md` §"Redirections".
 ## 11. Open design items
 
 - **Principle 26 classification of the remaining producer surface** (§9.7).
-- **A type position naming a present but non-terminal module** (§7.3.1): a
-  cycle or in-flight load through a type-only reference (spec §8.5.4 edges
-  6–7). It fails as "unknown type", not as the value path's member-absent gap.
-  The trigger is a failing cell of that shape.
-- **A qualified trait in an impl's trait or constraint slot whose module is
-  not loaded.** Spec §8.6.1 requires the module to be loaded, or an
-  unknown-module error (§8.6.6 step 5), for every kind of name. The slot
-  resolves through `resolve_trait` and returns a located error with no gap.
-  This is a source-read lead, not executed and not allocated. The trigger is a
-  failing cell. The repair would project the failure through the §3.5 stacked
-  bound's step; no new gap variant is needed, because the `Type` gap only
-  requests a load (§7.3.2).
+- **A qualified trait in an impl's trait slot whose module is not loaded.**
+  Spec §8.6.1 requires the module to be loaded, or an unknown-module error
+  (§8.6.6 step 5), for every kind of name. The slot resolves through
+  `resolve_impl_trait_ref`, which reports "unknown trait" with no gap. The
+  constraint slot does not share this: it goes through the one bound resolver,
+  whose failure is projected as a stacked bound's is (§3.5). This is a
+  source-read lead, not executed and not allocated. The trigger is a failing
+  cell. The repair would project the trait slot's failure the same way; no new
+  gap variant is needed, because the `Type` gap only requests a load (§7.3.2).
 - **One no-impl diagnostic has two type renderers.** The §9.2.1 check renders
-  the settled type through `render_type`. The nominal face of
+  the settled type through `message_types`. The nominal face of
   `verify_constraints`, and the dispatch no-impl error in
   `traits/dispatch.rs`, instead re-resolve the bare type name in the caller's
   scope (`fq_type_name_for_diagnostics`), which drops type arguments and falls
   back to the bare name when the type is not in scope, contrary to §8.3. The
   same requirement at the same type can therefore print differently by route.
-  Decide whether to converge on `render_type`, which changes existing message
+  Decide whether to converge on `message_types`, which changes existing message
   text. Source-read (S122 review AD-4). One instance was observed: DB-1's
   cross-cluster leg X1 renders `main/U` as bare `U`. §9.1.1 leaves these
   renderers unchanged.
@@ -1912,33 +2542,306 @@ are listed in `design/typecheck/AGENTS.md` §"Redirections".
 
 ## 12. Designed changes not yet in source
 
-Each row below is designed and not yet in source, or in source only in part.
-A row leaves this section when its last part lands; the subject document then
-states it as current design.
+Each row below is designed and not yet in source, in source only in part, or built
+and not yet accepted. A row leaves this section when its last part is accepted; the
+subject document then states it as current design.
 
 | Item | Grade | Element | State |
 |---|---|---|---|
 | 1067 | A | [Stack depth](inference.md#6-stack-depth-s127-defect-1067): a frame budget for inference, pinned by a module test | Not built. The worker stack is `src/`'s and in source; typecheck's frame budget and its module test are owed |
-| 1104 | B | [`Vec` declares one parameter](traits.md#registration-pipeline), step 2 (row VS-1) | In part. The `src/bootstrap.rs` seed declares `(Vec a)`. Owed by `dev`(typecheck): the test mirror in `builtins.rs` declares the same parameter, and the `primitives`/`Vec` carve-out in `crates/cranelisp-typecheck/src/resolve.rs::resolve_named` is deleted |
-| Implementations in the order | B | [§5.4](#54-dependency-order-and-binding-groups-condition-54), "Implementations are nodes of the order" | Not built. The tree holds the superseded after-the-groups sweep, which refuses an unannotated trait-method result's caller; `dev`(typecheck) replaces it |
-| ACT-0985 item 4 | — | [Impl-method rigidity](inference.md#43-realisation) | With `spec`: no legal spelling of the case was found |
+| Types in messages | D | [Traits §3.3.10](traits.md#3310-types-in-messages): one renderer, so no message prints an internal variable | Built, not yet accepted; the phrase for a rigid variable alone is accepted (DO10 green). Outstanding: three sites to convert, and legs o to r of CM2 |
+| Selection at the use's type | C | [Traits §7.0.6](traits.md#706-selection-reads-the-methods-type-at-the-use): a method dispatched on its result can be used as a value or partially applied | Built, not yet accepted |
+| Drain order | A | [Traits §7.0.7](traits.md#707-what-the-drain-discharges-and-when-it-mints): a settled variable is never bound, and no drain step chooses by position | Built, not yet accepted. Its claim that order refuses no valid program waits for §7.0.11. Outstanding: the exact place in OD12's and OD15's twins, rows OD16 and OD17, and the proofs marked owed |
+| Place of a refusal in another text's body | C | [Traits §7.0.10](traits.md#7010-a-refusal-in-a-body-from-another-text): a refused instance of an imported or earlier template is placed at this cluster's call and names the definition | Not built. In the correction of the drain-order build |
+| What a binding group shares | B | [Traits §7.0.11](traits.md#7011-what-a-binding-group-shares-stays-undecided-while-it-is-open): an impl-fixed binding, and a definition in a cycle with an implementation, stay undecided until the last body that can decide them | Rules 1 to 7: built and accepted, 2026-12-17. Rule 8, [a required bound determines the binding](traits.md#a-required-bound-determines-the-binding) (language §7.3.6): not built, grade C, last and the first to carry |
+| The key of an implementation's method | B | [Traits §3.1](traits.md#the-key-names-the-traits-module): it names the trait's module, so two traits of one name can be implemented for one type in one module | Built, 2026-12-17, not yet accepted (TK1 green). Approved by `arch`, [row TK-1](../arch/interfaces.md#an-implementation-methods-key-names-its-traits-module-row-tk-1); cache step 50 covers it |
+| A renamed constructor variable | B | [Higher-kinded §5.4.1](hkt.md#541-the-constructor-variable-may-be-spelled-differently): an `impl` head may spell the trait's constructor variable differently | Built, 2026-12-17, not yet accepted (HK2 green) |
+| A call entered at the prompt | C | [Traits §7.0.9](traits.md#a-call-entered-at-the-prompt): an undecided result is refused as ambiguous when evaluated, not an internal error | Not built. EV1; in the same correction. One public field, `CheckResult::undecided_value` (row UV-1), and one read in the binary, placed by its §43. What `/type` shows waits for Q-0072 |
+| A re-entered trait's default | B | [Traits §2](traits.md#a-default-keeps-its-inferred-type): a re-entered `deftrait` that changes a default's inferred type is refused | Not built. In the same correction |
+| A new default and its live inheritors | B | [Traits §3.10](traits.md#310-a-new-default-is-refused-when-a-live-implementation-could-not-inherit-it): a trait edit is refused when a loaded implementation could not inherit it | Not built (RT2). To be built in S130, after §3.5 and §3.6. Row WI-1, which it needs, is built |
+| What a default returns | B | [Traits §2](traits.md#the-trait-determines-what-a-default-returns): a `deftrait` is refused when nothing in it determines its default's result, and the type is read once, with no implementation consulted | Not built (CI1, DF8, `qa`'s DT1). Rulings on Q-0076 and Q-0082, 2026-12-17. The rest of [§3.6](traits.md#36-a-method-conforms-to-the-type-its-default-fixes) is built; its acceptance waits for this row |
+| The wrapper's name | A | [Interfaces, row XN-1](../arch/interfaces.md#the-compilers-own-names-and-the-entrys-preload-rows-xn-1-and-rc-1): a program's own `__expr` is not the REPL's wrapper, and a name starting `__macro_` is checked as any other ([binary design §31](../int/s130-src-defects.md)) | Typecheck's six sites built, 2026-12-17; not yet accepted (XN1, XN2), which need the steps of the other crates |
+| A second target on one constructor | B | [Traits §3.7](traits.md#37-one-target-for-a-trait-and-type-constructor-for-now): refused as not supported yet, the first kept | Built, 2026-12-17, not yet accepted (CX1 green) |
+| A bound and the implementation's target | B | [Traits §3.11](traits.md#311-a-bound-is-satisfied-only-where-the-implementation-applies): a bound is judged by the target's arguments and bounds, not by the constructor alone, and a value's bound is judged again once its type is decided | Built, not yet accepted (BN1), with [the cost of one judgement](traits.md#the-cost-of-one-judgement) (BN3) and the bound of [a written parameter](traits.md#a-written-parameters-bound-that-the-signature-does-not-guarantee) (BN2). Owed, text only, in step 11: the prefix of BN2's refusal |
+| An implementation that nobody imports | B | [Traits §3.12](traits.md#312-an-implementation-counts-only-where-its-writer-is-imported): an implementation counts only where its writer is imported, so a verdict does not depend on what is loaded | Not built (IB1). Waits for Q-0093. One build with the binary's half |
+| A caller that does not know the receiver | C | [Traits §3.8](traits.md#38-a-caller-that-does-not-know-the-receiver-reads-what-the-default-fixes): it reads the type the method's default fixes | Not built (BD1). In step 1 of the order below |
+| An instance's written variables | C | [Traits §3.9](traits.md#39-an-instance-does-not-know-its-templates-written-variables): an instance's body is checked in its template's scope | Sized, not designed (GL1). Needs a stored field and a cache step; with `arch` |
+| Targets that coexist | C | [Traits §3.7](traits.md#the-capability-sized): `(Box Int)` beside `(Box a)` | Not designed; sized. Carried with the cell CX2; needs `arch` |
+| Place of a refusal in an inherited default | D | [Traits §4.2](traits.md#42-an-inherited-copy-has-its-own-node-identity): at the `impl` form when the trait is in another text | Not built. In the same correction |
+| Ambiguous bodies | C | [Traits §7.0.9](traits.md#709-an-ambiguous-body-is-refused-in-every-position): one ambiguity verdict in a definition, a clause and an implementation method | Built, not yet accepted |
+| Bare bound on a parameterised trait | — | [Traits §3.3.9](traits.md#339-a-bare-bound-on-a-trait-declared-with-a-parameter-is-refused): `:Lookup s` and `:Functor x` are refused by the one bound resolver | Built, not yet accepted. User ruling, 2026-12-16 |
+| A family's callers | B | [Below](#a-call-of-a-family-is-an-edge-to-the-family-fd1): a call of an overload family records the family in the caller's `callees`, whether or not a clause is chosen, so REPL §18.3's block sees it | Built (FD1, `step5-f`), closed under §13.205; measured, ACT-1153 open. Cache step 50, while uncommitted; no `arch` row |
 | Constructor-pattern arm | — | Below | Not built |
+| Scoped `None` arm | — | [§3.10](#310-a-reference-read-at-a-named-module-row-mh-1): the dispatch retry reads an uncarried spelling at the current module | Residual of row MH-1, asserted with a falsifier |
 
-The S127 wave 4 rows are in source and stated in their subject documents:
-1071 ([recheck scoping](monomorphisation.md#37-cross-module-body-recheck-scoping)),
-1073 ([shells published with the cluster](traits.md#registration-pipeline) step 8),
-1074 (step 8 there), 1075 ([collectors read the verdict](monomorphisation.md#31-components)),
-1076 and 1103 ([method resolution](traits.md#7-method-resolution) steps 2 and 5),
-1080 ([roles in a mismatch](inference.md#21-roles-in-a-mismatch-s127-defect-1080)),
-1082 ([§7.3](#73-gap-return-contract)),
-1097 ([no scalar by spelling](type-expr-resolver-convergence.md#3-ruling--the-never-error-named-fabrication-arms-are-deleted)),
-T-0985 ([traits §3](traits.md#registration-pipeline) step 2),
-T-NARROW and condition 54 ([§5.4](#54-dependency-order-and-binding-groups-condition-54);
-[monomorphisation §5.1](monomorphisation.md#51-generalisation-ordering-debt)),
-the file-loaded scheme ([inference §3](inference.md#3-generalisation-and-instantiation)),
-§8.1 and ACT-0985 items 1–3 ([declaration tiers](#5-pipeline-inside-check_forms);
-traits §3 step 7; [hkt §4](hkt.md#4-declaration-registration)),
-OV-1 (§5.3), TE-1 (§2) and ACT-1098 R2, R4 and R5.
+**Built of the correction,** 2026-12-17: [traits §7.0.11](traits.md#7011-what-a-binding-group-shares-stays-undecided-while-it-is-open)
+rules 1 to 7; traits §3.5; §3.3.10's phrase; §3.6 but for step 1 below; the private instance
+([monomorphisation §3.6.1](monomorphisation.md#361-an-instance-is-not-a-name)), with row DS-1.
+
+**The order of the next session.** Each step lands with its rows and its proof.
+
+| | What | Cell, grade | Waits for |
+|---|---|---|---|
+| **Next** | [Traits §3.11](traits.md#311-a-bound-is-satisfied-only-where-the-implementation-applies), a bound and the implementation's target, **built,** with BN2 and BN3; then [§3.12](traits.md#312-an-implementation-counts-only-where-its-writer-is-imported), the writer's import. It uses step 4's reading of a live target, and merged two of the readers that step 1 marks | BN1, IB1: B | §3.12: Q-0093; its interface, row IB-1, is approved for answer A |
+| Step 1 | What a default returns, [whole, below](#step-1-whole), with Q-0088's answer. **Matrices** | CI1, DF8, DT1: B; BD1: C | `test`'s two frozen lists and `dev`'s list hashed again for the overloaded rows |
+| Step 2, **built** | [Higher-kinded §5.4.1](hkt.md#541-the-constructor-variable-may-be-spelled-differently), the renamed constructor variable. Small | HK2: B | — |
+| Step 3, **built** | [Traits §3.1](traits.md#the-key-names-the-traits-module), the key names the trait's module. Alone, since it changes expected text in many tests | TK1: B | — (row TK-1, no change in types) |
+| Step 4, **built** | Traits §3.7, the second target. Its way of reading a live target serves step 6 | CX1: B | — |
+| Step 5 | Traits §2, the comparison at a re-entered trait. Small after step 1 | RT1: B | — |
+| Step 6 | Traits §3.10, the live inheritors | RT2: B | — (row WI-1, built) |
+| Step 7 | Traits §7.0.7, the rows, exact places and proofs outstanding. No verdict changes | — | — |
+| Step 8 | Moved into step 1 (BD1) | — | — |
+| Step 9 | Traits §7.0.9, a call entered at the prompt | EV1: C | — (row UV-1 is typecheck's own field; the binary's one read is placed by [binary design §43](../int/s130-src-defects.md#43-an-undecided-value-is-refused-before-any-compile-ev1)) |
+| Step 10 | Traits §7.0.10, the place of a refusal in another text's body | TL1: C | — |
+| Step 11 | Traits §4.2 and the rest of §3.3.10, places and texts; a [`let` name that begins `__`](#a-binder-that-begins-__-is-named), and the [prefix](traits.md#a-written-parameters-bound-that-the-signature-does-not-guarantee) of a parameter's late refusal, text only | TL2: D | — |
+| Step 12 | Traits §7.0.11 rule 8, the required bound. **Matrices** | GS14, GS21: C | — |
+| Step 13, **typecheck's part built** early | Row XN-1's sites: two in `program/finalize.rs`, two in `finalize/ambiguity.rs`, one in `mono_collect.rs`, one in `support.rs`; and two in the test driver | XN1, XN2: A | The frontend's and `src/`'s steps, with which it is committed |
+
+- **Steps 2, 3 and 4 went before step 1,** while the rulings behind step 1 are
+  confirmed. None of them reads a default's type. Three consequences:
+  - the lock of DF8 stays in the tree until step 1, so the increment cannot close without it;
+  - step 3 rewrites expected keys in the test files that step 1's list of changed tests names,
+    and step 4 changes verdicts over a second target. So the hashes of that list, and
+    `test`'s frozen lists, are taken again after step 4, and the names kept;
+  - a test that steps 2 to 4 add uses a default that its trait determines.
+- Nothing here waits for `cranelisp-types`: WI-1 and XN-1's three names are in source.
+- **Step 13's part here is in the tree,** so the binary is wrong until the frontend's and
+  `src/`'s steps are in. No end-to-end run, and no run of the matrices, is made between; so the
+  binaries that §3.11 and step 1 are measured on are built after them. The four are committed
+  together, and by its grade it is not carried.
+- *To carry if the increment is cut, in this order:* step 12, step 11, step 10. No part of
+  step 1 can be carried.
+- Steps 1 and 12 change what a default, a binding or a caller publishes, so `dev` replays
+  the matrices after each. `qa` judges them once, at the end. Once step 12 is built, the rows of steps 5 and 6 that have an
+  associated type run again.
+
+### A call of a family is an edge to the family (FD1)
+
+Built S130 as `cranelisp-step5-e`; review's B1 and B2 corrected as `cranelisp-step5-f`. Closed
+under S130 evidence delta §13.205; the grade stays measured, with
+[ACT-1153](../../sprints/actions/ACT-1153-make-the-global-reference-writer-structural.md) open. Cell FD1, grade B
+([S130 evidence delta §13.200](../../tests/plan/s130-evidence-delta.md)). REPL
+[§18.3](../../repl/spec/18-redefinition.md)'s block reads callers at family grain; a generic
+caller of a generic family records none, so a change of the family's type is published.
+
+**The cause.** The two places that record a value reference as an edge,
+`checker.rs::record_reference_target` and the candidate selection's commit
+(`candidate_selection.rs`), write `user_fn_refs` only when `Binding::callable()` is a `Plain`
+or `TraitMethod` callable. A family's binding is `Decl::Overloaded`, for which `callable()` is
+`None`, so they write no edge for a family. A family call does not reach them anyway: it goes
+through `infer_apply`'s overload gate (`infer.rs`), which recorded the family as a reference but
+not as an edge. A family got an edge only from a chosen
+clause's dispatch (`resolved_call_to_fqsymbol`, `SigDispatch`), and in a generic caller of a
+generic family the clause is chosen only in the instance, which records none.
+
+**What a template's `callees` hold.** Every statically resolved reference to a user
+function, as now, and also **every family its body references, at family grain:** the family's
+canonical identity, `home/name` of its `Decl::Overloaded` binding, whether or not a clause is
+chosen. A chosen clause adds its dispatch edge as today. The identity is the one resolution
+gives, so an imported family, one written in full, and one reached through a re-export record
+the same identity.
+
+- *As built on `step5-e`:* `infer_apply`'s overload gate writes the family as an edge beside its
+  reference carrier, and the value-reference places share `candidate_selection.rs::is_dependency`.
+  Two paths miss it (S130 evidence delta §13.202). **B1:** a contested family that the use selects
+  is replayed by `replay_selected_family` (`candidate_selection.rs`), which writes the carrier and
+  no edge. **B2:** the gate rebuilds the family's identity from the written spelling, its last
+  segment under `overload_homes`' module, so a renamed import stores `m/pk`, which names nothing,
+  for `m/pick`.
+- **The correction: one writer, from the resolved identity.** Every route already ends by writing
+  `VarRef::Global(identity)` at the reference's span, with the identity resolution gave. One
+  method, `record_global_reference(state, span, identity)`, becomes the only body-check writer of
+  that carrier. It writes the carrier and, when `is_dependency` admits the identity's binding (a
+  `Plain` or `TraitMethod` callable, or a family) and the identity is not the definition being
+  checked or its own family, the edge. So no route writes a use without deciding its edge, and the
+  edge is the carrier's identity. It replaces the three `user_fn_refs` inserts
+  (`checker.rs::record_reference_target`, `candidate_selection.rs::replay_selected_candidate`,
+  `infer.rs::infer_apply`'s gate) and the five carrier inserts beside them, and covers
+  `replay_selected_family` by construction. The dotted-member and self-recursion carriers in
+  `record_reference_target` and `infer_var` pass through it too; a self reference is refused an
+  edge by the same comparison, and a dotted member's binding is not a dependency.
+- **The identity the gate passes is the resolved one.** The rehydration that admits an imported
+  family (`maybe_rehydrate_imported_overload_base`, `scoped_overload_key`,
+  `canonical_overload_key`) already resolves its terminal. It records that canonical `FQSymbol`
+  under the queue key, in place of `overload_homes`' module alone (crate-private state; each reader
+  takes the module from it). The gate reads it; for a key not recorded, the writer's own group, the
+  identity is the write module's, not `current_module`'s. Nothing is rebuilt from spelling
+  (Principle 24).
+- **Grade: measured, by the single writer and two invariants** (decided 2026-12-19, after `dev`'s
+  count). `record_global_reference` is crate-private and every production writer of a `Global`
+  carrier goes through it, `replay_selected_family` included; B2's gate change comes with it. A
+  direct insert still compiles. It is caught by S130 evidence delta §13.203's second invariant:
+  every carrier of a resolved global whose binding is a dependency, and is not the function itself,
+  has its edge in the stored callees. The first invariant, that every stored callee names a binding
+  that exists, catches an identity rebuilt from spelling. Both are silent over the lib tier's 1453
+  fixtures and fire on B1 and B2. The second invariant is also checked where an implementation
+  method's callees are finished (`traits/impl_check.rs`); the first is proven by a row of its own.
+- *As built on `step5-f`:* every body-check writer of a `Global` carrier goes through the writer.
+  `overload_homes` holds the family's canonical `FQSymbol`, which the gate reads. A second copy of
+  B2, an identity rebuilt from spelling in the multi-signature drain (`register/multi_sig`), is
+  corrected with it.
+- *Not built now: the private ledger,* which would make it structural within typecheck (`arch`,
+  interfaces "Method Resolutions", §13.203: no public line). `dev` measured it at 150 to 250 lines in
+  about 15 files, against this section's estimate of about 53. It must also re-plumb the harvest,
+  since edges travel apart from carriers in `body_frame.user_fn_refs`, and the eight places in
+  `mono_collect.rs` and `monomorphise.rs` that save and restore the whole `MethodResolutions`. That
+  is not a bounded cost inside a B fix whose grade the invariants already measure. It is carried as
+  ACT-1153, to `design` on typecheck: the ledger is designed with the harvest, so that a carrier and
+  its edge are one record.
+- *Routes* (§13.202), each reaching the writer:
+
+  | Route | Place that calls the writer, with the resolved identity |
+  |---|---|
+  | Own module, import by name, `*` import, written in full, re-export, prelude | A plain function: `record_reference_target`. A family: the gate, with the identity its rehydration recorded |
+  | Renamed import | The same places; the identity is the terminal's (`m/pick`), never the alias |
+  | Contested with a plain function | `replay_selected_candidate` when a plain function is selected; `replay_selected_family` when the family is |
+  | Contested between families | `replay_selected_family` |
+
+- *Not recorded:* a parameter or local of the family's name, which the gate's local check
+  (`callee_is_carrier`) keeps out of the family path; and a family's own clauses calling the
+  family. A clause's dispatch to its own family was already recorded as an edge before the
+  repair. The self-skip now sits in `program/finalize.rs`, where each clause's late dispatch edges
+  are collected, and compares the family, not the clause's own identity.
+
+**What an instance's `callees` hold: nothing, by design.** `recheck_body_for_mono` does not
+harvest (`program/callees.rs`, the rustdoc of `harvest_callees`; crate `AGENTS.md`, "`callees`
+completeness"): an instance's body is its template's, whose edges with this repair are complete
+at owner grain, and the minting caller's edge reaches the template. `qa`'s grade stands:
+*asserted*, with its falsifier. The one candidate known to `design`: a dependency decided only in
+the instance and not at owner grain, a trait method whose implementation the instance's type
+selects. The template records no edge to that implementation, and a reader that takes the
+instance's list as complete would miss it. Implementations are guarded at trait grain by §18.6
+and §18.7, not by this list; that is not FD1's.
+
+**Every reader of `callees`.**
+
+| Reader | Reads | Lists |
+|---|---|---|
+| `src/redefine.rs::blocking_dependents`, §18.3's block | `callee_edges::binding_callees`: callables, families' clauses and macro clauses, both lives | Template and instance; each instance is folded to its template, so the template's list decides |
+| `src/redefine.rs::ReverseIndex` (stale callers at a change of calling convention, `/refs`) | `Binding::callees`, which reads `callable()` only | A plain callable's, template or instance. The lead that a family's clauses go unseen here did not reproduce (S130 evidence delta §13.204): `/refs helper` lists the family, and the mirrored change is refused |
+| `src/cache/dependency_record.rs::callee_modules` (the dependency record, the reload plan's recorded edges, the restore walk) | `binding_callees` | Every list, by module; own module excluded. FD1 adds an edge only for a family of another module |
+| `src/worker.rs::first_reference_span` | `binding_callees` over the staging table | Where a dependency refusal is placed |
+| `cranelisp-backend` `compiler/control_flow/utilization.rs::build_call_graph` (spark statistics only) | `Binding::callees` | Plain callables, both lives |
+| `cranelisp-backend` `cache/serialize.rs` restore validation | `Binding::callees` | Each identity must name a module and a symbol |
+
+No reader takes an instance's list as complete for a decision but the block, which folds it to
+the template. Link reachability does not read `callees`.
+
+**The cache.** Yes: a module cached before the repair is read back without the family edges,
+so its callers would not block. The crate's rule is that a change in what `callees` records is a
+step (crate `AGENTS.md`). The working tree is at `CACHE_SCHEMA_VERSION` 50, not committed; FD1
+joins that step, as [traits §7.0.8](traits.md#708-one-cache-step-for-the-build) allows, and steps
+again if 50 is committed first. Tables written at 50 by earlier builds of this tree are not
+trusted, so evidence starts from no cache. *No `arch` row:* the field's shape and the kind of
+value are unchanged. A family's identity is already recorded today, for a generic caller of a
+concrete family (`pick` of `user`), and every reader above already handles it.
+
+**Size.** Small, in `infer.rs`, `candidate_selection.rs` and `program/finalize.rs`.
+Public API +0.
+
+**Grade.** *A caller of a family blocks its change of type:* **measured** by the rows and by
+the binary's `fd1_a_generic_caller_of_a_generic_family_blocks_its_change`. Falsifier: a
+definition that checks and settles while calling a family, after which a change of that family's
+type is published.
+
+| Row | Observes (`dev`, red first, `program/callees` tests through `callees_of`; template and instance) |
+|---|---|
+| FD-a | `(defn pick ([x] x) ([x y] y))`, `(defn wrap [x] (pick x x))`: `wrap`'s template holds the family `pick` of `user`; its instance at `Int` holds nothing |
+| FD-b | `pick` in `m`, imported into `user`: `wrap` holds `m/pick` |
+| FD-c | The same written `m/pick` without importing it: `m/pick` |
+| FD-d | The family as a value, `(defn wrap [x] (let [f pick] (f x x)))`: refused, and the row asserts the refusal |
+| FD-e | Inside a closure, `(defn wrap [x] ((fn [y] (pick y y)) x))`: the family |
+| FD-f | In a default method's body, `(deftrait T (tm [self] (pick self self)))` with an inheriting `impl`: the inherited copy holds the family |
+| FD-g | Negatives: a parameter `(defn wrap [pick x] (pick x))` and a local `(let [pick (fn [a] a)] (pick x))` hold no edge to the family |
+| FD-h | Negative: `(defn pick ([x] (pick x x)) ([x y] y))`: no clause holds the family. Red before the repair: the clause's dispatch to its own family was recorded |
+| FD-i | Controls: a concrete caller of the generic family holds the clause's instance, now beside the family; the row asserts the instance is present, not that it is the only callee. A generic caller of a concrete family holds the family `pick` of `user` once |
+
+*Detection proof,* each alone:
+
+| Plant | Fails |
+|---|---|
+| The family's edge dropped where no clause is chosen (the code before the repair) | FD-a, FD-b, FD-c, FD-e, FD-f; FD-d and FD-i stay green |
+| The finalize self-skip comparing the clause's identity, not the family's | FD-h |
+| P3b: the overload gate's local check, `callee_is_carrier`, removed | FD-g, and two existing shadowing rows |
+| The correction's: `replay_selected_family` writes its carrier directly, not through the writer (`step5-e`) | §13.202's contested routes where the family is selected, and the second invariant |
+| The correction's: the gate's identity rebuilt from the spelling (`step5-e`) | §13.202's renamed-import route, which stores `m/pk`. The second invariant trips before the first |
+
+As run on `step5-f` (§13.205): plant b trips the second invariant before the first, and plant e is
+caught by a missing edge in its row, not by either invariant.
+
+*FD-g is not structural.* The local check is a branch in the gate, so removing it still compiles.
+The claim "a shadowing name records no edge" is **measured** by FD-g: P3b is the plant of the place
+the edge is written, and FD-g reddens under it. That two other rows redden too does not weaken
+this; a plant is applied alone, and the rows it reddens need not be one. Falsifier: a function that
+blocks a family it only shadows. Removing `record_reference_target`'s `is_local` branch is not
+FD-g's plant: a family call never reaches that place, and it reddens 451 other rows.
+
+### A binder that begins `__` is named
+
+Designed S130; not in source; grade D, text only. `find_ambiguous_value_position`
+(`program/finalize/ambiguity.rs`) leaves such a binder out of the message, so that no name of
+the compiler's appears. A program can write one, and gets the poorer text:
+
+| `(defn cst [x] 3)`, then in `main` | Today |
+|---|---|
+| `((fn [k] (cst k)) [])` | "ambiguous type: the parameter `k` in `main` remains unpinned after inference …; add a `:Type` annotation to `k`" |
+| `((fn [__k] (cst __k)) [])` | "ambiguous type; add an annotation to pin the type of the polymorphic value bound in `main`" |
+
+*It becomes* the first text, naming `__k`. The condition on the spelling goes, and nothing
+takes its place. The binders the compiler still makes so (`__args__`, `__t0__` and the like,
+`crates/cranelisp-frontend/src/defmacro.rs`) are in macro clauses only, where each has the type
+`macros/Sexp` or a list of it, so none is ever ambiguous. Falsifier: an ambiguity message that
+names one. The condition on the reference's scope stays.
+
+*Rows:* the pair above; a clause of a family; a macro clause of every parameter shape gives no
+ambiguity. *Proof:* the condition put back. It can go into any change-set; step 11 has the other
+texts.
+
+### Step 1, whole
+
+One change-set. It is not accepted unless BD1 is green.
+
+1. **One reading** of a default, the implementing type, the binder and the written variables
+   held, with unknown parts ([traits §2](traits.md#the-trait-determines-what-a-default-returns)).
+   It replaces the inference with a flexible implementing type.
+2. **No implementation consulted** in that reading: the mark and its three readers
+   ([traits §3.6](traits.md#no-implementation-is-consulted)). DF8.
+3. **The comparison by substitution** (traits §3.6, *How it is decided*). The matching of
+   parameters goes. CI1.
+4. **The refusal** at the `deftrait`, with its message (traits §2). DT1; RD1 to RD5, RD7, RD8.
+5. **The live search** judges a default again also where the trait has no implementation
+   (traits §2 and §3.6). RD6, DF5.
+6. **A caller that does not know the receiver** reads the same type, in the drain
+   ([traits §3.8](traits.md#38-a-caller-that-does-not-know-the-receiver-reads-what-the-default-fixes)).
+   BD1; BC1 to BC5; RD1's leg `(relay self)`.
+7. **The module tests** whose world is now refused get the trait's parameter as the result;
+   the rows that go or change are [listed](traits.md#the-trait-determines-what-a-default-returns)
+   with what replaces each.
+
+Rows: RD1 to RD8, the rest of DF1 and DF8, BC1 to BC5, and the changed RM and GS10. The changed
+TD rows land with step 5, and TI7 with step 6. Every plant runs alone and its output is kept.
+Before the build `test` freezes the two lists of
+[S130 evidence delta §13.83](../../tests/plan/s130-evidence-delta.md).
+
+*Q-0088, answered 2026-12-18.* Items 3 to 6 are as designed. Items 1 and 2 change one rule:
+an overloaded call in an unannotated default whose clause `self`'s type would choose is
+refused as ambiguous, whatever the clauses return
+([traits §2](traits.md#the-trait-determines-what-a-default-returns)). The comparison of clause
+results goes, and a count of the clauses left replaces it; the size stays medium. Rows that
+change: RD1 (`(pj self)` refused; `(pa self)` and `(pq self 3)` accepted), RD7, TD1, TI7, and one plant
+more. A test whose world rests on `(pj self)` moves to its row's replacement, so `dev`'s list
+and `test`'s frozen lists name those tests again before the build.
+
+*The annotated case is one switch,* open with the user: whether an annotated default whose
+overloaded call `self`'s type would choose, `(sz [self] :Int (size self))`, is refused too. Built
+as accepted, the design's present answer, with the check of the overloaded call made once at the
+entry of the one reading and skipped for an annotated default. If the answer is to refuse, the skip
+goes (a few lines), the six module tests and four cells that turn on it change their expectation,
+and the matrices are replayed once more. Their legs are written now, each naming the case, so the
+change is a list of expectations and not a search. Public API +0; cache
+step 50 covers it.
+
+### A constructor-pattern arm in every match
 
 **A constructor-pattern arm in every match (S126).** Spec §6.1, as ruled on
 2026-11-26 (S125-Q6), requires every `match` to contain at least one
@@ -1955,6 +2858,41 @@ wildcards and variables is a located compile-time error.
   `let`.
 - **Owners.** `spec` carries the `[S126]` annotations, and `qa` schedules the
   evidence.
+
+### Rows that have left this section
+
+Source and test comments cite some of these rows as "typecheck §12".
+
+| Row | Now at |
+|---|---|
+| R18-1, with rows Y2–Y4 | [Synthesised bodies carry their types](non-concrete-producer-obligations.md#27-synthesised-bodies-carry-their-types-row-r18-1) |
+| R18-1's universe membership, with rows V1–V4 | [Ownership inference §1.2](ownership-inference.md#12-placement-and-universe) |
+| IV-1, I1, ACT-0985 ruling "A", target-variable rigidity | [Traits §3.3](traits.md#33-the-impl-fixed-binding-and-bounds-with-an-argument-row-iv-1), [inference §4.3](inference.md#43-realisation) |
+| I2 | [Traits §3.4](traits.md#34-an-impl-targets-bound-is-an-applicability-condition) |
+| L1 | [Inference §4.6](inference.md#46-a-fn-parameters-annotation) |
+| Z1 | [Resolver convergence §2.1](type-expr-resolver-convergence.md#21-a-refusal-names-what-was-written-and-the-scope-searched-s130-z1) |
+| O1, O2 | [Monomorphisation §11.3.3](monomorphisation.md#1133-definition-site-overlap-on-written-signatures) and [§11.4](monomorphisation.md#114-constrained-and-polymorphic-clauses) |
+| Trait re-declaration, RT-1 | [Interface identity](traits.md#interface-identity) |
+| Overloaded-call result | [Inference §3](inference.md#3-generalisation-and-instantiation) |
+| Implementations in the order; U1 | [§5.4](#54-dependency-order-and-binding-groups-condition-54); [§5.5](#55-a-qualifier-that-names-the-clusters-own-module-u1) |
+| MP-1d; MH-1; MC-1; EL-1 | [§3.9](#39-a-parent-reference-with-no-parent-row-mp-1d); [§3.10](#310-a-reference-read-at-a-named-module-row-mh-1); [§8.4](#84-module-capacity-keeps-its-kind-row-mc-1); [§8.5](#85-error-size-row-el-1) |
+| 1104, VS-1 | [Traits §3 step 2](traits.md#registration-pipeline) |
+
+The S127 wave 4 rows are in source and stated in their subject documents:
+1071 ([recheck scoping](monomorphisation.md#37-cross-module-body-recheck-scoping)),
+1073 ([shells published with the cluster](traits.md#registration-pipeline) step 8),
+1074 (step 8 there), 1075 ([collectors read the verdict](monomorphisation.md#31-components)),
+1076 and 1103 ([method resolution](traits.md#7-method-resolution) steps 2 and 5),
+1080 ([roles in a mismatch](inference.md#21-roles-in-a-mismatch-s127-defect-1080)),
+1082 ([§7.3](#73-gap-return-contract)),
+1097 ([no scalar by spelling](type-expr-resolver-convergence.md#3-ruling--the-never-error-named-fabrication-arms-are-deleted)),
+T-0985 ([traits §3](traits.md#registration-pipeline) step 2),
+T-NARROW and condition 54 ([§5.4](#54-dependency-order-and-binding-groups-condition-54);
+[monomorphisation §5.1](monomorphisation.md#51-generalisation-ordering-debt)),
+the file-loaded scheme ([inference §3](inference.md#3-generalisation-and-instantiation)),
+§8.1 and ACT-0985 items 1–3 ([declaration tiers](#5-pipeline-inside-check_forms);
+traits §3 step 7; [hkt §4](hkt.md#4-declaration-registration)),
+OV-1 (§5.3), TE-1 (§2) and ACT-1098 R2, R4 and R5.
 
 The S124 rows T1–T7 are in source: T5 is §7.3.2, and T7 is
 [traits §3.0.1](traits.md#301-the-writer-side-record). The value-position primitive

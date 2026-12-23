@@ -380,6 +380,7 @@ fn macro_route_qualified_head_reject_span_at_written_form() {
     let sp = spans(&c);
     assert!(
         !c.contains("__macro_")
+            && !c.contains("(macro ")
             && !sp.contains(&(0, 0))
             && sp.iter().all(|(a, b)| *a < 1_000_000 && *b < 1_000_000)
             && sp.iter().any(|(a, b)| b > a),
@@ -451,7 +452,7 @@ fn defn_auto_curry_call_with_fewer_args() {
 #[test]
 fn defn_multi_clause_type_dispatch() {
     repl_prims(
-        "(defn choose ([x y] (add-i64 x y)) ([x y] (if y x 0)))\n\
+        "(defn choose ([:primitives/Int x :primitives/Int y] (add-i64 x y)) ([:primitives/Int x :primitives/Bool y] (if y x 0)))\n\
          (add-i64 (choose 10 20) (choose 5 true))\n",
     )
     .assert_stdout_contains(":primitives/Int 35");
@@ -1990,7 +1991,10 @@ fn ambiguous_clause_diagnostic_cites_standalone_equivalence() {
     // No internal-name leak: neither the `__`-binder (0568) nor the
     // monomorphisation `$`-mangle may reach user text.
     assert!(
-        !c.contains("__expr") && !c.contains("__v") && !c.contains("$Var"),
+        !c.contains("__expr")
+            && !c.contains("(expression)")
+            && !c.contains("__v")
+            && !c.contains("$Var"),
         "the diagnostic MUST NOT leak an internal binder (`__expr`/`__v`) or a \
          monomorphisation mangle (`$Var`); got:\n{c}"
     );
@@ -2687,7 +2691,7 @@ fn capacity_program(count: usize) -> String {
     for n in 0..count {
         src.push_str(&format!(
             "(defn cap{n} [] {})\n",
-            if n + 1 == count { 42 } else { 0 }
+            if n + 1 == count { 42 } else { n }
         ));
     }
     src
@@ -2705,8 +2709,8 @@ fn capacity_output(count: usize, repl: bool) -> helpers::e2e::CrOutput {
 }
 
 fn capacity_diagnostic(repl: bool) {
-    let mut low = 1000;
-    let mut high = 1100;
+    let mut low = cranelisp_types::GOT_TABLE_SIZE - 24;
+    let mut high = cranelisp_types::GOT_TABLE_SIZE + 76;
     let fits = |n| {
         let out = capacity_output(n, repl);
         let text = format!("{}{}", out.stdout, out.stderr);
@@ -2715,7 +2719,7 @@ fn capacity_diagnostic(repl: bool) {
             "capacity fixture: {text}"
         );
         if repl {
-            !text.contains("error:")
+            !text.contains("has no free slot")
         } else {
             out.status.code() == Some(42)
         }
@@ -2730,7 +2734,7 @@ fn capacity_diagnostic(repl: bool) {
             high = mid;
         }
     }
-    let out = capacity_output(1100, repl);
+    let out = capacity_output(cranelisp_types::GOT_TABLE_SIZE + 76, repl);
     let text = format!("{}{}", out.stdout, out.stderr);
     let line = high + 1;
     println!(
@@ -2738,7 +2742,7 @@ fn capacity_diagnostic(repl: bool) {
     );
     let diagnostic = text
         .lines()
-        .find(|l| l.contains("error:"))
+        .find(|l| l.contains(if repl { "has no free slot" } else { "error:" }))
         .expect("capacity refusal");
     assert!(
         diagnostic.contains("capacity") || diagnostic.contains("exhaust"),
@@ -2756,10 +2760,43 @@ fn capacity_diagnostic(repl: bool) {
             && !text.contains("in expansion of"),
         "capacity is not a type or expansion failure: {text}"
     );
-    assert!(
-        diagnostic.contains(&format!("capacity.cl:{line}:")),
-        "first exceeding definition line {line}, not line 1: {text}"
-    );
+    if repl {
+        let source = capacity_program(cranelisp_types::GOT_TABLE_SIZE + 76);
+        let span = ::regex::Regex::new(r"capacity\.cl: at (\d+)\.\.(\d+):").unwrap();
+        let on_exceeding_definition = |message: &str| {
+            let Some(captures) = span.captures(message) else {
+                return false;
+            };
+            let start: usize = captures[1].parse().unwrap();
+            let end: usize = captures[2].parse().unwrap();
+            start < end
+                && source
+                    .get(start..end)
+                    .is_some_and(|form| !form.contains('\n'))
+                && source.get(..start).is_some_and(|prefix| {
+                    prefix.bytes().filter(|&b| b == b'\n').count() + 1 == line
+                })
+        };
+        assert!(
+            on_exceeding_definition(diagnostic),
+            "span must land on first exceeding definition, line {line}: {diagnostic}\n{text}"
+        );
+        // Arm the same predicate against a valid span on the preceding definition.
+        let preceding = source.find(&format!("(defn cap{} []", high - 2)).unwrap();
+        let wrong_span = span.replace(
+            diagnostic,
+            format!("capacity.cl: at {preceding}..{}:", preceding + 1),
+        );
+        assert!(
+            !on_exceeding_definition(&wrong_span),
+            "a span on another definition must fail: {wrong_span}"
+        );
+    } else {
+        assert!(
+            diagnostic.contains(&format!("capacity.cl:{line}:")),
+            "first exceeding definition line {line}, not line 1: {text}"
+        );
+    }
     assert_eq!(out.status.code(), Some(if repl { 0 } else { 1 }), "{text}");
 }
 
@@ -2870,4 +2907,450 @@ fn s127_1074_concrete_receiver_impl_calls_type_overload_after_drain_link() {
 #[test]
 fn s127_1074_concrete_receiver_impl_calls_type_overload_after_drain_repl() {
     s127_concrete_receiver_later_overload("repl", true);
+}
+
+fn s130_capture(forms: &str, expression: &str, mode: &str) -> helpers::e2e::CrOutput {
+    let cr = Cranelisp::new()
+        .with_prelude(PreludeVariant::None)
+        .env("CRANELISP_NO_LENIENT", "1");
+    if mode == "repl" {
+        cr.stdin(&format!("{forms}\n{expression}\n/quit\n"))
+            .output()
+    } else {
+        let cr = cr.user(&format!(
+            "{forms}\n(defn main [] (primitives/pure {expression}))\n"
+        ));
+        if mode == "link" {
+            cr.link_then_run("user.cl").output()
+        } else {
+            cr.run("user.cl").output()
+        }
+    }
+}
+fn s130_value(out: &helpers::e2e::CrOutput, mode: &str, n: i32) -> bool {
+    let text = format!("{}{}", out.stdout, out.stderr);
+    !text.to_lowercase().contains("error")
+        && if mode == "repl" {
+            out.status.success() && out.stdout.contains(&format!(":primitives/Int {n}"))
+        } else {
+            out.status.code() == Some(n)
+        }
+}
+fn s130_refusal(out: &helpers::e2e::CrOutput, names: &[&str]) -> bool {
+    let t = format!("{}{}", out.stdout, out.stderr);
+    let diagnostics = t
+        .lines()
+        .filter(|l| l.to_lowercase().contains("error"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    !diagnostics.is_empty()
+        && names.iter().all(|n| {
+            if *n == "error" {
+                diagnostics.to_lowercase().contains(n)
+            } else {
+                diagnostics.contains(n)
+            }
+        })
+        && !t.contains("codegen")
+}
+fn s130_record(errors: &mut Vec<String>, label: &str, ok: bool, out: &helpers::e2e::CrOutput) {
+    eprintln!("{label}: {:?}\n{}\n{}", out.status, out.stdout, out.stderr);
+    if !ok {
+        errors.push(format!(
+            "{label}: {:?}\n{}\n{}",
+            out.status, out.stdout, out.stderr
+        ));
+    }
+}
+
+// spec: spec/02-grammar.md §2.4.2
+// defect: class=silent-accept locus=crates/cranelisp-frontend found=S130 owner=/dev
+#[test]
+fn deftype_parameter_self_neg() {
+    let mut errors = Vec::new();
+    for mode in ["run", "repl"] {
+        let out = s130_capture(
+            r#"
+(deftype (Box a) Empty)"#,
+            r#"0"#,
+            mode,
+        );
+        s130_record(&mut errors, "legal binder", s130_value(&out, mode, 0), &out);
+    }
+    for mode in ["run", "repl"] {
+        let out = s130_capture(
+            r#"
+(deftype (Box self) Empty)"#,
+            r#"0"#,
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "reserved binder",
+            s130_refusal(&out, &["self"]),
+            &out,
+        );
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+    let o = s130_capture("(deftype (Box self) Empty)", "0", "repl");
+    let t = format!("{}{}", o.stdout, o.stderr);
+    assert!(s130_refusal(&o, &["self"]) && t.contains(" at "), "{t}");
+    let o = s130_capture("(deftype (Box a) Empty)", "Empty", "repl");
+    assert!(
+        !format!("{}{}", o.stdout, o.stderr)
+            .to_lowercase()
+            .contains("error")
+            && o.stdout.contains("(user/Box a) Box.Empty"),
+        "{}{}",
+        o.stdout,
+        o.stderr
+    );
+}
+
+// spec: spec/02-grammar.md §2.4.3
+// defect: class=wrong-diagnostic locus=crates/cranelisp-typecheck found=S130 owner=/dev
+#[test]
+fn self_type_outside_a_trait_is_refused_by_its_written_name_neg() {
+    let mut errors = Vec::new();
+    for form in [
+        "(defn sf [:self x] x)",
+        "(deftype P (P [:self v]))",
+        "(defn sh [:Nope x] x)",
+        "(fn [:Nope y] y)",
+        "(deftrait T (m [:Nope y x] primitives/Int))",
+    ] {
+        for mode in ["run", "repl"] {
+            let form = if mode == "run" && form == "(fn [:Nope y] y)" {
+                "(defn unknown_lambda [] (fn [:Nope y] y))"
+            } else {
+                form
+            };
+            let o = s130_capture(form, "0", mode);
+            let t = format!("{}{}", o.stdout, o.stderr);
+            let name = if form.contains(":self") {
+                "self"
+            } else {
+                "Nope"
+            };
+            s130_record(
+                &mut errors,
+                form,
+                s130_refusal(&o, &[name])
+                    && !t.contains("Self")
+                    && !t.contains("module ``")
+                    && t.contains("user"),
+                &o,
+            );
+        }
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+// spec: spec/05-definitions.md §5.1.2
+// defect: class=silent-accept locus=crates/cranelisp-typecheck/src/program/register/multi_sig.rs found=S130 owner=/dev
+#[test]
+fn clause_overlap_is_judged_on_written_signatures_neg() {
+    let mut errors = Vec::new();
+    for mode in ["run", "repl"] {
+        let out = s130_capture(
+            r#"
+(defn t ([x] (primitives/add-i64 x 1)) ([:primitives/String y] y))"#,
+            r#"(t 1)"#,
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "written overlap",
+            s130_refusal(&out, &["ambig", "1", "2"]),
+            &out,
+        );
+    }
+    for mode in ["run", "repl"] {
+        let out = s130_capture(
+            r#"
+(defn t ([:a x] (primitives/add-i64 x 1)) ([:primitives/String y] y))"#,
+            r#"(t 1)"#,
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "written overlap",
+            s130_refusal(&out, &["ambig", "1", "2"]),
+            &out,
+        );
+    }
+    for mode in ["run", "repl"] {
+        let out = s130_capture(
+            r#"
+(defn t ([x] (primitives/str-len x)) ([:primitives/String y] y))"#,
+            r#"(t 1)"#,
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "written overlap",
+            s130_refusal(&out, &["ambig", "1", "2"]),
+            &out,
+        );
+    }
+    for mode in ["run", "repl"] {
+        let out = s130_capture(
+            r#"
+(defn t ([:primitives/Int x] (primitives/add-i64 x 1)) ([:primitives/String y] y))"#,
+            r#"(t 1)"#,
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "annotated control",
+            s130_value(&out, mode, 2),
+            &out,
+        );
+    }
+    for mode in ["run", "repl"] {
+        let out = s130_capture(
+            r#"
+(defn t ([x] (primitives/add-i64 x 1)) ([a b] a))"#,
+            r#"(t 1)"#,
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "arity control",
+            s130_value(&out, mode, 2),
+            &out,
+        );
+    }
+    for declaration in [
+        "(defn t ([x] (primitives/add-i64 x 1)) ([:primitives/String y] y))",
+        "(defn t ([:a x] (primitives/add-i64 x 1)) ([:primitives/String y] y))",
+        "(defn t ([x] (primitives/str-len x)) ([:primitives/String y] y))",
+    ] {
+        let o = Cranelisp::new()
+            .env("CRANELISP_NO_LENIENT", "1")
+            .staged_output(&[
+                helpers::e2e::Stage::Line(declaration),
+                helpers::e2e::Stage::Line("(t 1)"),
+            ]);
+        let parts: Vec<_> = helpers::regex::compiler::prompt_fragment()
+            .split(&o.stdout)
+            .collect();
+        let refusal = parts.get(1).copied().unwrap_or("");
+        let lookup = parts.get(2).copied().unwrap_or("");
+        s130_record(
+            &mut errors,
+            "declaration refusal leaves t undefined",
+            refusal.contains("ambig")
+                && refusal.contains("#1")
+                && refusal.contains("#2")
+                && lookup.contains("undefined")
+                && lookup.contains("t")
+                && (!declaration.contains("str-len")
+                    || (!refusal.contains("duplicate signature") && !refusal.contains("String"))),
+            &o,
+        );
+    }
+    for mode in ["run", "repl"] {
+        let o = s130_capture(
+            "(defn t ([:primitives/Int x] (primitives/add-i64 x 1)) ([:primitives/String y] y))",
+            "(if (primitives/str-eq (t \"s\") \"s\") (t 1) 91)",
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "both annotated clauses dispatch",
+            s130_value(&o, mode, 2),
+            &o,
+        );
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+// spec: spec/05-definitions.md §5.1.2
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck/src/program/register/multi_sig.rs found=S130 owner=/dev
+#[test]
+fn clause_with_a_repeated_variable_is_disjoint_from_a_mixed_concrete_clause() {
+    let mut errors = Vec::new();
+    for mode in ["run", "repl"] {
+        let out = s130_capture(
+            r#"
+(defn p ([:a x :a y] 1) ([:primitives/Int x :primitives/String y] 2))"#,
+            r#"(p 1 "s")"#,
+            mode,
+        );
+        s130_record(&mut errors, "mixed", s130_value(&out, mode, 2), &out);
+    }
+    for mode in ["run", "repl"] {
+        let out = s130_capture(
+            r#"
+(defn p ([:a x :a y] 1) ([:primitives/Int x :primitives/String y] 2))"#,
+            r#"(p 1 2)"#,
+            mode,
+        );
+        s130_record(&mut errors, "int pair", s130_value(&out, mode, 1), &out);
+    }
+    for mode in ["run", "repl"] {
+        let out = s130_capture(
+            r#"
+(defn p ([:a x :a y] 1) ([:primitives/Int x :primitives/String y] 2))"#,
+            r#"(p "a" "b")"#,
+            mode,
+        );
+        s130_record(&mut errors, "string pair", s130_value(&out, mode, 1), &out);
+    }
+    for mode in ["run", "repl"] {
+        let out = s130_capture(
+            r#"
+(defn p ([:a x :b y] 1) ([:primitives/Int x :primitives/String y] 2))"#,
+            r#"0"#,
+            mode,
+        );
+        s130_record(
+            &mut errors,
+            "overlap control",
+            s130_refusal(&out, &["ambig"]),
+            &out,
+        );
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+// spec: spec/appendix-c-nfr.md §C.8
+#[test]
+fn module_of_1024_callable_slots_compiles_and_runs() {
+    let fixture = |slots: usize| {
+        let mut s = String::from(
+            r#"(defn arity ([:primitives/Int x] x) ([:primitives/Int x :primitives/Int y] x))
+(defmacro mc ([] (macros/SexpInt 0)) ([x] x) ([x y] x))
+(deftype Sum Aa Bb Cc)
+(deftype Product [:primitives/Int x :primitives/Int y])
+(deftrait Tr (tr [x] primitives/Int))
+(impl Tr primitives/Int (defn tr [x] x))
+(impl Tr primitives/String (defn tr [x] (primitives/str-len x)))
+(defn generic [x] x)
+"#,
+        );
+        for n in 0..slots - 16 {
+            s.push_str(&format!("(defn plain{n} [] 42)\n"));
+        }
+        s.push_str(&format!("(defn main [] (primitives/pure (let [a (generic 1) b (generic \"s\")] (if (primitives/eq-i64 a (primitives/str-len b)) (plain{}) 91))))\n", slots - 17));
+        s
+    };
+    let mut failures = Vec::new();
+    for slots in [
+        1024,
+        cranelisp_types::GOT_TABLE_SIZE,
+        cranelisp_types::GOT_TABLE_SIZE + 1,
+    ] {
+        let out = Cranelisp::new()
+            .env("CRANELISP_NO_LENIENT", "1")
+            .user(&fixture(slots))
+            .run("user.cl")
+            .output();
+        let ok = if slots > cranelisp_types::GOT_TABLE_SIZE {
+            s130_refusal(
+                &out,
+                &["slot", &cranelisp_types::GOT_TABLE_SIZE.to_string()],
+            )
+        } else {
+            out.status.code() == Some(42)
+        };
+        s130_record(&mut failures, &format!("{slots} slots"), ok, &out);
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// spec: spec/05-definitions.md §5.2; spec/08-modules.md §8.7.3
+// defect: class=wrong-reject locus=crates/cranelisp-typecheck found=S130 owner=/dev
+#[test]
+fn s130_opaque_type_name_is_writable_outside_its_module() {
+    let mut failures = Vec::new();
+    for (forms, expr, negative) in [
+        (
+            "(defn pass [:grid/Grid g] :grid/Grid g)",
+            "(grid/get-grid (pass (grid/make-grid 7)))",
+            false,
+        ),
+        (
+            "(deftype Box [:grid/Grid g])",
+            "(grid/get-grid (Box.g (Box (grid/make-grid 7))))",
+            false,
+        ),
+        (
+            "(import [grid [Grid]])\n(defn pass [:Grid g] g)",
+            "(grid/get-grid (pass (grid/make-grid 7)))",
+            false,
+        ),
+        (
+            "(import [grid [*]])\n(defn pass [:Grid g] g)",
+            "(get-grid (pass (make-grid 7)))",
+            false,
+        ),
+        ("", "(grid/Grid 7)", true),
+        ("", "(match (grid/make-grid 7) [(grid/Grid c) c])", true),
+        ("", "(grid/Grid.cell (grid/make-grid 7))", true),
+        ("(import [grid [Grid]])", "(Grid 7)", true),
+        ("", "(grid/get-grid (grid/make-grid 7))", false),
+        ("", "(grid/sz (grid/make-grid 7))", false),
+    ] {
+        for mode in ["run", "link", "repl"] {
+            let cr = Cranelisp::new().env("CRANELISP_NO_LENIENT", "1").file("grid.cl", "(deftype- Grid [:primitives/Int cell])\n(defn make-grid [n] (Grid n))\n(defn get-grid [g] (Grid.cell g))\n(deftrait Sz (sz [x] primitives/Int))\n(impl Sz Grid (defn sz [g] (Grid.cell g)))\n");
+            let o = if mode == "repl" {
+                cr.stdin(&format!("{forms}\n{expr}\n/quit\n")).output()
+            } else {
+                let cr = cr.user(&format!(
+                    "{forms}\n(defn main [] (primitives/pure {expr}))\n"
+                ));
+                if mode == "run" {
+                    cr.run("user.cl").output()
+                } else {
+                    cr.link_then_run("user.cl").output()
+                }
+            };
+            s130_record(
+                &mut failures,
+                expr,
+                if negative {
+                    s130_refusal(&o, &["private"]) || s130_refusal(&o, &["not public"])
+                } else {
+                    s130_value(&o, mode, 7)
+                },
+                &o,
+            );
+        }
+    }
+    let o = Cranelisp::new()
+        .env("CRANELISP_NO_LENIENT", "1")
+        .file(
+            "grid.cl",
+            "(deftype- Grid [:primitives/Int cell])\n(defn make-grid [n] (Grid n))\n",
+        )
+        .stdin("(grid/make-grid 7)\n/quit\n")
+        .output();
+    s130_record(
+        &mut failures,
+        "ordinary display",
+        o.stdout.contains(":grid/Grid (Grid 7)"),
+        &o,
+    );
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// spec: spec/02-grammar.md §2.1; spec/08-modules.md §8.12.1; spec/05-definitions.md §5.13.2
+#[test]
+fn s130_malformed_module_phase_declaration_in_a_written_begin_is_refused_neg() {
+    let mut errors = Vec::new();
+    for mode in ["run", "repl"] {
+        let o = s130_capture("(begin (import) (defn two [] 2))", "(two)", mode);
+        s130_record(
+            &mut errors,
+            mode,
+            s130_refusal(&o, &["error"])
+                && !o.stdout.contains("user/two ; defn")
+                && !o.stdout.contains(":primitives/Int 2")
+                && (mode != "repl" || o.stdout.contains("undefined variable: two")),
+            &o,
+        );
+    }
+    assert!(errors.is_empty(), "{errors:#?}");
 }

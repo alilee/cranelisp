@@ -81,9 +81,10 @@ fn shell_record(session: &CompilerSession, key: &Symbol) -> String {
     format!("{:?}", table.get(key.as_ref()))
 }
 
-/// The rollbacks the session has deferred and not yet drained.
+/// The homes with a parked rollback the session has not yet visited
+/// (row SH-2): one per home held when its owner dropped.
 fn pending(session: &CompilerSession) -> usize {
-    session.shared.pending_shell_rollbacks.lock().unwrap().len()
+    session.shared.parked_shell_homes.lock().unwrap().len()
 }
 
 /// The refusals reported on this thread.
@@ -317,8 +318,10 @@ fn a_refused_target_rolls_back_the_clusters_impl_shell() {
     assert_discarded(&mut session, "refused target");
 }
 
-// spec: design/int/s117-conformance-recovery.md §2.4.1 — a held home table
-// defers the rollback; nothing waits, and the settle drains it.
+// spec: design/int/s117-conformance-recovery.md §2.4.1 (row SH-2) — a held
+// home table parks the rollback with its home; nothing waits, and the
+// settle's visit of the home applies it. Planted fault: a drain that skips
+// the visit set leaves the shell live, and this row turns red.
 #[test]
 fn a_held_home_table_defers_the_rollback_to_the_settle() {
     let root = tempfile::tempdir().unwrap();

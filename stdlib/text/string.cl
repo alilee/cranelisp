@@ -14,6 +14,8 @@
 (import [prelude []])
 (import [primitives [*]])
 (import [collections.vec [vec-reverse]])
+;; `str` shows each argument; its template's `show` is read here (spec §9.8).
+(import [text.display [show]])
 
 ;; Macro bodies use qualified macros/ names so expansion results are
 ;; independent of the call-site's imports (spec §9.1.3).

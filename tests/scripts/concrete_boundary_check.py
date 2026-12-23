@@ -7,11 +7,6 @@ import re
 ROOTS = ('src', 'crates/cranelisp-types/src', 'crates/cranelisp-typecheck/src',
          'crates/cranelisp-backend/src')
 
-# FIXME 0929: retained lenient conversion until its scheduled deletion.
-ALLOW_LIST = (
-    ('crates/cranelisp-types/src/mono_expr.rs',
-     r'fn\s+lenient_from_expr\s*\(', 'function'),
-)
 
 
 def code_only(source):
@@ -61,20 +56,48 @@ def block_end(code, opening):
     return len(code)
 
 
-def production_code(path, source):
+def test_only(predicate):
+    predicate = re.sub(r'\s+', '', predicate)
+    if predicate == 'test':
+        return True
+    if predicate.startswith('all(') and predicate.endswith(')'):
+        return 'test' in predicate[4:-1].split(',')
+    return False
+
+
+def gated_items(source):
+    # code_only erases literal contents, so only test-support is read from source.
     code = code_only(source)
-    spans = []
-    # Inline and external cfg(test) modules are both removed from the census.
-    for m in re.finditer(r'#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*(?:#\[[^]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{', code):
-        spans.append((m.start(), block_end(code, m.end() - 1)))
-    chars = list(code)
-    for start, end in spans:
+    for m in re.finditer(r'#\s*\[\s*cfg\s*\((.*?)\)\s*\]', code, re.S):
+        original = source[m.start(1):m.end(1)]
+        predicate = re.sub(r'\s+', '', original)
+        allowed = (test_only(predicate) or predicate in
+                   ('any(test,feature="test-support")',
+                    'any(feature="test-support",test)'))
+        if not allowed:
+            continue
+        item = re.match(r'\s*(?:#\[[^]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:(mod)\s+(\w+)|fn\s+\w+|impl\b)', code[m.end():])
+        if not item:
+            continue
+        start = m.end() + item.end()
+        opening = code.find('{', start)
+        semi = code.find(';', start)
+        if item[1] and semi >= 0 and (opening < 0 or semi < opening):
+            yield m.start(), semi + 1, item[2]
+        elif opening >= 0:
+            yield m.start(), block_end(code, opening), None
+
+
+def production_code(path, source):
+    chars = list(code_only(source))
+    for start, end, _ in gated_items(source):
         for i in range(start, end):
             if chars[i] != '\n': chars[i] = ' '
     return ''.join(chars)
 
 
 PATTERNS = {
+    'production-lenient-walk': r'\blenient_from_expr\b',
     'unchecked-call': r'(?:^|[;{}])\s*(?:\w+::)*ConcreteType\s*::\s*from_type\s*\((?:[^()]|\([^()]*\))*\)\s*(?:\.\s*ok\s*\(\))?\s*;',
     'discarded-witness': r'\blet\s+_\s*=\s*(?:\w+::)*ConcreteType\s*::\s*from_type\s*\([^;]*;',
     'erased-witness-error': r'\bConcreteType\s*::\s*from_type\s*\([^;]*?\.\s*unwrap_or_default\s*\(',
@@ -88,37 +111,20 @@ def inspect(root):
     files = sorted({p for entry in ROOTS for p in (root / entry).rglob('*.rs')})
     excluded = set()
     for p in files:
-        code = code_only(p.read_text())
-        for m in re.finditer(r'#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*(?:#\[[^]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;', code):
+        for _, _, module in gated_items(p.read_text()):
+            if module is None:
+                continue
             base = p.parent if p.name in ('lib.rs', 'main.rs', 'mod.rs') else p.with_suffix('')
-            excluded.add(base / (m[1] + '.rs'))
-            excluded.update((base / m[1]).rglob('*.rs'))
+            excluded.add(base / (module + '.rs'))
+            excluded.update((base / module).rglob('*.rs'))
     findings = []
-    used_allowances = set()
     for path in files:
         if path in excluded: continue
-        relative = path.relative_to(root).as_posix()
         code = production_code(path.relative_to(root), path.read_text())
-        allowances = []
-        for index, (allowed_path, scope, kind) in enumerate(ALLOW_LIST):
-            if relative != allowed_path: continue
-            for site in re.finditer(scope, code):
-                end = (block_end(code, code.find('{', site.end()))
-                       if kind == 'function' else site.end())
-                allowances.append((index, site.start(), end))
         for label, pattern in PATTERNS.items():
             for match in re.finditer(pattern, code, re.S):
-                allowed = [index for index, start, end in allowances
-                           if label == 'fallback-type'
-                           and start <= match.start() and match.end() <= end]
-                if allowed:
-                    used_allowances.update(allowed)
-                    continue
                 line = code[:match.start()].count('\n') + 1
                 findings.append(f'{path.relative_to(root)}:{line}: {label}')
-    for index, (path, scope, _) in enumerate(ALLOW_LIST):
-        if index not in used_allowances:
-            findings.append(f'{path}: stale-allow-list ({scope})')
     return findings
 
 

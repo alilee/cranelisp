@@ -9,8 +9,8 @@ use crate::{
     LinkerSymbol, MacroClause, MacroClauseDraft, MacroDeclaration, ModeSummary, ModuleFullPath,
     ModuleName, MonoDefnVariant, NameCandidate, NotConcrete, OverloadedCallable, Realization,
     RetireReason, RetiredSlot, SchedulingClass, Scheme, Sexp, Span, Symbol, TemplateBody,
-    TemplateKind, TraitDeclInfo, TraitMethodRecord, TraitName, Type, TypeDefInfo, TypeId, TypeName,
-    Visibility,
+    TemplateKind, TraitBound, TraitDeclInfo, TraitMethodRecord, TraitName, Type, TypeDefInfo,
+    TypeId, TypeName, Visibility,
 };
 
 // --- CodeStore / LinkerStore marker traits (Decision 32) ---
@@ -229,6 +229,12 @@ pub struct SymbolTable<C: CodeStore = (), L: LinkerStore = ()> {
     ///
     /// Allocation scans live claims and these tombstones, so a displaced slot
     /// is never reissued to a different callable.
+    ///
+    /// Not persisted: a retirement lasts for its table, not for its file. A
+    /// retired slot may be embedded in code the running session compiled; a
+    /// table decoded from a cache starts a session that holds none of that
+    /// code, so it starts with no retirement.
+    #[serde(skip)]
     retired_slots: Vec<RetiredSlot>,
     /// Monotonic per-entry sequence allocator. Every newly-inserted
     /// callable declaration receives `seq = next_seq` and the field is bumped.
@@ -378,7 +384,7 @@ pub struct SymbolTable<C: CodeStore = (), L: LinkerStore = ()> {
     #[serde(skip)]
     pub linker: Option<L>,
     #[serde(skip, default)]
-    transactions: TableTransactions,
+    transactions: TableTransactions<C>,
     #[serde(skip, default)]
     held_impl_shells: HeldImplShells<C>,
 }
@@ -468,17 +474,59 @@ impl SymbolEntry<()> {
     }
 }
 
-#[derive(Debug, Default)]
-struct TransactionRegistry {
+struct TransactionRegistry<C: CodeStore> {
     retained_callables: HashSet<Symbol>,
     staged_shells: HashSet<Symbol>,
+    /// Shell rollbacks deferred by [`StagedImplShell::defer`], by key. A
+    /// parked key stays in `staged_shells` until its rollback is applied.
+    /// An entry holds no `Arc` to this registry, so parking makes no cycle.
+    parked_shells: HashMap<Symbol, ParkedShellRollback<C>>,
     revisions: HashMap<Symbol, u64>,
 }
 
-#[derive(Debug, Default)]
-struct TableTransactions(Arc<Mutex<TransactionRegistry>>);
+impl<C: CodeStore> Default for TransactionRegistry<C> {
+    fn default() -> Self {
+        Self {
+            retained_callables: HashSet::new(),
+            staged_shells: HashSet::new(),
+            parked_shells: HashMap::new(),
+            revisions: HashMap::new(),
+        }
+    }
+}
 
-impl Clone for TableTransactions {
+impl<C: CodeStore> std::fmt::Debug for TransactionRegistry<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransactionRegistry")
+            .field("retained_callables", &self.retained_callables)
+            .field("staged_shells", &self.staged_shells)
+            .field(
+                "parked_shells",
+                &self.parked_shells.keys().collect::<Vec<_>>(),
+            )
+            .field("revisions", &self.revisions)
+            .finish()
+    }
+}
+
+/// What a deferred shell rollback restores: a [`StagedImplShell`] without its
+/// registry handle.
+struct ParkedShellRollback<C: CodeStore> {
+    candidate: WrittenTraitImpl,
+    prior: Option<SymbolEntry<C>>,
+    revision: u64,
+}
+
+#[derive(Debug)]
+struct TableTransactions<C: CodeStore>(Arc<Mutex<TransactionRegistry<C>>>);
+
+impl<C: CodeStore> Default for TableTransactions<C> {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(TransactionRegistry::default())))
+    }
+}
+
+impl<C: CodeStore> Clone for TableTransactions<C> {
     fn clone(&self) -> Self {
         Self::default()
     }
@@ -763,52 +811,6 @@ impl SymbolTable<(), ()> {
             held_impl_shells: HeldImplShells::default(),
         }
     }
-
-    /// Remove the single callable `name` from a decoded, code-free table and
-    /// drop its slot claim without recording a tombstone, so a later mint may
-    /// reissue its index.
-    ///
-    /// Every lifecycle state of a [`Decl::Callable`] is accepted. Existing
-    /// [`RetiredSlot`] tombstones are kept. The receiver type admits no
-    /// compiled owner, so the release displaces no code in this table; it is
-    /// not offered on a live table, where tombstones protect published code.
-    ///
-    /// **Caller obligation:** release only an index that no code this process
-    /// may load embeds. Code compiled earlier against this module's GOT and
-    /// restored from a cache — another module's object, or this module's own
-    /// — must not relocate against the released index.
-    ///
-    /// # Errors
-    ///
-    /// - [`LifecycleError::MissingBinding`] when `name` has no binding.
-    /// - [`LifecycleError::NotCallable`] when the binding is not a
-    ///   [`Decl::Callable`].
-    /// - The [`SymbolTable::validate_lifecycle`] error when the table without
-    ///   `name` is invalid, for example because a local name candidate still
-    ///   targets it.
-    ///
-    /// Every refusal leaves the table unchanged.
-    pub fn release_callable(&mut self, name: &Symbol) -> Result<(), LifecycleError> {
-        let binding = self
-            .get(name.as_ref())
-            .ok_or_else(|| LifecycleError::MissingBinding {
-                symbol: name.clone(),
-            })?;
-        if binding.callable().is_none() {
-            return Err(LifecycleError::NotCallable {
-                symbol: name.clone(),
-            });
-        }
-        let binding = self
-            .remove_binding(name)
-            .expect("binding presence checked above");
-        if let Err(error) = self.validate_lifecycle() {
-            self.replace_binding(name.clone(), binding);
-            return Err(error);
-        }
-        self.note_symbol_mutation(name);
-        Ok(())
-    }
 }
 
 impl<C: CodeStore> SymbolTable<C, ()> {
@@ -822,12 +824,33 @@ impl<C: CodeStore> SymbolTable<C, ()> {
     /// staging; omission alone never removes a live binding. Staged lookup
     /// dependencies are unioned into the live set, which never loses a member.
     /// The transaction validates a cloned result before replacing live state,
-    /// so every refusal leaves `self` unchanged.
+    /// so every refusal leaves `self` unchanged, except that the impl-shell
+    /// rollback parked by [`StagedImplShell::defer`] for any key `staging`
+    /// writes is applied first and stays applied. A refusal of that rollback
+    /// refuses the publication as [`LifecycleError::WrongState`] at its key.
+    ///
+    /// A re-established trait publishes over the live one (REPL §18.6):
+    ///
+    /// - a staged trait-method record replaces a live one of the same
+    ///   visibility and trait whose scheme is equal up to one renaming of
+    ///   variables that takes receiver to receiver, bindings included. The
+    ///   order of the quantified variables, the docstring, the parameter names
+    ///   and the variable numbers may differ;
+    /// - a staged trait record replaces a live one that owns method
+    ///   projections when the visibility is equal and both name the same
+    ///   methods.
+    ///
+    /// Each staged record replaces the live one whole. A published method's
+    /// language type does not change in place: any other pairing is refused
+    /// as [`LifecycleError::WrongState`]. Whether two declarations are one
+    /// interface is the producer's judgement, as is agreement between a trait
+    /// record's written signatures and its method records' schemes.
     pub fn publish_staged(
         &mut self,
         staging: SymbolTable<C, ()>,
         decisions: &[StagedPublicationDecision],
     ) -> Result<Vec<PublicationRecord<C>>, LifecycleError> {
+        self.apply_parked_shell_rollbacks_under(&staging)?;
         let plan = self.plan_staged_publication(staging, decisions)?;
         Ok(self.apply_staged_publication(plan))
     }
@@ -835,8 +858,9 @@ impl<C: CodeStore> SymbolTable<C, ()> {
     /// Atomically publish an owner-free staged module together with the exact
     /// compiled owners for its concrete backend bodies.
     ///
-    /// The owner keys must equal the staged `Concrete`/`Body` key set. Every
-    /// refusal leaves this table unchanged and returns the complete submitted
+    /// The owner keys must equal the staged `Concrete`/`Body` key set. Parked
+    /// impl-shell rollbacks are applied first, as for [`Self::publish_staged`].
+    /// Every other refusal leaves this table unchanged and returns the complete submitted
     /// owner map through [`CompiledPublicationRejection::into_parts`]. A live
     /// slotted callable may be retired without a replacement only through an
     /// explicit [`StagedPublicationDecision::ChangeAbi`]; omitted live keys are
@@ -848,6 +872,12 @@ impl<C: CodeStore> SymbolTable<C, ()> {
         decisions: &[StagedPublicationDecision],
         compiled_owners: HashMap<CallableTarget, C>,
     ) -> Result<Vec<PublicationRecord<C>>, CompiledPublicationRejection<C>> {
+        if let Err(reason) = self.apply_parked_shell_rollbacks_under(&staging) {
+            return Err(CompiledPublicationRejection {
+                reason,
+                compiled_owners,
+            });
+        }
         let mut plan = match self.plan_staged_publication(staging, decisions) {
             Ok(plan) => plan,
             Err(reason) => {
@@ -868,6 +898,33 @@ impl<C: CodeStore> SymbolTable<C, ()> {
         }
 
         Ok(self.apply_staged_publication(plan))
+    }
+
+    /// Apply the parked shell rollback of every key `staging` would write,
+    /// so publication never writes over a rollback that is still owed. The
+    /// rollback completes an earlier discard; it stays applied if the
+    /// publication is then refused.
+    fn apply_parked_shell_rollbacks_under(
+        &mut self,
+        staging: &SymbolTable<C, ()>,
+    ) -> Result<(), LifecycleError> {
+        let parked: Vec<Symbol> = {
+            let registry = self
+                .transactions
+                .0
+                .lock()
+                .expect("transaction registry mutex poisoned");
+            staging
+                .symbols
+                .keys()
+                .filter(|key| registry.parked_shells.contains_key(*key))
+                .cloned()
+                .collect()
+        };
+        for key in parked {
+            self.apply_parked_shell_rollback_as_lifecycle(&key)?;
+        }
+        Ok(())
     }
 
     fn plan_staged_publication(
@@ -1113,28 +1170,37 @@ impl<C: CodeStore> SymbolTable<C, ()> {
     }
 }
 
-/// Module-local GOT exhaustion: the table's private slot allocator was called
-/// when the claims-plus-tombstones scan found no free index in the module's
-/// fixed [`GOT_TABLE_SIZE`]-slot slab.
+/// Module-local GOT exhaustion: a slot mint found no free index among the
+/// module's fixed [`GOT_TABLE_SIZE`] slots, counting live claims and retired
+/// slots.
 ///
-/// Constructed only by the table's private allocator. It is never
+/// Constructed only by the table's two private mints. It is never
 /// serialised (GOT slot allocation is not persisted state — the slab is
 /// re-derived per session), so a schema bump is not part of its lifecycle.
-/// Callers map it into their own error carrier — a located compile error
-/// naming the module — never a panic on user input.
+/// Callers carry it as [`CranelispError::ModuleCapacity`](crate::CranelispError::ModuleCapacity)
+/// — a located compile error, never a panic on user input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct GotExhausted {
     /// The module whose GOT has no free slot.
     pub module: ModuleFullPath,
+    /// The key, in `module`'s table, of the callable whose slot could not be
+    /// minted: a declaration's name, the owning declaration's name for an
+    /// overload arm or a macro clause, or the key a constructor, an impl
+    /// method or a minted instance would have been stored under.
+    ///
+    /// Use it as a key for a typed read, such as
+    /// [`SymbolTable::written_origin`]; do not parse it. It may be a
+    /// generated key, so the rendering does not print it.
+    pub definition: Symbol,
 }
 
 impl std::fmt::Display for GotExhausted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "GOT slot table exhausted for module '{}' ({GOT_TABLE_SIZE} slots): \
-             too many definitions and ABI-changing redefinitions in one session",
+            "module '{}' has no free slot: its slot table holds {GOT_TABLE_SIZE} slots \
+             and every one is in use or retired",
             self.module
         )
     }
@@ -1233,6 +1299,28 @@ impl std::fmt::Display for SlotMintError {
 }
 
 impl std::error::Error for SlotMintError {}
+
+/// Whether an implementation's method was written in its `impl` form or is a
+/// copy of its trait's default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ImplMethodSource {
+    /// The `impl` form wrote the method, directly or through a macro.
+    Written,
+    /// The form did not write the method, so its body is a copy of the
+    /// trait's default.
+    Inherited,
+}
+
+/// One method of a written implementation: its local name and where its body
+/// came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImplMethod {
+    /// Local method name (not mangled).
+    pub name: Symbol,
+    /// Whether the `impl` form wrote the method or inherits the default.
+    pub source: ImplMethodSource,
+}
+
 /// [`Decl::ImplShell`] discovery shell that fresh registration placed
 /// in the **trait's home** table (Decision 45).
 ///
@@ -1255,8 +1343,11 @@ pub struct WrittenTraitImpl {
     /// boundary validates this; a mismatched record is diagnosed cache-stale,
     /// never trusted into enrolment — R6, `safety-invariants.md` §4).
     pub impl_module: ModuleFullPath,
-    /// Local method names (not mangled).
-    pub methods: Vec<Symbol>,
+    /// The implementation's methods in registration order, each with its
+    /// source. Typecheck decides the source once, when it prepares the
+    /// implementation; a trait re-entry reads it to find the implementations
+    /// that inherit a changed default (REPL §18.6).
+    pub methods: Vec<ImplMethod>,
     /// `Public` per spec §5.11.1.
     pub visibility: Visibility,
     /// The label of the `impl` head as its writer spelled it, from
@@ -1274,6 +1365,111 @@ pub struct WrittenTraitImpl {
     /// one matching record as no match, never a pick. Serde-mandatory: an
     /// empty default would silently match nothing.
     pub authored_label: Symbol,
+    /// The impl's binding of its trait's impl-fixed variable: the one
+    /// published carrier of it. [`ImplShell`] holds none.
+    ///
+    /// Present exactly when the trait's head is
+    /// [`TraitHead::ImplFixed`](crate::TraitHead::ImplFixed); the rule is
+    /// stated on [`TraitBound`](crate::TraitBound) and typecheck is its
+    /// producer. [`WrittenTraitImpl::new`] leaves it `None`: the record is
+    /// built before any body is checked, and its owner sets the binding once
+    /// it has settled, before the one upsert.
+    pub binding: Option<ImplBinding>,
+}
+
+/// An impl's binding of its trait's impl-fixed variable, over the type
+/// arguments of the impl's target: for `(impl (Lookup …) (Table k v) …)` that
+/// fixes the variable to `v`, the target arguments `[k, v]` and the binding
+/// `v`.
+///
+/// Every variable of the binding occurs in a target argument, and the
+/// variables are numbered from 0 in order of first occurrence in the target
+/// arguments. [`ImplBinding::new`] and deserialisation, which goes through it,
+/// are the only constructions, so two bindings equal up to renaming compare
+/// equal.
+///
+/// The numbering is the record's own. A reader renames the variables before
+/// either type meets a substitution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "ImplBindingShape")]
+pub struct ImplBinding {
+    target_args: Vec<Type>,
+    binding: Type,
+}
+
+/// The persisted fields of an [`ImplBinding`], decoded before its rule is
+/// checked.
+#[derive(Deserialize)]
+struct ImplBindingShape {
+    target_args: Vec<Type>,
+    binding: Type,
+}
+
+impl TryFrom<ImplBindingShape> for ImplBinding {
+    type Error = &'static str;
+
+    fn try_from(shape: ImplBindingShape) -> Result<Self, Self::Error> {
+        ImplBinding::new(shape.target_args, shape.binding)
+            .ok_or("impl binding holds a type variable that no target argument holds")
+    }
+}
+
+impl ImplBinding {
+    /// Build a binding over its target's type arguments.
+    ///
+    /// Returns `None` when `binding` holds a type variable that no target
+    /// argument holds. The variables are renumbered in order of first
+    /// occurrence in `target_args`.
+    pub fn new(target_args: Vec<Type>, binding: Type) -> Option<Self> {
+        let mut order = Vec::new();
+        for argument in &target_args {
+            crate::collect_var_ids_ordered(argument, &mut order);
+        }
+        let numbering: HashMap<TypeId, TypeId> = order
+            .into_iter()
+            .enumerate()
+            .map(|(index, id)| (id, index as TypeId))
+            .collect();
+        let binding = renumber_type(&binding, &numbering)?;
+        let target_args = target_args
+            .iter()
+            .map(|argument| renumber_type(argument, &numbering))
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            target_args,
+            binding,
+        })
+    }
+
+    /// The target's type arguments, in the record's numbering.
+    pub fn target_args(&self) -> &[Type] {
+        &self.target_args
+    }
+
+    /// The impl-fixed variable's type, in the record's numbering.
+    pub fn binding(&self) -> &Type {
+        &self.binding
+    }
+}
+
+/// Rename every type variable of `ty` by `numbering`; `None` when one has no
+/// entry. A single renaming step, unlike substitution, which chases.
+fn renumber_type(ty: &Type, numbering: &HashMap<TypeId, TypeId>) -> Option<Type> {
+    let all = |types: &[Type]| -> Option<Vec<Type>> {
+        types
+            .iter()
+            .map(|ty| renumber_type(ty, numbering))
+            .collect()
+    };
+    Some(match ty {
+        Type::Int | Type::Bool | Type::String | Type::Float => ty.clone(),
+        Type::Var(id) => Type::Var(*numbering.get(id)?),
+        Type::Fn(params, result) => {
+            Type::Fn(all(params)?, Box::new(renumber_type(result, numbering)?))
+        }
+        Type::ADT(name, args) => Type::ADT(name.clone(), all(args)?),
+        Type::TyConApp(head, args) => Type::TyConApp(*numbering.get(head)?, all(args)?),
+    })
 }
 
 impl WrittenTraitImpl {
@@ -1286,7 +1482,7 @@ impl WrittenTraitImpl {
         trait_name: FQTraitName,
         impl_type: FQTypeName,
         impl_module: ModuleFullPath,
-        methods: Vec<Symbol>,
+        methods: Vec<ImplMethod>,
         visibility: Visibility,
         authored_label: Symbol,
     ) -> Self {
@@ -1297,7 +1493,24 @@ impl WrittenTraitImpl {
             methods,
             visibility,
             authored_label,
+            binding: None,
         }
+    }
+
+    /// The local names of the implementation's methods, in order: what its
+    /// discovery shell lists.
+    fn method_names(&self) -> Vec<Symbol> {
+        self.methods
+            .iter()
+            .map(|method| method.name.clone())
+            .collect()
+    }
+
+    /// Whether `shell_methods` names exactly this record's methods, in order.
+    fn names_methods(&self, shell_methods: &[Symbol]) -> bool {
+        shell_methods
+            .iter()
+            .eq(self.methods.iter().map(|method| &method.name))
     }
 }
 
@@ -1317,7 +1530,7 @@ pub enum EnrolOutcome {
 /// [`SymbolTable::rollback_callables`] or [`RetainedCallables::commit`].
 #[must_use = "retained callable batches must be committed or rolled back"]
 pub struct RetainedCallables<C: CodeStore = ()> {
-    registry: Arc<Mutex<TransactionRegistry>>,
+    registry: Arc<Mutex<TransactionRegistry<C>>>,
     entries: Vec<(Symbol, Option<SymbolEntry<C>>, u64)>,
     retired_slots: Vec<RetiredSlot>,
 }
@@ -1345,15 +1558,20 @@ impl<C: CodeStore> Drop for RetainedCallables<C> {
 /// Fresh registration may stage a divergent same-key re-impl while its methods
 /// check. The token retains that predecessor for exact rollback; cache restore
 /// never uses this path and remains strict through [`enrol_written_trait_impl`].
-/// The token is table-specific, non-cloneable and consumed by either
-/// [`SymbolTable::rollback_trait_impl_shell`] or [`StagedImplShell::commit`].
+/// The token is table-specific, non-cloneable and consumed by
+/// [`SymbolTable::rollback_trait_impl_shell`], [`StagedImplShell::commit`] or
+/// [`StagedImplShell::defer`].
 #[must_use = "staged trait implementation shells must be committed or rolled back"]
 pub struct StagedImplShell<C: CodeStore = ()> {
-    registry: Arc<Mutex<TransactionRegistry>>,
+    registry: Arc<Mutex<TransactionRegistry<C>>>,
     key: Symbol,
     candidate: WrittenTraitImpl,
     prior: Option<SymbolEntry<C>>,
     revision: u64,
+    /// Whether dropping this token releases its key's reservation. `false`
+    /// once [`Self::defer`] has handed the reservation to the parked
+    /// rollback: a successor may hold the key by the time this token drops.
+    releases_key: bool,
 }
 
 impl<C: CodeStore> StagedImplShell<C> {
@@ -1364,15 +1582,50 @@ impl<C: CodeStore> StagedImplShell<C> {
     pub fn trait_home(&self) -> &ModuleFullPath {
         &self.candidate.trait_name.module
     }
+
+    /// Roll back later, under the trait home's next write guard, for a caller
+    /// that cannot take the home's table now.
+    ///
+    /// The rollback is parked with the home's table without taking it, and
+    /// the key stays reserved. The next [`SymbolTable::stage_trait_impl_shell`]
+    /// or [`enrol_written_trait_impl`] of the key applies it first, and
+    /// [`SymbolTable::roll_back_deferred_impl_shells`] applies every parked
+    /// rollback of the table. A home table dropped first takes the shell and
+    /// the parked rollback with it.
+    ///
+    /// Takes only the table's transaction lock, never its guard, so it may be
+    /// called while another thread holds the home.
+    pub fn defer(mut self) {
+        self.park();
+    }
+
+    /// Hand the rollback and the key's reservation to the registry. After
+    /// the lock is released another thread may apply the rollback and stage
+    /// a successor, so this token gives up the reservation first.
+    fn park(&mut self) {
+        self.releases_key = false;
+        let parked = ParkedShellRollback {
+            candidate: self.candidate.clone(),
+            prior: self.prior.take(),
+            revision: self.revision,
+        };
+        self.registry
+            .lock()
+            .expect("transaction registry mutex poisoned")
+            .parked_shells
+            .insert(self.key.clone(), parked);
+    }
 }
 
 impl<C: CodeStore> Drop for StagedImplShell<C> {
     fn drop(&mut self) {
-        self.registry
-            .lock()
-            .expect("transaction registry mutex poisoned")
-            .staged_shells
-            .remove(&self.key);
+        if self.releases_key {
+            self.registry
+                .lock()
+                .expect("transaction registry mutex poisoned")
+                .staged_shells
+                .remove(&self.key);
+        }
     }
 }
 
@@ -1398,6 +1651,9 @@ impl<C: CodeStore> Drop for StagedImplShell<C> {
 /// crate can check without the sidecar context) is rejected before the probe;
 /// the load boundary additionally validates `impl_module` against the owning
 /// sidecar's module path (int/backend side, same R6 row).
+///
+/// A rollback of the key parked by [`StagedImplShell::defer`] is applied
+/// before the probe; its refusal is this call's error.
 #[allow(clippy::result_large_err)]
 pub fn enrol_written_trait_impl<C, L>(
     table: &mut SymbolTable<C, L>,
@@ -1421,6 +1677,7 @@ where
     }
 
     let key = crate::trait_impl_key(&record.impl_type, &record.trait_name);
+    table.apply_parked_shell_rollback(&key)?;
     check_impl_coherence(table.get(key.as_ref()), &written_impl_shell(record))?;
     match table.get(key.as_ref()) {
         None => {
@@ -1434,7 +1691,7 @@ where
         }) if shell.trait_name == record.trait_name
             && shell.impl_type == record.impl_type
             && shell.impl_module == record.impl_module
-            && shell.methods == record.methods
+            && record.names_methods(&shell.methods)
             && *visibility == record.visibility =>
         {
             Ok(EnrolOutcome::AlreadyEnrolled)
@@ -1466,6 +1723,30 @@ where
 }
 
 impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
+    /// The data symbol that addresses this module's GOT slab base.
+    ///
+    /// Backend codegen imports it for a GOT-indirect call into this module,
+    /// defines it in the module's own object, and binds it in the JIT; the
+    /// binary registers the slab base under it for a cache restore. Every
+    /// reference and the definition ask one table, so they agree.
+    ///
+    /// - A table over an exported slab answers that export's symbol, the one
+    ///   given to [`GotTable::with_static_backing`]: `primitives` and each
+    ///   loaded platform. A linked executable resolves it against the
+    ///   exporting library.
+    /// - Every other table answers an injective escape of its path. No such
+    ///   symbol equals an exported one, so a source module under a
+    ///   `platform` directory never shares a platform's symbol, nor another
+    ///   module's.
+    ///
+    /// Every answer begins `__cranelisp_got_`.
+    pub fn got_data_symbol(&self) -> LinkerSymbol {
+        match self.got.exported_as() {
+            Some(exported_as) => exported_as.clone(),
+            None => path_got_symbol(&self.path),
+        }
+    }
+
     /// Construct an empty `SymbolTable<C, L>` for a generic instantiation.
     ///
     /// The integration layer needs to
@@ -1556,12 +1837,14 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
     /// check.
     fn allocate_got_slot_with_claims(
         &self,
+        definition: &Symbol,
         claimed: &HashSet<usize>,
     ) -> Result<usize, GotExhausted> {
         (0..GOT_TABLE_SIZE)
             .find(|slot| !claimed.contains(slot))
             .ok_or_else(|| GotExhausted {
                 module: self.path.clone(),
+                definition: definition.clone(),
             })
     }
 
@@ -1577,13 +1860,21 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
     /// witness-producing form of `Type::is_concrete()` (identical acceptance
     /// set; the `Err` carries the exact residual `TypeId` for a located
     /// diagnostic).
-    fn mint_callable_slot(&self, scheme: &Scheme) -> Result<CallableSlot, SlotMintError> {
+    ///
+    /// `definition` is the table key the slot is minted for; an exhaustion
+    /// names it ([`GotExhausted::definition`]).
+    fn mint_callable_slot(
+        &self,
+        definition: &Symbol,
+        scheme: &Scheme,
+    ) -> Result<CallableSlot, SlotMintError> {
         let mut claimed = self.claimed_slots();
-        self.mint_callable_slot_with_claims(scheme, &mut claimed)
+        self.mint_callable_slot_with_claims(definition, scheme, &mut claimed)
     }
 
     fn mint_callable_slot_with_claims(
         &self,
+        definition: &Symbol,
         scheme: &Scheme,
         claimed: &mut HashSet<usize>,
     ) -> Result<CallableSlot, SlotMintError> {
@@ -1591,7 +1882,7 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
             return Err(SlotMintError::NotConcrete(nc));
         }
         let slot = self
-            .allocate_got_slot_with_claims(claimed)
+            .allocate_got_slot_with_claims(definition, claimed)
             .map_err(SlotMintError::Exhausted)?;
         claimed.insert(slot);
         Ok(CallableSlot(slot))
@@ -1632,43 +1923,49 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
         binding
     }
 
-    /// Replace the authoritative docstring of a local plain callable.
+    /// Replace the authoritative docstring of a local written function: a
+    /// plain callable, or a declaration written with several signatures.
     ///
     /// Documentation is orthogonal to lifecycle state, so every lifecycle
-    /// legal for [`CallableOrigin::Plain`] is accepted without changing the
-    /// binding, lifecycle payload, candidates, slot, compiled owner or GOT.
+    /// legal for [`CallableOrigin::Plain`] is accepted, and an overloaded
+    /// declaration in any state of its arms. Nothing but the docstring
+    /// changes: not the binding's arms, lifecycle payload, candidates, slots,
+    /// compiled owners or GOT. For an overloaded declaration the docstring is
+    /// the declaration's own, [`OverloadedCallable::docstring`].
+    ///
     /// Candidate-only spellings are not mutable aliases: `name` must identify
     /// the canonical local binding. Successful replacement records one normal
     /// symbol mutation; every refusal leaves both data and revision unchanged.
-    pub fn set_plain_callable_docstring(
+    pub fn set_function_docstring(
         &mut self,
         name: &Symbol,
         docstring: String,
     ) -> Result<(), LifecycleError> {
-        let entry = self
+        let binding = self
             .symbols
             .get_mut(name)
+            .and_then(|entry| entry.binding.as_mut())
             .ok_or_else(|| LifecycleError::MissingBinding {
                 symbol: name.clone(),
             })?;
-        let binding = entry
-            .binding
-            .as_mut()
-            .ok_or_else(|| LifecycleError::MissingBinding {
-                symbol: name.clone(),
-            })?;
-        let callable = binding
-            .callable_mut()
-            .ok_or_else(|| LifecycleError::NotCallable {
-                symbol: name.clone(),
-            })?;
-        if !matches!(callable.origin, CallableOrigin::Plain) {
-            return Err(LifecycleError::WrongState {
-                symbol: name.clone(),
-                expected: "plain callable",
-            });
-        }
-        callable.docstring = Some(docstring);
+        let slot = match &mut binding.declaration {
+            Decl::Callable(callable) if matches!(callable.origin, CallableOrigin::Plain) => {
+                &mut callable.docstring
+            }
+            Decl::Callable(_) => {
+                return Err(LifecycleError::WrongState {
+                    symbol: name.clone(),
+                    expected: "written function",
+                });
+            }
+            Decl::Overloaded(declaration) => &mut declaration.docstring,
+            _ => {
+                return Err(LifecycleError::NotCallable {
+                    symbol: name.clone(),
+                });
+            }
+        };
+        *slot = Some(docstring);
         self.note_symbol_mutation(name);
         Ok(())
     }
@@ -1692,6 +1989,10 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
     /// Install a non-callable binding. Callable state is created only through
     /// the lifecycle funnels below, and an impl shell only through
     /// [`Self::stage_trait_impl_shell`] or [`enrol_written_trait_impl`].
+    ///
+    /// A rollback of `name` parked by [`StagedImplShell::defer`] is applied
+    /// first; its refusal refuses the install as
+    /// [`LifecycleError::WrongState`].
     pub fn install_binding(
         &mut self,
         name: Symbol,
@@ -1720,6 +2021,7 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
                 expected: "explicit callable or trait-method displacement",
             });
         }
+        self.apply_parked_shell_rollback_as_lifecycle(&name)?;
         let previous = self.replace_binding(name.clone(), binding);
         self.note_symbol_mutation(&name);
         Ok(previous)
@@ -1737,7 +2039,7 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
         let mut claimed = self.claimed_slots();
         let arms = arms
             .into_iter()
-            .map(|draft| self.settle_family_arm(draft, &mut claimed))
+            .map(|draft| self.settle_family_arm(&name, draft, &mut claimed))
             .collect::<Result<Vec<_>, _>>()?;
         let declaration = OverloadedCallable::new(docstring, seq, arms)?;
         self.install_callable_family(name, Decl::Overloaded(declaration), visibility)
@@ -1758,7 +2060,7 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
             .into_iter()
             .enumerate()
             .map(|(ordinal, draft)| {
-                let callable = self.settle_family_arm(draft.callable, &mut claimed)?;
+                let callable = self.settle_family_arm(&name, draft.callable, &mut claimed)?;
                 Ok(MacroClause::new(
                     CallableArmId::from_ordinal(ordinal)?,
                     draft.params,
@@ -1773,6 +2075,7 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
 
     fn settle_family_arm(
         &self,
+        owner: &Symbol,
         draft: CallableArmDraft,
         claimed: &mut HashSet<usize>,
     ) -> Result<CallableArm<C>, LifecycleError> {
@@ -1800,7 +2103,7 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
             }
             CallableArmSettlement::ConcreteBody { ast, view, callees } => {
                 let slot = self
-                    .mint_callable_slot_with_claims(&scheme, claimed)
+                    .mint_callable_slot_with_claims(owner, &scheme, claimed)
                     .map_err(LifecycleError::SlotMint)?;
                 Life::Concrete {
                     slot,
@@ -2270,7 +2573,7 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
             Some(slot) => slot
                 .rebind(&scheme)
                 .map_err(|error| LifecycleError::SlotMint(SlotMintError::NotConcrete(error)))?,
-            None => self.mint_callable_slot(&scheme)?,
+            None => self.mint_callable_slot(name, &scheme)?,
         };
         let life = Life::Concrete {
             slot,
@@ -2423,7 +2726,7 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
             Some(slot) => slot
                 .rebind(&scheme)
                 .map_err(|error| LifecycleError::SlotMint(SlotMintError::NotConcrete(error)))?,
-            None => self.mint_callable_slot(&scheme)?,
+            None => self.mint_callable_slot(name, &scheme)?,
         };
         let mut candidate = callable.clone();
         candidate.arm.scheme = scheme;
@@ -2831,7 +3134,7 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
         callees: Vec<FQSymbol>,
         visibility: Visibility,
     ) -> Result<CallableSlot, LifecycleError> {
-        let slot = self.mint_callable_slot(&scheme)?;
+        let slot = self.mint_callable_slot(&name, &scheme)?;
         self.install_settled_callable(
             name,
             Callable {
@@ -2864,6 +3167,10 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
     /// derivation and back-link publication inside this funnel prevents a
     /// caller from installing a valid instance under a written alias or a
     /// differently mangled spelling.
+    ///
+    /// Every instance is installed [`Visibility::Private`], whatever its
+    /// template is: an instance is no module's name, so no import or export
+    /// carries one.
     #[allow(clippy::too_many_arguments)]
     pub fn install_instance(
         &mut self,
@@ -2876,10 +3183,9 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
         realization: Realization<C>,
         ast: Option<DefnVariant>,
         callees: Vec<FQSymbol>,
-        visibility: Visibility,
     ) -> Result<(Symbol, CallableSlot), LifecycleError> {
         let name = settled_instance_key(&link, &scheme)?;
-        let slot = self.mint_callable_slot(&scheme)?;
+        let slot = self.mint_callable_slot(&name, &scheme)?;
         self.install_settled_callable(
             name.clone(),
             Callable {
@@ -2900,7 +3206,7 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
                     },
                 ),
             },
-            visibility,
+            Visibility::Private,
         )?;
         Ok((name, slot))
     }
@@ -2931,7 +3237,7 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
         mode_summary: Option<ModeSummary>,
         visibility: Visibility,
     ) -> Result<CallableSlot, LifecycleError> {
-        let slot = self.mint_callable_slot(&scheme)?;
+        let slot = self.mint_callable_slot(&name, &scheme)?;
         self.install_settled_callable(
             name,
             Callable {
@@ -3102,6 +3408,10 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
     }
 
     /// Remove a non-callable binding, refusing every callable lifecycle state.
+    ///
+    /// A rollback of `name` parked by [`StagedImplShell::defer`] is applied
+    /// first, so the binding removed is the one the rollback restored; its
+    /// refusal refuses the removal as [`LifecycleError::WrongState`].
     pub fn remove_non_callable(
         &mut self,
         name: &Symbol,
@@ -3119,6 +3429,7 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
                 expected: "non-callable binding outside the dedicated trait-method funnel",
             });
         }
+        self.apply_parked_shell_rollback_as_lifecycle(name)?;
         let removed = self.remove_binding(name);
         if removed.is_some() {
             self.note_symbol_mutation(name);
@@ -3384,6 +3695,9 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
     /// §7.3): a prior shell from another `impl_module` is refused with a
     /// `ModuleError` naming both modules in path order, before anything is
     /// written or reserved at the key.
+    ///
+    /// A rollback of the key parked by [`StagedImplShell::defer`] is applied
+    /// first, under this call's guard; its refusal is this call's error.
     #[allow(clippy::result_large_err)]
     pub fn stage_trait_impl_shell(
         &mut self,
@@ -3397,6 +3711,7 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
             )));
         }
         let key = crate::trait_impl_key(&record.impl_type, &record.trait_name);
+        self.apply_parked_shell_rollback(&key)?;
         let prior = self.symbols.get(&key).cloned();
         check_impl_coherence(
             prior.as_ref().and_then(|entry| entry.binding.as_ref()),
@@ -3433,6 +3748,7 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
             candidate: record.clone(),
             prior,
             revision,
+            releases_key: true,
         })
     }
 
@@ -3469,33 +3785,121 @@ impl<C: CodeStore, L: LinkerStore> SymbolTable<C, L> {
                 "staged impl-shell token belongs to another table",
             ));
         }
-        if self.symbol_revision(&staged.key) != staged.revision {
-            return Err(module_error(format!(
-                "staged trait impl at `{}` changed before rollback",
-                staged.key
-            )));
+        let mut staged = staged;
+        let prior = staged.prior.take();
+        self.restore_shell_prior(&staged.key, &staged.candidate, prior, staged.revision)
+    }
+
+    /// Apply every shell rollback parked with this table by
+    /// [`StagedImplShell::defer`], releasing each key's reservation.
+    ///
+    /// Returns each refusal, in no particular order: a refused key changed
+    /// after it was staged, and its shell stays live. The caller reports them.
+    pub fn roll_back_deferred_impl_shells(&mut self) -> Vec<crate::CranelispError> {
+        let keys: Vec<Symbol> = self
+            .transactions
+            .0
+            .lock()
+            .expect("transaction registry mutex poisoned")
+            .parked_shells
+            .keys()
+            .cloned()
+            .collect();
+        keys.iter()
+            .filter_map(|key| self.apply_parked_shell_rollback(key).err())
+            .collect()
+    }
+
+    /// [`Self::apply_parked_shell_rollback`] for a writer that reports
+    /// [`LifecycleError`]: a refusal is `WrongState` at the key.
+    fn apply_parked_shell_rollback_as_lifecycle(
+        &mut self,
+        key: &Symbol,
+    ) -> Result<(), LifecycleError> {
+        self.apply_parked_shell_rollback(key)
+            .map_err(|_| LifecycleError::WrongState {
+                symbol: key.clone(),
+                expected: "a parked impl-shell rollback that applies before the write",
+            })
+    }
+
+    /// Apply the rollback parked for `key`, if any, and release the key's
+    /// reservation whatever the outcome.
+    #[allow(clippy::result_large_err)]
+    fn apply_parked_shell_rollback(&mut self, key: &Symbol) -> Result<(), crate::CranelispError> {
+        let Some(parked) = self
+            .transactions
+            .0
+            .lock()
+            .expect("transaction registry mutex poisoned")
+            .parked_shells
+            .remove(key)
+        else {
+            return Ok(());
+        };
+        let outcome =
+            self.restore_shell_prior(key, &parked.candidate, parked.prior, parked.revision);
+        self.transactions
+            .0
+            .lock()
+            .expect("transaction registry mutex poisoned")
+            .staged_shells
+            .remove(key);
+        outcome
+    }
+
+    /// Put back the entry a staged shell displaced, refusing if the key
+    /// changed after staging.
+    #[allow(clippy::result_large_err)]
+    fn restore_shell_prior(
+        &mut self,
+        key: &Symbol,
+        candidate: &WrittenTraitImpl,
+        prior: Option<SymbolEntry<C>>,
+        revision: u64,
+    ) -> Result<(), crate::CranelispError> {
+        let changed = || {
+            module_error(format!(
+                "staged trait impl at `{key}` changed before rollback"
+            ))
+        };
+        if self.symbol_revision(key) != revision {
+            return Err(changed());
         }
         let matches_candidate = self
             .symbols
-            .get(&staged.key)
+            .get(key)
             .and_then(|entry| entry.binding.as_ref())
-            .is_some_and(|binding| binding_matches_written_trait_impl(binding, &staged.candidate));
+            .is_some_and(|binding| binding_matches_written_trait_impl(binding, candidate));
         if !matches_candidate {
-            return Err(module_error(format!(
-                "staged trait impl at `{}` changed before rollback",
-                staged.key
-            )));
+            return Err(changed());
         }
-        match &staged.prior {
+        match prior {
             Some(binding) => {
-                self.symbols.insert(staged.key.clone(), binding.clone());
+                self.symbols.insert(key.clone(), binding);
             }
             None => {
-                self.symbols.remove(&staged.key);
+                self.symbols.remove(key);
             }
         }
-        self.note_symbol_mutation(&staged.key);
+        self.note_symbol_mutation(key);
         Ok(())
+    }
+
+    /// The writer's record of the impl of `trait_name` for `impl_type`, by the
+    /// key [`trait_impl_key`](crate::trait_impl_key) mints.
+    ///
+    /// The keyed read of this table's own records. `written_trait_impls`
+    /// stays the list for a consumer that enumerates.
+    pub fn written_trait_impl(
+        &self,
+        impl_type: &FQTypeName,
+        trait_name: &FQTraitName,
+    ) -> Option<&WrittenTraitImpl> {
+        let key = crate::trait_impl_key(impl_type, trait_name);
+        self.written_trait_impls
+            .iter()
+            .find(|record| crate::trait_impl_key(&record.impl_type, &record.trait_name) == key)
     }
 
     /// Complete the writer half of a successful fresh impl registration.
@@ -4164,20 +4568,127 @@ fn schemes_alpha_equivalent(left: &Scheme, right: &Scheme) -> bool {
             return false;
         }
     }
-    if !types_alpha_equivalent(&left.ty, &right.ty, &mut forward, &mut reverse) {
-        return false;
-    }
+    types_alpha_equivalent(&left.ty, &right.ty, &mut forward, &mut reverse)
+        && constraints_alpha_equivalent(left, right, &mut forward, &mut reverse)
+}
+
+/// Whether two schemes' bounds agree under the renaming built for their
+/// types: each bounded variable's image carries the same traits, each with an
+/// equivalent binding.
+///
+/// A bounded variable need not occur in the type. It may be reached only
+/// through another variable's binding, as `0` is in
+/// `(Fn [1] Int)` with `1: (Lookup 0)` and `0: Eq`, or through nothing. So a
+/// variable is compared once the renaming reaches it, each comparison may
+/// extend the renaming, and a variable nothing reaches is paired with any
+/// right-hand variable, still unpaired, that carries equivalent bounds.
+fn constraints_alpha_equivalent(
+    left: &Scheme,
+    right: &Scheme,
+    forward: &mut HashMap<TypeId, TypeId>,
+    reverse: &mut HashMap<TypeId, TypeId>,
+) -> bool {
     if left.constraints.len() != right.constraints.len() {
         return false;
     }
-    left.constraints.iter().all(|(left_id, left_traits)| {
-        let Some(right_id) = forward.get(left_id) else {
-            return false;
+    // Sorted, so the result does not depend on map order.
+    let mut pending: Vec<TypeId> = left.constraints.keys().copied().collect();
+    pending.sort();
+    let mut right_ids: Vec<TypeId> = right.constraints.keys().copied().collect();
+    right_ids.sort();
+
+    while !pending.is_empty() {
+        // Every variable the renaming has reached, to a fixed point.
+        while let Some(position) = pending.iter().position(|id| forward.contains_key(id)) {
+            let left_id = pending.remove(position);
+            let Some(right_bounds) = right.constraints.get(&forward[&left_id]) else {
+                return false;
+            };
+            if !bound_sets_alpha_equivalent(
+                &left.constraints[&left_id],
+                right_bounds,
+                forward,
+                reverse,
+            ) {
+                return false;
+            }
+        }
+        // A variable nothing has reached: pair it by its bounds.
+        let Some(&left_id) = pending.first() else {
+            break;
         };
-        let Some(right_traits) = right.constraints.get(right_id) else {
+        let paired = right_ids.iter().any(|&right_id| {
+            if reverse.contains_key(&right_id) {
+                return false;
+            }
+            let mut trial_forward = forward.clone();
+            let mut trial_reverse = reverse.clone();
+            let equivalent =
+                bind_alpha_ids(left_id, right_id, &mut trial_forward, &mut trial_reverse)
+                    && bound_sets_alpha_equivalent(
+                        &left.constraints[&left_id],
+                        &right.constraints[&right_id],
+                        &mut trial_forward,
+                        &mut trial_reverse,
+                    );
+            if equivalent {
+                *forward = trial_forward;
+                *reverse = trial_reverse;
+            }
+            equivalent
+        });
+        if !paired {
             return false;
-        };
-        trait_sets_equal(left_traits, right_traits)
+        }
+        pending.remove(0);
+    }
+    true
+}
+
+/// Whether two bound lists hold the same bounds in any order. A binding may
+/// extend the renaming; a pairing that fails leaves it untouched.
+fn bound_sets_alpha_equivalent(
+    left: &[TraitBound],
+    right: &[TraitBound],
+    forward: &mut HashMap<TypeId, TypeId>,
+    reverse: &mut HashMap<TypeId, TypeId>,
+) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut unmatched: Vec<&TraitBound> = right.iter().collect();
+    left.iter().all(|left_bound| {
+        let found = unmatched.iter().position(|right_bound| {
+            if left_bound.trait_name != right_bound.trait_name {
+                return false;
+            }
+            match (&left_bound.binding, &right_bound.binding) {
+                (None, None) => true,
+                (Some(left_binding), Some(right_binding)) => {
+                    let mut trial_forward = forward.clone();
+                    let mut trial_reverse = reverse.clone();
+                    let equivalent = types_alpha_equivalent(
+                        left_binding,
+                        right_binding,
+                        &mut trial_forward,
+                        &mut trial_reverse,
+                    );
+                    if equivalent {
+                        *forward = trial_forward;
+                        *reverse = trial_reverse;
+                    }
+                    equivalent
+                }
+                _ => false,
+            }
+        });
+        match found {
+            Some(index) => {
+                unmatched.swap_remove(index);
+                true
+            }
+            None => false,
+        }
     })
 }
 
@@ -4238,18 +4749,9 @@ fn types_alpha_equivalent(
     }
 }
 
-fn trait_sets_equal(left: &[FQTraitName], right: &[FQTraitName]) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .all(|item| right.iter().filter(|candidate| *candidate == item).count() == 1)
-        && right
-            .iter()
-            .all(|item| left.iter().filter(|candidate| *candidate == item).count() == 1)
-}
-
 fn mint_publication_slot(
     module: &ModuleFullPath,
+    definition: &Symbol,
     scheme: &Scheme,
     claimed: &mut HashSet<usize>,
 ) -> Result<CallableSlot, LifecycleError> {
@@ -4261,6 +4763,7 @@ fn mint_publication_slot(
         .ok_or_else(|| {
             LifecycleError::SlotMint(SlotMintError::Exhausted(GotExhausted {
                 module: module.clone(),
+                definition: definition.clone(),
             }))
         })?;
     claimed.insert(index);
@@ -4312,7 +4815,7 @@ fn reconcile_publication_binding<C: CodeStore>(
             }
             (None, Some(_)) => {
                 let snapshot = published_arm.as_ref().expect("published slot has a target");
-                let slot = mint_publication_slot(module, &snapshot.scheme, claimed)?;
+                let slot = mint_publication_slot(module, name, &snapshot.scheme, claimed)?;
                 let arm =
                     binding_callable_arm_mut(published, &snapshot.target).ok_or_else(|| {
                         LifecycleError::WrongState {
@@ -4593,9 +5096,12 @@ fn validate_publication_collision<C: CodeStore, L: LinkerStore>(
             Ok(())
         }
         (Decl::Overloaded(_), Decl::Overloaded(_)) | (Decl::Macro(_), Decl::Macro(_)) => Ok(()),
+        // A re-established trait method: the staged record replaces the live
+        // one whole when it gives the method the same language type. Its
+        // documentation, parameter names and variable numbers may differ.
         (Decl::TraitMethod(existing), Decl::TraitMethod(replacement))
             if prior.visibility == staged.visibility
-                && trait_method_records_equal(existing, replacement) =>
+                && trait_method_types_equivalent(existing, replacement) =>
         {
             Ok(())
         }
@@ -4606,8 +5112,27 @@ fn validate_publication_collision<C: CodeStore, L: LinkerStore>(
         }
         (_, Decl::TraitMethod(_)) => Err(LifecycleError::WrongState {
             symbol: name.clone(),
-            expected: "a vacant or identical canonical trait-method declaration",
+            expected: "a vacant canonical trait-method key, or a declaration of the same \
+                       visibility and language type",
         }),
+        // A re-established trait: the staged record replaces the live one
+        // whole, head, written signatures, docstrings and default bodies.
+        // Whether the two are one interface is typecheck's judgement; the
+        // method records above hold each method's type.
+        (Decl::Trait(existing), Decl::Trait(replacement))
+            if table.binding_owns_candidate_references(prior) =>
+        {
+            if prior.visibility == staged.visibility
+                && trait_records_name_the_same_methods(&existing.info, &replacement.info)
+            {
+                Ok(())
+            } else {
+                Err(LifecycleError::WrongState {
+                    symbol: name.clone(),
+                    expected: "a trait record of the same visibility naming the same methods",
+                })
+            }
+        }
         (Decl::Callable(_) | Decl::Overloaded(_) | Decl::Macro(_) | Decl::TraitMethod(_), _) => {
             Err(LifecycleError::WrongState {
                 symbol: name.clone(),
@@ -4786,13 +5311,63 @@ fn trait_method_terminal_method(source: &FQSymbol, record: &TraitMethodRecord) -
     Some(Symbol::from(method))
 }
 
+/// Whether two records are the same record: the identical-install rule.
+/// Variable numbers, parameter names, docstring and receiver included.
 fn trait_method_records_equal(left: &TraitMethodRecord, right: &TraitMethodRecord) -> bool {
     left.scheme.type_vars == right.scheme.type_vars
         && left.scheme.constraints == right.scheme.constraints
         && left.scheme.ty == right.scheme.ty
+        && left.receiver() == right.receiver()
         && left.param_names == right.param_names
         && left.docstring == right.docstring
         && left.trait_name == right.trait_name
+}
+
+/// Whether two records give one method the same language type: the same
+/// trait, and schemes equal up to one renaming of variables that takes
+/// receiver to receiver, bindings included.
+///
+/// The order of `type_vars`, the variable numbers, the parameter names and
+/// the docstring are not part of the type and are not compared.
+fn trait_method_types_equivalent(left: &TraitMethodRecord, right: &TraitMethodRecord) -> bool {
+    if left.trait_name != right.trait_name
+        || left.scheme.type_vars.len() != right.scheme.type_vars.len()
+    {
+        return false;
+    }
+    let mut forward = HashMap::new();
+    let mut reverse = HashMap::new();
+    if !bind_alpha_ids(
+        left.receiver(),
+        right.receiver(),
+        &mut forward,
+        &mut reverse,
+    ) || !types_alpha_equivalent(
+        &left.scheme.ty,
+        &right.scheme.ty,
+        &mut forward,
+        &mut reverse,
+    ) || !constraints_alpha_equivalent(&left.scheme, &right.scheme, &mut forward, &mut reverse)
+    {
+        return false;
+    }
+    // Every quantified variable the renaming reached maps onto a quantified
+    // variable; the counts are equal, so the quantifiers agree as sets.
+    left.scheme.type_vars.iter().all(|left_id| {
+        forward
+            .get(left_id)
+            .is_none_or(|right_id| right.scheme.type_vars.contains(right_id))
+    })
+}
+
+/// Whether two trait records name the same methods, in any order.
+fn trait_records_name_the_same_methods(left: &TraitDeclInfo, right: &TraitDeclInfo) -> bool {
+    let names = |info: &TraitDeclInfo| -> Vec<Symbol> {
+        let mut names: Vec<Symbol> = info.methods.iter().map(|sig| sig.name.clone()).collect();
+        names.sort();
+        names
+    };
+    left.name == right.name && names(left) == names(right)
 }
 
 fn retired_slot_symbol(retired: &RetiredSlot) -> &Symbol {
@@ -4866,7 +5441,7 @@ fn written_impl_shell(record: &WrittenTraitImpl) -> ImplShell {
         trait_name: record.trait_name.clone(),
         impl_type: record.impl_type.clone(),
         impl_module: record.impl_module.clone(),
-        methods: record.methods.clone(),
+        methods: record.method_names(),
     }
 }
 
@@ -4890,7 +5465,7 @@ fn binding_matches_written_trait_impl<C: CodeStore>(
             && shell.trait_name == record.trait_name
             && shell.impl_type == record.impl_type
             && shell.impl_module == record.impl_module
-            && shell.methods == record.methods
+            && record.names_methods(&shell.methods)
     )
 }
 
@@ -5092,10 +5667,49 @@ pub enum ImportNames {
     None,
 }
 
+/// The module a written module path names, before any alias
+/// (spec §8.3.8, §8.11.2.1).
+///
+/// Closed, as [`ImportNames`] is: its arms are the grammar's alternatives,
+/// and a reader of a spec's module decides both. It offers no accessor that
+/// answers a path for either arm, because whether a path is read through the
+/// containing module's aliases is what the arm says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModuleReference {
+    /// Written `super`: the containing module's parent, by full path.
+    /// It names that module itself and is never read through an alias.
+    Parent(ModuleFullPath),
+    /// Any other spelling: a path from the top level, subject to the
+    /// aliases the containing module declares.
+    Path(ModuleFullPath),
+}
+
+impl ModuleReference {
+    /// How one written module path reads, before any alias (spec §8.3.8,
+    /// §8.11.2.1). `None` when `written` is `super` and
+    /// `containing_module` is a top-level module: the spelling then
+    /// names no module.
+    ///
+    /// `super` is recognised as the whole spelling only; `super.x` is a
+    /// [`Path`](Self::Path). This is the one reading of the spelling: the
+    /// specifier parser and [`substitute_module_alias`](crate::substitute_module_alias)
+    /// both call it.
+    pub fn read(containing_module: &ModuleFullPath, written: &str) -> Option<ModuleReference> {
+        if written != "super" {
+            return Some(ModuleReference::Path(ModuleFullPath::from(written)));
+        }
+        let (parent, _) = containing_module.as_ref().rsplit_once('.')?;
+        Some(ModuleReference::Parent(ModuleFullPath::from(parent)))
+    }
+}
+
 /// An import declaration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportSpec {
-    pub module_path: ModuleFullPath,
+    /// The module imported from, as written and read. A `super` import is
+    /// [`ModuleReference::Parent`] of the resolved parent path; no spec holds
+    /// the spelling `super`.
+    pub module: ModuleReference,
     pub alias: Option<ModuleName>,
     pub names: ImportNames,
     pub span: Span,
@@ -5104,7 +5718,9 @@ pub struct ImportSpec {
 /// An export declaration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportSpec {
-    pub module_path: ModuleFullPath,
+    /// The module exported from, as written and read; see
+    /// [`ImportSpec::module`].
+    pub module: ModuleReference,
     /// The mount alias under which the module is re-exported (spec §8.4.4),
     /// mirroring [`ImportSpec::alias`]. `None` when the declaration mounts
     /// nothing.
@@ -5112,7 +5728,6 @@ pub struct ExportSpec {
     pub names: ImportNames,
     pub span: Span,
 }
-
 
 // --- Platform Declarations ---
 
@@ -5163,7 +5778,6 @@ pub struct ModDecl {
     pub span: Span,
 }
 
-
 // --- Module map graph operations ---
 //
 // Atomic primitives over `DashMap<ModuleFullPath, SymbolTable<C, L>>`: pure
@@ -5208,24 +5822,9 @@ where
     }
 }
 
-/// The per-module GOT **data-symbol name** — the single source of truth for
-/// the relocation-symbol naming scheme that addresses a module's `GotTable`
-/// slab base.
-///
-/// Every module `M` exposes its GOT slab as a data symbol named
-/// `__cranelisp_got_{flat}`, where `flat` is `M`'s dotted path with `.`
-/// replaced by `_` (and the empty/entry path mapped to `_entry`). Backend
-/// codegen emits a `Linkage::Import` `global_value` against this name for
-/// cross-module GOT-indirect calls (Decision 23/36); int registers the slab
-/// base under this name (JIT `symbol_lookup_fn` / cache-hit
-/// `Linker::register_symbol` / `--link` relocation).
-///
-/// This naming scheme is consumed by **two crates** — `cranelisp-backend`
-/// (codegen relocation) and `int` (JIT/cache/link symbol registration) — so
-/// it lives here in `cranelisp-types`, the data-and-contract home, rather than
-/// being duplicated or reached-into across the backend boundary. It is a pure
-/// string function over `ModuleFullPath` with zero codegen dependency, a peer
-/// of `ensure_module_exists` (Principle 7).
+/// The GOT data symbol of a source module at `module_path`: the
+/// [`GOT_SYMBOL_PREFIX`](crate::got::GOT_SYMBOL_PREFIX) and an injective
+/// escape of the path. [`SymbolTable::got_data_symbol`] is its one caller.
 ///
 /// **Injective escape (safety-register R4).** A bare `.`→`_` flatten would
 /// give `a.b` and `a_b` one symbol, and so one GOT slab to two modules. The
@@ -5233,57 +5832,55 @@ where
 ///
 /// - `_` → `__`, `.` → `_d`, `-` → `_h`, any other non-alphanumeric
 ///   codepoint → `_u{cp:06x}`; alphanumerics pass through.
-/// - **Purely-alphanumeric paths are fixed points** — load-bearing:
-///   `__cranelisp_got_primitives` is an `export_name` LITERAL in
-///   `cranelisp-primitives/src/lib.rs` that every `--link` binary links
-///   against.
+/// - **Purely-alphanumeric paths are fixed points.**
 /// - The `_entry` sentinel for the empty path is **outside the escape
 ///   image** (an escaped path can begin `__`/`_d`/`_h`/`_u` but never `_e`).
-/// - **The synthetic `platform.*` namespace is a carve-out** that keeps the
-///   legacy `.`→`_` join verbatim: the platform GOT symbol is a RATIFIED
-///   C-ABI literal minted by the DLL itself
-///   (`#[export_name = concat!("__cranelisp_got_platform_", name)]`,
-///   `cranelisp-platform/src/declare.rs` — `platform-interface.md` §1's
-///   three-exports contract, linked directly by every `--link` binary and
-///   `dlsym`'d by the host), so the host-side mint MUST reproduce it. This is
-///   not a Principle-19 name privilege: `platform.<name>` is a synthetic
-///   namespace *by construction* (spec §8.9.3 — only the `(platform …)` form
-///   creates these modules), and the prefix here is the namespace's
-///   definition, exactly like a synthetic-module construction site. Named
-///   residual (recorded on the R4 register row): a platform whose name begins
-///   `d`/`h`/`u`/`_` could collide with the escape image of a contrived
-///   root-module spelling (`platform-x` vs a platform named `hx`); closing it
-///   is loader-side platform-name validation, not a mint change.
+/// - **No image begins `platform_`.** A path that begins `platform` followed
+///   by a character that is not ASCII alphanumeric writes its first
+///   character as `_u000070`. Every platform's export begins
+///   `__cranelisp_got_platform_`, so no source module's symbol equals one,
+///   whatever the platform's name (spec §8.9.3: colliding encodings are kept
+///   apart, with no restriction on a source name).
 ///
 /// Decoding is unambiguous (every `_` in the image starts exactly one legal
-/// escape pair), so the mint is injective by construction over the
-/// non-platform domain; the round-trip battery in `module/tests.rs` is the
-/// standing witness. Changing this scheme renames every cached `.o`'s
-/// relocations, so a change steps `CACHE_SCHEMA_VERSION` in the same
-/// change-set.
-pub fn got_data_symbol_name(module_path: &ModuleFullPath) -> String {
+/// escape pair), so the escape is injective by construction; the round-trip
+/// battery in `module/got_symbol_tests.rs` is the standing witness. Changing
+/// the scheme renames cached objects' relocations, so a change steps
+/// `CACHE_SCHEMA_VERSION` in the same change-set.
+fn path_got_symbol(module_path: &ModuleFullPath) -> LinkerSymbol {
+    use crate::got::GOT_SYMBOL_PREFIX;
+    use std::fmt::Write as _;
+
+    /// What the leading `p` of a path beside the platform prefix is written
+    /// as: its own `_u` escape.
+    const ESCAPED_P: &str = "_u000070";
+
     let path: &str = module_path.as_ref();
     if path.is_empty() {
-        return "__cranelisp_got__entry".to_string();
+        return LinkerSymbol::from(format!("{GOT_SYMBOL_PREFIX}_entry"));
     }
-    // Platform carve-out: the DLL's export_name literal is the authority.
-    if path == "platform" || path.starts_with("platform.") {
-        return format!("__cranelisp_got_{}", path.replace('.', "_"));
-    }
-    let mut flat = String::with_capacity(path.len());
-    for ch in path.chars() {
+    let mut symbol = String::with_capacity(GOT_SYMBOL_PREFIX.len() + path.len());
+    symbol.push_str(GOT_SYMBOL_PREFIX);
+    let beside_platform_prefix = path
+        .strip_prefix("platform")
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|next| !next.is_ascii_alphanumeric());
+    let body = if beside_platform_prefix {
+        symbol.push_str(ESCAPED_P);
+        &path[1..]
+    } else {
+        path
+    };
+    for ch in body.chars() {
         match ch {
-            '_' => flat.push_str("__"),
-            '.' => flat.push_str("_d"),
-            '-' => flat.push_str("_h"),
-            c if c.is_ascii_alphanumeric() => flat.push(c),
-            c => {
-                use std::fmt::Write as _;
-                write!(flat, "_u{:06x}", c as u32).expect("String write");
-            }
+            '_' => symbol.push_str("__"),
+            '.' => symbol.push_str("_d"),
+            '-' => symbol.push_str("_h"),
+            c if c.is_ascii_alphanumeric() => symbol.push(c),
+            c => write!(symbol, "_u{:06x}", c as u32).expect("String write"),
         }
     }
-    format!("__cranelisp_got_{flat}")
+    LinkerSymbol::from(symbol)
 }
 
 /// Injective module-qualified linker identity for one complete concrete type.
@@ -5559,28 +6156,8 @@ where
     types
 }
 
-/// Resolve a module name to its `ModuleFullPath`, trying child-of-scope
-/// first then root. Live-only free-fn variant of method 7
-/// (`resolve_module_by_name` body).
-pub fn resolve_module_by_name_chain<C, L>(
-    modules: &dashmap::DashMap<ModuleFullPath, SymbolTable<C, L>>,
-    scope: &ModuleFullPath,
-    name: &str,
-) -> Option<ModuleFullPath>
-where
-    C: CodeStore,
-    L: LinkerStore,
-{
-    let child_path = ModuleFullPath::from(format!("{}.{}", scope, name));
-    if modules.contains_key(&child_path) {
-        return Some(child_path);
-    }
-    let root_path = ModuleFullPath::from(name);
-    if modules.contains_key(&root_path) {
-        return Some(root_path);
-    }
-    None
-}
+#[cfg(test)]
+mod got_symbol_tests;
 
 #[cfg(test)]
 mod tests;

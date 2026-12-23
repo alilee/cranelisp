@@ -5,6 +5,7 @@
 //! (FIXME 0722).
 
 use super::*;
+use cranelisp_types::ReferenceScope;
 
 use crate::program::test_support::*;
 use cranelisp_types::Realization;
@@ -99,8 +100,16 @@ fn qualified_impl_finalize_refreshes_canonical_settled_entry() {
 
     let impl_ = TraitImpl {
         head_con_var: None,
-        trait_name: cranelisp_types::TraitRef::new(Some(fmt), TraitName::from("Display")),
-        target: TypeExpr::Named(cranelisp_types::TypeRef::new(None, TypeName::from("Int"))),
+        trait_name: cranelisp_types::TraitRef::new(
+            Some(fmt),
+            TraitName::from("Display"),
+            ReferenceScope::Enclosing,
+        ),
+        target: TypeExpr::Named(cranelisp_types::TypeRef::new(
+            None,
+            TypeName::from("Int"),
+            ReferenceScope::Enclosing,
+        )),
         type_constraints: vec![],
         methods: vec![Defn {
             name: Symbol::from("shw"),
@@ -124,7 +133,7 @@ fn qualified_impl_finalize_refreshes_canonical_settled_entry() {
     let registered = tc.register_form(&program[0], &mut accumulator).unwrap();
     tc.merge_form_result(&user, &mut accumulator, registered);
 
-    let canonical = Symbol::from("Display.shw$primitives/Int");
+    let canonical = Symbol::from("Display.shw$primitives/Int$fmt");
     assert!(
         accumulator
             .default_method_defns
@@ -203,9 +212,11 @@ fn ambiguous_form_message_names_clause_and_param() {
     let sp = cranelisp_types::Span::new(0, 0);
     // Multi-arity clause + a named param → names both + cites §3.11.
     let m = AmbiguousForm {
-        name: Symbol::from("rp"),
+        body: ambiguity::AmbiguousBody::Definition {
+            name: Symbol::from("rp"),
+            clause_arity: Some(2),
+        },
         span: sp,
-        clause_arity: Some(2),
         param: Some(Symbol::from("rot")),
     }
     .message();
@@ -232,9 +243,11 @@ fn ambiguous_form_message_names_clause_and_param() {
     // Single-sig (no clause arity) + no bound param → the plain fn-level
     // message, still `__`-free.
     let plain = AmbiguousForm {
-        name: Symbol::from("main"),
+        body: ambiguity::AmbiguousBody::Definition {
+            name: Symbol::from("main"),
+            clause_arity: None,
+        },
         span: sp,
-        clause_arity: None,
         param: None,
     }
     .message();
@@ -432,10 +445,14 @@ fn test_check_form_identity_expr() {
     assert_eq!(result.display.as_ref().unwrap().ty, Type::Int);
 
     // expr_types should contain the literal's type. Post-slim (Wave 2
-    // step 4), `__expr` carries its annotated AST on the symbol table.
+    // step 4), the wrapper carries its annotated AST on the symbol table.
     let mut any_typed = false;
     let mut _all_resolved = true;
-    if let Some(defn) = tc.symbol_table().get("__expr").and_then(concrete_ast) {
+    if let Some(defn) = tc
+        .symbol_table()
+        .get(cranelisp_types::EXPRESSION_WRAPPER)
+        .and_then(concrete_ast)
+    {
         walk_inferred_types(&defn.body, &mut any_typed, &mut _all_resolved);
     }
     assert!(any_typed, "expr_types should contain the literal's type");
@@ -534,9 +551,9 @@ fn test_check_form_accumulator_merge() {
         tc.merge_form_result(&module, &mut accumulator, result);
     }
 
-    // Pass 2: body facts remain in the active map until the one final sweep.
+    // Pass 2, callee first as a cluster does: body facts remain in the active map until the one final sweep.
     let et_before_first = tc.state.expr_types.len();
-    let form0_result = tc.check_form_body(&program[0], &mut accumulator).unwrap();
+    let form0_result = tc.check_form_body(&program[1], &mut accumulator).unwrap();
     let form0_et = tc.state.expr_types.len() - et_before_first;
     tc.merge_form_result(&module, &mut accumulator, form0_result);
     let et_after_first = tc.state.expr_types.len();
@@ -546,7 +563,7 @@ fn test_check_form_accumulator_merge() {
         "accumulator should grow after first form's CheckBody"
     );
 
-    let form1_result = tc.check_form_body(&program[1], &mut accumulator).unwrap();
+    let form1_result = tc.check_form_body(&program[0], &mut accumulator).unwrap();
     let form1_et = tc.state.expr_types.len() - et_after_first;
     tc.merge_form_result(&module, &mut accumulator, form1_result);
     let et_after_second = tc.state.expr_types.len();
@@ -679,7 +696,7 @@ fn redefine_concrete_fn_reuses_existing_got_slot() {
                 .and_then(Binding::callable)
                 .map(|c| &c.arm.life),
             Some(Life::Template {
-                kind: TemplateKind::Constrained(_),
+                kind: TemplateKind::Constrained,
                 ..
             })
         )
@@ -697,7 +714,11 @@ fn redefine_concrete_fn_reuses_existing_got_slot() {
             "idf",
             vec![Symbol::from("x")],
             vec![Some(cranelisp_types::TypeExpr::Named(
-                cranelisp_types::TypeRef::new(None, TypeName::from("Int")),
+                cranelisp_types::TypeRef::new(
+                    None,
+                    TypeName::from("Int"),
+                    ReferenceScope::Enclosing,
+                ),
             ))],
             Expr::var(Symbol::from("x"), span(s, s + 1)),
             Visibility::Public,
@@ -762,7 +783,7 @@ fn redefine_concrete_fn_reuses_existing_got_slot() {
     // `Concrete`.
     let int_ann = || {
         Some(cranelisp_types::TypeExpr::Named(
-            cranelisp_types::TypeRef::new(None, TypeName::from("Int")),
+            cranelisp_types::TypeRef::new(None, TypeName::from("Int"), ReferenceScope::Enclosing),
         ))
     };
     let cadd_concrete = TopLevel::Defn(make_defn(
@@ -984,6 +1005,7 @@ fn check_result_slim_shape() {
         warnings: Vec::new(),
         display: None,
         unresolved_dispatch: Vec::new(),
+        undecided_value: None,
     };
     let _ = &r.warnings;
     let _ = &r.display;
@@ -1028,7 +1050,7 @@ fn constrained_template_carries_no_callable_slot() {
     assert!(!matches!(
         concrete.callable().map(|c| &c.arm.life),
         Some(Life::Template {
-            kind: TemplateKind::Constrained(_),
+            kind: TemplateKind::Constrained,
             ..
         })
     ));
@@ -1049,7 +1071,7 @@ fn constrained_template_carries_no_callable_slot() {
             1,
             CallableOrigin::Plain,
             TemplateBody::Ast(variant),
-            TemplateKind::Constrained(Box::new(ConstrainedMeta::new(Default::default()))),
+            TemplateKind::Constrained,
             vec![],
             Visibility::Public,
         )
@@ -1058,7 +1080,7 @@ fn constrained_template_carries_no_callable_slot() {
     assert!(matches!(
         template.callable().map(|c| &c.arm.life),
         Some(Life::Template {
-            kind: TemplateKind::Constrained(_),
+            kind: TemplateKind::Constrained,
             ..
         })
     ));
@@ -1134,6 +1156,7 @@ fn overloaded_call_caller_generalizes_over_resolved_return_not_deferred_var() {
         Some(TypeExpr::Named(cranelisp_types::TypeRef::new(
             None,
             TypeName::from("Int"),
+            ReferenceScope::Enclosing,
         )))
     };
     // (defn h ([:Int x] x) ([:Int x :Int y] x)) — an overloaded multi-arity fn.
@@ -1245,6 +1268,7 @@ fn deferred_overload_return_var_in_let_value_resolves_post_drain() {
         Some(TypeExpr::Named(cranelisp_types::TypeRef::new(
             None,
             TypeName::from("Int"),
+            ReferenceScope::Enclosing,
         )))
     };
     // (defn h ([:Int x] x) ([:Int x :Int y] x)) — the overloaded base.
@@ -1336,7 +1360,6 @@ const DECLARED_BOUND_WORLD: &str = "(deftrait Ts (ts [self] Int)) \
      (impl Tr Int (defn tr [x] x)) \
      (deftype U [:Int n])";
 
-#[allow(clippy::result_large_err)] // CranelispError is the crate-wide error carrier
 fn check_cluster(tc: &mut TestFixture, src: &str) -> Result<(), CranelispError> {
     let sexps = cranelisp_frontend::parse(src).expect("parse");
     let program = cranelisp_frontend::build_forms(&sexps).expect("build_forms");
@@ -1478,7 +1501,7 @@ fn declared_bound_without_caller_stays_constrained_template() {
         matches!(
             life,
             Life::Template {
-                kind: TemplateKind::Constrained(_),
+                kind: TemplateKind::Constrained,
                 ..
             }
         ),
@@ -1579,5 +1602,35 @@ fn declared_bound_pinned_through_recursive_group_checked_without_a_trait_call() 
         message.contains("no impl of trait test/Ts for type primitives/Bool")
             && message.contains("declared bound of parameter `x` of `p`"),
         "{message}"
+    );
+}
+
+// spec: design/typecheck/typecheck.md §R18-1 codegen comparison — an instance
+// passed as a value in its demanding module is marked `value-use`: the walker
+// records the reference by its verdict's identity, the instance's storage key,
+// never by the spelling written.
+#[test]
+fn an_instance_passed_as_a_value_in_its_demanding_module_is_marked_value_use() {
+    let mut tc = crate::program::test_support::tc_with_prims();
+    // `flat`'s `Int` instance passes `idf`'s `Int` instance as a value, as
+    // `vec-flatten`'s instance passes `vec-concat`'s.
+    let source = "(defn idf [x] x)\n\
+                  (defn ap [g x] (g x))\n\
+                  (defn flat [v] (ap idf v))\n\
+                  (defn use-it [] (primitives/add-i64 (flat 3) 0))";
+    let forms =
+        cranelisp_frontend::build_forms(&cranelisp_frontend::parse(source).unwrap()).unwrap();
+    tc.check_program_self(&forms).expect("checks");
+    let marked: Vec<String> = tc
+        .symbol_table()
+        .all_symbols()
+        .filter(|(_, entry)| entry.value_use())
+        .map(|(name, _)| name.to_string())
+        .collect();
+    assert!(
+        marked
+            .iter()
+            .any(|name| name == "(test/idf [primitives/Int] primitives/Int)"),
+        "the instance is marked: {marked:?}"
     );
 }

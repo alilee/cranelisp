@@ -309,7 +309,33 @@ the fine-grained forward/back trace; this plan does not duplicate every name.
 
 ## Active allocation and unresolved evidence
 
-[S129 evidence](s129-evidence-delta.md) owns the current sprint's allocation
+[S130 evidence](s130-evidence-delta.md) owns the current sprint's allocation
+for the settling sprint: the opening run, each open defect's grade for the
+exit bar, the intake of ACT-1139 (regraded A), ACT-1132, ACT-1123, ACT-1022,
+FIXME 0889, FIXME 0800 and FIXME 0915, the `race` and `select` equivalence
+measurement, and conditions 73 to 96, with condition 72 extended to a
+multi-form line and condition 55 re-pointed:
+
+- 73 to 78: the platform in the cache key, release at depth by shape, the
+  entry's metadata, a later `mod` refused, and the two names that leave
+  `primitives`;
+- 79 and 84: a bound on a method's own variable and on a type variable
+  inside a type;
+- 80 and 81: a mixed input confirms its definitions, and a `begin` stops at
+  its first failed member;
+- 82 and 83: the capacity floor, and a restart returns a module's capacity;
+- 85: string ordering, held on a ruling;
+- 86 to 92 and 94: the cells of the second intake (impl annotations and
+  bounds, a displayed bound, a bound on a `fn` parameter, `self` outside its
+  positions, clause overlap);
+- 93: a trait redeclared;
+- 95: no fabricating walk in production;
+- 96: a module path with two interpretations is refused in every position,
+  at the prompt's module commands and across a cache restore.
+
+It also owns the module evidence of each surface, including the rows for one
+compile attempt in flight per module, which have no end-to-end cell.
+[S129 evidence](s129-evidence-delta.md) owns S129's allocation
 for the sum-type representation: conditions 59 to 63 (the case decides, the
 `Pure` witness per value, the mirrored constants, a stale schema loads,
 `unwrap_io`), the module evidence of each surface, the `unwrap_io` intake and

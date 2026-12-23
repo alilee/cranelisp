@@ -1,0 +1,328 @@
+{
+  "build_id": "0.1.0+cacc2f7a5359",
+  "exports": [],
+  "imports": [
+    {
+      "alias": null,
+      "module": {
+        "Path": "lib"
+      },
+      "names": {
+        "Specific": [
+          {
+            "Name": {
+              "local": "bad",
+              "source": "bad"
+            }
+          }
+        ]
+      },
+      "span": {
+        "end": 18,
+        "start": 9
+      }
+    }
+  ],
+  "lookup_dependencies": [
+    "lib",
+    "primitives"
+  ],
+  "module_preamble": null,
+  "next_seq": 0,
+  "path": "user",
+  "platforms": [],
+  "schema_version": 48,
+  "submodules": [],
+  "symbols": {
+    "bad": {
+      "binding": null,
+      "references": [
+        {
+          "source": {
+            "module": "lib",
+            "symbol": "bad"
+          },
+          "visibility": "Private"
+        }
+      ]
+    },
+    "main": {
+      "binding": {
+        "declaration": {
+          "Callable": {
+            "arm": {
+              "life": {
+                "Concrete": {
+                  "ast": {
+                    "body": {
+                      "Apply": {
+                        "args": [
+                          {
+                            "Apply": {
+                              "args": [],
+                              "callee": {
+                                "Var": {
+                                  "inferred_type": {
+                                    "Fn": [
+                                      [],
+                                      "Int"
+                                    ]
+                                  },
+                                  "name": "bad",
+                                  "resolved_call": null,
+                                  "scope": "Enclosing",
+                                  "span": {
+                                    "end": 56,
+                                    "start": 53
+                                  }
+                                }
+                              },
+                              "inferred_type": "Int",
+                              "resolved_call": null,
+                              "span": {
+                                "end": 57,
+                                "start": 52
+                              }
+                            }
+                          }
+                        ],
+                        "callee": {
+                          "Var": {
+                            "inferred_type": {
+                              "Fn": [
+                                [
+                                  "Int"
+                                ],
+                                {
+                                  "ADT": [
+                                    {
+                                      "module": "primitives",
+                                      "name": "IO"
+                                    },
+                                    [
+                                      "Int"
+                                    ]
+                                  ]
+                                }
+                              ]
+                            },
+                            "name": "primitives/pure",
+                            "resolved_call": null,
+                            "scope": "Enclosing",
+                            "span": {
+                              "end": 51,
+                              "start": 36
+                            }
+                          }
+                        },
+                        "inferred_type": {
+                          "ADT": [
+                            {
+                              "module": "primitives",
+                              "name": "IO"
+                            },
+                            [
+                              "Int"
+                            ]
+                          ]
+                        },
+                        "resolved_call": {
+                          "BuiltinFn": {
+                            "name": "pure"
+                          }
+                        },
+                        "span": {
+                          "end": 58,
+                          "start": 35
+                        }
+                      }
+                    },
+                    "params": [],
+                    "span": {
+                      "end": 59,
+                      "start": 21
+                    }
+                  },
+                  "callees": [
+                    {
+                      "module": "lib",
+                      "symbol": "bad"
+                    }
+                  ],
+                  "minted_from": null,
+                  "mode_summary": {
+                    "param_flow": [],
+                    "param_modes": [],
+                    "result": "Fresh",
+                    "result_unique": false,
+                    "spark_ops": []
+                  },
+                  "realization": {
+                    "Body": {
+                      "view": {
+                        "body": {
+                          "Apply": {
+                            "args": [
+                              {
+                                "Apply": {
+                                  "args": [],
+                                  "callee": {
+                                    "Var": {
+                                      "resolution": {
+                                        "Global": {
+                                          "module": "lib",
+                                          "symbol": "bad"
+                                        }
+                                      },
+                                      "resolved_call": null,
+                                      "span": {
+                                        "end": 56,
+                                        "start": 53
+                                      },
+                                      "ty": {
+                                        "Fn": [
+                                          [],
+                                          "Int"
+                                        ]
+                                      }
+                                    }
+                                  },
+                                  "confined": false,
+                                  "dispatch": "ViaCallee",
+                                  "escapes": true,
+                                  "provenance": null,
+                                  "resolved_call": null,
+                                  "span": {
+                                    "end": 57,
+                                    "start": 52
+                                  },
+                                  "ty": "Int",
+                                  "unique_static": null
+                                }
+                              }
+                            ],
+                            "callee": {
+                              "Var": {
+                                "resolution": {
+                                  "Global": {
+                                    "module": "primitives",
+                                    "symbol": "pure"
+                                  }
+                                },
+                                "resolved_call": null,
+                                "span": {
+                                  "end": 51,
+                                  "start": 36
+                                },
+                                "ty": {
+                                  "Fn": [
+                                    [
+                                      "Int"
+                                    ],
+                                    {
+                                      "ADT": [
+                                        {
+                                          "module": "primitives",
+                                          "name": "IO"
+                                        },
+                                        [
+                                          "Int"
+                                        ]
+                                      ]
+                                    }
+                                  ]
+                                }
+                              }
+                            },
+                            "confined": true,
+                            "dispatch": {
+                              "Dispatch": {
+                                "module": "primitives",
+                                "symbol": "pure"
+                              }
+                            },
+                            "escapes": true,
+                            "provenance": null,
+                            "resolved_call": {
+                              "BuiltinFn": {
+                                "name": "pure"
+                              }
+                            },
+                            "span": {
+                              "end": 58,
+                              "start": 35
+                            },
+                            "ty": {
+                              "ADT": [
+                                {
+                                  "module": "primitives",
+                                  "name": "IO"
+                                },
+                                [
+                                  "Int"
+                                ]
+                              ]
+                            },
+                            "unique_static": null
+                          }
+                        },
+                        "mode_summary": {
+                          "param_flow": [],
+                          "param_modes": [],
+                          "result": "Fresh",
+                          "result_unique": false,
+                          "spark_ops": []
+                        },
+                        "name": "main",
+                        "params": [],
+                        "span": {
+                          "end": 59,
+                          "start": 21
+                        }
+                      }
+                    }
+                  },
+                  "slot": 0,
+                  "value_use": false
+                }
+              },
+              "param_names": [],
+              "scheme": {
+                "constraints": {},
+                "ty": {
+                  "Fn": [
+                    [],
+                    {
+                      "ADT": [
+                        {
+                          "module": "primitives",
+                          "name": "IO"
+                        },
+                        [
+                          "Int"
+                        ]
+                      ]
+                    }
+                  ]
+                },
+                "type_vars": []
+              }
+            },
+            "docstring": null,
+            "origin": "Plain",
+            "seq": 0
+          }
+        },
+        "visibility": "Public"
+      },
+      "references": []
+    }
+  },
+  "written_origins": {
+    "main": {
+      "end": 59,
+      "start": 21
+    }
+  },
+  "written_trait_impls": []
+}

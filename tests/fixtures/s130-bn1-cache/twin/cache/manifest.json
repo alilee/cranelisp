@@ -1,0 +1,19 @@
+{
+  "cache_format_version": 48,
+  "compiler_mtime": "mtime-1797495327.130699733",
+  "target_triple": "aarch64-unknown-linux-gnu",
+  "cranelift_version": "0.116.1",
+  "ownership_disabled": false,
+  "modules": {
+    "lib": {
+      "source_hash": "cd4780d99c7b9991d44b7a2b6fcf329a2cc851734fe7a00c5baeb0b73f97796a",
+      "dependency_hashes": {}
+    },
+    "user": {
+      "source_hash": "d90319b282b8b99780e31d17ea80398c403767839a86413e666a96d626b7fde4",
+      "dependency_hashes": {
+        "lib": "cd4780d99c7b9991d44b7a2b6fcf329a2cc851734fe7a00c5baeb0b73f97796a+slots:c162fdd19518c277b0243f2775a1cc97e9567d6c42f344ecce4a9350821d5e5b"
+      }
+    }
+  }
+}

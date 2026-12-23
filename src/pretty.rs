@@ -265,7 +265,7 @@ fn emit_source_spans(
                 return false;
             }
         }
-        Sexp::Symbol(name, _) => {
+        Sexp::Symbol(name, _, _) => {
             let role = if in_head {
                 Role::Head
             } else if name.starts_with(':') {
@@ -309,7 +309,7 @@ fn emit_source_spans(
 /// site that turns roles into SGR.
 fn pp(sexp: &Sexp, indent: usize, in_head: bool) -> StyledDoc {
     match sexp {
-        Sexp::Symbol(name, _) => pp_symbol(name, in_head),
+        Sexp::Symbol(name, _, _) => pp_symbol(name, in_head),
         Sexp::Int(v, _) => style_atom(&v.to_string(), in_head, Role::LitNumBool),
         Sexp::Float(v, _) => {
             let s = format!("{v}");
@@ -581,7 +581,7 @@ fn pair_vector_layout(pairs: &[(&Sexp, &Sexp)], left_col: usize) -> StyledDoc {
 
 /// Check if a list is a type annotation list (first child is :symbol).
 fn is_type_annotation_list(children: &[Sexp]) -> bool {
-    matches!(children.first(), Some(Sexp::Symbol(name, _)) if name.starts_with(':'))
+    matches!(children.first(), Some(Sexp::Symbol(name, _, _)) if name.starts_with(':'))
 }
 
 /// Render an entire type annotation list as a single R4 span (cyan).
@@ -695,7 +695,7 @@ fn pp_list_multiline(children: &[Sexp], indent: usize, in_head: bool) -> StyledD
 /// Extract the symbol name from a head node, if it is a plain symbol.
 fn head_symbol_name(sexp: &Sexp) -> Option<String> {
     match sexp {
-        Sexp::Symbol(name, _) => Some(name.clone()),
+        Sexp::Symbol(name, _, _) => Some(name.clone()),
         _ => None,
     }
 }
@@ -1011,17 +1011,17 @@ mod tests {
         let sp = Span::new(0, 0);
         let odd_binding = Sexp::Bracket(
             vec![
-                Sexp::Symbol("a".into(), sp),
+                Sexp::Symbol("a".into(), sp, cranelisp_types::ReferenceScope::Enclosing),
                 Sexp::Int(1, sp),
-                Sexp::Symbol("b".into(), sp),
+                Sexp::Symbol("b".into(), sp, cranelisp_types::ReferenceScope::Enclosing),
             ],
             sp,
         );
         let form = Sexp::List(
             vec![
-                Sexp::Symbol("let".into(), sp),
+                Sexp::Symbol("let".into(), sp, cranelisp_types::ReferenceScope::Enclosing),
                 odd_binding,
-                Sexp::Symbol("a".into(), sp),
+                Sexp::Symbol("a".into(), sp, cranelisp_types::ReferenceScope::Enclosing),
             ],
             sp,
         );
